@@ -131,6 +131,7 @@
                             <StackPanel MinWidth="120" Margin="0,0,24,8">
                                 <TextBlock Text="Dropped" Style="{StaticResource TileLabel}"/>
                                 <TextBlock x:Name="ClassifyDroppedValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock x:Name="ClassifyDroppedSub" Style="{StaticResource Caption}"/>
                             </StackPanel>
                             <StackPanel MinWidth="120" Margin="0,0,24,8">
                                 <TextBlock Text="Failed" Style="{StaticResource TileLabel}"/>

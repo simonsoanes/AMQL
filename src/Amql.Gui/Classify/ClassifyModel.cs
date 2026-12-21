@@ -266,8 +266,11 @@ public sealed record ClassifyPreviewRow
     /// <summary>The rule that decided it (its name, or "rule 3"), "otherwise", or the stage.</summary>
     public string? Rule { get; init; }
 
-    /// <summary>before, rules, otherwise or failed.</summary>
+    /// <summary>before, duplicate, rules, otherwise or failed.</summary>
     public string? Stage { get; init; }
+
+    /// <summary>For a duplicate, what it repeats in words: "same as row 12", "like row 12 (0.93)"; else null.</summary>
+    public string? Duplicate { get; init; }
 
     /// <summary>The output it goes to; null when it is dropped or failed.</summary>
     public string? Output { get; init; }
@@ -354,20 +357,31 @@ public static class ClassifyPreview
                 : string.Equals(stage, "failed", StringComparison.OrdinalIgnoreCase)
                   || string.Equals(output1, ClassifyRules.FailedOutput, StringComparison.Ordinal)
                   || (error is { Length: > 0 } && !outputGiven);
+            string? duplicate = r["duplicate"] is JsonObject dup ? DuplicateText(dup) : null;
             list.Add(new ClassifyPreviewRow
             {
                 Row = (long?)Number(r["row"]) ?? (long?)Number(r["ordinal"]) ?? (long?)Number(r["index"]) ?? n,
                 Label = label,
                 Confidence = confidence,
-                Rule = rule ?? stage,
+                Rule = duplicate ?? rule ?? stage,
                 Stage = stage,
                 Output = failed ? null : output1,
                 Failed = failed,
                 Error = error,
+                Duplicate = duplicate,
                 Record = Record(r["record"]),
             });
         }
         return list;
+    }
+
+    /// <summary>The CLI's <c>duplicate</c> object ({kind, input, row, similarity}) in words.</summary>
+    private static string DuplicateText(JsonObject d)
+    {
+        string where = $"row {(long?)Number(d["row"]) ?? 0}" + ((long?)Number(d["input"]) is > 0 and var input ? $" of input {input + 1}" : "");
+        return Text(d["kind"]) == "fuzzy"
+            ? $"like {where} ({(Number(d["similarity"]) ?? 0).ToString("0.00", CultureInfo.InvariantCulture)})"
+            : $"same as {where}";
     }
 
     private static JsonNode? FindJson(string output)
@@ -737,9 +751,38 @@ public static class ClassifyText
                       (o.Record is { } r ? $"fields {string.Join(", ", r.Keys)}" : "every column, then label and confidence") +
                       (o.Train ? "; trains" : ""));
         }
+        lines.Add(Dedupe(rules.Dedupe));
         lines.Add($"Blocks of {rules.Block.Rows:N0} rows or {Num(rules.Block.Megabytes)} MB");
         return lines;
     }
+
+    /// <summary>The duplicates settings in a line: <c>Duplicates: exact and fuzzy (0.9, word 3-shingles) on question, answer; case, whitespace, unicode; to duplicates; 512 MB</c>.</summary>
+    public static string Dedupe(DedupeSpec? d)
+    {
+        if (d is null)
+        {
+            return "Duplicates: not looked for";
+        }
+        string kind = d.Exact && d.Fuzzy.Enabled ? "exact and fuzzy" : d.Fuzzy.Enabled ? "fuzzy only" : "exact";
+        if (d.Fuzzy.Enabled)
+        {
+            kind += $" ({Num(d.Fuzzy.Threshold)}, {(d.Fuzzy.Shingle == "chars" ? "character" : "word")} {d.Fuzzy.Size}-shingles)";
+        }
+        string on = d.Template is { } t ? "the text " + Quote(t) : d.Fields.Count > 0 ? string.Join(", ", d.Fields) : "every column";
+        var n = d.Normalise;
+        var boxes = new List<string>();
+        if (n.Case) boxes.Add("case");
+        if (n.Whitespace) boxes.Add("whitespace");
+        if (n.Punctuation) boxes.Add("punctuation");
+        if (n.Unicode) boxes.Add("unicode");
+        string ignoring = boxes.Count == 0 ? "compared as written" : "ignoring " + string.Join(", ", boxes);
+        string to = d.Output is { Length: > 0 } o ? "written to " + o : "dropped";
+        return $"Duplicates: {kind} on {on}; {ignoring}; {to}; {d.MemoryMegabytes:N0} MB";
+    }
+
+    /// <summary>The duplicates a run has found, to follow its other counts: <c> · 120 exact and 34 fuzzy duplicates</c>, or nothing when the run does not look for them.</summary>
+    public static string Duplicates(ClassifyProgress p) =>
+        p.Dedupe ? $" · {p.ExactDuplicates:N0} exact and {p.FuzzyDuplicates:N0} fuzzy duplicates" : "";
 
     /// <summary>A run's state and counts in a line, for the list of runs.</summary>
     public static string Run(ClassifyRunInfo run)
@@ -755,6 +798,10 @@ public static class ClassifyText
         };
         var c = run.Counts;
         string counts = $"{c.Read:N0} read, {c.Decided:N0} decided, {c.Dropped:N0} dropped, {c.Failed:N0} failed";
+        if (c.ExactDuplicates + c.FuzzyDuplicates > 0 || run.Dedupe is { Length: > 0 })
+        {
+            counts += $", {c.ExactDuplicates:N0} exact and {c.FuzzyDuplicates:N0} fuzzy duplicates";
+        }
         string outputs = c.Outputs.Count == 0 ? "" : " · " + string.Join(", ", c.Outputs.Select(o => $"{o.Key} {o.Value:N0}"));
         return $"{state} · {counts}{outputs}";
     }

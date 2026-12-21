@@ -329,6 +329,51 @@ public sealed class StudioClassifyTests : IDisposable
         Assert.Equal("failed: the server said 503", rows[2].Where);
     }
 
+    [Fact]
+    public void PreviewShowsWhatADuplicateRepeats()
+    {
+        // The shape amql-cli prints for rows the rules' dedupe found (PreviewJson's "duplicate").
+        string printed = """
+            {"rows":[
+              {"row":1,"columns":{"text":"hi"},"decision":{"label":"good","confidence":0.9},"stage":"otherwise","duplicate":null,"output":"keep","record":{"text":"hi"}},
+              {"row":2,"columns":{"text":"HI"},"decision":null,"stage":"duplicate","duplicate":{"kind":"exact","input":0,"row":1,"similarity":1},"output":null,"record":null},
+              {"row":3,"columns":{"text":"hi!"},"decision":null,"stage":"duplicate","duplicate":{"kind":"fuzzy","input":1,"row":1,"similarity":0.9312},"output":"dups","record":{"text":"hi!"}}
+            ]}
+            """;
+        var rows = ClassifyPreview.Parse(printed)!;
+        Assert.Null(rows[0].Duplicate);
+        Assert.Equal("same as row 1", rows[1].Rule);
+        Assert.Equal("dropped", rows[1].Where);
+        Assert.Equal("like row 1 of input 2 (0.93)", rows[2].Duplicate);
+        Assert.Equal("dups", rows[2].Where);
+    }
+
+    [Fact]
+    public void TheRulesSummaryAndTheRunsList_NameTheDuplicates()
+    {
+        var rules = new ClassifyRules();
+        Assert.Contains("Duplicates: not looked for", ClassifyText.Summary(rules));
+        rules.Dedupe = new DedupeSpec
+        {
+            Fields = ["question", "answer"], Output = "dups", MemoryMegabytes = 256,
+            Fuzzy = new DedupeFuzzy { Enabled = true, Threshold = 0.85, Shingle = "chars", Size = 5 },
+        };
+        Assert.Contains("Duplicates: exact and fuzzy (0.85, character 5-shingles) on question, answer; ignoring case, whitespace, unicode; written to dups; 256 MB",
+            ClassifyText.Summary(rules));
+        rules.Dedupe = new DedupeSpec { Normalise = new DedupeNormalise { Case = false, Whitespace = false, Unicode = false } };
+        Assert.Equal("Duplicates: exact on every column; compared as written; dropped; 512 MB", ClassifyText.Dedupe(rules.Dedupe));
+
+        var counts = new ClassifyCounts { Read = 10, Decided = 6, ExactDuplicates = 3, FuzzyDuplicates = 1 };
+        var run = new ClassifyRunInfo { Directory = _dir, State = ClassifyRunState.Finished, Counts = counts, Dedupe = "exact+fuzzy" };
+        Assert.Contains("3 exact and 1 fuzzy duplicates", ClassifyText.Run(run));
+        Assert.DoesNotContain("duplicates", ClassifyText.Run(new ClassifyRunInfo { Directory = _dir, Counts = new ClassifyCounts { Read = 10 } }));
+        var progress = new ClassifyProgress();
+        Assert.Equal("", ClassifyText.Duplicates(progress));
+        progress.Apply(new ClassifyLogEvent("start") { Read = 0, ExactDuplicates = 0, FuzzyDuplicates = 0 });
+        progress.Apply(new ClassifyLogEvent("progress") { Read = 10, ExactDuplicates = 3, FuzzyDuplicates = 1 });
+        Assert.Equal(" · 3 exact and 1 fuzzy duplicates", ClassifyText.Duplicates(progress));
+    }
+
     // ── the session ─────────────────────────────────────────────────────────
 
     private static string Line(ClassifyLogEvent e) => e.ToLine() + "\n";

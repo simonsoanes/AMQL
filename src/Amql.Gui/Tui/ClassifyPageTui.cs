@@ -826,6 +826,7 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
             _bar.Text = TuiKit.Bar(p.Fraction, Math.Min(width, 60)) +
                         (p.BytesTotal > 0 ? $"  {p.Fraction * 100:0.#}% of {ClassifyText.Bytes(p.BytesTotal)}" : "");
             var parts = new List<string> { $"{p.Read:N0} read", $"{p.Decided:N0} decided", $"{p.Skipped:N0} by before-rules", $"{p.Dropped:N0} dropped", $"{p.Failed:N0} failed" };
+            if (p.Dedupe) parts.Add($"{p.ExactDuplicates:N0} exact and {p.FuzzyDuplicates:N0} fuzzy duplicates");
             if (p.RowsPerSecond is { } speed) parts.Add($"{speed:N0} rows/s");
             if (s.IsActive && p.Remaining is { } left) parts.Add($"{ClassifyText.Duration(left)} left");
             if (p.Blocks.Count > 0) parts.Add($"{p.Blocks.Count:N0} blocks");

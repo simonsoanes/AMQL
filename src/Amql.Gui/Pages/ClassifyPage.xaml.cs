@@ -1081,7 +1081,7 @@ public partial class ClassifyPage : UserControl
         ReadValue.Text = p.Started ? p.Read.ToString("N0") : "–";
         ReadSub.Text = p.BytesTotal > 0 ? $"{p.Fraction * 100:0.#}% of {ClassifyText.Bytes(p.BytesTotal)}" : "";
         DecidedValue.Text = p.Started ? p.Decided.ToString("N0") : "–";
-        DecidedSub.Text = p.Started ? $"{p.Skipped:N0} by before-rules · {p.Dropped:N0} dropped" : "";
+        DecidedSub.Text = p.Started ? $"{p.Skipped:N0} by before-rules · {p.Dropped:N0} dropped" + ClassifyText.Duplicates(p) : "";
         FailedValue.Text = p.Started ? p.Failed.ToString("N0") : "–";
         FailedSub.Text = p.Failed > 0 ? "in failed/, with the reason" : "";
         SpeedValue.Text = p.RowsPerSecond is { } speed ? $"{speed:N0} rows/s" : "–";

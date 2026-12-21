@@ -331,6 +331,68 @@ public sealed class CliClassifyTests
         AssertNoKey(folder, text);
     }
 
+    /// <summary>The test rules with a dedupe block that drops exact repeats of question and answer.</summary>
+    private static string DedupeRulesFile(TempDir dir)
+    {
+        string path = RulesFile(dir, name: "dedupe.classify.json");
+        var rules = ClassifyRules.Load(path);
+        rules.Dedupe = new DedupeSpec { Fields = ["question", "answer"] };
+        rules.Save(path);
+        return path;
+    }
+
+    /// <summary>The test data, then its first <paramref name="repeats"/> rows again with new ids and their text in capitals.</summary>
+    private static string CsvWithRepeats(TempDir dir, int count, int repeats)
+    {
+        string path = Csv(dir, count, "repeats.csv");
+        var sb = new StringBuilder();
+        for (int i = 0; i < repeats; i++)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"{count + i},\"QUESTION {i}, PLEASE\",\"{Answer(i).ToUpperInvariant()}\"\n");
+        }
+        File.AppendAllText(path, sb.ToString(), new UTF8Encoding(false));
+        return path;
+    }
+
+    [Fact]
+    public void Dedupe_RunAndPreview_CountTheDuplicates_AndNoDedupeTurnsItOff()
+    {
+        using var dir = new TempDir();
+        string data = CsvWithRepeats(dir, 60, 20);
+        string rules = DedupeRulesFile(dir);
+        string folder = Path.Combine(dir.Path, "out");
+        var stub = Server();
+        var (exit, text) = ClassifyCli.Run(stub, "run", "--rules", rules, "--data", data, "--out", folder, "--api-key", Key);
+        Assert.Equal(0, exit);
+        Assert.Contains("dedupe:    exact on question, answer; duplicates dropped; 512 MB", text);
+        // Rows 0-19 repeated; row 7 has an empty answer, so its repeat is a duplicate too (dedupe comes first).
+        Assert.Contains("duplicates: 20 exact, 0 fuzzy (dropped; no request made for them)", text);
+        Assert.Equal(60 - 6, stub.Bodies.Sum(b => b!["input"]!.AsArray().Count));   // 6 empty answers in 0-59
+        var manifest = ClassifyManifest.TryLoad(folder)!;
+        Assert.Equal(20, manifest.Counts.ExactDuplicates);
+        Assert.Equal("exact", manifest.Dedupe);
+
+        var (_, json) = ClassifyCli.Run(Server(), "preview", "--rules", rules, "--data", data, "--rows", "80", "--json");
+        var o = JsonNode.Parse(json)!.AsObject();
+        var row = o["rows"]!.AsArray()[61]!;
+        Assert.Equal("duplicate", (string?)row["stage"]);
+        Assert.Equal("exact", (string?)row["duplicate"]!["kind"]);
+        Assert.Equal(2, (int)row["duplicate"]!["row"]!);
+        Assert.Null(row["decision"]);
+        Assert.Equal(20, (int)o["counts"]!["exactDuplicates"]!);
+
+        // --no-dedupe: every row is asked about, and the rules saved with the run have no dedupe block.
+        string plain = Path.Combine(dir.Path, "plain");
+        var all = Server();
+        var (exit2, text2) = ClassifyCli.Run(all, "run", "--rules", rules, "--data", data, "--out", plain, "--no-dedupe");
+        Assert.Equal(0, exit2);
+        Assert.DoesNotContain("duplicates:", text2);
+        Assert.Equal(80 - 8, all.Bodies.Sum(b => b!["input"]!.AsArray().Count));
+        Assert.Null(ClassifyRules.Load(Path.Combine(plain, ClassifyRuns.RulesFile)).Dedupe);
+        // And it is a change to the rules: a resume of the first run without dedupe is refused.
+        Assert.Contains("The rules have changed", ClassifyCli.Refused(Server(), "run", "--rules", rules, "--data", data, "--out", folder, "--resume", "--no-dedupe"));
+    }
+
     [Fact]
     public void Help_HasTheClassifyAndTrainClassifyLines()
     {

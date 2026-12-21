@@ -3380,7 +3380,7 @@ internal static partial class Program
                               the record it would write (nothing written)
               amql-cli classify run --rules <file.classify.json> --data <file> [--data <more> …] --out <folder>
                               [--resume] [--force] [--limit <rows>] [--server <url>] [--model <id>] [--batch <n>]
-                              [--concurrency <n>] [--block-rows <n>] [--block-mb <n>]
+                              [--concurrency <n>] [--block-rows <n>] [--block-mb <n>] [--no-dedupe]
                               (sort plain data of any size with a classifier or decision model an AMQL server
                               serves, by the rules (docs/classify.md), into output blocks in <folder>; Ctrl+C once
                               pauses (resume with --resume), twice stops at once; the key is --api-key or

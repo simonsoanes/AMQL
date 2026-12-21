@@ -257,7 +257,8 @@ internal static partial class Program
         stream.Stop();
         var s = stream.Store;
         Console.WriteLine($"classified: {s.RowsSeen:N0} rows, {s.Kept:N0} kept for training ({s.Count:N0} sequences), {s.Dropped:N0} dropped, " +
-                          $"{s.Failed:N0} failed{(s.Other > 0 ? $", {s.Other:N0} to other outputs" : "")}{(s.Unusable > 0 ? $", {s.Unusable:N0} unusable" : "")}; " +
+                          $"{s.Failed:N0} failed{(s.Other > 0 ? $", {s.Other:N0} to other outputs" : "")}{(s.Unusable > 0 ? $", {s.Unusable:N0} unusable" : "")}" +
+                          (s.ExactDuplicates + s.FuzzyDuplicates > 0 ? $", {s.ExactDuplicates:N0} exact and {s.FuzzyDuplicates:N0} fuzzy duplicates" : "") + "; " +
                           (s.Finished ? "every row is classified" : "classification resumes where it stopped"));
         if (s.Finished && s.Count == 0)
         {
@@ -277,5 +278,6 @@ internal static partial class Program
     private static void PrintClassify(ClassifyTrainRecord r) =>
         Console.WriteLine($"classify {r.Step,5}  {r.RowsRead:N0} rows  {r.Kept:N0} kept ({r.Sequences:N0} seqs)  {r.Dropped:N0} dropped  {r.Failed:N0} failed" +
                           (r.Unusable > 0 ? $"  {r.Unusable:N0} unusable" : "") +
+                          (r.ExactDuplicates is not null || r.FuzzyDuplicates is not null ? $"  duplicates {r.ExactDuplicates ?? 0:N0} exact {r.FuzzyDuplicates ?? 0:N0} fuzzy" : "") +
                           $"  {r.RowsPerSecond:N0} rows/s  waited {r.WaitedSeconds:F1} s" + (r.Finished ? "  (every row read)" : ""));
 }

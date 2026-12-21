@@ -85,6 +85,11 @@ public sealed class SequenceStore : IDisposable
     /// <summary>Rows of a training output that gave no sequence (an empty completion, or one longer than a sequence).</summary>
     public long Unusable { get; private set; }
 
+    /// <summary>Rows that repeat an earlier row exactly / nearly (each also counted as dropped or other).</summary>
+    public long ExactDuplicates { get; private set; }
+
+    public long FuzzyDuplicates { get; private set; }
+
     /// <summary>The input (by index) and ordinal of the last row seen; null before the first.</summary>
     public (int Input, long Ordinal)? Last { get; private set; }
 
@@ -108,6 +113,8 @@ public sealed class SequenceStore : IDisposable
             store.Failed = (long)saved["failed"]!;
             store.Other = (long)saved["other"]!;
             store.Unusable = (long)saved["unusable"]!;
+            store.ExactDuplicates = (long?)saved["exactDuplicates"] ?? 0;
+            store.FuzzyDuplicates = (long?)saved["fuzzyDuplicates"] ?? 0;
             store.Finished = (bool?)saved["finished"] ?? false;
             if (saved["last"] is JsonObject last)
             {
@@ -128,11 +135,19 @@ public sealed class SequenceStore : IDisposable
         return store;
     }
 
-    /// <summary>Counts a routed row that gave no sequence.</summary>
-    public void SkipRow(int input, long ordinal, StoreRow kind)
+    /// <summary>Counts a routed row that gave no sequence; <paramref name="duplicate"/> when it repeats an earlier row.</summary>
+    public void SkipRow(int input, long ordinal, StoreRow kind, Amql.Classify.DedupeKind duplicate = Amql.Classify.DedupeKind.New)
     {
         RowsSeen++;
         Last = (input, ordinal);
+        if (duplicate == Amql.Classify.DedupeKind.Exact)
+        {
+            ExactDuplicates++;
+        }
+        else if (duplicate == Amql.Classify.DedupeKind.Fuzzy)
+        {
+            FuzzyDuplicates++;
+        }
         switch (kind)
         {
             case StoreRow.Dropped: Dropped++; break;
@@ -193,6 +208,8 @@ public sealed class SequenceStore : IDisposable
             ["failed"] = Failed,
             ["other"] = Other,
             ["unusable"] = Unusable,
+            ["exactDuplicates"] = ExactDuplicates,
+            ["fuzzyDuplicates"] = FuzzyDuplicates,
             ["last"] = Last is { } last ? new JsonObject { ["input"] = last.Input, ["ordinal"] = last.Ordinal } : null,
             ["finished"] = finished,
             ["updated"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),

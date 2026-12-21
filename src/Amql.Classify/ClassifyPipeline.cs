@@ -45,6 +45,9 @@ public sealed class ClassifyRunOptions
     /// position the manifest will record. Whatever the caller keeps of the rows given to <see cref="Routed"/> up to that
     /// position must be durable when it returns, so a crash never leaves the manifest ahead of it.</summary>
     public Action<ManifestPosition>? Committing { get; init; }
+
+    /// <summary>For the tests of crashes: passed to the run's <see cref="Deduper"/> (<c>"spill"</c>, <c>"commit"</c>).</summary>
+    internal Action<string>? DedupeFault { get; init; }
 }
 
 /// <summary>How a run ended this time.</summary>
@@ -95,6 +98,7 @@ public sealed class ClassifyPipeline
     private readonly int _rowsPerItem;
     private readonly int _slotCount;
 
+    private Deduper? _deduper;
     private volatile bool _pause;
     private volatile string? _fatal;
     private long _inFlight;
@@ -264,11 +268,14 @@ public sealed class ClassifyPipeline
     {
         var engine = new RuleEngine(rules);
         var read = new List<(Row Row, RuleMatch? Match)>();
+        using var deduper = rules.Dedupe is { } dedupe ? new Deduper(dedupe, null) : null;
         using (var reader = RowReader.Open(path, rules.Input.ToOptions()))
         {
             foreach (var row in reader)
             {
-                read.Add((row, engine.Before(row)));
+                read.Add((row, deduper is not null && deduper.Check(row, 0) is { IsDuplicate: true } dup
+                    ? engine.Duplicate(row, dup, rules.Dedupe!.Output)
+                    : engine.Before(row)));
                 if (read.Count >= rows)
                 {
                     break;
@@ -341,6 +348,8 @@ public sealed class ClassifyPipeline
             {
                 w.Dispose();
             }
+            _deduper?.Dispose();
+            _deduper = null;
             state.Log.Dispose();
         }
     }
@@ -398,9 +407,28 @@ public sealed class ClassifyPipeline
         manifest.Paused = false;
         manifest.Stopped = null;
         manifest.Finished = false;
+        manifest.Dedupe = _rules.Dedupe?.Kind;
         _rules.Save(Path.Combine(_folder, ClassifyRuns.RulesFile));
         TryDelete(Path.Combine(_folder, ClassifyRuns.PauseFile));
         RepairBlocks(manifest);
+        if (_rules.Dedupe is { } dedupe)
+        {
+            // Committed before the manifest below, so the manifest never names a run whose dedupe state is not there.
+            string dedupeFolder = Path.Combine(_folder, Deduper.FolderName);
+            if (old is null && Directory.Exists(dedupeFolder))
+            {
+                Directory.Delete(dedupeFolder, recursive: true);
+            }
+            try
+            {
+                _deduper = new Deduper(dedupe, dedupeFolder) { Fault = _options.DedupeFault };
+            }
+            catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+            {
+                throw new ClassifyException($"The run's record of the rows it has seen ({dedupeFolder}) cannot be read: {e.Message} " +
+                                            "Start the run again in a new folder.", e);
+            }
+        }
 
         var log = new StreamWriter(new FileStream(Path.Combine(_folder, ClassifyLog.FileName), FileMode.Append, FileAccess.Write,
             FileShare.Read | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true };
@@ -554,7 +582,10 @@ public sealed class ClassifyPipeline
                             item = new Item(seq++, i);
                         }
                         item.Rows.Add(row);
-                        item.Matches.Add(_engine.Before(row));
+                        // Duplicates first, so a duplicate costs no request; then the before-rules.
+                        item.Matches.Add(_deduper is not null && _deduper.Check(row, i) is { IsDuplicate: true } dup
+                            ? _engine.Duplicate(row, dup, _rules.Dedupe!.Output)
+                            : _engine.Before(row));
                         long now = Interlocked.Increment(ref _inFlight);
                         long peak;
                         while (now > (peak = Interlocked.Read(ref _peakInFlight)) && Interlocked.CompareExchange(ref _peakInFlight, now, peak) != peak)
@@ -882,6 +913,8 @@ public sealed class ClassifyPipeline
         m.Open = state.Writers.Values.Select(w => w.Open).Where(o => o is not null).Select(o => o!).ToList();
         m.Updated = DateTime.UtcNow;
         m.Seconds = state.SecondsBefore + state.Clock.Elapsed.TotalSeconds;
+        // The rows seen are durable before the manifest counts them (it may hold more: rows the reader is ahead by).
+        _deduper?.Commit();
         _options.Committing?.Invoke(m.Position);
         m.Save(_folder);
         foreach (var b in closed)
@@ -917,6 +950,8 @@ public sealed class ClassifyPipeline
             Decided = c.Decided,
             Dropped = c.Dropped,
             Failed = c.Failed,
+            ExactDuplicates = _rules.Dedupe is null ? null : c.ExactDuplicates,
+            FuzzyDuplicates = _rules.Dedupe is null ? null : c.FuzzyDuplicates,
             Outputs = new Dictionary<string, long>(c.Outputs),
             Labels = new Dictionary<string, long>(c.Labels),
             RowsPerSecond = state.RowsPerSecond,

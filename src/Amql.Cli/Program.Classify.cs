@@ -214,6 +214,11 @@ internal static partial class Program
             rules.Block.Megabytes = double.TryParse(mb, NumberStyles.Float, CultureInfo.InvariantCulture, out double m) && m > 0 ? m
                 : throw new CliException($"--block-mb {mb}: a number of megabytes above 0");
         }
+        if (HasOption(args, "--no-dedupe"))
+        {
+            // Off for this command; dedupe is in the rules' hash, so a resume must say the same (or --force).
+            rules.Dedupe = null;
+        }
         return rules;
     }
 
@@ -257,6 +262,8 @@ internal static partial class Program
                 RuleStage.Before => "before: " + r.Match.RuleName,
                 RuleStage.Otherwise => "otherwise",
                 RuleStage.Failed => "failed",
+                RuleStage.Duplicate when r.Match.Duplicate is { } d =>
+                    $"{(d.Kind == DedupeKind.Exact ? "same as" : "like")} row {d.Ordinal + 1}{(d.Kind == DedupeKind.Fuzzy ? $" ({d.Similarity:0.00})" : "")}",
                 _ => r.Match.RuleName,
             };
             string output = r.Failed ? ClassifyRules.FailedOutput : r.Output ?? "(dropped)";
@@ -317,6 +324,13 @@ internal static partial class Program
                     ["error"] = d.Error,
                 },
                 ["stage"] = r.Match.Stage.ToString().ToLowerInvariant(),
+                ["duplicate"] = r.Match.Duplicate is not { } dup ? null : new JsonObject
+                {
+                    ["kind"] = dup.Kind == DedupeKind.Exact ? "exact" : "fuzzy",
+                    ["input"] = dup.Input,
+                    ["row"] = dup.Ordinal + 1,
+                    ["similarity"] = Math.Round(dup.Similarity, 4),
+                },
                 ["rule"] = r.Match.Stage is RuleStage.Before or RuleStage.Rules ? r.Match.RuleName : null,
                 ["ruleIndex"] = r.Match.Stage is RuleStage.Before or RuleStage.Rules ? r.Match.RuleIndex : null,
                 ["output"] = r.Failed ? ClassifyRules.FailedOutput : r.Output,
@@ -372,6 +386,10 @@ internal static partial class Program
         w.WriteLine($"rules:     {rules.Name ?? "(unnamed)"} ({rules.Hash()[..12]}), {rules.Classifier.Kind} with {rules.Classifier.Model ?? "the server's model"} at " +
                     $"{ClassifierClient.BaseUrl(rules.Classifier.Server)}, {rules.Classifier.RowsPerRequest} rows a request, {rules.Classifier.Concurrency} at once");
         w.WriteLine($"data:      {string.Join(", ", data.Select(Path.GetFullPath))}");
+        if (rules.Dedupe is { } dedupe)
+        {
+            w.WriteLine($"dedupe:    {DescribeDedupe(dedupe)}");
+        }
         w.WriteLine($"out:       {pipeline.Folder}{(resume ? " (resumed)" : "")}");
         pipeline.Progress += e =>
         {
@@ -429,6 +447,10 @@ internal static partial class Program
         w.WriteLine();
         w.WriteLine($"{result.State.ToString().ToLowerInvariant()}: {result.Reason}");
         w.WriteLine($"rows:      {c.Read:N0} read, {c.Decided:N0} decided by the classifier, {c.Skipped:N0} by before-rules, {c.Dropped:N0} dropped, {c.Failed:N0} failed");
+        if (rules.Dedupe is { } d)
+        {
+            w.WriteLine($"duplicates: {c.ExactDuplicates:N0} exact, {c.FuzzyDuplicates:N0} fuzzy ({(d.Output is { } o ? "written to " + o : "dropped")}; no request made for them)");
+        }
         foreach (var (output, rows) in c.Outputs)
         {
             int blocks = result.Blocks.Count(b => b.Output == output);
@@ -483,6 +505,22 @@ internal static partial class Program
     {
         string share = e.BytesTotal is > 0 && e.BytesRead is { } read ? $" ({(double)read / e.BytesTotal.Value:P1} of the data)" : "";
         string outputs = e.Outputs is { Count: > 0 } o ? "  " + string.Join("  ", o.Select(x => $"{x.Key} {x.Value:N0}")) : "";
-        return $"rows {e.Read ?? 0,12:N0}{share}  {e.RowsPerSecond ?? 0,8:N0}/s{outputs}  dropped {e.Dropped ?? 0:N0}  failed {e.Failed ?? 0:N0}  in flight {e.InFlight ?? 0:N0}";
+        string duplicates = e.ExactDuplicates is not null || e.FuzzyDuplicates is not null
+            ? $"  duplicates {e.ExactDuplicates ?? 0:N0} exact {e.FuzzyDuplicates ?? 0:N0} fuzzy"
+            : "";
+        return $"rows {e.Read ?? 0,12:N0}{share}  {e.RowsPerSecond ?? 0,8:N0}/s{outputs}  dropped {e.Dropped ?? 0:N0}  failed {e.Failed ?? 0:N0}{duplicates}  in flight {e.InFlight ?? 0:N0}";
+    }
+
+    /// <summary>The rules' dedupe settings in a line.</summary>
+    internal static string DescribeDedupe(DedupeSpec d)
+    {
+        string on = d.Template is not null ? $"the text \"{d.Template}\"" : d.Fields.Count > 0 ? string.Join(", ", d.Fields) : "every column";
+        string how = d.Kind switch
+        {
+            "exact+fuzzy" => $"exact, and fuzzy at {d.Fuzzy.Threshold.ToString("0.##", CultureInfo.InvariantCulture)} ({d.Fuzzy.Size} {d.Fuzzy.Shingle})",
+            "fuzzy" => $"fuzzy at {d.Fuzzy.Threshold.ToString("0.##", CultureInfo.InvariantCulture)} ({d.Fuzzy.Size} {d.Fuzzy.Shingle})",
+            _ => d.Kind,
+        };
+        return $"{how} on {on}; duplicates {(d.Output is { } o ? "to " + o : "dropped")}; {d.MemoryMegabytes:N0} MB";
     }
 }

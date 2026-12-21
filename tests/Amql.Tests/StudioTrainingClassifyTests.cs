@@ -360,6 +360,17 @@ public sealed class StudioTrainingClassifyTests : IDisposable
         p.Apply(TrainLog.Parse("""{"kind":"classify","step":41,"unusable":3,"sequences":5997}""")!);
         Assert.Equal(3, p.ClassifyUnusable);
         Assert.Contains("3 kept but unusable", p.ClassifySummary);
+        Assert.Null(p.ClassifyExactDuplicates);
+        Assert.Equal("", p.ClassifyDuplicates);
+
+        // Rules that look for duplicates carry their counts (null when they do not); they are among the rows dropped.
+        var dup = TrainLog.Parse("""{"kind":"classify","step":42,"rowsRead":9500,"dropped":2100,"exactDuplicates":250,"fuzzyDuplicates":40}""")!;
+        Assert.Equal(250, dup.ExactDuplicates);
+        Assert.Equal(40, dup.FuzzyDuplicates);
+        Assert.Null(TrainLog.Parse("""{"kind":"classify","step":42,"exactDuplicates":null}""")!.ExactDuplicates);
+        p.Apply(dup);
+        Assert.Equal(250, p.ClassifyExactDuplicates);
+        Assert.Contains("2,100 dropped (250 exact and 40 fuzzy duplicates)", p.ClassifySummary);
         p.Apply(TrainLog.Parse("""{"kind":"classify-note","step":41,"message":"the classifier answered again"}""")!);
         Assert.Equal("Classifier: the classifier answered again", p.Notes[^1]);
     }

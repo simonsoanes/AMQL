@@ -13,7 +13,8 @@ namespace Amql.Gui.Classify;
 
 /// <summary>
 /// Edits a set of classification rules (<see cref="ClassifyRules"/>, a <c>*.classify.json</c>): the classifier's
-/// input, the rules tried before and after it, what becomes of the rest, the outputs and the block size. The rules
+/// input, the duplicates it is spared, the rules tried before and after it, what becomes of the rest, the outputs and
+/// the block size. The rules
 /// are checked as they change (<see cref="ClassifyRules.Validate"/> with the data's columns) and what is wrong is
 /// shown in place; <see cref="CanRun"/> is false while anything is. Columns are offered wherever a template is
 /// typed. The Classify page shows it inline; the Train page opens it in <see cref="RulesEditorDialog"/>.
@@ -98,6 +99,7 @@ public sealed class RulesEditor : StackPanel
         {
             _body.Children.Clear();
             _body.Children.Add(ClassifierCard());
+            _body.Children.Add(DuplicatesCard());
             _body.Children.Add(RulesCard());
             _body.Children.Add(OutputsCard());
             _body.Children.Add(BlockCard());
@@ -342,6 +344,164 @@ public sealed class RulesEditor : StackPanel
         stack.Children.Add(Row("Requests", numbers));
         stack.Children.Add(Help("How the rows are sent. More rows a request and more requests at once are faster, up to what the server can take; the run's own overrides can change these without changing the rules."));
         return card;
+    }
+
+    // ── duplicates ──────────────────────────────────────────────────────────
+
+    private FrameworkElement DuplicatesCard()
+    {
+        var card = Card(out var stack);
+        stack.Children.Add(Section("Duplicates"));
+        var d = _rules.Dedupe;
+        string current = d is null ? "off" : d.Exact && d.Fuzzy.Enabled ? "both" : d.Fuzzy.Enabled ? "fuzzy" : "exact";
+        var items = new List<(string, string)>
+        {
+            ("Classify every row", "off"),
+            ("Skip rows that repeat an earlier row exactly", "exact"),
+            ("Skip rows that repeat an earlier row exactly or nearly", "both"),
+        };
+        if (current == "fuzzy")
+        {
+            items.Add(("Skip rows that nearly repeat an earlier row (exact repeats are not looked for apart)", "fuzzy"));
+        }
+        var mode = Combo(items.ToArray());
+        Select(mode, current);
+        mode.SelectionChanged += (_, _) =>
+        {
+            if (_building) return;
+            string tag = TagOf(mode) ?? "off";
+            if (tag == "off")
+            {
+                _rules.Dedupe = null;
+            }
+            else
+            {
+                _rules.Dedupe ??= new DedupeSpec();
+                _rules.Dedupe.Exact = tag != "fuzzy";
+                _rules.Dedupe.Fuzzy.Enabled = tag is "both" or "fuzzy";
+            }
+            Restructure();
+        };
+        stack.Children.Add(Row("Duplicates", mode));
+        stack.Children.Add(Help(d is null
+            ? "Every row is sent to the classifier, however often it appears in the data."
+            : "A row that repeats one read before it is not sent to the classifier and no rule is tried on it: it is counted, and dropped or written to the output below. The first of the rows that repeat each other is classified as usual."));
+        if (d is null)
+        {
+            return card;
+        }
+
+        var compare = Combo(("Every column", "all"), ("These columns:", "fields"), ("This text:", "template"));
+        Select(compare, d.Template is not null ? "template" : d.Fields.Count > 0 ? "fields" : "all");
+        compare.SelectionChanged += (_, _) =>
+        {
+            if (_building) return;
+            switch (TagOf(compare))
+            {
+                case "fields":
+                    d.Template = null;
+                    if (d.Fields.Count == 0) d.Fields = _columns.ToList();
+                    break;
+                case "template":
+                    d.Fields = [];
+                    d.Template ??= string.Join(" ", _columns.Select(c => "{" + c + "}"));
+                    break;
+                default:
+                    d.Fields = [];
+                    d.Template = null;
+                    break;
+            }
+            Restructure();
+        };
+        stack.Children.Add(Row("Compared on", compare));
+        if (d.Template is not null)
+        {
+            stack.Children.Add(Row("", TemplateBox(() => d.Template ?? "", v => d.Template = v, columnsOnly: true)));
+        }
+        else if (d.Fields.Count > 0)
+        {
+            var fields = new TextBox { Text = string.Join(", ", d.Fields),
+                ToolTip = _columns.Count > 0 ? "Column names separated by commas: " + string.Join(", ", _columns) : "Column names separated by commas" };
+            fields.TextChanged += (_, _) =>
+            {
+                d.Fields = fields.Text.Split(',').Select(f => f.Trim()).Where(f => f.Length > 0).ToList();
+                if (d.Fields.Count == 0)
+                {
+                    _extra[fields] = "Duplicates: name at least one column to compare, or compare every column.";
+                }
+                else
+                {
+                    _extra.Remove(fields);
+                }
+                Edited();
+            };
+            stack.Children.Add(Row("", fields));
+        }
+        stack.Children.Add(Help("What two rows must share to be duplicates. Comparing only the columns that matter (a question and its answer, say, and not an id or a date) finds the repeats a copied record leaves."));
+
+        var n = d.Normalise;
+        var boxes = new WrapPanel();
+        boxes.Children.Add(Box("Case", n.Case, v => n.Case = v, "normalise.case: \"Hello\" and \"hello\" are the same"));
+        boxes.Children.Add(Box("Spacing", n.Whitespace, v => n.Whitespace = v, "normalise.whitespace: runs of spaces, tabs and new lines count as one space, and none at the ends"));
+        boxes.Children.Add(Box("Punctuation", n.Punctuation, v => n.Punctuation = v, "normalise.punctuation: full stops, commas, quotes and the like are left out"));
+        boxes.Children.Add(Box("Unicode forms", n.Unicode, v => n.Unicode = v, "normalise.unicode: characters written in different ways that look the same (a ligature, a full-width letter) are the same"));
+        stack.Children.Add(Row("Ignore differences in", boxes));
+        stack.Children.Add(Help("The text is tidied this way before it is compared; what is written is the row as read."));
+
+        if (d.Fuzzy.Enabled)
+        {
+            var f = d.Fuzzy;
+            var near = new WrapPanel();
+            near.Children.Add(SmallNumber("Similarity", f.Threshold, v => f.Threshold = v, "fuzzy threshold",
+                tip: "fuzzy.threshold: from 0.5 to 1. The share of their overlapping pieces two texts must have in common"));
+            var shingle = Combo(("Pieces of words", "words"), ("Pieces of characters", "chars"));
+            shingle.MinWidth = 170;
+            shingle.Margin = new Thickness(0, 0, 18, 4);
+            Select(shingle, f.Shingle);
+            shingle.SelectionChanged += (_, _) => { if (_building) return; f.Shingle = TagOf(shingle) ?? "words"; Edited(); };
+            near.Children.Add(shingle);
+            near.Children.Add(Small("Piece length", f.Size.ToString(CultureInfo.InvariantCulture), v => f.Size = v, 1, 16, "shingle size",
+                tip: "fuzzy.size: words (or characters) in each overlapping piece"));
+            stack.Children.Add(Row("Nearly the same", near));
+            stack.Children.Add(Help(
+                "Two texts are cut into overlapping pieces (three words long, say) and compared on the pieces they share: 0.9 means nine in ten. " +
+                "Pieces of words suit sentences; pieces of characters (about five long) suit short text, names and text with typing errors. " +
+                "The similarity is an estimate: pairs a little either side of the threshold can go either way, pairs well above it are found."));
+        }
+
+        var output = new ComboBox { MinWidth = 220, HorizontalAlignment = HorizontalAlignment.Left };
+        output.Items.Add(new ComboBoxItem { Content = "Drop them (count them only)", Tag = "" });
+        foreach (var o in _outputs)
+        {
+            output.Items.Add(new ComboBoxItem { Content = "Write them to " + o.Name, Tag = o.Name });
+        }
+        if (d.Output is { Length: > 0 } named && _outputs.All(o => o.Name != named))
+        {
+            output.Items.Add(new ComboBoxItem { Content = $"Write them to {named} (no such output)", Tag = named });
+        }
+        Select(output, d.Output ?? "");
+        output.SelectionChanged += (_, _) =>
+        {
+            if (_building) return;
+            string tag = TagOf(output) ?? "";
+            d.Output = tag.Length == 0 ? null : tag;
+            Edited();
+        };
+        stack.Children.Add(Row("Duplicates are", output));
+        stack.Children.Add(Help("An output for duplicates holds each one with what it repeats: duplicateOf (the input and row, from 0), duplicateKind (exact or fuzzy) and similarity. Its record can use these three. It cannot be one the trainer learns from."));
+
+        stack.Children.Add(Row("Memory", Small("Megabytes", d.MemoryMegabytes.ToString(CultureInfo.InvariantCulture), v => d.MemoryMegabytes = v, 1, 1048576, "memory",
+            tip: "memoryMegabytes: what the run may hold in memory to find duplicates")));
+        stack.Children.Add(Help("What the run keeps in memory to remember the rows it has seen. Past it, the rest is kept in the run's folder (dedupe/) and looked up there: slower, never wrong. A quarter of it is a filter that answers most rows at once; the rest holds about 40 bytes a row for exact repeats, and about 100 more for near ones (whose signatures, 136 bytes a row, are on disk). It can be changed when a run is resumed."));
+        return card;
+    }
+
+    private CheckBox Box(string text, bool value, Action<bool> set, string tip)
+    {
+        var box = new CheckBox { Content = text, IsChecked = value, ToolTip = tip, Margin = new Thickness(0, 0, 18, 4) };
+        box.Checked += (_, _) => { set(true); Edited(); };
+        box.Unchecked += (_, _) => { set(false); Edited(); };
+        return box;
     }
 
     // ── rules ───────────────────────────────────────────────────────────────
@@ -723,6 +883,7 @@ public sealed class RulesEditor : StackPanel
                 if (rule.Then.Output == old) rule.Then.Output = next;
             }
             if (_rules.Otherwise.Output == old) _rules.Otherwise.Output = next;
+            if (_rules.Dedupe is { } dedupe && dedupe.Output == old) dedupe.Output = next;
             Restructure();
         };
         left.Children.Add(name);

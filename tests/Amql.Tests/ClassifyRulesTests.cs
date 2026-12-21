@@ -179,6 +179,140 @@ public sealed class ClassifyRulesTests
             $"expected a problem containing \"{expected}\" after {change}; got:\n" + string.Join("\n", problems));
     }
 
+    // ── dedupe ──────────────────────────────────────────────────────────────
+
+    private const string DedupeBlock = """
+        "dedupe": {
+          "fields": ["question", "answer"],
+          "normalise": { "case": true, "whitespace": true, "punctuation": true, "unicode": true },
+          "exact": true,
+          "fuzzy": { "enabled": true, "threshold": 0.85, "shingle": "chars", "size": 5 },
+          "output": "unsorted",
+          "memoryMegabytes": 256
+        },
+        """;
+
+    private static ClassifyRules WithDedupe() => ClassifyRules.Parse(Example.Replace("\"block\":", DedupeBlock + "\"block\":", StringComparison.Ordinal));
+
+    [Fact]
+    public void Dedupe_RoundTrips_AndRulesWithoutItAreWrittenAsBefore()
+    {
+        using var dir = new TempDir();
+        var r = WithDedupe();
+        var d = r.Dedupe!;
+        Assert.Equal(["question", "answer"], d.Fields);
+        Assert.True(d.Normalise.Punctuation);
+        Assert.Equal((true, 0.85, "chars", 5), (d.Fuzzy.Enabled, d.Fuzzy.Threshold, d.Fuzzy.Shingle, d.Fuzzy.Size));
+        Assert.Equal(("unsorted", 256L, "exact+fuzzy"), (d.Output, d.MemoryMegabytes, d.Kind));
+        Assert.Empty(r.Validate(["question", "answer"]));
+
+        string path = Path.Combine(dir.Path, "d" + ClassifyRules.Extension);
+        r.Save(path);
+        string first = File.ReadAllText(path);
+        var back = ClassifyRules.Load(path);
+        back.Save(path);
+        Assert.Equal(first, File.ReadAllText(path));
+        Assert.True(first.IndexOf("\"dedupe\"", StringComparison.Ordinal) < first.IndexOf("\"block\"", StringComparison.Ordinal));
+        Assert.Equal(r.Hash(), back.Hash());
+        Assert.Equal(r.Hash(), r.Clone().Hash());
+
+        // Short forms: a template instead of fields, and fuzzy as true.
+        var t = ClassifyRules.Parse("""{"dedupe":{"fields":"{question} {answer}","fuzzy":true}}""").Dedupe!;
+        Assert.Equal("{question} {answer}", t.Template);
+        Assert.Empty(t.Fields);
+        Assert.True(t.Fuzzy.Enabled);
+        Assert.Equal(0.9, t.Fuzzy.Threshold);
+        Assert.Contains("must be", Assert.Throws<ClassifyRulesException>(() => ClassifyRules.Parse("""{"dedupe":{"exact":"yes"}}""")).Message);
+
+        // Rules that do not look for duplicates have no dedupe block, so their text and hash are what they were.
+        var plain = ClassifyRules.Parse(Example);
+        Assert.Null(plain.Dedupe);
+        Assert.DoesNotContain("dedupe", plain.ToJson().ToJsonString());
+        Assert.Equal(ClassifyRules.Parse(plain.ToJson().ToJsonString()).Hash(), plain.Hash());
+    }
+
+    [Fact]
+    public void Dedupe_IsPartOfTheHash_ButItsMemoryIsNot()
+    {
+        var a = WithDedupe();
+        var b = a.Clone();
+        b.Dedupe!.MemoryMegabytes = 4096;
+        Assert.Equal(a.Hash(), b.Hash());
+        Assert.NotEqual(a.Hash(), ClassifyRules.Parse(Example).Hash());
+        foreach (Action<DedupeSpec> change in new Action<DedupeSpec>[]
+        {
+            d => d.Fields = ["answer"],
+            d => d.Normalise.Case = false,
+            d => d.Exact = false,
+            d => d.Fuzzy.Enabled = false,
+            d => d.Fuzzy.Threshold = 0.9,
+            d => d.Fuzzy.Size = 4,
+            d => d.Output = null,
+        })
+        {
+            var c = a.Clone();
+            change(c.Dedupe!);
+            Assert.NotEqual(a.Hash(), c.Hash());
+        }
+    }
+
+    public static TheoryData<string, string> DedupeProblems => new()
+    {
+        { "neither", "neither exact nor fuzzy matching on" },
+        { "both forms", "a list of columns or on a template, not both" },
+        { "bad template", "is not a valid template" },
+        { "label in template", "so it can use columns only" },
+        { "unknown in template", "uses {zz}, which is not a column of the data (the columns are answer, question)" },
+        { "empty column", "A column compared for duplicates has no name" },
+        { "unknown column", "Duplicates are compared on the column zz, which is not a column of the data (the columns are answer, question)" },
+        { "threshold", "The fuzzy threshold must be between 0.5 and 1 (it is 0.3)" },
+        { "shingle", "Fuzzy shingles must be words or chars (it is \"lines\")" },
+        { "size", "A fuzzy shingle must be 1 to 16 characters long (it is 0)" },
+        { "no output", "Duplicates are sent to the output \"elsewhere\", which is not one of the outputs" },
+        { "train output", "which is marked for training" },
+        { "dedupe output", "No output may be called \"dedupe\"" },
+        { "memory", "between 1 and 1,048,576 megabytes (it is 0)" },
+        { "record field", "uses {duplicateOf}, which is not a column of the data" },
+    };
+
+    [Theory]
+    [MemberData(nameof(DedupeProblems))]
+    public void Dedupe_ValidateReportsEachProblem(string change, string expected)
+    {
+        var r = WithDedupe();
+        var d = r.Dedupe!;
+        switch (change)
+        {
+            case "neither": d.Exact = false; d.Fuzzy.Enabled = false; break;
+            case "both forms": d.Template = "{question}"; break;
+            case "bad template": d.Fields = []; d.Template = "{question"; break;
+            case "label in template": d.Fields = []; d.Template = "{label}"; break;
+            case "unknown in template": d.Fields = []; d.Template = "{zz}"; break;
+            case "empty column": d.Fields = ["question", ""]; break;
+            case "unknown column": d.Fields = ["zz"]; break;
+            case "threshold": d.Fuzzy.Threshold = 0.3; break;
+            case "shingle": d.Fuzzy.Shingle = "lines"; break;
+            case "size": d.Fuzzy.Size = 0; break;
+            case "no output": d.Output = "elsewhere"; break;
+            case "train output": d.Output = "refusals"; break;
+            case "dedupe output": r.Outputs["dedupe"] = new OutputSpec(); break;
+            case "memory": d.MemoryMegabytes = 0; break;
+            case "record field": d.Output = null; r.Outputs["unsorted"].Record = new() { ["of"] = "{duplicateOf}" }; break;
+        }
+        var problems = r.Validate(["question", "answer"]);
+        Assert.True(problems.Any(p => p.Contains(expected, StringComparison.Ordinal)),
+            $"expected a problem containing \"{expected}\" after {change}; got:\n" + string.Join("\n", problems));
+    }
+
+    [Fact]
+    public void Dedupe_OutputsRecordMayUseTheDuplicateFields()
+    {
+        var r = WithDedupe();
+        r.Outputs["unsorted"].Record = new() { ["q"] = "{question}", ["of"] = "{duplicateOf}", ["kind"] = "{duplicateKind}", ["sim"] = "{similarity}" };
+        r.Otherwise.Output = null;
+        Assert.Empty(r.Validate(["question", "answer"]));
+    }
+
     /// <summary>The mutations above, applied by hand (one switch arm each, keyed by the text).</summary>
     private static void Mutate(ClassifyRules r, string change)
     {

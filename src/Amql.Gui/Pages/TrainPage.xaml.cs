@@ -1392,6 +1392,7 @@ public partial class TrainPage : UserControl
             ClassifyReadSub.Text = p.ClassifyFinished ? "all of the data" : "";
             ClassifyKeptValue.Text = p.ClassifyKept.ToString("N0");
             ClassifyDroppedValue.Text = p.ClassifyDropped.ToString("N0");
+            ClassifyDroppedSub.Text = p.ClassifyDuplicates.Length > 0 ? "of them " + p.ClassifyDuplicates : "";
             ClassifyFailedValue.Text = p.ClassifyFailed.ToString("N0");
             ClassifyRateValue.Text = p.ClassifyFinished ? "done" : p.ClassifyRowsPerSecond is { } rate ? rate.ToString("N0") : "–";
             ClassifyWaitedValue.Text = p.ClassifyWaitedSeconds is { } waited ? TrainingRuns.Duration(TimeSpan.FromSeconds(waited)) : "–";

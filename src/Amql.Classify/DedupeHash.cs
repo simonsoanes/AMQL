@@ -20,7 +20,7 @@ public readonly record struct Hash128(ulong H1, ulong H2)
 
 /// <summary>
 /// The non-cryptographic hashes deduplication uses, written here so the library needs no package:
-/// <see cref="Murmur3"/> (MurmurHash3 x64 128-bit, Austin Appleby's public-domain function, checked against
+/// <see cref="Murmur3(ReadOnlySpan{byte}, uint)"/> (MurmurHash3 x64 128-bit, Austin Appleby's public-domain function, checked against
 /// SMHasher's verification value), <see cref="Mix"/> (its 64-bit finaliser) and <see cref="Hash64"/> (a cheap hash of
 /// a short span of characters, for shingles).
 /// </summary>

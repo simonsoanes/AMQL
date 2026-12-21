@@ -9,7 +9,8 @@ namespace Amql.Classify;
 /// <summary>
 /// One line of <c>classify.log.jsonl</c>; fields a kind does not carry are null. Kinds:
 /// <c>start</c> (rules hash and name, inputs, bytes in all, whether it resumed, and the totals so far),
-/// <c>progress</c> (the totals: read, skipped, decided, dropped, failed, per output, per label; rows a second over
+/// <c>progress</c> (the totals: read, skipped, decided, dropped, failed, exact and fuzzy duplicates when the rules
+/// look for them, per output, per label; rows a second over
 /// the last interval; bytes read of the total; rows in flight; seconds run),
 /// <c>block</c> (output, file, rows, bytes of a closed block),
 /// <c>error</c> (message; <c>fatal</c> when the run stops on it),
@@ -24,6 +25,11 @@ public sealed record ClassifyLogEvent(string Kind)
     public long? Decided { get; init; }
     public long? Dropped { get; init; }
     public long? Failed { get; init; }
+
+    /// <summary>Rows that repeat an earlier row exactly / nearly; null when the rules do not look for duplicates.</summary>
+    public long? ExactDuplicates { get; init; }
+
+    public long? FuzzyDuplicates { get; init; }
     public IReadOnlyDictionary<string, long>? Outputs { get; init; }
     public IReadOnlyDictionary<string, long>? Labels { get; init; }
     public double? RowsPerSecond { get; init; }
@@ -89,6 +95,8 @@ public sealed record ClassifyLogEvent(string Kind)
         Put("decided", Decided);
         Put("dropped", Dropped);
         Put("failed", Failed);
+        Put("exactDuplicates", ExactDuplicates);
+        Put("fuzzyDuplicates", FuzzyDuplicates);
         Put("outputs", Map(Outputs));
         Put("labels", Map(Labels));
         Put("rowsPerSecond", RowsPerSecond is { } r ? Math.Round(r, 2) : null);
@@ -131,6 +139,8 @@ public static class ClassifyLog
                 Decided = Long(o, "decided"),
                 Dropped = Long(o, "dropped"),
                 Failed = Long(o, "failed"),
+                ExactDuplicates = Long(o, "exactDuplicates"),
+                FuzzyDuplicates = Long(o, "fuzzyDuplicates"),
                 Outputs = Map(o, "outputs"),
                 Labels = Map(o, "labels"),
                 RowsPerSecond = Number(o, "rowsPerSecond"),
@@ -273,6 +283,12 @@ public sealed class ClassifyProgress
     public long Decided { get; private set; }
     public long Dropped { get; private set; }
     public long Failed { get; private set; }
+    public long ExactDuplicates { get; private set; }
+    public long FuzzyDuplicates { get; private set; }
+
+    /// <summary>The run looks for duplicates (its log lines carry the counts).</summary>
+    public bool Dedupe { get; private set; }
+
     public IReadOnlyDictionary<string, long> Outputs { get; private set; } = new Dictionary<string, long>();
     public IReadOnlyDictionary<string, long> Labels { get; private set; } = new Dictionary<string, long>();
     public double? RowsPerSecond { get; private set; }
@@ -371,6 +387,9 @@ public sealed class ClassifyProgress
         Decided = e.Decided ?? Decided;
         Dropped = e.Dropped ?? Dropped;
         Failed = e.Failed ?? Failed;
+        ExactDuplicates = e.ExactDuplicates ?? ExactDuplicates;
+        FuzzyDuplicates = e.FuzzyDuplicates ?? FuzzyDuplicates;
+        Dedupe |= e.ExactDuplicates is not null || e.FuzzyDuplicates is not null;
         Outputs = e.Outputs ?? Outputs;
         Labels = e.Labels ?? Labels;
         RowsPerSecond = e.RowsPerSecond ?? RowsPerSecond;
@@ -413,6 +432,9 @@ public sealed class ClassifyRunInfo
     public DateTime? Started { get; init; }
     public DateTime? Updated { get; init; }
     public double Seconds { get; init; }
+
+    /// <summary>Which duplicates the run looks for (<c>exact</c>, <c>fuzzy</c>, <c>exact+fuzzy</c>), or null.</summary>
+    public string? Dedupe { get; init; }
 
     /// <summary>Why it stopped, when it did.</summary>
     public string? Reason { get; init; }
@@ -481,6 +503,7 @@ public static class ClassifyRuns
             Started = manifest.Started == default ? null : manifest.Started,
             Updated = manifest.Updated == default ? null : manifest.Updated,
             Seconds = manifest.Seconds,
+            Dedupe = manifest.Dedupe,
             Reason = manifest.Stopped,
         };
     }

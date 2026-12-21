@@ -16,8 +16,11 @@ namespace Amql.Cli;
 /// <param name="RowsPerSecond">Rows routed a second since the last line.</param>
 /// <param name="WaitedSeconds">Seconds the trainer has waited for data in this session.</param>
 /// <param name="Finished">The inputs were read to their end: the number of sequences is known.</param>
+/// <param name="ExactDuplicates">Rows that repeat an earlier row exactly (the rules' <c>dedupe</c>; also in
+/// <paramref name="Dropped"/>, or among the rows written to another output); null when the rules look for none.</param>
+/// <param name="FuzzyDuplicates">Rows that nearly repeat an earlier row; null when the rules look for none.</param>
 public sealed record ClassifyTrainRecord(int Step, long RowsRead, long Kept, long Dropped, long Failed, long Unusable, long Sequences,
-    double RowsPerSecond, double WaitedSeconds, bool Finished);
+    double RowsPerSecond, double WaitedSeconds, bool Finished, long? ExactDuplicates = null, long? FuzzyDuplicates = null);
 
 /// <summary>How <see cref="ClassifiedStream"/> runs, beside the rules.</summary>
 public sealed class ClassifiedStreamOptions
@@ -277,11 +280,11 @@ public sealed class ClassifiedStream : ISequenceStream, IDisposable
             }
             else if (row.Output is null)
             {
-                _store.SkipRow(row.Input, row.Row.Ordinal, StoreRow.Dropped);
+                _store.SkipRow(row.Input, row.Row.Ordinal, StoreRow.Dropped, row.Match.Duplicate?.Kind ?? DedupeKind.New);
             }
             else if (!row.Train)
             {
-                _store.SkipRow(row.Input, row.Row.Ordinal, StoreRow.Other);
+                _store.SkipRow(row.Input, row.Row.Ordinal, StoreRow.Other, row.Match.Duplicate?.Kind ?? DedupeKind.New);
             }
             else
             {
@@ -387,8 +390,10 @@ public sealed class ClassifiedStream : ISequenceStream, IDisposable
             var now = _clock.Elapsed;
             double span = (now - _lastReportAt).TotalSeconds;
             double rate = span > 0 ? (_store.RowsSeen - _lastReportRows) / span : 0;
+            bool dedupe = _rules.Dedupe is not null;
             return new ClassifyTrainRecord(Step?.Invoke() ?? 0, _store.RowsSeen, _store.Kept, _store.Dropped, _store.Failed, _store.Unusable,
-                _store.Count, Math.Round(rate, 2), Math.Round(_waited, 3), _store.Finished);
+                _store.Count, Math.Round(rate, 2), Math.Round(_waited, 3), _store.Finished,
+                dedupe ? _store.ExactDuplicates : null, dedupe ? _store.FuzzyDuplicates : null);
         }
     }
 

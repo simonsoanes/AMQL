@@ -307,6 +307,7 @@ public sealed class TrainClassifyTests
             var record = stream.Snapshot();
             Assert.Equal((150L, (long)TrainIds(150).Count, 15L, 0L, true), (record.RowsRead, record.Kept, record.Dropped, record.Failed, record.Finished));
             Assert.Equal(got.Count, record.Sequences);
+            Assert.Null(record.ExactDuplicates);      // the rules do not look for duplicates
         }
         AssertOutputsComplete(folder, 150);
         // Opened again, a finished store has the total and classifies nothing.
@@ -315,6 +316,29 @@ public sealed class TrainClassifyTests
         again.Start();
         Assert.Equal(Expected(150, 16).Count, again.Total);
         Assert.Equal(0, never.Calls);
+    }
+
+    [Fact]
+    public void Duplicates_Are_Not_Asked_About_Nor_Trained_On_And_Are_Counted_On_The_Classify_Line()
+    {
+        using var dir = new TempDir();
+        string data = Csv(dir, 150);
+        // The first 30 rows again under new ids: the same question and answer.
+        File.AppendAllText(data, string.Concat(Enumerable.Range(0, 30).Select(i => $"{150 + i},Q{i},{Answer(i)}\n")), new UTF8Encoding(false));
+        string folder = Path.Combine(dir.Path, "classified");
+        var rules = ClassifyRules.Parse(RulesJson());
+        rules.Dedupe = new DedupeSpec { Fields = ["question", "answer"] };
+        var stub = new ClassifyStub();
+        using (var stream = new ClassifiedStream(rules, [data], folder, new HttpClient(stub), null, Tokeniser(16),
+                   new ClassifiedStreamOptions { PageSequences = 4, MaxPages = 2 }))
+        {
+            stream.Start();
+            AssertSame(Expected(150, 16), Drain(stream));
+            var record = stream.Snapshot();
+            Assert.Equal((180L, 15L + 30L, 30L, 0L), (record.RowsRead, record.Dropped, record.ExactDuplicates!.Value, record.FuzzyDuplicates!.Value));
+        }
+        Assert.Equal(150 - 15, stub.Bodies.Sum(b => b!["input"]!.AsArray().Count));
+        Assert.Equal(30, ClassifyManifest.TryLoad(folder)!.Counts.ExactDuplicates);
     }
 
     [Fact]

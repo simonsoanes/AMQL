@@ -24,6 +24,7 @@ bounded queue, and outputs are written in large blocks.
 | B. CLI and in-flight training | `src/Amql.Cli/Program.Classify*.cs`, `src/Amql.Train` | A |
 | C. Studio: Train page option, saved configuration and history | `src/Amql.Gui/Training`, `Pages/TrainPage.*`, `Tui/TrainPageTui.cs` | A, B's command line |
 | D. Studio: Classify page (bulk) and the rules editor | `src/Amql.Gui/Classify/*`, `Pages/ClassifyPage.*`, `Tui/ClassifyPageTui.cs` | A, B's command line |
+| E. Deduplication of input rows | `src/Amql.Classify/Dedupe*.cs`, `Deduper.cs`, and the stage in A–D | A |
 
 Nothing here is specific to a model family. The classifier is whatever the server routes the request to.
 
@@ -105,6 +106,27 @@ saves and reloads, and what the CLI takes with `--rules`. The API key is never i
   input column, then `label` and `confidence`. `train: true` marks an output whose rows an in-flight run
   learns from; its record must give `text`, or `prompt` and `completion`.
 - **block** — a block is closed at `rows` rows or `megabytes`, whichever comes first.
+- **dedupe** (optional; absent or null: duplicates are not looked for) — rows that repeat an earlier row are found
+  before the before-rules and the classifier, and cost no request (part E):
+
+  ```json
+  "dedupe": {
+    "fields": ["question", "answer"],
+    "normalise": { "case": true, "whitespace": true, "punctuation": false, "unicode": true },
+    "exact": true,
+    "fuzzy": { "enabled": true, "threshold": 0.9, "shingle": "words", "size": 3 },
+    "output": "duplicates",
+    "memoryMegabytes": 512
+  }
+  ```
+
+  `fields` is a list of columns, or a template (text), or empty for every column. `normalise` ignores case, runs of
+  white space (as one space, none at the ends), punctuation (removed) and Unicode forms (NFKC). `exact` and `fuzzy`
+  say what is looked for (at least one); `fuzzy` may be written `true`. `threshold` 0.5–1 is the Jaccard similarity of
+  the two texts' shingles; `shingle` is `words` or `chars`, `size` 1–16 of them. `output` null drops a duplicate (it is
+  counted); an output's name writes it there with `duplicateOf`, `duplicateKind` and `similarity` (below). The defaults
+  are those shown, with `fuzzy.enabled` false and `output` null. Written between `outputs` and `block`, and only when
+  present, so rules without it save and hash as before.
 
 **As built** (`ClassifyRules`, `RuleEngine`, `Template` in `src/Amql.Classify`; where the above was silent):
 
@@ -115,7 +137,9 @@ saves and reloads, and what the CLI takes with `--rules`. The API key is never i
   drops the row.
 - **Hash** — SHA-256 (hex) of the compact canonical JSON **without** `name`, `block` and the classifier's `server`,
   `batch`, `concurrency`, `timeoutSeconds` and `retries`: those change how a run goes, not what it writes, so a
-  resume may change them (and the CLI's overrides of them do not block a resume). `model` is in the hash.
+  resume may change them (and the CLI's overrides of them do not block a resume). `model` is in the hash. So is
+  `dedupe`, except its `memoryMegabytes`: what is a duplicate changes what a run writes, so changing it refuses a
+  resume (unless forced); the memory changes only how fast it goes.
 - **Fields.** `column:<name>` always means the column, for data with a column called `label` or `confidence`. In
   `set` and `record` templates a field is a decision field (`{label}`, `{confidence}`, `{score:x}`,
   `{answer:q}`), a value a rule's `set` gave, or a column; before-rules' templates take columns only. A template field
@@ -190,8 +214,9 @@ class Template { static Template Parse(string); static bool TryParse(string?, ou
         string Text; IReadOnlyList<string> Fields; string Render(Func<string,string?> value) }
 class RuleEngine { RuleEngine(ClassifyRules); RuleMatch? Before(Row); RuleMatch Decide(Row, Decision); bool Trains(string? output);
         static RuleMatch Failure(Row, string error); static bool IsDecisionField(string); static string ColumnName(string) }
-enum RuleStage { Before, Rules, Otherwise, Failed }
+enum RuleStage { Before, Rules, Otherwise, Failed, Duplicate }
 record RuleMatch(RuleStage Stage, int RuleIndex, string RuleName, string? Output, IReadOnlyList<KeyValuePair<string,string?>> Record)
+        { DedupeResult? Duplicate }                                      // RuleEngine.Duplicate(Row, DedupeResult, output)
 record RoutedRow(int Input, Row Row, Decision? Decision, RuleMatch Match, bool Train) { Output; Dropped; Failed; string? Field(string) }
 
 // The classifier
@@ -234,7 +259,8 @@ class BlockWriter : IDisposable { (string runFolder, string output, string forma
 record BlockInfo(string Output, string File, long Rows, long Bytes)       // File relative to the run folder
 class ClassifyManifest { const string FileName = "manifest.json"; static ClassifyManifest? TryLoad(string folder); void Save(string folder); … }
 record ManifestInput(string Path, long Size, DateTime Modified); record ManifestPosition(int Input, long Ordinal, long Offset, long Rows)
-class ClassifyCounts { long Read, Skipped, Decided, Dropped, Failed; SortedDictionary<string,long> Outputs, Labels }
+class ClassifyCounts { long Read, Skipped, Decided, Dropped, Failed, ExactDuplicates, FuzzyDuplicates;
+        SortedDictionary<string,long> Outputs, Labels }
 record ClassifyLogEvent(string Kind) { Time; Read; Skipped; Decided; Dropped; Failed; Outputs; Labels; RowsPerSecond; BytesRead;
         BytesTotal; InFlight; Seconds; Output; File; Rows; Bytes; Message; Fatal; Reason; RulesHash; RulesName; Inputs; Resumed;
         JsonObject ToJson(); string ToLine() }
@@ -359,17 +385,21 @@ them) so the order holds.
 ```
 <out>/manifest.json        version, rulesHash, rulesName, started, updated, finished, paused, stopped (reason or null),
                            seconds, inputs [{path, size, modified}], position {input, ordinal (next row), offset, rows},
-                           counts {read, skipped, decided, dropped, failed, outputs{}, labels{}},
+                           counts {read, skipped, decided, dropped, failed, exactDuplicates, fuzzyDuplicates,
+                           outputs{}, labels{}}, dedupe (exact | fuzzy | exact+fuzzy, or absent),
                            blocks [{output, file, rows, bytes}], open [{output, file, rows, bytes}], columns {output: [...]}
 <out>/rules.classify.json  the rules as run (rewritten by each session)
 <out>/classify.log.jsonl   kind: start | progress | block | error | paused | finished | stopped
 <out>/<output>/part-000000.jsonl (.csv), part-000001…   (.tmp while open)
 <out>/failed/part-000000.jsonl
 <out>/PAUSE
+<out>/dedupe/              the duplicates state (part E), when the rules look for them
 ```
 
 - `skipped` counts rows a before-rule decided (whatever its outcome); `decided` rows the classifier decided; `dropped`
   rows sent to no output (by a before-rule or a rule); `failed` rows in `failed/`; `labels` decided rows by label.
+  A duplicate counts in `exactDuplicates` or `fuzzyDuplicates` (not in `skipped`, which is the before-rules'), and when
+  dropped also in `dropped`. The log's start and progress lines carry the two counts when the rules look for duplicates.
 - JSONL blocks write each record as an object of its fields in order, every value a string or null (a number from
   the input is its text). CSV blocks take their columns from the first record the output ever gets, kept in the
   manifest across sessions, with the header in every block; a later record's field not among them is not written
@@ -386,7 +416,7 @@ amql-cli classify models --server <url> [--api-key <key>] [--json]
 amql-cli classify preview --rules <file> --data <file> [--rows 20] [--server <url>] [--model <id>] [--json]
 amql-cli classify run --rules <file> --data <file> [--data <file> …] --out <folder>
                       [--resume] [--force] [--limit <rows>] [--server <url>] [--model <id>]
-                      [--batch <n>] [--concurrency <n>] [--block-rows <n>] [--block-mb <n>]
+                      [--batch <n>] [--concurrency <n>] [--block-rows <n>] [--block-mb <n>] [--no-dedupe]
 amql-cli train <container> --data <plain file> … --classify <rules file> --steps <n> --out <run>
                       [--classify-server <url>] [--classify-model <id>] [--classify-ahead <sequences>]
                       [--classify-batch <n>] [--classify-concurrency <n>] [--classify-api-key <key>]
@@ -406,6 +436,8 @@ Tests: `tests/Amql.Tests/CliClassifyTests.cs` and `TrainClassifyTests.cs`.
 - **Overrides** — `--server`, `--model`, `--batch`, `--concurrency`, `--block-rows`, `--block-mb` replace the rules
   file's values for this command (`preview` takes `--server` and `--model`); `run` saves the rules as run into the
   folder. `--model` is in the rules' hash, so changing it on a resume needs `--force`; the others are not.
+- **`--no-dedupe`** runs the rules without their `dedupe` block (and saves them so). It changes the rules' hash: a
+  run started with it resumes with it, and one started without it refuses it unless forced.
 - **Problems first** — `preview` and `run` check the rules against every data file (`ClassifyRules.Validate` and
   `ClassifyPipeline.Problems`) before any request and print every problem, one a line, as a usage error (exit 2).
 - **Exit codes** — 0 finished; 0 paused (the limit, Ctrl+C once, or a `PAUSE` file), with the command to resume;
@@ -414,6 +446,9 @@ Tests: `tests/Amql.Tests/CliClassifyTests.cs` and `TrainClassifyTests.cs`.
 - `run` prints a progress line at every progress event of the pipeline (2 s): rows read, share of the bytes,
   rows a second, per-output counts, dropped, failed, in flight; a line per block written and per error logged; and
   at the end the state and reason, the counts, rows and blocks per output (marked `(trains)`), labels and time.
+  With `dedupe`: a `dedupe:` line at the start (`exact, and fuzzy at 0.9 (3 words) on question, answer; duplicates
+  dropped; 512 MB`), `duplicates N exact M fuzzy` on each progress line, and at the end `duplicates: 120 exact, 34
+  fuzzy (dropped; no request made for them)`.
 
 **`detect --json`** prints `DetectedData.ToJson()`:
 
@@ -448,13 +483,17 @@ a refusal (401) is a usage error naming it.
       "readError": null,                          // a JSON line that could not be read
       "decision": null | { "label", "confidence", "scores": { label: n } | null,
                            "answers": { question: { "type", "label", "confidence", "value" } } | null, "error": null },
-      "stage": "before|rules|otherwise|failed",   // which part of the rules decided the row
+      "stage": "before|rules|otherwise|failed|duplicate",   // which part of the rules decided the row
+      "duplicate": { "kind": "exact|fuzzy", "input": 0, "row": 12, "similarity": 0.93 } | null,  // row from 1
       "rule": "refusal" | null, "ruleIndex": 0 | null,   // for before and rules
       "output": "refusals" | "failed" | null,      // null: dropped
       "train": true,
       "record": { "prompt": "…", "completion": "…" } | null } ],   // null when dropped
-  "counts": { "read", "skipped", "decided", "dropped", "failed", "outputs": {}, "labels": {} } }
+  "counts": { "read", "skipped", "decided", "dropped", "failed", "exactDuplicates", "fuzzyDuplicates",
+              "outputs": {}, "labels": {} } }
 ```
+
+The preview dedupes within the rows it previews, in memory (nothing is written).
 
 A row a before-rule decides has `decision: null` and asks nothing. Without `--json`: a table of row, label,
 confidence, rule, output and the record (clipped), with any error under its row.
@@ -506,11 +545,13 @@ may pass").
   input's size and last write time, then `-<seq-len>`; no input is read to hash it.
 - **`classify` lines** in `train.log.jsonl`, every 10 s, when the inputs are exhausted, and at the end of the session
   or a stop: `{ "step", "rowsRead", "kept", "dropped", "failed", "unusable", "sequences", "rowsPerSecond",
-  "waitedSeconds", "finished", "kind": "classify", "time" }`. `rowsRead`, `kept` (rows that gave sequences),
+  "waitedSeconds", "finished", "exactDuplicates", "fuzzyDuplicates", "kind": "classify", "time" }` (the duplicates
+  null when the rules do not look for them; duplicates are among `dropped`, since an output for them may not train). `rowsRead`, `kept` (rows that gave sequences),
   `dropped`, `failed`, `unusable` and `sequences` are totals over the run, resumes included (the store's counts);
   `rowsPerSecond` is since the previous line; `waitedSeconds` is the trainer's total wait in this session; `finished`
   is true once every row has been read. Printed as
-  `classify  1200  48,000 rows  3,100 kept (3,240 seqs)  44,000 dropped  0 failed  1,900 rows/s  waited 0.0 s`.
+  `classify  1200  48,000 rows  3,100 kept (3,240 seqs)  44,000 dropped  0 failed  1,900 rows/s  waited 0.0 s`,
+  then `  duplicates 120 exact 34 fuzzy` when the rules look for them.
   `classify-note` lines: `{ "message" }`. The pipeline also writes its own `classified/classify.log.jsonl`.
 - **The classifier stopping** (the failure limit, an input that cannot be read): the stream asks the trainer to pause
   with the reason (`the classifier stopped: …`); the trainer finishes its step, saves and stops; the command prints
@@ -760,53 +801,193 @@ classification card: the blocks are ordinary JSONL.
 
 There is no sample grid.
 
-## E. Deduplication of input rows
+## E. Deduplication of input rows (built)
 
-**Status:** design, being built.
+Rows that repeat earlier rows are found before the classifier is asked, so a duplicate costs no request. The stage
+runs on the reader's side of the pipeline, one row at a time in input order, before the before-rules: which row of a
+group is kept (the first) does not depend on timing, and a resumed run decides as an unbroken one would. The rules'
+`dedupe` block is described with the rules file above.
 
-Rows that repeat earlier rows are found before the classifier is asked, so a duplicate costs no request.
-The stage runs on the reader's side, one row at a time in input order, so which row of a group is kept
-(the first) does not depend on timing, and a resumed run decides as an unbroken one would.
+Code: `src/Amql.Classify/Dedupe{Rules,Text,Hash,Bloom,Store,Signatures}.cs` and `Deduper.cs`; the stage in
+`ClassifyPipeline` (reader, preview, commits), `RuleEngine.Duplicate`, the counts in `ClassifyCounts`,
+`ClassifyLogEvent`, `ClassifyProgress` and `ClassifyRunInfo`. No package: the hashes are written here.
 
-```json
-"dedupe": {
-  "fields": ["question", "answer"],
-  "normalise": { "case": true, "whitespace": true, "punctuation": false, "unicode": true },
-  "exact": true,
-  "fuzzy": { "enabled": true, "threshold": 0.9, "shingle": "words", "size": 3 },
-  "output": "duplicates",
-  "memoryMegabytes": 512
-}
+```
+class Deduper : IDisposable { Deduper(DedupeSpec, string? folder);     // folder: <out>/dedupe; null: in memory (preview)
+        DedupeResult Check(Row, int input); void Commit(); DedupeStats Stats; const string FolderName = "dedupe" }
+enum DedupeKind { New, Exact, Fuzzy }
+record struct DedupeResult(DedupeKind Kind, int Input, long Ordinal, double Similarity)   // what it repeats
 ```
 
-- `fields` — the columns compared, or a template; empty is every column. `normalise` is applied first
-  (lower case, runs of white space as one, punctuation removed, Unicode NFKC).
-- `output` — null drops a duplicate (counted); a name writes it to that output with `duplicateOf` (the
-  kept row's input and ordinal), `duplicateKind` (`exact` or `fuzzy`) and `similarity`.
+### What is compared
 
-**Exact, as a cascade.** Each stage is cheaper than the next and only passes on what it cannot settle.
+The text of a row is its `fields` (each normalised, joined by U+001F so `ab|c` and `a|bc` differ), its template
+rendered then normalised, or every column. Normalising: NFKC (`unicode`), lower case (`case`), punctuation removed
+(`punctuation`, `char.IsPunctuation`), white space collapsed and trimmed (`whitespace`). A row that could not be read
+is not compared. An empty text is compared exactly but not fuzzily.
 
-1. A Bloom filter in memory over a 128-bit hash of the normalised text. "Not seen" is certain, and is the
-   answer for almost every row of mostly unique data: the row passes on with no lookup.
-2. A row the filter may have seen is looked up in the fingerprint store: every row's 128-bit hash, in
-   memory while it fits the budget and in hash-partitioned files on disk beyond it. A match is an exact
-   duplicate (two different texts sharing 128 bits is not a case worth a third stage; the doc says so
-   rather than pretending to certainty).
+### The cascade, as built
 
-**Fuzzy, on what is left.** Rows that are not exact duplicates:
+Each stage is cheaper than the next and passes on only what it cannot settle.
 
-1. A 64-bit SimHash of the row's shingles, indexed in bands (a near-duplicate shares at least one whole
-   band with the earlier row). No shared band: certainly not within the Hamming distance, the row is new.
-2. Each candidate the bands give is checked with a second, different sketch: a compact MinHash signature
-   kept for every row (b-bit values, on disk, memory-mapped), whose agreement estimates the Jaccard
-   similarity of the two shingle sets. At or above `threshold` it is a fuzzy duplicate of the earliest
-   such row.
+**Exact.**
 
-Memory is bounded by `memoryMegabytes` for the managed structures; the rest is files under
-`<out>/dedupe/` that the operating system pages. The state is committed with the pipeline's own commits,
-so a resume neither forgets a row nor counts one twice. Counts (`exactDuplicates`, `fuzzyDuplicates`)
-join the manifest, the log and the progress the pages show. The same stage runs in an in-flight training
-run, since that is the same pipeline.
+1. **Bloom filter** (blocked: one 512-bit block a key, 7 bits, sized from a quarter of the budget, about 10 bits a
+   key at its design load) over the 128-bit MurmurHash3 (x64_128, checked against SMHasher's verification value and
+   published vectors) of the normalised text. "Not seen" is certain: most rows of mostly unique data stop here with no
+   lookup. Past its design load the filter says "maybe" more often, which costs lookups, never a wrong answer.
+2. **Fingerprint store**: every earlier row's hash and id (24 bytes), in an open-addressing table in memory (at most
+   three quarters full, doubled while it fits its share of the budget), and beyond it in **sorted runs on disk**: the
+   table is sorted by a mix of the hash and written as runs in 64 partitions (the hash's top 6 bits), with a fence
+   (the first key of every 4 KiB block) kept in memory, so a lookup reads one block of each run of its partition,
+   never a partition whole. Four runs of a level are merged into one of the next. A match with an earlier id is an
+   exact duplicate. Equal 128-bit hashes are taken as equal texts (two different texts sharing all 128 bits is a
+   chance of about n²/2¹²⁹; nothing checks further).
+
+**Fuzzy**, on rows that are not exact duplicates:
+
+1. **MinHash, 128 values**, of the row's shingles (`size` words, or characters; a text shorter than one shingle is
+   one shingle), cut into **8 bands** of r values, r the largest with 1 − (1 − t^r)^8 ≥ 0.995 at the threshold t
+   (t = 0.9: r = 6; 0.8: r = 3; 1.0: r = 16). Each band's 32-bit key is checked in the same Bloom filter: no earlier
+   kept row with that band, no lookup.
+2. **Band store** (the same disk-backed store; 8 bytes an entry: band key and signature slot): the rows sharing a
+   band are the candidates.
+3. **b-bit signatures**: one byte of each of the 128 values a row (136 bytes with the id) in `signatures.bin`,
+   appended in 1 MiB writes and read one record at a time (positioned reads; the operating system's cache holds the
+   hot part). The agreement of two signatures, corrected for one-byte collisions, estimates the Jaccard similarity; at
+   or above the threshold the row is a fuzzy duplicate of the earliest such row.
+
+Rows that are duplicates are not added as fuzzy representatives (a row is compared with the first of each group);
+every row that is not an exact duplicate is remembered exactly (a fuzzy duplicate's exact repeat is an exact
+duplicate of it).
+
+**Memory per structure** (`memoryMegabytes` is the budget for these; the rest is files under `<out>/dedupe/`):
+
+| Structure | Share of the budget | Per row |
+|---|---|---|
+| Bloom filter | ¼, allocated at the start | 10 bits a key at its design load (1 key a row exact, 8 more a fuzzy-kept row) |
+| Fingerprint table | ¾ exact only; ¼ with fuzzy | 24 bytes an entry, 32–48 at the table's load (measured 36) |
+| Band table | ½ with exact; ¾ fuzzy only | 64 bytes (8 entries) a kept row, 85–128 at load (measured 100) |
+| Signatures | none (on disk) | 136 bytes on disk a kept row |
+| Runs on disk | none | 24 bytes a row (exact), 64 a kept row (bands); fences 8 bytes per 4 KiB |
+
+At 512 MB, about 6 million rows are held in memory exact only, and about 3 million with fuzzy, before the tables
+spill. A table that doubles holds the old and the new one for the moment of the copy (1.5 times the table); the old
+one is collected at once (the tables hold no references, so the collection is cheap), otherwise the runtime keeps it
+on its large object heap long after.
+
+### Where it runs and what it writes
+
+- In `ClassifyPipeline`'s reader: `Check(row)` → a duplicate gets `RuleEngine.Duplicate` (`RuleStage.Duplicate`, rule
+  name `duplicate`) and goes to `dedupe.output` or is dropped; anything else goes on to the before-rules. A duplicate is
+  never sent to the classifier (the tests count the requests).
+- The duplicates output's record is every column, then `duplicateOf` (`input:ordinal`, both from 0, of the kept row),
+  `duplicateKind` (`exact` or `fuzzy`) and `similarity` (`1` for exact, the estimate to four places for fuzzy), then
+  `label` and `confidence` (empty); or its own `record`, whose templates may use those three fields.
+- The output for duplicates may not be marked `train`, and no output may be called `dedupe` while duplicates are
+  looked for. `exact` and `fuzzy` both off is refused; so is a column that is not in the data.
+- **Preview** dedupes within the previewed rows, in memory.
+- **Counts**: `exactDuplicates`, `fuzzyDuplicates` in `ClassifyCounts` (the manifest, the result, `--json`), the log's
+  start and progress lines (only when the rules look for duplicates, so `ClassifyProgress.Dedupe` knows), and the
+  manifest's `dedupe` (`exact`, `fuzzy` or `exact+fuzzy`) for the runs list.
+- **In flight** (`train --classify`) the same pipeline does it; the store counts the duplicates and the `classify` log
+  and console lines carry them (part B).
+- **Studio**: the rules editor's **Duplicates** card (off / exact / exact and nearly; compared on every column, these
+  columns or a text; the four normalisation boxes; similarity, pieces of words or characters and their length; drop or
+  an output; the memory), with help in the editor's voice. The Classify page's Decided tile and its TUI twin show the
+  counts during a run, the runs list shows them, and the TUI's rules summary names the settings
+  (`ClassifyText.Dedupe`). The Train page's Dropped tile, its TUI line and `TrainingProgress.ClassifySummary` show them
+  (`TrainLogEvent.ExactDuplicates`, `FuzzyDuplicates`).
+
+### Durability and resume
+
+The state lives in `<out>/dedupe/`: `state.json`, `bloom.bin`, `signatures.bin`, `exact.journal-<n>` and
+`bands.journal-<n>` (the entries of the in-memory tables, appended as rows are checked), `exact/` and `bands/` (the
+runs and their `.fence` files).
+
+- **Commit** comes before each manifest write, at the pipeline's checkpoint: the journals synced, the signatures
+  written and synced, the Bloom filter's changed 64 KiB chunks written and synced, then `state.json` written to a
+  temporary file, synced and renamed. The dedupe state is never behind the manifest; it may be ahead (rows read but not
+  yet written when the manifest was), and a resume reads those rows again.
+- **A row read again is never its own duplicate**: rows are identified as (input, ordinal), and a row matches only
+  entries with a smaller id. Entries a crash left for rows that are read again hold exactly what reading them gives,
+  so they decide nothing differently.
+- **Opening** truncates each journal to its committed length and replays it into the table; deletes run files and
+  journals the state does not name (a spill or merge the state never recorded); marks signature slots past the commit,
+  and slots a written run may name though their record never reached the file, as never to be read or reused.
+- **A spill** writes its runs and a new journal, then the state naming them, then deletes the old files.
+- The settings (everything but the memory) are fingerprinted in `state.json`; a forced resume with other settings
+  clears the folder and starts the dedupe state again from the resume position (rows before it are not remembered;
+  that is what forcing means). A new run in a folder deletes any old `dedupe/`.
+
+Tested (`ClassifyDedupeTests`, `ClassifyDedupePipelineTests`): a snapshot of the folder taken mid-way between commits,
+at the pipeline's `Committing` hook (dedupe committed, manifest not), inside the dedupe commit (files synced, state not
+replaced) and inside a spill (runs and journal written, state not naming them), each resumed: every output holds the
+same records in the same order as an unbroken run, the counts are equal, and the resume asks only about rows after
+the manifest's position. The deduper alone is also crashed at a spill and at a commit, reopened and fed again from the
+last commit, and compared with an unbroken run row by row; a store is reopened through spills and merges.
+
+### Measured
+
+**Accuracy** (tests, printed by them):
+
+- Exact: 120,000 rows, a fifth of them repeats of an earlier row (some in capitals, some with spacing changed), against a brute-force set, with a 512 MB budget
+  and with 1 MB (spilling to disk: 3 spills, 73,728 entries in runs): all 23,985 duplicates found, nothing else, the
+  same answers in both; the filter sent 23,985 (in memory) and 23,987 (1 MB) rows on to a lookup.
+- Bloom filter (2 Mbit): no false negative; false positives 0.97% at its design load (the formula: 0.96%) and 64.4%
+  at four times it (64.2%); the test allows 15% either side of the formula.
+- Fuzzy, against brute-force Jaccard over every earlier kept row (3,000 rows of 100–140 words, half of them copies of
+  an earlier row with 0–6 words changed, threshold 0.9, word 3-shingles): **recall 85.7%, precision 83.2%** (341 true,
+  69 false positives, 57 missed); recall for pairs at 0.95 and above **99.4%** (161 of 162); only 7 of the 69 false
+  positives are below 0.85. The errors are pairs near the threshold: the estimate from 128 one-byte values has a
+  spread of about 0.027 at 0.9, so pairs within about 0.05 of the threshold go either way. Pairs well clear of it are
+  decided correctly; this is not exact Jaccard and is not claimed to be.
+- Keep-first: in memory, on disk with a 1 MB budget, and a second run over the same rows give identical decisions.
+
+**Speed and memory** (`dedupe-bench`, a console outside the repo calling `Deduper` alone; 3,000,000 generated rows of
+40–80 words, 8% exact repeats of an earlier row (half in capitals), 4% near repeats (one word changed), fields
+`text`, fuzzy at 0.8 with word 3-shingles, a commit every 250,000 rows; one thread, the process held to 4 of the
+machine's 64 logical cores at below-normal priority; Windows 11, .NET 11). Generating the rows alone runs
+at 530,000 rows/s in a 61 MB working set; the deduper's own rate is with that time taken out.
+
+| Mode | Budget | Rows/s (with generation) | Deduper alone | Peak working set | Structures | On disk | Found |
+|---|---|---|---|---|---|---|---|
+| exact | 512 MB | 284,000 | ~610,000 | 335 MB | 224 MB, all in memory | 192 MB (journal) | 219,003 exact |
+| exact | 16 MB | 220,000 | ~380,000 | 93 MB | 16 MB; 2.75 M entries on disk, 7 spills | 68 MB | 219,003 exact |
+| exact + fuzzy | 512 MB | 83,000 | ~99,000 | 713 MB | 481 MB, all in memory | 702 MB | 219,003 exact, 103,008 fuzzy |
+| exact + fuzzy | 64 MB | 58,000 | ~65,000 | 153 MB | 61 MB; 18.9 M band entries on disk, 13 spills | 591 MB | 219,003 exact, 103,008 fuzzy |
+
+The answers do not depend on the budget (same counts in memory and on disk). Exact repeats were 239,521 as made, of
+which 219,003 repeat a row whose own text was made new (the rest copy a row that was itself a repeat, so are new);
+near repeats likewise 120,094 made, 103,008 found at 0.8. The Bloom filter turned 2.78 million of the 3 million rows
+away with no lookup at 512 MB; at 16 MB its "maybe" rose from 219,003 to 220,881. The fuzzy stage costs about 8 µs a row
+on these texts and the exact one under 2 µs; a spilled lookup reads one 4 KiB block of each run of its
+partition (2.7 million block reads for 3 million rows at 64 MB). The peak working set is the budget, the generator's
+own 61 MB and, at 512 MB with fuzzy, the moment a 268 MB band table doubles from 134 MB.
+
+### Changes from the design
+
+- **MinHash banding instead of a SimHash band index.** A 64-bit SimHash at Jaccard 0.9 disagrees in about 10% of its
+  bits, so 8-bit bands match too much (each lookup a 32nd of all rows) and wider bands miss too many. The banded index
+  is over MinHash values (8 bands, rows per band from the threshold), and the second sketch is the b-bit MinHash
+  signature, as designed.
+- **Signatures read with positioned reads**, not memory-mapped: the same use of the operating system's cache, with no
+  mapping to grow or remap as the file grows.
+- **The threshold** is 0.5–1 (below 0.5 the bands find little); **fuzzy only** is allowed (`exact: false`), though it
+  still remembers nothing exactly; exact fingerprints are kept for fuzzy duplicates too.
+- **`duplicateOf`** is `input:ordinal`, both from 0 (the preview's JSON gives the row from 1).
+- **The memory budget** is outside the rules' hash, so it can change on a resume; a quarter of it is the Bloom
+  filter, allocated at the start.
+- **The output for duplicates may not train**, and **`dedupe`** is reserved as an output name.
+
+### Not built, not measured
+
+- Nobody has looked at the Duplicates card, the tiles or the TUI lines: they build for both targets, and the
+  UI-free parts (`ClassifyText`, `ClassifyPreview`, `TrainingProgress`) are tested.
+- The benchmark is one run of each configuration on one machine, with generated text; real data with long
+  boilerplate shared between different rows would make more fuzzy candidates than this.
+- Very long runs (hundreds of millions of rows) are not measured: the Bloom filter past its design load and the
+  number of runs per partition (merging keeps it logarithmic) are what would grow.
 
 ## F. Proposal: possible duplicates by meaning
 

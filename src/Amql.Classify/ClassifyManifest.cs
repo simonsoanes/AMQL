@@ -23,7 +23,9 @@ public sealed record ManifestPosition(int Input, long Ordinal, long Offset, long
 /// <summary>
 /// Row counts: <see cref="Read"/> rows read, <see cref="Skipped"/> decided by a before-rule (no request made),
 /// <see cref="Decided"/> given a decision by the classifier, <see cref="Dropped"/> sent to no output,
-/// <see cref="Failed"/> that went to <c>failed/</c>; per output and per label.
+/// <see cref="Failed"/> that went to <c>failed/</c>; per output and per label. <see cref="ExactDuplicates"/> and
+/// <see cref="FuzzyDuplicates"/> count rows that repeat an earlier row (no request made; each also counted as dropped
+/// or under its output).
 /// </summary>
 public sealed class ClassifyCounts
 {
@@ -32,12 +34,15 @@ public sealed class ClassifyCounts
     public long Decided { get; set; }
     public long Dropped { get; set; }
     public long Failed { get; set; }
+    public long ExactDuplicates { get; set; }
+    public long FuzzyDuplicates { get; set; }
     public SortedDictionary<string, long> Outputs { get; set; } = new(StringComparer.Ordinal);
     public SortedDictionary<string, long> Labels { get; set; } = new(StringComparer.Ordinal);
 
     public ClassifyCounts Clone() => new()
     {
         Read = Read, Skipped = Skipped, Decided = Decided, Dropped = Dropped, Failed = Failed,
+        ExactDuplicates = ExactDuplicates, FuzzyDuplicates = FuzzyDuplicates,
         Outputs = new SortedDictionary<string, long>(Outputs, StringComparer.Ordinal),
         Labels = new SortedDictionary<string, long>(Labels, StringComparer.Ordinal),
     };
@@ -49,6 +54,17 @@ public sealed class ClassifyCounts
         if (row.Match.Stage == RuleStage.Before)
         {
             Skipped++;
+        }
+        else if (row.Match.Duplicate is { } duplicate)
+        {
+            if (duplicate.Kind == DedupeKind.Exact)
+            {
+                ExactDuplicates++;
+            }
+            else
+            {
+                FuzzyDuplicates++;
+            }
         }
         if (row.Decision is { Failed: false } d)
         {
@@ -79,6 +95,8 @@ public sealed class ClassifyCounts
         ["decided"] = Decided,
         ["dropped"] = Dropped,
         ["failed"] = Failed,
+        ["exactDuplicates"] = ExactDuplicates,
+        ["fuzzyDuplicates"] = FuzzyDuplicates,
         ["outputs"] = Map(Outputs),
         ["labels"] = Map(Labels),
     };
@@ -95,6 +113,8 @@ public sealed class ClassifyCounts
         c.Decided = Long(o["decided"]);
         c.Dropped = Long(o["dropped"]);
         c.Failed = Long(o["failed"]);
+        c.ExactDuplicates = Long(o["exactDuplicates"]);
+        c.FuzzyDuplicates = Long(o["fuzzyDuplicates"]);
         c.Outputs = ReadMap(o["outputs"]);
         c.Labels = ReadMap(o["labels"]);
         return c;
@@ -151,6 +171,9 @@ public sealed class ClassifyManifest
 
     /// <summary>Why the run last stopped, when it stopped on errors or was stopped; null otherwise.</summary>
     public string? Stopped { get; set; }
+
+    /// <summary>Which duplicates the run looks for (<see cref="DedupeSpec.Kind"/>), or null when none.</summary>
+    public string? Dedupe { get; set; }
 
     public List<ManifestInput> Inputs { get; set; } = new();
     public ManifestPosition Position { get; set; } = new(0, 0, 0, 0);
@@ -219,6 +242,7 @@ public sealed class ClassifyManifest
             ["finished"] = Finished,
             ["paused"] = Paused,
             ["stopped"] = Stopped,
+            ["dedupe"] = Dedupe,
             ["seconds"] = Math.Round(Seconds, 3),
             ["inputs"] = new JsonArray(Inputs.Select(i => (JsonNode?)new JsonObject
             {
@@ -259,6 +283,7 @@ public sealed class ClassifyManifest
             Finished = B(o["finished"]),
             Paused = B(o["paused"]),
             Stopped = S(o["stopped"]),
+            Dedupe = S(o["dedupe"]),
             Seconds = o["seconds"] is JsonValue sv && sv.GetValueKind() == JsonValueKind.Number ? double.Parse(sv.ToJsonString(), CultureInfo.InvariantCulture) : 0,
             Counts = ClassifyCounts.FromJson(o["counts"]),
             Blocks = ReadBlocks(o["blocks"]),

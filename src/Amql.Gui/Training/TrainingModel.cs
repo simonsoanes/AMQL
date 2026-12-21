@@ -884,6 +884,12 @@ public sealed record TrainLogEvent(string Kind, int Step)
     /// <summary>On a <c>classify</c> line: rows kept for training that gave no usable sequence.</summary>
     public long? Unusable { get; init; }
 
+    /// <summary>On a <c>classify</c> line whose rules look for duplicates: rows that repeated an earlier row exactly,
+    /// and nearly (no request was made for either). Null when the rules do not look for them.</summary>
+    public long? ExactDuplicates { get; init; }
+
+    public long? FuzzyDuplicates { get; init; }
+
     /// <summary>What a <c>classify-note</c> line says.</summary>
     public string? Message { get; init; }
 }
@@ -936,6 +942,8 @@ public static class TrainLog
                 RowsPerSecond = Number(o, "rowsPerSecond"),
                 WaitedSeconds = Number(o, "waitedSeconds"),
                 Unusable = Long(o, "unusable"),
+                ExactDuplicates = Long(o, "exactDuplicates"),
+                FuzzyDuplicates = Long(o, "fuzzyDuplicates"),
                 Message = Text(o, "message"),
                 Finished = o.TryGetProperty("finished", out var fin) && fin.ValueKind is JsonValueKind.True or JsonValueKind.False ? fin.GetBoolean() : null,
                 Time = Text(o, "time") is { } t && DateTime.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) ? at : null,
@@ -1090,6 +1098,16 @@ public sealed class TrainingProgress
     /// <summary>Rows kept for training that gave no usable sequence (the trainer's <c>unusable</c>).</summary>
     public long ClassifyUnusable { get; private set; }
 
+    /// <summary>Rows the rules found to repeat an earlier row exactly, and nearly; null while no classify line has
+    /// carried them (the rules do not look for duplicates). They are among the rows dropped.</summary>
+    public long? ClassifyExactDuplicates { get; private set; }
+
+    public long? ClassifyFuzzyDuplicates { get; private set; }
+
+    /// <summary>"120 exact and 34 fuzzy duplicates", or empty when the rules do not look for them.</summary>
+    public string ClassifyDuplicates => ClassifyExactDuplicates is null && ClassifyFuzzyDuplicates is null ? ""
+        : $"{ClassifyExactDuplicates ?? 0:N0} exact and {ClassifyFuzzyDuplicates ?? 0:N0} fuzzy duplicates";
+
     /// <summary>"12,000 rows read · 9,100 kept for training · 2,800 dropped · 100 failed · 410 rows a second · the trainer
     /// waited 12 s for data"; empty before a classify line.</summary>
     public string ClassifySummary
@@ -1104,7 +1122,7 @@ public sealed class TrainingProgress
             {
                 $"{ClassifyRowsRead:N0} rows read" + (ClassifyFinished ? " (all of them)" : ""),
                 $"{ClassifyKept:N0} kept for training",
-                $"{ClassifyDropped:N0} dropped",
+                $"{ClassifyDropped:N0} dropped" + (ClassifyDuplicates.Length > 0 ? $" ({ClassifyDuplicates})" : ""),
                 $"{ClassifyFailed:N0} failed",
             };
             if (ClassifyUnusable > 0) parts.Add($"{ClassifyUnusable:N0} kept but unusable");
@@ -1214,6 +1232,8 @@ public sealed class TrainingProgress
                 ClassifyWaitedSeconds = e.WaitedSeconds ?? ClassifyWaitedSeconds;
                 ClassifyFinished = e.Finished ?? ClassifyFinished;
                 ClassifyUnusable = e.Unusable ?? ClassifyUnusable;
+                ClassifyExactDuplicates = e.ExactDuplicates ?? ClassifyExactDuplicates;
+                ClassifyFuzzyDuplicates = e.FuzzyDuplicates ?? ClassifyFuzzyDuplicates;
                 break;
             case "classify-note":
                 if (e.Message is { Length: > 0 } message)
