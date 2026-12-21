@@ -155,6 +155,35 @@ public sealed class TrainNvfp4NativeTests : IDisposable
         Assert.True(Math.Abs(a - b) <= 1e-5 * Math.Abs(a), $"loss: widened {a}, native {b}");
     }
 
+    /// <summary>A step that makes a value not finite is refused, on the host and the device alike, rather than encoded
+    /// (E2M1 has no NaN: it would land on a code).</summary>
+    [Fact]
+    public void A_Non_Finite_Step_Is_Refused_Not_Encoded()
+    {
+        var backends = new List<IBackend> { new CpuBackend(1) };
+        if (CudaBackend.TryCreate(out _) is { } gpu)
+        {
+            backends.Add(gpu);
+        }
+        foreach (var b in backends)
+        {
+            var codes = new byte[16];
+            var unit = new Nvfp4Unit
+            {
+                FirstRow = 0, Rows = 2, Cols = 16, Global = 1f,
+                Codes = PackedBytes.Upload(b, codes), Scales = PackedBytes.Upload(b, new byte[] { 0x38, 0x38 }),
+            };
+            unit.GradTensor(b);
+            b.Upload(unit.Grad!, Enumerable.Range(0, 32).Select(i => i == 5 ? float.NaN : 0.1f).ToArray());
+            using var stats = b.Zeros(1, 4);
+            var e = Assert.Throws<InvalidOperationException>(() => Nvfp4Step.AdamW(b, unit, 1, Nvfp4NativeSettings.Default, StateFormat.F32, null,
+                new Nvfp4Step.Hyper(1e-3f, 0.9f, 0.95f, 1e-8f, 0f, 0.1f, 0.05f), 1, 1, stats));
+            Assert.Contains("not finite", e.Message);
+            Assert.Equal(codes, PackedBytes.Download(unit.Codes, codes.Length));     // nothing was encoded
+            _output.WriteLine($"{b.Describe()}: {e.Message}");
+        }
+    }
+
     private static Tensor Upload(IBackend b, float[] values, int rows, int cols)
     {
         var t = b.Alloc(rows, cols);

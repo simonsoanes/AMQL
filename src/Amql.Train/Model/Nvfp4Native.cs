@@ -208,6 +208,13 @@ public static class Nvfp4Step
             b.AdamWCompact(w, g, u.M, u.V, format, maps ?? throw new ArgumentNullException(nameof(maps)), h.Lr, h.Beta1, h.Beta2, h.Eps,
                 h.WeightDecay, h.Bias1, h.Bias2);
         }
+        // E2M1 has no NaN or infinity: a value that is not finite would land on a code (and the host's and the device's
+        // encoders need not pick the same one). Refused here, on both, before anything is encoded.
+        if (!double.IsFinite(b.SumSquares(w)))
+        {
+            throw new InvalidOperationException($"native NVFP4 step {step}: the unit of rows [{u.FirstRow}, {u.FirstRow + u.Rows}) of weight " +
+                                                $"{weightId:X16} came out not finite; its codes are left as they were");
+        }
         b.Nvfp4Encode(w, u.Codes, u.Scales, u.Global, 0, u.Residual, settings.Residual, settings.Rounding,
             Nvfp4Codec.Key(seed, step, weightId), u.FirstElement, stats);
     }
