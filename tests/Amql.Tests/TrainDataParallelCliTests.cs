@@ -113,28 +113,43 @@ public class TrainDataParallelCliTests
 
     private static List<double> Losses(string run) => Log(run, "step").Select(l => (double)l["loss"]!).ToList();
 
-    /// <summary>
-    /// A whole run with one worker (the CLI's own tp-worker host), step mode, against one node: the same losses within
-    /// the step-mode tolerance, a <c>dp</c> line a step, and a run paused at step 3 resumed on one node alone; and with
-    /// the worker reading its own data (<c>--dp-data local</c>), a run that trains.
-    /// </summary>
-    /// <summary>The same through the command line with <c>--stream</c> (tiny budgets, the store on disk): the head and
-    /// the worker stream, and the losses are one node's resident run's within the step-mode bound.</summary>
-    [Fact]
-    public async Task A_Streamed_Cli_Run_Across_Replicas_Matches_One_Node()
+    /// <summary>A run through the command line with <c>--dp</c> and <c>--stream</c> (tiny budgets, the store on disk): the
+    /// head and the worker stream, and the losses are one node's resident run's within the step-mode bound. Also with
+    /// native NVFP4 (an E4M3 residual) and 8-bit optimiser state, on the fixture quantised to NVFP4.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_Streamed_Cli_Run_Across_Replicas_Matches_One_Node(bool native)
     {
         using var dir = new TempDir();
         string container = Path.Combine(dir.Path, "container");
         ModelToContainer.Encode(Fixture, container, "qwen-lm-tiny");
+        string[] nvfp4 = [];
+        if (native)
+        {
+            string f32 = container + "-f32";
+            Directory.Move(container, f32);
+            Amql.Merge.QuantiseContainer.Transform(f32, container,
+                new Amql.Merge.QuantiseOptions(Amql.Merge.Fp4Format.Nvfp4) { Rounding = Amql.Merge.Fp4Rounding.Nearest });
+            nvfp4 = ["--nvfp4-native", "--nvfp4-residual", "e4m3", "--optimizer-state", "8bit"];
+        }
         string data = Data(dir.Path, "train.jsonl", 40, 1);
         string one = Path.Combine(dir.Path, "one");
-        Assert.Equal(0, Train(Args(container, data, one)));
+        Assert.Equal(0, Train(Args(container, data, one, nvfp4)));
         var expected = Losses(one);
         string across = Path.Combine(dir.Path, "across");
         await using (var worker = new Worker())
         {
-            Assert.Equal(0, Train(Args(container, data, across, "--dp", worker.Address, "--dp-key", "sesame",
-                "--stream", "--stream-vram", "0.0001", "--stream-ram", "0.0001", "--stream-disk", Path.Combine(dir.Path, "store"))));
+            Assert.Equal(0, Train(Args(container, data, across, [.. nvfp4, "--dp", worker.Address, "--dp-key", "sesame",
+                "--stream", "--stream-vram", "0.0001", "--stream-ram", "0.0001", "--stream-disk", Path.Combine(dir.Path, "store")])));
+        }
+        if (native)
+        {
+            // The run held weights as their codes, and kept 8-bit moments.
+            var held = Log(across, "nvfp4").Single();
+            _output.WriteLine(held.ToJsonString());
+            Assert.True((int)held["trained"]! > 0);
+            Assert.Contains(Log(across, "optimiser"), l => (string?)l["state"] == "blockwise8");
         }
         var got = Losses(across);
         _output.WriteLine($"one node: {string.Join(", ", expected.Select(x => x.ToString("F6")))}");
@@ -148,6 +163,11 @@ public class TrainDataParallelCliTests
         Assert.NotEmpty(Log(across, "stream"));
     }
 
+    /// <summary>
+    /// A whole run with one worker (the CLI's own tp-worker host), step mode, against one node: the same losses within
+    /// the step-mode tolerance, a <c>dp</c> line a step, and a run paused at step 3 resumed on one node alone; and with
+    /// the worker reading its own data (<c>--dp-data local</c>), a run that trains.
+    /// </summary>
     [Fact]
     public async Task A_Cli_Run_Across_Replicas_Matches_One_Node()
     {

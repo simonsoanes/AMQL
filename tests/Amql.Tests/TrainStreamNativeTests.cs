@@ -93,7 +93,7 @@ public sealed class TrainStreamNativeTests : IDisposable
 
     private sealed record Result(List<StepRecord> History, Dictionary<string, byte[]> Weights)
     {
-        public long DiskWrite, DiskRead, DeviceToHost, CatchUps;
+        public long DiskWrite, DiskRead, DeviceToHost, CatchUps, NativeUnreached;
         public int NativeTrained;
     }
 
@@ -115,7 +115,7 @@ public sealed class TrainStreamNativeTests : IDisposable
         {
             state = new TrainState { Model = "t", Options = o };
         }
-        long write = 0, read = 0, down = 0;
+        long write = 0, read = 0, down = 0, stepped = 0, steps = 0;
         var pause = new PauseControl();
         var done = new Trainer(model, state, Sequences(c.Plan.Output!.VocabSize), [], outDir, (kind, data) =>
         {
@@ -126,15 +126,23 @@ public sealed class TrainStreamNativeTests : IDisposable
                 read += (long)node["diskRead"]!;
                 down += (long)node["deviceToHost"]!;
             }
+            else if (kind == "nvfp4-step")
+            {
+                stepped += (int)System.Text.Json.JsonSerializer.SerializeToNode(data)!["unitsStepped"]!;
+                steps++;
+            }
             else if (kind == "step" && state.Step >= stopAfter)
             {
                 pause.Request("test");
             }
         }).Run(pause);
         Assert.Equal(stopAfter == int.MaxValue, done.Finished);
+        long units = model.Parameters.Trainable.Sum(p => (long)(p.Native?.Units.Count ?? 0));
         return new Result(done.History.ToList(), Weights(model, s))
         {
             DiskWrite = write, DiskRead = read, DeviceToHost = down, CatchUps = s?.TotalCatchUpSteps ?? 0,
+            // Resident: the units each step's log says it did not step; streamed: the stream's count.
+            NativeUnreached = s?.TotalNativeUnreached ?? units * steps - stepped,
             NativeTrained = model.Parameters.Trainable.Count(p => p.Native is not null),
         };
     }
@@ -210,10 +218,17 @@ public sealed class TrainStreamNativeTests : IDisposable
         var o = Options(native, native ? Nvfp4Residual.E4M3 : Nvfp4Residual.None, format, 1, 0.0, steps: 6, batch: 1, seqLen: 3);
         var resident = Run(c, new CpuBackend(2), o, null, Path.Combine(_dir.Path, "resident"));
         var streamed = Run(c, new CpuBackend(2), o, Tiny(Path.Combine(_dir.Path, "store")), Path.Combine(_dir.Path, "streamed"));
-        _output.WriteLine($"catch-up steps {streamed.CatchUps}");
+        _output.WriteLine($"catch-up steps {streamed.CatchUps}; native units left unstepped: resident {resident.NativeUnreached}, " +
+                          $"streamed {streamed.NativeUnreached}");
         if (!native)
         {
             Assert.True(streamed.CatchUps > 0, "no expert lagged: the case does not test catch-up");
+        }
+        else
+        {
+            // Some native unit went unreached in some step (and both runs agree how many), or the case tests nothing.
+            Assert.True(resident.NativeUnreached > 0, "every native unit was reached every step: the case does not test an unreached unit");
+            Assert.Equal(resident.NativeUnreached, streamed.NativeUnreached);
         }
         AssertSame(resident, streamed);
     }
@@ -258,25 +273,20 @@ public sealed class TrainStreamNativeTests : IDisposable
     /// <summary>
     /// On the GPU: the native step's kernels give the host's bits, but the resident device run does not repeat itself
     /// (atomic adds in the gradient kernels), so the streamed run must sit within the resident runs' spread of the
-    /// nearest of them, with floors
+    /// nearest of them (within 1.5x; see the assertion), with floors
     /// for runs that happen to agree: 1e-5 relative loss (as <see cref="TrainStreamTests"/>), and 1e-4 of the code bytes
     /// differing (a gradient a rounding apart moves a stochastic rounding draw only at a code boundary). Not the hybrid
     /// model with an E4M3 residual, 8-bit moments and two micro-batches: there CUDA runs, resident and streamed alike,
     /// land on one of two trajectories 1.35e-3 apart in loss by step 4 (the CPU's exact run is on the second), resident
     /// about one run in ten, streamed about half, so a spread from three resident runs does not bound it.
     /// </summary>
-    [Theory]
+    [CudaTheory]
     [InlineData("qwen3_moe", Nvfp4Residual.E4M3, StateFormat.Blockwise8, 2, 0.0)]
     [InlineData("hybrid", Nvfp4Residual.None, StateFormat.F32, 1, 1.0)]
     [InlineData("qwen3_moe", Nvfp4Residual.Bf16, StateFormat.Bf16, 1, 0.5)]
     public void Streamed_Native_Matches_Resident_On_Cuda(string family, Nvfp4Residual residual, StateFormat format, int accumulate, double clip)
     {
-        using var gpu = CudaBackend.TryCreate(out _);
-        if (gpu is null)
-        {
-            _output.WriteLine("no CUDA device: skipped");
-            return;
-        }
+        using var gpu = CudaBackend.TryCreate(out var why) ?? throw new InvalidOperationException($"no CUDA device: {why}");
         using var c = new Opened(Container(family));
         var o = Options(true, residual, format, accumulate, clip);
         // Three resident runs: two can land on the same side of a stochastic rounding draw and agree closely while a
@@ -289,8 +299,12 @@ public sealed class TrainStreamNativeTests : IDisposable
         double gotLoss = near.Min(p => p.Loss), gotBytes = near.Min(p => p.Bytes);
         _output.WriteLine($"resident runs apart: loss {noiseLoss:G3}, bytes {noiseBytes:G3}; streamed from the nearest: loss {gotLoss:G3}, bytes {gotBytes:G3}");
         Assert.True(streamed.DiskWrite > 0 && streamed.DiskRead > 0, "the disk tier was not used");
-        Assert.True(gotLoss <= Math.Max(10 * noiseLoss, 1e-5), $"loss differs by {gotLoss:G3}; two resident runs by {noiseLoss:G3}");
-        Assert.True(gotBytes <= Math.Max(10 * noiseBytes, 1e-4), $"{gotBytes:G3} of the weight bytes differ; two resident runs {noiseBytes:G3}");
+        // 1.5x the resident runs' own spread: measured 2026-12-21 (RTX 5090), the streamed run sat at 0.50-0.65x of it in
+        // loss and 0.94-1.07x in bytes (three resident runs sample the spread, so the streamed run can land a little
+        // outside it); the floors are for runs that happen to agree.
+        const double Slack = 1.5;
+        Assert.True(gotLoss <= Math.Max(Slack * noiseLoss, 1e-5), $"loss differs by {gotLoss:G3}; two resident runs by {noiseLoss:G3}");
+        Assert.True(gotBytes <= Math.Max(Slack * noiseBytes, 1e-4), $"{gotBytes:G3} of the weight bytes differ; two resident runs {noiseBytes:G3}");
     }
 
     /// <summary>The largest relative difference of two runs' losses, and the fraction of their weights' bytes that differ.</summary>

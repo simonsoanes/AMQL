@@ -244,6 +244,10 @@ public sealed partial class ParameterStream
             {
                 StepUnit(unit, clip, clipScale);
             }
+            else if (unit.Trainable && !unit.Touched)
+            {
+                TotalNativeUnreached += Trained(unit).Count(sp => sp.Native is not null);
+            }
         }
         _lastApplied = _step;
         _stepLog.Add((_step, _lr));
@@ -280,6 +284,7 @@ public sealed partial class ParameterStream
         {
             if (Unreached(sp))
             {
+                TotalNativeUnreached++;
                 continue;
             }
             AcquireForStep(sp, scope);
@@ -446,6 +451,10 @@ public sealed partial class ParameterStream
 
     /// <summary>Zero-gradient replays done since the stream was made.</summary>
     public long TotalCatchUpSteps { get; private set; }
+
+    /// <summary>Native NVFP4 units passed over by a step because no backward reached them (no step, no decay), summed
+    /// over the steps.</summary>
+    public long TotalNativeUnreached { get; private set; }
 
     /// <summary>Units that have missed at least one applied step.</summary>
     public int Lagging => Units.Count(u => u.Trainable && u.SteppedThrough < _lastApplied);
