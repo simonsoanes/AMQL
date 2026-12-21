@@ -3644,7 +3644,9 @@ internal static partial class Program
                               grades every token, and the student learns from the per-token reverse KL; --batch counts
                               prompts, each giving --samples sequences)
               amql-cli train <container> --data <file> --out <run-dir> --persona <spec.persona.json> (--steps N | --epochs N)
-                              [--persona-mode pin|counter] [--persona-share 0.25] [--persona-lambda 1] [--persona-mu 1]
+                              [--persona-mode pin|counter|data|teacher] [--persona-share 0.25] [--persona-lambda 1] [--persona-mu 1]
+                              [--persona-data <steered.jsonl>] (mode data: persona generate's output)
+                              [--persona-teacher-scale 1] [--persona-samples 4] (mode teacher: on-policy from the steered base)
                               [--persona-taps 12,18] [--persona-hold both|offset|loss|none] [--persona-hold-gain 0.5]
                               [--persona-hold-max 2] [--persona-measure-every 10] [--persona-gate] [--persona-max-tokens 64]
                               [--think] [--effort <e>] [--lora-out <dir> --patch-only [--lora-rank 8] [--lora-alpha 16]]

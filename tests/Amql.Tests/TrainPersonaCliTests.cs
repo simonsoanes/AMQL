@@ -143,7 +143,11 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
         Assert.Contains("--persona with --tp", Refused(Args(container, data, run, 2, "--persona", spec, "--tp-local", "cpu")));
         Assert.Contains("--persona with --optimizer sven", Refused(Args(container, data, run, 2, "--persona", spec, "--optimizer", "sven")));
         Assert.Contains("--persona with --teacher", Refused(Args(container, data, run, 2, "--persona", spec, "--teacher", container, "--max-new", "8")));
-        Assert.Contains("not built yet", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-mode", "teacher")));
+        Assert.Contains("--persona-data <file>", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-mode", "data")));
+        Assert.Contains("is for --persona-mode data", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-data", data)));
+        Assert.Contains("not built yet", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-mode", "teacher", "--persona-teacher-scale", "auto")));
+        Assert.Contains("(0, 1]", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-mode", "teacher", "--persona-teacher-scale", "1.5")));
+        Assert.Contains("for --persona-mode teacher", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-samples", "2")));
         Assert.Contains("name the spec", Refused(Args(container, data, run, 2, "--persona-lambda", "2")));
         Assert.Contains("--persona-share", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-share", "0")));
         Assert.Contains("loss tap 9", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-taps", "9")));
@@ -223,5 +227,46 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
                 }
             }
         }
+    }
+
+    /// <summary>Modes data and teacher through the command line: data reads the steered replies (persona generate's
+    /// {prompt, completion} lines) and keeps them for the resume; teacher samples the persona prompts and grades them
+    /// with the base steered by the persona (rollout and ratios lines), on the CPU's managed runtime. Both resume to
+    /// the unbroken run's losses and patch.</summary>
+    [Theory]
+    [InlineData("data")]
+    [InlineData("teacher")]
+    public void Modes_Data_And_Teacher_Run_And_Resume(string mode)
+    {
+        using var dir = new TempDir();
+        string container = Path.Combine(dir.Path, "container");
+        ModelToContainer.Encode(Fixture, container, "qwen-lm-tiny");
+        string spec = WriteSpec(dir.Path), data = Data(dir.Path);
+        string steered = Path.Combine(dir.Path, "steered.jsonl");
+        File.WriteAllLines(steered, Enumerable.Range(0, 6).Select(i => new JsonObject
+        {
+            ["prompt"] = $"tell me about the cat {i}", ["completion"] = "ha the cat sat on the sun", ["seed"] = i,
+        }.ToJsonString()));
+        string[] persona = mode == "data"
+            ? ["--persona", spec, "--persona-mode", "data", "--persona-data", steered, "--persona-max-tokens", "6", "--persona-measure-every", "2"]
+            : ["--persona", spec, "--persona-mode", "teacher", "--persona-samples", "2", "--persona-max-tokens", "6", "--persona-teacher-scale", "0.5",
+               "--persona-measure-every", "2"];
+        string straight = Path.Combine(dir.Path, "straight"), broken = Path.Combine(dir.Path, "broken");
+        Assert.Equal(0, Train(Args(container, data, straight, 4, persona)));
+        Assert.Equal(0, Train(Args(container, data, broken, 2, persona)));
+        Assert.Equal(0, Train([container, "--out", broken, "--resume", "--steps", "4", "--device", "cpu", "--threads", "2", "--tokenizer", Fixture, "--patch-only"]));
+        Assert.Equal(Log(straight, "step").Select(l => (double)l["loss"]!), Log(broken, "step").Select(l => (double)l["loss"]!));
+        Assert.Equal(File.ReadAllBytes(Path.Combine(straight, "patch.safetensors")), File.ReadAllBytes(Path.Combine(broken, "patch.safetensors")));
+        if (mode == "data")
+        {
+            var kept = PersonaAnchorMaker.Load(Path.Combine(straight, PersonaTrainer.AnchorsDir, "data.jsonl"));
+            Assert.Equal(6, kept.Count);
+        }
+        else
+        {
+            Assert.Equal(4, Log(straight, "rollout").Count);
+            output.WriteLine(Log(straight, "rollout")[^1].ToJsonString());
+        }
+        output.WriteLine(Log(straight, "persona")[^1].ToJsonString());
     }
 }

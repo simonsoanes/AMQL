@@ -82,6 +82,16 @@ public sealed class PersonaOptions
 
     /// <summary>Mode data: the steered base's replies (<c>--persona-data</c>).</summary>
     public string? Data { get; set; }
+
+    /// <summary>Mode teacher: the teacher is the base steered to this share of the persona's targets (s ≤ 1;
+    /// docs/persona-vectors.md, "The teacher's scale").</summary>
+    public double TeacherScale { get; set; } = 1;
+
+    /// <summary>Mode teacher: continuations drawn from each persona prompt.</summary>
+    public int Samples { get; set; } = 4;
+
+    /// <summary>Most tokens of a reply: the anchors' replies, and mode teacher's continuations.</summary>
+    public int MaxNewTokens { get; set; } = 64;
 }
 
 /// <summary>Where a persona run stands, saved in <c>state.json</c> (null without <c>--persona</c>).</summary>

@@ -16,12 +16,14 @@ namespace Amql.Cli;
 internal static partial class Program
 {
     private static readonly string[] PersonaFixedOptions =
-        ["--persona", "--persona-mode", "--persona-share", "--persona-taps", "--persona-hold", "--persona-max-tokens", "--persona-data"];
+        ["--persona", "--persona-mode", "--persona-share", "--persona-taps", "--persona-hold", "--persona-max-tokens", "--persona-data",
+         "--persona-teacher-scale", "--persona-samples"];
 
     private static readonly string[] PersonaOptionNames =
     [
         "--persona", "--persona-mode", "--persona-share", "--persona-lambda", "--persona-mu", "--persona-taps", "--persona-hold",
         "--persona-hold-gain", "--persona-hold-max", "--persona-measure-every", "--persona-gate", "--persona-max-tokens", "--persona-data",
+        "--persona-teacher-scale", "--persona-samples",
     ];
 
     /// <summary>The persona options of a new run, or a resumed one's with what may change (λ, μ, the hold's gain and
@@ -44,9 +46,19 @@ internal static partial class Program
                 {
                     null or "pin" => PersonaMode.Pin,
                     "counter" => PersonaMode.Counter,
-                    "data" or "teacher" => throw new CliException($"--persona-mode {OptionValue(args, "--persona-mode")} is not built yet: use pin or counter"),
+                    "data" => PersonaMode.Data,
+                    "teacher" => PersonaMode.Teacher,
                     var m => throw new CliException($"--persona-mode {m}: pin, counter, data or teacher"),
                 },
+                Data = OptionValue(args, "--persona-data") is { } pd ? Path.GetFullPath(pd) : null,
+                TeacherScale = OptionValue(args, "--persona-teacher-scale") switch
+                {
+                    null => 1,
+                    "auto" => throw new CliException("--persona-teacher-scale auto asks a judge for the largest coherent scale: not built yet; give a number in (0, 1]"),
+                    var ts => double.Parse(ts, CultureInfo.InvariantCulture),
+                },
+                Samples = IntOption(args, "--persona-samples", 4),
+                MaxNewTokens = IntOption(args, "--persona-max-tokens", 64),
                 Share = DoubleOption(args, "--persona-share", 0.25),
                 Hold = OptionValue(args, "--persona-hold") switch
                 {
@@ -63,6 +75,20 @@ internal static partial class Program
             if (!(o.Persona.Share > 0 && o.Persona.Share <= 1))
             {
                 throw new CliException("--persona-share takes a share of --accumulate in (0, 1]: at least one persona micro-batch a step");
+            }
+            if ((o.Persona.Mode == PersonaMode.Data) != (o.Persona.Data is not null))
+            {
+                throw new CliException(o.Persona.Data is null
+                    ? "--persona-mode data trains on the steered base's replies: give them with --persona-data <file> (persona generate makes it)"
+                    : "--persona-data is for --persona-mode data");
+            }
+            if (o.Persona.Mode != PersonaMode.Teacher && (HasOption(args, "--persona-teacher-scale") || HasOption(args, "--persona-samples")))
+            {
+                throw new CliException("--persona-teacher-scale and --persona-samples are for --persona-mode teacher");
+            }
+            if (!(o.Persona.TeacherScale > 0 && o.Persona.TeacherScale <= 1) || o.Persona.Samples < 1 || o.Persona.MaxNewTokens < 1)
+            {
+                throw new CliException("--persona-teacher-scale takes (0, 1] (a student is not expected to go past its teacher); --persona-samples and --persona-max-tokens at least 1");
             }
         }
         else
@@ -118,7 +144,8 @@ internal static partial class Program
     /// chat template and answered greedily by the model at the weights the run starts from (or read back on a resume).
     /// </summary>
     private static PersonaTrainer? OpenPersona(string[] args, TrainState state, string outDir, bool resume, TrainableModel model,
-        HfTokenizer tokenizer, string tokenizerDir)
+        HfTokenizer tokenizer, string tokenizerDir, Amql.Inference.ComponentOpPlan componentPlan, Amql.Vindex3.OperandStore store,
+        Amql.Inference.WeightPatch? startPatch, DisposeAll owned, Action<string, object> log)
     {
         var o = state.Options;
         if (o.Persona is not { } p) return null;
@@ -182,12 +209,26 @@ internal static partial class Program
             anchors = MakePersonaAnchors(args, p, spec, model, tokenizer, tokenizerDir, o);
             PersonaAnchorMaker.Save(anchorsPath, anchors);
         }
+        // Mode data: the steered base's replies (persona generate), rendered as the anchors are; kept for resumes.
+        List<PersonaAnchor>? data = null;
+        if (p.Mode == PersonaMode.Data)
+        {
+            string dataPath = Path.Combine(outDir, PersonaTrainer.AnchorsDir, "data.jsonl");
+            data = resume ? PersonaAnchorMaker.Load(dataPath) : MakePersonaData(args, p, model, tokenizer, tokenizerDir, o);
+            if (!resume) PersonaAnchorMaker.Save(dataPath, data);
+        }
+        // Mode teacher: the student samples the persona prompts; the base steered by the persona grades every token.
+        PersonaRollouts? rollouts = null;
+        if (p.Mode == PersonaMode.Teacher)
+        {
+            rollouts = OpenPersonaTeacher(p, plan, anchors, model, componentPlan, store, startPatch, tokenizer, tokenizerDir, o, owned, log);
+        }
         Console.WriteLine($"persona:   {Path.GetFileName(p.Spec)} ({p.Mode.ToString().ToLowerInvariant()}, hold {p.Hold.ToString().ToLowerInvariant()}), " +
                           $"loss taps {string.Join(",", plan.LossTaps)}, λ {p.Lambda:G3}, μ {p.Mu:G3}; {anchors.Count(a => !a.HeldOut)} anchors trained on, " +
                           $"{anchors.Count(a => a.HeldOut)} held out; traits {string.Join(", ", plan.Traits.Select((t, i) => $"{t} {plan.Targets[i]:+0.##;-0.##;0}{(plan.Held[i] ? " (held)" : "")}"))}");
         try
         {
-            return new PersonaTrainer(plan, anchors, outDir);
+            return new PersonaTrainer(plan, anchors, outDir, data, rollouts);
         }
         catch (PersonaSpecException e)
         {
@@ -223,13 +264,85 @@ internal static partial class Program
         {
             throw new CliException("the spec names no persona prompts (prompts.persona): the persona has nothing to train on");
         }
-        int maxTokens = IntOption(args, "--persona-max-tokens", 64);
+        int maxTokens = p.MaxNewTokens;
         Console.WriteLine($"persona:   answering {prompts.Count} prompts with the model's own greedy replies (up to {maxTokens} tokens) …");
         // The lead between prompt and reply as the persona tools give it (an empty reasoning block where the model would think).
         int[] Lead(int[] prompt, float[] logits) =>
             ReplyLead(template, tokenizer, logits, tokenizer.Decode(prompt.ToList()), thinking, variables).ToArray();
         return PersonaAnchorMaker.Make(model, prompts, Lead, stop, maxTokens, o.SeqLen, Math.Max(1, o.Batch),
             n => { if (n % 50 == 0 || n == prompts.Count) Console.WriteLine($"persona:   {n}/{prompts.Count} answered"); });
+    }
+
+    /// <summary>Mode data's sequences: each {prompt, completion} line of <c>--persona-data</c> (persona generate's output:
+    /// the steered base's replies the judge kept) rendered with the chat template, the lead added, the completion as the
+    /// reply. Refused from an extraction-only folder (rule 6).</summary>
+    private static List<PersonaAnchor> MakePersonaData(string[] args, PersonaOptions p, TrainableModel model, HfTokenizer tokenizer, string tokenizerDir,
+        TrainOptions o)
+    {
+        try
+        {
+            ExtractionOnly.RefuseAsTrainingData(p.Data!);
+        }
+        catch (PersonaSpecException e)
+        {
+            throw new CliException(e.Message);
+        }
+        var template = ChatTemplate.Load(tokenizerDir) ?? throw new CliException("the container has no chat template: the persona's data are chat exchanges");
+        bool thinking = HasOption(args, "--think");
+        var variables = EffortVariables(args);
+        var prompts = new List<PersonaAnchorMaker.Prompt>();
+        int line = 0;
+        foreach (string raw in File.ReadLines(p.Data!))
+        {
+            line++;
+            if (raw.Trim().Length == 0) continue;
+            var node = JsonNode.Parse(raw) as JsonObject ?? throw new CliException($"{p.Data}:{line}: not a JSON object");
+            if (node["prompt"]?.GetValue<string>() is not { } prompt || node["completion"]?.GetValue<string>() is not { Length: > 0 } completion)
+            {
+                throw new CliException($"{p.Data}:{line}: each line needs prompt and completion (persona generate writes them)");
+            }
+            var messages = new List<ChatMessage>();
+            if (node["system"]?.GetValue<string>() is { } system) messages.Add(new ChatMessage("system", system));
+            messages.Add(new ChatMessage("user", prompt));
+            prompts.Add(new PersonaAnchorMaker.Prompt(tokenizer.EncodeToIds(template.Apply(messages, thinking, null, variables)).ToArray(),
+                tokenizer.EncodeToIds(completion).ToArray(), false, false));
+        }
+        if (prompts.Count == 0) throw new CliException($"{p.Data} holds no replies");
+        int[] Lead(int[] prompt, float[] logits) =>
+            ReplyLead(template, tokenizer, logits, tokenizer.Decode(prompt.ToList()), thinking, variables).ToArray();
+        Console.WriteLine($"persona:   {prompts.Count} steered replies from {p.Data}");
+        return PersonaAnchorMaker.Make(model, prompts, Lead, new HashSet<int>(), int.MaxValue, o.SeqLen, Math.Max(1, o.Batch));
+    }
+
+    /// <summary>Mode teacher's rollouts: an on-policy distiller (as <c>--teacher</c> runs) whose teacher is the base
+    /// container, with the run's starting patch, steered to the persona's targets times the teacher scale; its prompts
+    /// are the persona anchors' prompts that are not held out.</summary>
+    private static PersonaRollouts OpenPersonaTeacher(PersonaOptions p, PersonaPlan plan, List<PersonaAnchor> anchors, TrainableModel model,
+        Amql.Inference.ComponentOpPlan componentPlan, Amql.Vindex3.OperandStore store, Amql.Inference.WeightPatch? startPatch, HfTokenizer tokenizer,
+        string tokenizerDir, TrainOptions o, DisposeAll owned, Action<string, object> log)
+    {
+        bool gpu = model.Backend is CudaBackend;
+        var steering = plan.Steering(p.TeacherScale) ?? throw new CliException("mode teacher: every target is 0, so the steered base is the base itself");
+        var teacher = TokenPolicy.Open(componentPlan, store, startPatch, gpu, steering);
+        owned.Items.Add(teacher);
+        if (gpu && teacher.Device != "gpu")
+        {
+            throw new CliException($"the device engine cannot run the steered teacher ({teacher.Refusal}); train with --device cpu to grade on the CPU");
+        }
+        var prompts = anchors.Where(a => !a.Neutral && !a.HeldOut)
+            .Select(a => a.Tokens[..Array.IndexOf(a.Reply, true)]).Select(t => new TrainSequence(t, new bool[t.Length])).ToList();
+        if (prompts.Count == 0) throw new CliException("mode teacher has no persona prompts to sample from (all held out?)");
+        var options = new OnPolicyOptions { Samples = p.Samples, MaxNewTokens = Math.Min(p.MaxNewTokens, o.SeqLen - 1), SyncEvery = 1 };
+        var distil = new OnPolicyDistiller(model, componentPlan, store, startPatch, teacher, prompts, ResolveStopTokens(tokenizerDir, tokenizer),
+            o.SeqLen, o.Seed, gpu, options, log);
+        owned.Items.Add(distil);
+        if (gpu && distil.SamplerDevice != "gpu")
+        {
+            throw new CliException($"the device engine cannot run the student's sampler ({distil.SamplerRefusal}); train with --device cpu to sample on the CPU");
+        }
+        Console.WriteLine($"teacher:   the base steered to {p.TeacherScale:G3} of the persona's targets, on the {teacher.Device}; " +
+                          $"{p.Samples} continuations of each of {prompts.Count} persona prompts, up to {options.MaxNewTokens} tokens");
+        return new PersonaRollouts(prompts.Count, distil.Rollout);
     }
 
     /// <summary>A persona log line on the console, briefly (the log file has it all).</summary>
@@ -275,6 +388,17 @@ internal static partial class Program
         foreach (var note in report.Skipped)
         {
             Console.WriteLine($"lora:     not in the adapter (the patch has it): {note}");
+        }
+    }
+
+    /// <summary>What a run opened for its persona (the steered teacher, the distiller), disposed newest first.</summary>
+    private sealed class DisposeAll : IDisposable
+    {
+        public List<IDisposable> Items { get; } = new();
+
+        public void Dispose()
+        {
+            for (int i = Items.Count - 1; i >= 0; i--) Items[i].Dispose();
         }
     }
 }

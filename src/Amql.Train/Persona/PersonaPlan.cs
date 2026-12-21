@@ -150,6 +150,16 @@ public sealed class PersonaPlan
         return PersonaMath.SteerShifts(Spec, Vectors, Traits.Select((t, i) => (t, coefficients[i])).ToList());
     }
 
+    /// <summary>The base steered to the persona's targets times <paramref name="scale"/> (the teacher of mode teacher,
+    /// docs/persona-vectors.md, section 4 B): its shifts as residual addends on the reply's rows (response-only), or
+    /// null when every target is 0.</summary>
+    public Amql.Inference.ResidualSteering? Steering(double scale)
+    {
+        var ops = Shifts(Targets.Select(t => t * scale).ToArray())
+            .Select(s => (Amql.Inference.ResidualOp)new Amql.Inference.ResidualAddend(s.TapId, s.Shift.Select(x => (float)x).ToArray(), 1f, true)).ToList();
+        return ops.Count == 0 ? null : new Amql.Inference.ResidualSteering(Vectors.Hidden, ops);
+    }
+
     /// <summary>Whether <paramref name="z"/> lies inside trait <paramref name="i"/>'s accepted band.</summary>
     public bool InsideBand(int i, double z) =>
         (Accept[i].Min is not { } lo || z >= lo) && (Accept[i].Max is not { } hi || z <= hi);

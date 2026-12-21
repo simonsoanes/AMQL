@@ -43,11 +43,34 @@ public sealed class PersonaTrainer : IDisposable
     private Tensor?[] _hold = [];
     private TapHooks? _dataHooks;
 
-    public PersonaTrainer(PersonaPlan plan, IReadOnlyList<PersonaAnchor> anchors, string runDir)
+    /// <summary>
+    /// The persona's side of a run over <paramref name="anchors"/> (measured on, and in modes pin, counter and teacher
+    /// trained on). Mode data trains on <paramref name="data"/>, the steered base's replies (B′); mode teacher on the
+    /// rollouts of <paramref name="teacher"/> (B), the anchors as in pin beside them.
+    /// </summary>
+    public PersonaTrainer(PersonaPlan plan, IReadOnlyList<PersonaAnchor> anchors, string runDir, IReadOnlyList<PersonaAnchor>? data = null,
+        PersonaRollouts? teacher = null)
     {
         _plan = plan;
         _anchors = anchors.ToList();
         _runDir = runDir;
+        _data = data?.ToList();
+        _teacher = teacher;
+        if (_data is { Count: 0 })
+        {
+            throw new PersonaSpecException("the persona's data (--persona-data) holds no sequences");
+        }
+        foreach (var a in _data ?? [])
+        {
+            if (a.Tokens.Length != a.Reply.Length || !a.Reply.Any(r => r) || a.Reply[0])
+            {
+                throw new PersonaSpecException("a sequence of the persona's data has no prompt or no reply");
+            }
+        }
+        if (teacher is { Prompts: < 1 })
+        {
+            throw new PersonaSpecException("the persona's teacher has no prompts to sample from");
+        }
         _train = Enumerable.Range(0, _anchors.Count).Where(i => !_anchors[i].HeldOut).ToArray();
         _heldPersona = Enumerable.Range(0, _anchors.Count).Where(i => _anchors[i].HeldOut && !_anchors[i].Neutral).ToArray();
         _heldNeutral = Enumerable.Range(0, _anchors.Count).Where(i => _anchors[i].HeldOut && _anchors[i].Neutral).ToArray();
@@ -68,6 +91,9 @@ public sealed class PersonaTrainer : IDisposable
 
     private PersonaOptions P => _o.Persona!;
 
+    private readonly List<PersonaAnchor>? _data;
+    private readonly PersonaRollouts? _teacher;
+
     /// <summary>Whether every trait was inside its accepted band at the last measurement.</summary>
     public bool Inside => _state.Inside;
 
@@ -78,7 +104,7 @@ public sealed class PersonaTrainer : IDisposable
         if (o.Optimizer == Optimizer.Sven) return "--optimizer sven: Sven solves one non-negative residual a micro-batch, not a loss beside it";
         if (replicas || o.DataParallel is not null) return "data-parallel (--dp, --dp-local): the persona's passes and its controller are built for one node";
         if (stream) return "a stream of sequences (--classify): not built with the persona's passes yet";
-        if (onPolicy && o.Persona?.Mode != PersonaMode.Teacher) return "on-policy distillation (--teacher) to another model: use --persona-mode teacher";
+        if (onPolicy) return "on-policy distillation (--teacher) to another model: the persona's teacher is the steered base (--persona-mode teacher), one teacher a run";
         return null;
     }
 
@@ -95,6 +121,14 @@ public sealed class PersonaTrainer : IDisposable
         if (_o.Persona is null)
         {
             throw new InvalidOperationException("the run has no persona options");
+        }
+        if (_o.Persona.Mode == PersonaMode.Data && _data is null)
+        {
+            throw new PersonaSpecException("mode data trains on the steered base's replies: give them (--persona-data, from persona generate)");
+        }
+        if (_o.Persona.Mode == PersonaMode.Teacher && _teacher is null)
+        {
+            throw new PersonaSpecException("mode teacher needs its teacher: the base steered by the persona");
         }
         state.Persona ??= new PersonaState();
         _state = state.Persona;
@@ -252,13 +286,17 @@ public sealed class PersonaTrainer : IDisposable
         return rows.ToArray();
     }
 
-    private sealed record Group(TokenBatch Batch, PersonaRows Rows, double[][][] Base, float[] Mask, int Targets);
+    private sealed record Group(TokenBatch Batch, PersonaRows Rows, double[][][]? Base, float[] Mask, int Targets);
 
     /// <summary>Anchors as one pass: every token an input (so a reply's last row is read, as the runtimes' capture
     /// reads it), the next reply token as the target, padding repeats the last token and learns nothing.</summary>
-    private Group BuildGroup(IReadOnlyList<int> picked)
+    private Group BuildGroup(IReadOnlyList<int> picked) => BuildGroup(picked, _anchors, withBase: true);
+
+    /// <summary>Sequences of <paramref name="from"/> as one pass. <paramref name="withBase"/>: the anchors, with their
+    /// stored base projections (the shift form); otherwise the absolute form, every sequence at the persona's targets.</summary>
+    private Group BuildGroup(IReadOnlyList<int> picked, IReadOnlyList<PersonaAnchor> from, bool withBase)
     {
-        int seq = picked.Max(i => _anchors[i].Tokens.Length);
+        int seq = picked.Max(i => from[i].Tokens.Length);
         int n = picked.Count;
         var ids = new int[n * seq];
         var targets = new int[n * seq];
@@ -271,7 +309,7 @@ public sealed class PersonaTrainer : IDisposable
         int ce = 0;
         for (int b = 0; b < n; b++)
         {
-            var a = _anchors[picked[b]];
+            var a = from[picked[b]];
             for (int t = 0; t < seq; t++)
             {
                 ids[b * seq + t] = t < a.Tokens.Length ? a.Tokens[t] : a.Tokens[^1];
@@ -291,13 +329,13 @@ public sealed class PersonaTrainer : IDisposable
                 if (shifted) mask[b * seq + resp[j]] = 1;
                 for (int s = 0; s < baseRows.Length; s++)
                 {
-                    baseRows[s].Add(_base.Length > 0 && _base[picked[b]] is { } bp ? bp[s][j] : new double[_plan.TraitCount]);
+                    baseRows[s].Add(withBase && _base.Length > 0 && _base[picked[b]] is { } bp ? bp[s][j] : new double[_plan.TraitCount]);
                 }
             }
         }
         return new Group(new TokenBatch { Ids = ids, Targets = targets, Batch = n, Seq = seq, Chat = true },
             new PersonaRows { Rows = rows.ToArray(), Sequence = seqOf.ToArray(), Targets = tgt.ToArray() },
-            baseRows.Select(l => l.ToArray()).ToArray(), mask, ce);
+            withBase ? baseRows.Select(l => l.ToArray()).ToArray() : null, mask, ce);
     }
 
     private static IEnumerable<List<int>> Chunks(IReadOnlyList<int> items, int size)
@@ -450,12 +488,15 @@ public sealed class PersonaTrainer : IDisposable
 
     /// <summary>The step's persona micro-batches: <see cref="PersonaOptions.Share"/> of the step, at least one, of
     /// <see cref="TrainOptions.Batch"/> anchors each, drawn from the training anchors by the seed and the step.</summary>
-    public List<List<int>> Picks(int step)
+    public List<List<int>> Picks(int step) => Picks(step, _train, 17);
+
+    /// <summary>The step's draw from <paramref name="pool"/> (indices), salted so two pools draw independently.</summary>
+    private List<List<int>> Picks(int step, int[] pool, int salt)
     {
         int micro = Math.Max(1, (int)Math.Round(P.Share * _o.Accumulate));
         int count = micro * Math.Max(1, _o.Batch);
-        var rng = new Random(unchecked(_o.Seed * 1000003 + step * 7919 + 17));
-        var order = _train.ToArray();
+        var rng = new Random(unchecked(_o.Seed * 1000003 + step * 7919 + salt));
+        var order = pool.ToArray();
         var picked = new List<int>(count);
         while (picked.Count < count)
         {
@@ -468,40 +509,102 @@ public sealed class PersonaTrainer : IDisposable
     /// <summary>The figures of the last step's persona passes.</summary>
     private (double Activation, double Behaviour, int Rows, int Sequences, PersonaTapFigures First) _last;
 
-    /// <summary>The step's persona micro-batches forward and back, adding into the gradients: the activation loss (and
-    /// in mode counter, cross-entropy on the base's replies under −Δ). Returns their loss.</summary>
+    /// <summary>The step's persona micro-batches forward and back, adding into the gradients (docs/persona-vectors.md,
+    /// "How they combine"): pin, the activation loss on anchors; counter, also cross-entropy on the base's replies under
+    /// −Δ; data, cross-entropy and the activation loss (absolute form) on the steered base's replies in one pass;
+    /// teacher, the on-policy surrogate and the activation loss (absolute) on the student's own samples graded by the
+    /// steered base, with the anchors as in pin. Each term is a mean over its own rows. Returns their loss.</summary>
     public double Gradients(int step)
     {
         var model = _model!;
-        var groups = Picks(step).Select(BuildGroup).ToList();
-        int rows = groups.Sum(g => g.Rows.Rows.Length);
-        int sequences = groups.Sum(g => g.Batch.Batch);
-        int ce = groups.Sum(g => g.Targets);
         double activation = 0, behaviour = 0;
+        int rowsAll = 0, sequencesAll = 0;
         var first = PersonaTapFigures.For(_plan.TraitCount);
-        foreach (var g in groups)
+
+        void Pass(TokenBatch batch, PersonaRows rows, double[][][]? baseRows, int normRows, int normSequences, TapHooks? with, float ceWeight)
         {
-            if (P.Mode == PersonaMode.Counter && ce > 0 && g.Targets > 0 && P.Mu > 0)
-            {
-                // C′: the base's own text under −Δ on the shifted replies; nothing read here.
-                using var mask = _b!.Alloc(g.Mask.Length, 1);
-                _b.Upload(mask, g.Mask);
-                var hooks = new TapHooks(model.TapCount) { RowMask = mask };
-                for (int t = 0; t < _counter.Length; t++) hooks.Offsets[t] = _counter[t];
-                behaviour += model.StepWith(g.Batch, hooks, (float)(P.Mu / ce), backward: true);
-            }
             var pass = new PersonaPass
             {
-                Rows = g.Rows, Base = g.Base, PassRows = g.Batch.Ids.Length, Lambda = P.Lambda,
-                NormRows = rows, NormSequences = sequences, Backward = true,
+                Rows = rows, Base = baseRows, PassRows = batch.Ids.Length, Lambda = P.Lambda,
+                NormRows = Math.Max(1, normRows), NormSequences = Math.Max(1, normSequences), Backward = true,
             };
-            var read = new TapHooks(model.TapCount) { Read = _taps!.Reader(pass), StopAfter = _taps.TopTap };
-            model.StepWith(g.Batch, read, 0, backward: true);
+            var hooks = with ?? new TapHooks(model.TapCount);
+            hooks.Read = _taps!.Reader(pass);
+            // Without a cross-entropy part, the pass stops at the top loss tap.
+            hooks.StopAfter = ceWeight == 0 ? _taps.TopTap : -1;
+            behaviour += model.StepWith(batch, hooks, ceWeight, backward: true);
             activation += pass.Loss;
             first.Add(pass.Figures[0]);
         }
-        _last = (activation, behaviour, rows, sequences, first);
+
+        if (P.Mode == PersonaMode.Data)
+        {
+            var pool = Enumerable.Range(0, _data!.Count).ToArray();
+            var groups = Picks(step, pool, 29).Select(g => BuildGroup(g, _data, withBase: false)).ToList();
+            int rows = groups.Sum(g => g.Rows.Rows.Length), sequences = groups.Sum(g => g.Batch.Batch), ce = groups.Sum(g => g.Targets);
+            foreach (var g in groups)
+            {
+                // B′: cross-entropy on the steered base's reply and the activation loss on the same pass.
+                Pass(g.Batch, g.Rows, null, rows, sequences, null, ce > 0 ? (float)(P.Mu / ce) : 0f);
+            }
+            rowsAll += rows;
+            sequencesAll += sequences;
+        }
+        else
+        {
+            if (P.Mode == PersonaMode.Teacher)
+            {
+                var micro = Picks(step, Enumerable.Range(0, _teacher!.Prompts).ToArray(), 31);
+                var batches = _teacher.Rollout(step, micro);
+                var rollouts = batches.Select(b => (Batch: b, Rows: SampledRows(b))).ToList();
+                int rows = rollouts.Sum(r => r.Rows.Rows.Length), sequences = rollouts.Sum(r => r.Batch.Batch);
+                int sampled = batches.Sum(b => b.TargetCount);
+                foreach (var (b, r) in rollouts)
+                {
+                    // B: the policy surrogate (the advantages carry the teacher's grades) and A in its absolute form.
+                    Pass(b, r, null, rows, sequences, null, sampled > 0 ? (float)(P.Mu / sampled) : 0f);
+                }
+                rowsAll += rows;
+                sequencesAll += sequences;
+            }
+            var anchorGroups = Picks(step).Select(BuildGroup).ToList();
+            int aRows = anchorGroups.Sum(g => g.Rows.Rows.Length), aSequences = anchorGroups.Sum(g => g.Batch.Batch);
+            int aCe = anchorGroups.Sum(g => g.Targets);
+            foreach (var g in anchorGroups)
+            {
+                if (P.Mode == PersonaMode.Counter && aCe > 0 && g.Targets > 0 && P.Mu > 0)
+                {
+                    // C′: the base's own text under −Δ on the shifted replies; nothing read here.
+                    using var mask = _b!.Alloc(g.Mask.Length, 1);
+                    _b.Upload(mask, g.Mask);
+                    var counter = new TapHooks(model.TapCount) { RowMask = mask };
+                    for (int t = 0; t < _counter.Length; t++) counter.Offsets[t] = _counter[t];
+                    behaviour += model.StepWith(g.Batch, counter, (float)(P.Mu / aCe), backward: true);
+                }
+                Pass(g.Batch, g.Rows, g.Base, aRows, aSequences, null, 0f);
+            }
+            rowsAll += aRows;
+            sequencesAll += aSequences;
+        }
+        _last = (activation, behaviour, rowsAll, sequencesAll, first);
         return activation + behaviour;
+    }
+
+    /// <summary>A rollout's rows the activation loss reads: those whose input is a sampled token (the row before
+    /// predicts it), every one at the persona's targets.</summary>
+    private PersonaRows SampledRows(TokenBatch b)
+    {
+        var rows = new List<int>();
+        var seqOf = new List<int>();
+        for (int r = 0; r < b.Ids.Length; r++)
+        {
+            if (r % b.Seq > 0 && b.Targets[r - 1] >= 0)
+            {
+                rows.Add(r);
+                seqOf.Add(r / b.Seq);
+            }
+        }
+        return new PersonaRows { Rows = rows.ToArray(), Sequence = seqOf.ToArray(), Targets = rows.Select(_ => _plan.Targets).ToArray() };
     }
 
     /// <summary>The step's <c>persona</c> line: the loss parts and, per trait, z (mean over the step's response rows at
@@ -546,7 +649,7 @@ public sealed class PersonaTrainer : IDisposable
                 {
                     for (int i = 0; i < k; i++)
                     {
-                        sum[s][i] += (pass.Captured![s][j][i] - g.Base[s][j][i]) / terms[i].Gap;
+                        sum[s][i] += (pass.Captured![s][j][i] - g.Base![s][j][i]) / terms[i].Gap;
                     }
                     norm[s] += pass.CapturedNorms![s][j];
                 }
@@ -642,3 +745,8 @@ public sealed class PersonaTrainer : IDisposable
         foreach (var t in _hold) t?.Dispose();
     }
 }
+
+/// <summary>Mode teacher's samples (docs/persona-vectors.md, section 4 B): <see cref="Rollout"/> gives a step's
+/// micro-batches of the student's continuations of the persona prompts (indices below <see cref="Prompts"/>), graded by
+/// the base steered by the persona, as <see cref="OnPolicyDistiller.Rollout"/> does.</summary>
+public sealed record PersonaRollouts(int Prompts, Func<int, IReadOnlyList<List<int>>, List<TokenBatch>> Rollout);

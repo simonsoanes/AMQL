@@ -805,7 +805,8 @@ internal static partial class Program
             }
             using var rowMask = TrainRowMask(o, model);   // --train-rows (Program.TrainRows.cs)
             // --persona: its anchors answered at the starting weights (or read back), before the first step.
-            using var persona = OpenPersona(args, state, outDir, resume, model, tokenizer, tokenizerDir);
+            using var personaOwned = new DisposeAll();
+            using var persona = OpenPersona(args, state, outDir, resume, model, tokenizer, tokenizerDir, plan, store, startPatch, personaOwned, Log);
             // --classify: the classifier's threads log too.
             var classifyLog = classify is null ? Log : LockedLog(Log);
             using var classified = classify is null ? null
