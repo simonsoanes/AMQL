@@ -226,6 +226,7 @@ public sealed partial class GenericRuntime
             var messages = visit.Pass > 0 && layer.MessageGates is not null ? (messageBank!, messageOut!) : ((List<float[]>, float[])?)null;
             _currentVisit = v;
             h = RunRowLayer(visit.Layer, layer, Slot(visit.CacheSlot), h, bank, messages);
+            SteerRow(h, v, SessionPosition);   // GenericRuntime.Steering.cs: nothing unless steering is set
             VisitOutputCapture?.Invoke(v, h);
             if (exit is not null && visit.Layer == loop!.End - 1 && visit.Pass < loop.Passes - 1)
             {
