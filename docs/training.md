@@ -630,6 +630,122 @@ resumes from the last checkpoint. Plans that run by visit and multi-stream resid
 nodes with one node's. The reviewer's guide, with what is and is not verified, is
 [tensor-parallel-training-review.md](tensor-parallel-training-review.md).
 
+## Data-parallel
+
+A model that fits on one node trains faster on several by splitting each step's data across them. The
+node that runs `amql-cli train` is the head: it holds the base weights, the optimiser and its state, the
+checkpoints and the data; every worker (a `tp-worker`, the same handshake, key and transport as
+tensor-parallel) holds a whole replica of the model.
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/dp --steps 200 --batch 2 --accumulate 4 --dp-local 0,cpu
+amql-cli tp-worker --listen 0.0.0.0:7400 --cluster-key K --train-device cuda   # on another machine
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/dp --steps 200 --dp host:7400 --dp-key K --dp-capacity 1,3
+```
+
+**Allocation.** A step is `--batch × --accumulate` sequences, taken from the data as on one node. They
+are split in order across the replicas by `--dp-capacity w0,w1,…` (the head first; equal by default; a 0
+leaves the head only collating), by largest remainder with ties to the lower replica, so the split is
+fixed by the data, the seed and the capacities. Each replica runs its share as micro-batches of at most
+`--batch`. With `--dp-data local --dp-shard <file> …` (one file a worker, in order) each worker reads its
+own pre-sharded file in its own shuffle (seeded from `--seed` and its position) and takes its share of
+each step from it; the head trains its share from `--data` and only collates. The workers' positions are
+saved in the checkpoint's `state.json`. `--dp-plan` prints the split and what crosses the wire a step,
+and stops (it reads the model on the CPU to count the trained weights; no worker is started).
+
+**`--dp-sync step` (the default).** Every replica computes its share's gradients at the weight of a target
+of the *whole* step (1 / the step's learned targets), the head adds the workers' gradients into its own,
+weight by weight in node order, and takes one optimiser step (AdamW, Rowan or SOAP-Muon; `--optimizer
+sgd` too), clipping, decay, `--train-rows` and NVFP4 rounding as on one node; the new weights (masters
+for NVFP4-aware weights, which each replica rounds the head's way) go back to every worker. The result is
+one node's step with the gradient's sums in another order. Optimiser state lives on the head only, and
+a checkpoint is exactly one node's: a step-mode run resumes on any set of replicas or on one node alone.
+Sven is refused here: its conditions are its micro-batches, held whole on one node, not a summed gradient.
+
+**`--dp-sync every:K` (local SGD).** Each replica takes K steps from the base on its own share with its own
+optimiser state (each worker's starts empty and is checkpointed beside the head's as
+`replica-N.optimizer.safetensors`); then the head moves the base by the replicas' deltas, weighted by the
+targets each trained in the round: the outer gradient is g = −Σ w_r(replica_r − base), and
+`--dp-outer avg` applies base −= lr·g (lr 1 is plain averaging), `--dp-outer nesterov` applies SGD with
+Nesterov momentum (u ← μu + g, base −= lr(g + μu); momentum in `dp-outer.safetensors`), defaulting to
+DiLoCo's lr 0.7 and μ 0.9 (Douillard et al., [DiLoCo: Distributed Low-Communication Training of Language
+Models](https://arxiv.org/abs/2311.08105), 2023). Every replica then starts the next round from the new
+base. One message a round instead of one a step. Each replica clips its own gradient, and its loss is the
+mean over its own targets; the step record's loss and norm are the target-weighted means across replicas,
+and the `dp` line is one a round. Checkpoints, evaluations, pauses and the time limit fall at round ends
+(a pause asked for mid-round waits for the round). Sven is allowed (each replica runs it on its own
+share); a classified stream, `--train-rows` and own-data runs with `--classify` are refused. A resume needs
+the same number of workers, K and outer optimiser.
+
+**On the wire.** Gradients (step mode) and deltas (local SGD) go f32, or bf16 with `--dp-wire bf16`
+(round to nearest even); weights always go f32. Everything moves a weight at a time (a large one in
+ranges of one message): the head sums a weight as soon as every replica has sent it and sends weights
+back one by one, so the transport carries one weight's worth at a time and a later streamed head can step
+each unit on its own. Each step logs a `dp` line in `train.log.jsonl`: per replica its sequences, targets,
+seconds, and bytes each way; the compute, gather and broadcast seconds (local SGD: outer and broadcast).
+
+**Where a worker's weights come from.** Behind `IReplicaWeightSource` (`ReplicaWorker.cs`). Today
+(`ContainerReplicaWeights`) each worker opens its own copy of the container (the handshake checks it is
+the head's: identity, graph, build), loads the whole model, frozen weights included, and then the head
+sends every trained weight (4 bytes each), so that a resumed run's or a started patch's weights are the
+head's. So the startup cost today is one whole model load per worker from its own disk, plus the
+trained weights once over the wire. A worker without a container copy, fed the weights by the head, fits
+behind the same interface and is not built.
+
+**Refused, by name:** `--dp` with `--tp` (one or the other), with `--teacher` (sampling and grading, most of
+its step, run on the head) and with `--patch` (every worker would need the file). A worker lost mid-run
+stops the run; it resumes from the last checkpoint (step mode on any replicas or one node; local SGD on
+the same number of workers).
+
+**Verified** (`TrainDataParallelTests`, `TrainDataParallelCliTests`: replicas over loopback TCP, CPU
+workers in the test process or the CLI's own `tp-worker` host; four steps with clipping, decay, warm-up
+and evaluation, against one node's run of the same data, seed and batch):
+
+| | replicas, capacities | losses, worst relative difference | weights, worst difference / largest |
+|---|---|---|---|
+| qwen3 AdamW | 2, equal | 0 | 2.4e-9 |
+| qwen3 AdamW | 3, 1:2:1 | 4.9e-8 | 8.2e-7 |
+| qwen3 AdamW, a CUDA worker and a CPU worker | 3, equal | 9.3e-8 | 1.8e-5 |
+| qwen3 Rowan | 2, equal / 3, 1:2:1 | 3.1e-9 / 5.1e-8 | 4.4e-8 / 1.5e-7 |
+| qwen3 SOAP-Muon | 2, equal | 3.4e-8 | 1.2e-7 |
+| qwen3 SGD | 3, equal | 0 | 0 |
+| qwen3.5 gated delta rule, AdamW, the head only collating | 3, 0:1:1 | 2.3e-7 | 2.7e-6 |
+| mixtral (routed experts), AdamW | 2, equal | 0 | 0 |
+| qwen3 NVFP4-aware AdamW | 2, equal | 0 | (the worker's codes equal the head's, bit for bit) |
+| qwen-lm-tiny through `amql-cli train --dp` | 2, equal | under 1e-5 (printed equal to 6 places) | |
+
+The bounds asserted are 1e-5 on losses and 1e-4 of a weight's largest value (1e-3 for SOAP-Muon and the
+CUDA worker). Why not exact: one node sums a step's micro-batches inside its backward kernels, the head
+adds the replicas' gradients on the host, so the same terms are summed in another order, and AdamW's
+division by √v̂ turns a rounding difference in a near-zero gradient into a visible fraction of a learning
+rate (the tensor-parallel review reasons the same way). Where each replica's share is exactly one
+micro-batch and the sum has two terms, the result can be exact (the 0 rows). After every step each
+worker holds the head's weights bit for bit (checked). Also verified: `--dp-wire bf16` stays within
+1.3e-4 of the f32 losses; a step-mode run paused and resumed on new replicas is bit-identical to an
+unbroken one, and its checkpoint resumes on one node and on three replicas within the bounds above
+(and through the CLI on one node); local SGD with K = 1, `avg` at lr 1 and SGD (clipping off) equals
+step-mode SGD (losses 2.2e-8, weights 3.0e-7: the deltas pass through f32); a local-SGD run (Nesterov,
+three replicas 1:2:1) paused and resumed is bit-identical to an unbroken one, and a resume with fewer
+workers is refused; own-data workers train and resume bit-identically; a worker killed mid-run stops the
+run with the failure named and one node resumes its last checkpoint. On the small model's own data, 24
+steps took the loss from 6.08 to 0.25 in step mode, 0.64 under every:4 avg and 0.48 under every:4
+Nesterov (0.7, 0.9). Single-node training is unchanged: the identity fixtures (AdamW from 2ee3fab; Rowan,
+SOAP-Muon, Sven and NVFP4-aware AdamW pinned at 981347f) pass bit for bit.
+
+**Measured by hand** (2026-12-21, one machine): Qwen 3.5 0.8B, the head on the RTX 5090 and one
+`--dp-local cpu` worker (4 threads), `--train-only 23` (18.4M of 752M weights trained, 11 tensors),
+`--batch 1 --accumulate 2 --seq-len 64`, two steps. The worker joined and loaded its replica from its own
+copy of the container in 2.1 s (warm disk cache), weights sent included. Per step 146.8 MB moved (73 MB of
+gradients in, 73 MB of weights out, f32), gathered in 0.16-0.18 s and sent back in 0.10-0.12 s over
+loopback TCP (about 0.45 GB/s each way, one weight at a time). The step took 133 s, all of it the CPU
+worker's forward and backward of one 64-token sequence through the whole model: a managed-CPU replica is
+far too slow to help a GPU head, and capacities cannot fix a ratio like that (the head would have to take
+nearly every sequence). This shows the mechanics on a real model, not a speed-up.
+
+**Not verified:** no run across two real machines or two GPUs (every test is loopback in one machine,
+and the GPU was shared, so no two-GPU run); a speed-up on any real model; local SGD's quality on a real
+model and data; bf16's effect on a long run; RDMA links; Studio has no data-parallel controls yet.
+
 ## In AMQL Studio
 
 The desktop app has a **Train** page (and the text UI the same page, Alt+4) that runs these commands for
