@@ -3581,7 +3581,14 @@ internal static partial class Program
                               other weight fixed; new = tokenizer-change.json's new ids; one node only]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
                               [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile]
-                              [--no-nvfp4-aware: train NVFP4 weights as plain f32, not against their own FP4 codes (the default)]
+                              [--gpu-memory <GB>: the most device memory training may hold]
+                              [--nvfp4 aware|native|off: NVFP4 weights trained against their codes through an f32 master
+                              (aware, the default), held and trained as their codes alone with no f32 copy (native, AdamW
+                              only, one node only), or as plain f32 (off; also --no-nvfp4-aware)]
+                              [--nvfp4-round stochastic|nearest] [--nvfp4-residual none|e4m3|bf16: native's rounding into
+                              the codes, and what it keeps of the rounding error per value]
+                              [--optimizer-state f32|bf16|8bit: AdamW's moments in f32 (the default), BF16, or 8 bits a
+                              value in blocks of 256 (Dettmers et al. 2022)]
                               [--in-place | --bake <new-container> | --patch-only]
                               (the finished weights: by default baked into <container-dir> itself, the weights they
                               replace kept in the run folder; --bake writes a copy with them; --patch-only keeps the

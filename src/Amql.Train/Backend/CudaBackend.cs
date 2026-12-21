@@ -84,6 +84,17 @@ public sealed partial class CudaBackend : IBackend
     public DeviceKind Kind => DeviceKind.Cuda;
     public long AllocatedBytes => _allocated;
 
+    /// <summary>The most bytes in use by tensors at once since the backend was made (or <see cref="ResetPeak"/>):
+    /// what a run needs, apart from the blocks kept for reuse and cuBLAS's workspace.</summary>
+    public long PeakBytes { get; private set; }
+
+    public void ResetPeak() => PeakBytes = _allocated;
+
+    /// <summary>The most device memory training may hold (tensors and kept blocks), or null for what the GPU has
+    /// (<c>train --gpu-memory</c>). Kept blocks are handed back before a tensor would pass it; past it, the
+    /// allocation fails as an out-of-memory would.</summary>
+    public long? CapBytes { get; set; }
+
     /// <summary>The backend, or null with the reason when the device or the kernels are missing.</summary>
     public static CudaBackend? TryCreate(out string? why)
     {
@@ -183,7 +194,18 @@ public sealed partial class CudaBackend : IBackend
         {
             _cached -= size;
             _allocated += size;
+            PeakBytes = Math.Max(PeakBytes, _allocated);
             return stack.Pop();
+        }
+        if (CapBytes is { } cap && _allocated + _cached + size > cap)
+        {
+            Trim();
+            if (_allocated + size > cap)
+            {
+                throw new OutOfMemoryException(
+                    $"training would hold {(_allocated + size) / (1 << 20)} MiB of the GPU, past --gpu-memory's {cap / (1 << 20)} MiB: " +
+                    "use a shorter --seq-len, a smaller --batch, or train fewer weights");
+            }
         }
         int rc = TrainNative.amqt_malloc(out var p, size);
         if (rc != 0)
@@ -200,6 +222,7 @@ public sealed partial class CudaBackend : IBackend
             }
         }
         _allocated += size;
+        PeakBytes = Math.Max(PeakBytes, _allocated);
         return p;
     }
 
