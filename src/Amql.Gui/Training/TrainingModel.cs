@@ -403,6 +403,7 @@ public static class TrainingArguments
         "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
+        "--rowan-trust",
     };
 
     private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal) { "--data", "--eval", "--out", "--patch", "--bake" };

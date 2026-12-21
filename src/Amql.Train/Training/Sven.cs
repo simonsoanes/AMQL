@@ -12,6 +12,10 @@ public enum Optimizer
     /// <summary>SOAP-Muon (<see cref="Amql.Train.SoapMuon"/>): one-sided SOAP then Newton-Schulz on each matrix weight,
     /// AdamW on the rest.</summary>
     SoapMuon,
+
+    /// <summary>Rowan (<see cref="Amql.Train.Rowan"/>): row-wise second moments and Nesterov look-ahead on each matrix
+    /// weight with a per-row trust region, AdamW on the rest (docs/rowan.md).</summary>
+    Rowan,
 }
 
 /// <summary>

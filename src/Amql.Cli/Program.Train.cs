@@ -230,7 +230,8 @@ internal static partial class Program
                 "adamw" => Optimizer.AdamW,
                 "sven" => Optimizer.Sven,
                 "soap-muon" => Optimizer.SoapMuon,
-                _ => throw new CliException($"--optimizer {optimizer}: adamw or sven or soap-muon"),
+                "rowan" => Optimizer.Rowan,
+                _ => throw new CliException($"--optimizer {optimizer}: adamw or sven or soap-muon or rowan"),
             };
             if (o.Optimizer == Optimizer.SoapMuon)
             {
@@ -278,6 +279,12 @@ internal static partial class Program
         {
             throw new CliException("--soap-frequency, --soap-ns-steps, --soap-no-sqrt and --soap-max-dim are for --optimizer soap-muon");
         }
+        // Rowan's trust cap changes no saved state's meaning, so it may change on resume (as --clip may).
+        o.RowanTrust = D("--rowan-trust", o.RowanTrust);
+        if (o.Optimizer != Optimizer.Rowan && HasOption(args, "--rowan-trust"))
+        {
+            throw new CliException("--rowan-trust is for --optimizer rowan");
+        }
         if (saved is null)
         {
             o.Nvfp4Aware = !HasOption(args, "--no-nvfp4-aware");
@@ -316,6 +323,17 @@ internal static partial class Program
             try
             {
                 Trainer.CheckSoapMuon(o, TensorParallelRequested(args));
+            }
+            catch (Exception e) when (e is NotSupportedException or ArgumentException)
+            {
+                throw new CliException(e.Message);
+            }
+        }
+        if (o.Optimizer == Optimizer.Rowan)
+        {
+            try
+            {
+                Trainer.CheckRowan(o, TensorParallelRequested(args));
             }
             catch (Exception e) when (e is NotSupportedException or ArgumentException)
             {
@@ -597,10 +615,19 @@ internal static partial class Program
                                       $"smallest kept {(double)node["sigmaMinKept"]!:G3}, update norm {(double)node["updateNorm"]!:G3}");
                     break;
                 case "optimiser":
-                    Console.WriteLine($"optimiser: soap-muon on {node["matrices"]} matrix weights (k {node["kMin"]}-{node["kMax"]}), AdamW on " +
-                                      $"{node["adamw"]} others; refresh every {o.SoapFrequency}, {o.SoapNewtonSchulzSteps} Newton-Schulz steps, " +
-                                      $"sqrt {(o.SoapSqrt ? "on" : "off")}, betas {o.Beta1:G3}/{o.Beta2:G3}, " +
-                                      $"{(long)node["extraBytes"]! / (1024.0 * 1024):F1} MiB beside AdamW's moments");
+                    if (node["optimizer"]?.GetValue<string>() == "rowan")
+                    {
+                        Console.WriteLine($"optimiser: rowan on {node["matrices"]} matrix weights, AdamW on {node["adamw"]} others; " +
+                                          $"trust {(double)node["trust"]!:G3}, betas {o.Beta1:G3}/{o.Beta2:G3}, " +
+                                          $"{(long)node["stateBytes"]! / (1024.0 * 1024):F1} MiB of optimiser state");
+                    }
+                    else
+                    {
+                        Console.WriteLine($"optimiser: soap-muon on {node["matrices"]} matrix weights (k {node["kMin"]}-{node["kMax"]}), AdamW on " +
+                                          $"{node["adamw"]} others; refresh every {o.SoapFrequency}, {o.SoapNewtonSchulzSteps} Newton-Schulz steps, " +
+                                          $"sqrt {(o.SoapSqrt ? "on" : "off")}, betas {o.Beta1:G3}/{o.Beta2:G3}, " +
+                                          $"{(long)node["extraBytes"]! / (1024.0 * 1024):F1} MiB beside AdamW's moments");
+                    }
                     break;
                 case "soap":
                     Console.WriteLine($"  soap    bases refreshed: {node["matrices"]} matrix weights in {(double)node["seconds"]!:F2} s");
