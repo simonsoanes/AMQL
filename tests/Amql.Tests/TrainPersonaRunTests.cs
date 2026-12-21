@@ -45,15 +45,18 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
     /// <summary>Anchors: random prompts (5 tokens) and replies (6), a quarter neutral, some of each held out. A persona
     /// prompt opens with token 0, a neutral one with token 1, so the two can be told apart (as a system prompt or a
     /// topic tells them apart in real use; with nothing to tell them apart the loss asks for both at once).</summary>
-    internal static List<PersonaAnchor> Anchors(int count = 24, int seed = 3)
+    internal static List<PersonaAnchor> Anchors(int count = 24, int seed = 3, bool halfNeutral = false)
     {
         var rng = new Random(seed);
         return Enumerable.Range(0, count).Select(i =>
         {
             var tokens = Enumerable.Range(0, 11).Select(_ => rng.Next(Vocab)).ToArray();
-            tokens[0] = i % 4 == 1 ? 1 : 0;
+            // A quarter neutral (or half), and of each kind some held out.
+            bool neutral = halfNeutral ? i % 2 == 1 : i % 4 == 1;
+            bool held = halfNeutral ? i % 8 is 0 or 1 : i % 4 == 3 || i % 8 == 1;
+            tokens[0] = neutral ? 1 : 0;
             var reply = Enumerable.Range(0, 11).Select(t => t >= 5).ToArray();
-            return new PersonaAnchor(tokens, reply, Neutral: i % 4 == 1, HeldOut: i % 4 == 3 || i % 8 == 1);
+            return new PersonaAnchor(tokens, reply, Neutral: neutral, HeldOut: held);
         }).ToList();
     }
 
@@ -205,7 +208,7 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
         using var dir = new TempDir();
         string container = TrainModelTests.WriteHybrid(dir.Path);
         string run = Path.Combine(dir.Path, "run");
-        var r = RunTrainer(container, run, 150, 999, false, () => Options(measureEvery: 25), anchors: Anchors(96));
+        var r = RunTrainer(container, run, 150, 999, false, () => Options(measureEvery: 25), anchors: Anchors(96, halfNeutral: true));
         var evals = r.Log.Where(l => l.Kind == "persona-eval").Select(l => JsonNode.Parse(l.Json)!).ToList();
         double Z(JsonNode e, string trait) => e["traits"]!.AsArray().First(t => t!["trait"]!.GetValue<string>() == trait)!["taps"]![0]!["persona"]!.GetValue<double>();
         foreach (var e in evals)
@@ -219,9 +222,57 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
         }
         Assert.InRange(Z(evals[^1], "humorous"), 0.7, 1.3);
         Assert.True(Z(evals[^1], "good") >= -0.25);
+        // Neutral prompts stay near the base on every trait (their own band, ±d = 0.25; measured on held-out ones).
+        double Neutral(JsonNode e, string trait) => e["traits"]!.AsArray().First(t => t!["trait"]!.GetValue<string>() == trait)!["taps"]![0]!["neutral"]!.GetValue<double>();
+        Assert.InRange(Neutral(evals[^1], "humorous"), -NeutralSlack, NeutralSlack);
+        Assert.InRange(Neutral(evals[^1], "good"), -NeutralSlack, NeutralSlack);
         Assert.True(evals[^1]["inside"]!.GetValue<bool>());
         Assert.True(r.State.Persona!.Inside);
         Assert.Contains("humorous", r.State.Persona.Arrived);
+    }
+
+    /// <summary>Held-out neutral z may differ from 0 by d plus what does not generalise from the trained neutral anchors
+    /// to the held-out ones on this toy model.</summary>
+    private const double NeutralSlack = 0.4;
+
+    /// <summary>
+    /// A wanted trait open above (good, accepted from −0.25 up) whose direction leans on the moved trait's: raising
+    /// humorous on the persona prompts drags good up, which its band allows there. On the neutral prompts it may not
+    /// drift past ±d: with the neutral anchors trained on, held-out neutral good stays near 0; with every neutral
+    /// anchor held out (nothing holds them) it rises. Same seed, data and steps otherwise.
+    /// </summary>
+    [Fact]
+    public void A_Wanted_Trait_Open_Above_Is_Pulled_Back_On_Neutral_Prompts()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        var v = Vectors(0.5, "humorous", "good");
+        // good's direction: 0.8 of humorous's plus 0.6 of its own.
+        var h = v["humorous"];
+        var g = v["good"];
+        var leaning = h.Raw.Select((row, t) =>
+        {
+            var hu = PersonaMath.Unit(row);
+            var gu = PersonaMath.Unit(g.Raw[t]);
+            return PersonaMath.Unit(hu.Zip(gu, (a, b) => 0.8 * a + 0.6 * b).ToArray()).Select(x => (float)(x * 0.5)).ToArray();
+        }).ToArray();
+        v.Set("good", new TraitVectors(leaning, g.Stats, g.Best));
+        var o = Options(measureEvery: 50);
+        o.Hold = PersonaHold.Loss;
+        var trained = Anchors(96, halfNeutral: true);
+        var untrained = trained.Select(a => a.Neutral ? a with { HeldOut = true } : a).ToList();
+        double NeutralGood(Run r)
+        {
+            var e = JsonNode.Parse(r.Log.Last(l => l.Kind == "persona-eval").Json)!;
+            var good = e["traits"]!.AsArray().First(t => t!["trait"]!.GetValue<string>() == "good")!;
+            output.WriteLine($"persona good z {good["taps"]![0]!["persona"]}, neutral {good["taps"]![0]!["neutral"]}");
+            return good["taps"]![0]!["neutral"]!.GetValue<double>();
+        }
+        double held = NeutralGood(RunTrainer(container, Path.Combine(dir.Path, "a"), 150, 999, false, () => o, vectors: v, anchors: trained));
+        double free = NeutralGood(RunTrainer(container, Path.Combine(dir.Path, "b"), 150, 999, false, () => o, vectors: v, anchors: untrained));
+        Assert.True(free > NeutralSlack, $"without neutral anchors, neutral good drifts: {free:F3}");
+        Assert.InRange(held, -NeutralSlack, NeutralSlack);
+        Assert.True(held < free);
     }
 
     [Fact]

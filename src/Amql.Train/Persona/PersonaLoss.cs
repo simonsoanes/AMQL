@@ -11,6 +11,10 @@ public sealed record PersonaTraitTerm(double Gap, double Target, double Weight, 
 {
     /// <summary>The distance of <paramref name="e"/> outside [−τ⁻, +τ⁺] (0 inside): dz_τ(e) of section 4.</summary>
     public double DeadZone(double e) => e > AboveAim ? e - AboveAim : e < -BelowAim ? e + BelowAim : 0;
+
+    /// <summary>The distance of <paramref name="e"/> outside [−d, +d]: a neutral row's band, the same on both sides
+    /// whatever the trait's accepted band (a wanted trait open above may still not drift up on neutral prompts).</summary>
+    public static double Symmetric(double e, double d) => e > d ? e - d : e < -d ? e + d : 0;
 }
 
 /// <summary>Which rows of a pass the loss reads, and how.</summary>
@@ -29,6 +33,13 @@ public sealed class PersonaRows
     /// <summary>Each response row's targets, [row][trait] (the spec's c on a persona anchor; 0 on a neutral one when
     /// the spec leaves the neutral prompts at the base).</summary>
     public required double[][] Targets { get; init; }
+
+    /// <summary>Rows of neutral prompts left at the base: their dead zone is ±<see cref="NeutralAllowance"/> on every
+    /// trait, not the trait's accepted band (null: none).</summary>
+    public bool[]? Neutral { get; init; }
+
+    /// <summary>The drift a neutral row may show either way, in gap units (the rules' d).</summary>
+    public double NeutralAllowance { get; init; }
 }
 
 /// <summary>What one tap's loss gave over the rows of a pass, for the step's log.</summary>
@@ -105,7 +116,7 @@ public static class PersonaLoss
                     var t = traits[i];
                     double z = (projection(r, i) - q[j][i]) / t.Gap;
                     double e = z - rows.Targets[j][i];
-                    double d = t.DeadZone(e);
+                    double d = rows.Neutral?[j] == true ? PersonaTraitTerm.Symmetric(e, rows.NeutralAllowance) : t.DeadZone(e);
                     figures.SumZ[i] += z;
                     figures.SumResidual[i] += e;
                     if (d == 0) figures.Inside[i]++;
@@ -142,7 +153,7 @@ public static class PersonaLoss
                     // A sequence's rows share its target (they are one reply's).
                     double c = rows.Targets[members[0]][i];
                     double e = zSum / members.Count - c;
-                    double d = t.DeadZone(e);
+                    double d = rows.Neutral?[members[0]] == true ? PersonaTraitTerm.Symmetric(e, rows.NeutralAllowance) : t.DeadZone(e);
                     figures.SumResidual[i] += e * members.Count;
                     if (d == 0) figures.Inside[i] += members.Count;
                     loss += lambda * t.Weight * d * d * 0.5 * invS;

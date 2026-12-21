@@ -305,6 +305,7 @@ public sealed class PersonaTrainer : IDisposable
         var rows = new List<int>();
         var seqOf = new List<int>();
         var tgt = new List<double[]>();
+        var neutral = new List<bool>();
         var baseRows = _plan.LossTaps.Select(_ => new List<double[]>()).ToArray();
         int ce = 0;
         for (int b = 0; b < n; b++)
@@ -326,6 +327,7 @@ public sealed class PersonaTrainer : IDisposable
                 rows.Add(b * seq + resp[j]);
                 seqOf.Add(b);
                 tgt.Add(shifted ? _plan.Targets : new double[_plan.TraitCount]);
+                neutral.Add(!shifted);
                 if (shifted) mask[b * seq + resp[j]] = 1;
                 for (int s = 0; s < baseRows.Length; s++)
                 {
@@ -334,7 +336,11 @@ public sealed class PersonaTrainer : IDisposable
             }
         }
         return new Group(new TokenBatch { Ids = ids, Targets = targets, Batch = n, Seq = seq, Chat = true },
-            new PersonaRows { Rows = rows.ToArray(), Sequence = seqOf.ToArray(), Targets = tgt.ToArray() },
+            new PersonaRows
+            {
+                Rows = rows.ToArray(), Sequence = seqOf.ToArray(), Targets = tgt.ToArray(),
+                Neutral = neutral.Contains(true) ? neutral.ToArray() : null, NeutralAllowance = _plan.NeutralAllowance,
+            },
             withBase ? baseRows.Select(l => l.ToArray()).ToArray() : null, mask, ce);
     }
 

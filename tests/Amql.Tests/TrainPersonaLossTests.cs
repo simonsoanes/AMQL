@@ -118,6 +118,41 @@ public class TrainPersonaLossTests(ITestOutputHelper output)
         Assert.Equal(0, f.OutsideBound[0]);
     }
 
+    /// <summary>A neutral row has its own band, ±d on both sides: a wanted trait whose accepted band is open above
+    /// (no loss above its target on a persona row) is still pulled back when a neutral row drifts up past d, and
+    /// down past −d; inside ±d nothing. Shift form and absolute form; loss and gradient by hand.</summary>
+    [Fact]
+    public void A_Neutral_Row_Is_Held_Within_The_Drift_Allowance_Even_Where_The_Traits_Band_Is_Open()
+    {
+        // Wanted, open above: τ⁺ = ∞.
+        var t = new PersonaTraitTerm(Gap: 0.5, Target: 0, Weight: 2, BelowAim: 0.25, AboveAim: double.PositiveInfinity, BaseMean: 0.1);
+        double[] p = [0.4, 0.4, 0.05, -0.3];   // shift form, base 0: z = 0.8, 0.8, 0.1, −0.6
+        var persona = new PersonaRows { Rows = [0, 1, 2, 3], Sequence = [0, 1, 2, 3], Targets = [[0.0], [0.0], [0.0], [0.0]], Base = [[0.0], [0.0], [0.0], [0.0]] };
+        var (fp, dpp) = PersonaLoss.Evaluate([t], persona, (r, _) => p[r], 4, 1.5, 4, 4);
+        // On a persona row: up is free, down past −0.25 is not.
+        Assert.Equal(1.5 / 4 * 2 * 0.35 * 0.35 * 0.5, fp.Loss, 12);
+        Assert.Equal(0, dpp[0][0]);
+        var neutral = new PersonaRows
+        {
+            Rows = [0, 1, 2, 3], Sequence = [0, 1, 2, 3], Targets = [[0.0], [0.0], [0.0], [0.0]], Base = [[0.0], [0.0], [0.0], [0.0]],
+            Neutral = [true, false, true, true], NeutralAllowance = 0.25,
+        };
+        var (fn, dpn) = PersonaLoss.Evaluate([t], neutral, (r, _) => p[r], 4, 1.5, 4, 4);
+        // Row 0 neutral at z 0.8: 0.55 past d, pulled down; row 1 a persona row: free; row 2 inside ±d; row 3 0.35 below.
+        double expected = 1.5 / 4 * 2 * 0.5 * (0.55 * 0.55 + 0.35 * 0.35);
+        Assert.Equal(expected, fn.Loss, 12);
+        Assert.Equal(1.5 / 4 * 2 * 0.55 / 0.5, dpn[0][0], 12);
+        Assert.Equal(0, dpn[1][0]);
+        Assert.Equal(0, dpn[2][0]);
+        Assert.Equal(-1.5 / 4 * 2 * 0.35 / 0.5, dpn[3][0], 12);
+        // The absolute form reads the same band for a neutral sequence (z = (p − b)/g, mean over its rows).
+        var absolute = new PersonaRows { Rows = [0, 1], Sequence = [0, 0], Targets = [[0.0], [0.0]], Neutral = [true, true], NeutralAllowance = 0.25 };
+        var (fa, dpa) = PersonaLoss.Evaluate([t], absolute, (r, _) => p[r], 2, 1, 2, 1);
+        double zbar = (0.4 - 0.1) / 0.5;   // 0.6
+        Assert.Equal(2 * 0.5 * (zbar - 0.25) * (zbar - 0.25), fa.Loss, 12);
+        Assert.Equal(0.5 * 2 * (zbar - 0.25) / 0.5, dpa[0][0], 12);
+    }
+
     // ── on a model ────────────────────────────────────────────────────────
 
     internal sealed class Setup : IDisposable

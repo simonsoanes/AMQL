@@ -39,6 +39,10 @@ public sealed class PersonaPlan
 
     public int TraitCount => Traits.Length;
 
+    /// <summary>The drift a neutral prompt left at the base may show either way, per trait (gap units: the rules' d;
+    /// 0 in raw units).</summary>
+    public required double NeutralAllowance { get; init; }
+
     /// <summary>
     /// The plan of <paramref name="spec"/> over <paramref name="vectors"/> for a model of <paramref name="modelTaps"/>
     /// visits. <paramref name="lossTaps"/> overrides the spec's <c>taps.loss</c> (tap ids). Holds carry no weight in the
@@ -110,6 +114,7 @@ public sealed class PersonaPlan
             CeilingSpec = traits.Select(t => t.Ceiling).ToArray(),
             NeutralAtBase = spec.Neutral is null or "base",
             Rows = spec.Rows,
+            NeutralAllowance = raw ? 0 : PersonaRules.DriftAllowance,
         };
     }
 

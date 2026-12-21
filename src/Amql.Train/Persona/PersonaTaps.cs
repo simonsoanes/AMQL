@@ -150,6 +150,7 @@ public sealed class PersonaTaps : IDisposable
             var rowsHere = new PersonaRows
             {
                 Rows = pass.Rows.Rows, Sequence = pass.Rows.Sequence, Targets = pass.Rows.Targets, Base = pass.Base?[slot],
+                Neutral = pass.Rows.Neutral, NeutralAllowance = pass.Rows.NeutralAllowance,
             };
             var (figures, dp) = PersonaLoss.Evaluate(lt.Terms, rowsHere, Projection, rows, pass.Lambda, pass.NormRows, pass.NormSequences);
             pass.Figures[slot].Add(figures);
