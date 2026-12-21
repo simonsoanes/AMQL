@@ -162,7 +162,12 @@ public sealed class ServerChat : IPersonaChat
 
     /// <summary>The client persona commands talk to servers with: no redirects followed (a judge or generator answers
     /// itself or not at all).</summary>
-    public static HttpClient NewHttp() => new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+    public static HttpClient NewHttp() =>
+        new(Hosts?.Handler() ?? new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+
+    /// <summary>The hosts a confined run may reach (amql-server's --judge-hosts, passed as --judge-hosts); null: any.
+    /// Checked on every connection, on the address it connects to.</summary>
+    public static JudgeHosts? Hosts { get; set; }
 
         public TimeSpan BaseDelay { get; init; } = TimeSpan.FromSeconds(0.5);
 
@@ -252,7 +257,7 @@ public sealed class ServerChat : IPersonaChat
             }
             catch (HttpRequestException e)
             {
-                last = $"cannot reach {Identity.Server}: {e.Message}";
+                last = QuoteBodies ? $"cannot reach {Identity.Server}: {e.Message}" : "judge unreachable";
             }
             if (attempt < Retries)
             {
@@ -278,7 +283,7 @@ public sealed class ServerChat : IPersonaChat
         }
         catch (System.Text.Json.JsonException e)
         {
-            throw new HttpRequestException($"the server's reply is not JSON: {e.Message}", e);
+            throw new HttpRequestException(QuoteBodies ? $"the server's reply is not JSON: {e.Message}" : "the server's reply is not JSON", e);
         }
         var content = root?["choices"]?[0]?["message"]?["content"];
         string text = content is JsonValue v && v.TryGetValue(out string? s) ? s : content?.ToJsonString() ?? "";
@@ -291,7 +296,7 @@ public sealed class ServerChat : IPersonaChat
     {
         if (!QuoteBodies)
         {
-            return reason ?? "(no reason given)";
+            return "refused";        // neither the body nor the reason phrase: the server's words are not repeated
         }
         try
         {

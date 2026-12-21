@@ -36,17 +36,30 @@ internal static partial class Program
     private static string? _personaConfine;
 
     /// <summary>The persona options that name a file the command reads or writes (checked under --confine).</summary>
+    /// <remarks>Not checked: the model (<c>--container</c>, or the positional container) and <c>--patch</c>. A server
+    /// passes the container from its own store and takes neither option from a client (they are not on its
+    /// allow-lists, PersonaRunRoutes.AllowedOptions); a local run names what it likes.</remarks>
     private static readonly string[] PersonaPathOptions =
-        ["--out", "--save", "--baseline", "--spec", "--guard", "--vectors", "--against", "--neutral", "--from-profile", "--towards"];
+        ["--out", "--save", "--baseline", "--spec", "--guard", "--vectors", "--against", "--neutral", "--from-profile", "--towards",
+         "--protect", "--protect-edit", "--data"];
 
     private static int PersonaCommand(string[] args)
     {
         _personaConfine = null;
         ServerChat.QuoteBodies = true;
+        ServerChat.Hosts = null;
         if (OptionValue(args, "--confine") is { } confine)
         {
             _personaConfine = Path.GetFullPath(confine);
             ServerChat.QuoteBodies = false;
+            try
+            {
+                ServerChat.Hosts = JudgeHosts.Parse(OptionValue(args, "--judge-hosts"));
+            }
+            catch (FormatException e)
+            {
+                throw new CliException(e.Message);
+            }
             foreach (string option in PersonaPathOptions)
             {
                 if (OptionValue(args, option) is { } path)

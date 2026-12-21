@@ -215,7 +215,8 @@ internal static partial class Program
         }
         // The guard suite, once the engine above is released (one model at a time).
         string? suitePath = HasOption(args, "--no-guard") ? null
-            : OptionValue(args, "--guard") ?? ((string?)spec.Guard?["suite"] is { } s ? SpecRelative(specPath, s) : null);
+            : OptionValue(args, "--guard") ?? (PersonaPaths.GuardSuite(spec, out string? suiteProblem) is { } s ? SpecRelative(specPath, s)
+                : suiteProblem is null ? null : throw new CliException(suiteProblem));
         if (suitePath is not null)
         {
             if (steered || system is not null)
@@ -227,7 +228,7 @@ internal static partial class Program
                 CheckSuite suite;
                 try
                 {
-                    suite = CheckSuite.Load(suitePath);
+                    suite = CheckSuite.Load(suitePath, _personaConfine);
                 }
                 catch (Exception e) when (e is FormatException or JsonException or IOException)
                 {

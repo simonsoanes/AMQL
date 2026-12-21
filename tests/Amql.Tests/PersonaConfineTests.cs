@@ -128,6 +128,15 @@ public sealed class PersonaConfineTests : IDisposable
     [InlineData("C:x", "drive")]
     [InlineData("a\\b", "backslash")]
     [InlineData("", "empty")]
+    [InlineData("CON", "reserves")]
+    [InlineData("a/nul.jsonl", "reserves")]
+    [InlineData("COM7.txt", "reserves")]
+    [InlineData("LPT0", "reserves")]
+    [InlineData("conin$", "reserves")]
+    [InlineData("a./b", "reserves")]
+    [InlineData("a/b ", "reserves")]
+    [InlineData("console.txt", null)]
+    [InlineData("com10.txt", null)]
     public void A_spec_path_is_plain_relative_or_says_why_not(string path, string? why)
     {
         string? problem = PersonaPaths.Problem(path);
@@ -140,5 +149,55 @@ public sealed class PersonaConfineTests : IDisposable
             Assert.NotNull(problem);
             Assert.Contains(why, problem);
         }
+    }
+
+    [Theory]
+    [InlineData("NUL", false)]
+    [InlineData("aux.x", false)]
+    [InlineData("name.", false)]
+    [InlineData("plain-spoken", true)]
+    public void A_spec_or_trait_name_is_not_a_reserved_one(string name, bool valid) =>
+        Assert.Equal(valid, PersonaRules.IsValidName(name));
+
+    // ── a guard suite's own files ───────────────────────────────────────────
+
+    [Theory]
+    [InlineData("C:/Windows/win.ini")]
+    [InlineData("../../secret.txt")]
+    [InlineData("p/../../../secret.txt")]
+    public void A_guard_suite_naming_a_file_outside_is_refused_by_the_cli(string prompts)
+    {
+        string input = Path.Combine(Run, "input");
+        Directory.CreateDirectory(Path.Combine(input, "g"));
+        File.WriteAllText(Path.Combine(input, "g", "suite.json"),
+            new JsonObject { ["checks"] = new JsonArray(new JsonObject { ["name"] = "a", ["kind"] = "drift", ["prompts"] = prompts }) }.ToJsonString());
+        string spec = WriteSpec(input, o => o["guard"] = new JsonObject { ["suite"] = "g/suite.json" });
+        string message = Refusal("check", "--spec", spec, "--confine", Run);
+        Assert.Contains("guard suite", message);
+        // And the suite reader itself, confined, refuses to open it.
+        var e = Assert.Throws<FormatException>(() => Amql.Cli.CheckSuite.Load(Path.Combine(input, "g", "suite.json"), Run));
+        Assert.Contains("prompts", e.Message);
+    }
+
+    [Fact]
+    public void A_guard_suite_whose_files_stay_inside_reads_confined()
+    {
+        string input = Path.Combine(Run, "input");
+        Directory.CreateDirectory(Path.Combine(input, "g", "p"));
+        File.WriteAllText(Path.Combine(input, "g", "p", "prompts.txt"), "hello\nworld\n");
+        File.WriteAllText(Path.Combine(input, "g", "suite.json"),
+            """{ "checks": [ { "name": "a", "kind": "drift", "prompts": "p/prompts.txt" } ] }""");
+        var suite = Amql.Cli.CheckSuite.Load(Path.Combine(input, "g", "suite.json"), Run);
+        Assert.Equal(["hello", "world"], suite.Checks[0].Prompts);
+        Assert.Throws<FormatException>(() => Amql.Cli.CheckSuite.Load(Path.Combine(input, "g", "suite.json"), Path.Combine(_dir, "elsewhere")));
+        // Unconfined (a local amql-cli check), the same suite reads as before.
+        Assert.Single(Amql.Cli.CheckSuite.Load(Path.Combine(input, "g", "suite.json")).Checks);
+    }
+
+    [Fact]
+    public void A_non_string_guard_suite_is_a_refusal_not_a_crash()
+    {
+        string spec = WriteSpec(Path.Combine(Run, "input"), o => o["guard"] = new JsonObject { ["suite"] = 7 });
+        Assert.Contains("guard.suite", Refusal("check", "--spec", spec, "--confine", Run));
     }
 }
