@@ -185,7 +185,10 @@ internal sealed class Shell : Window
             if (_current == old)
             {
                 _host.Remove(old.View);
-                old.Hidden();
+                if (!_snapshot)
+                {
+                    old.Hidden();       // a page records itself as it is left; a snapshot run keeps nothing
+                }
                 _current = null;
                 _currentKey = "";
             }
@@ -216,7 +219,10 @@ internal sealed class Shell : Window
         if (_current is not null)
         {
             _host.Remove(_current.View);
-            _current.Hidden();
+            if (!_snapshot)
+            {
+                _current.Hidden();      // a page records itself as it is left; a snapshot run keeps nothing
+            }
         }
         _current = page;
         _currentKey = key;

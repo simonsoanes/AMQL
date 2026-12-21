@@ -23,8 +23,13 @@ public sealed class AppSettings
         AllowTrailingCommas = true,
     };
 
-    public static string Folder { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AMQL Studio");
+    /// <summary>The environment variable that moves Studio's settings and histories to another folder (a text UI
+    /// snapshot run, a test): empty or unset, the usual %LOCALAPPDATA%\AMQL Studio.</summary>
+    public const string FolderVariable = "AMQL_STUDIO_SETTINGS";
+
+    public static string Folder { get; } = Environment.GetEnvironmentVariable(FolderVariable) is { Length: > 0 } folder
+        ? Path.GetFullPath(folder)
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AMQL Studio");
 
     private static string FilePath => Path.Combine(Folder, "settings.json");
 
@@ -95,6 +100,10 @@ public sealed class AppSettings
 
     public void Save()
     {
+        if (SettingsWrites.Off)
+        {
+            return;         // a snapshot run: nothing it does is kept
+        }
         try
         {
             Directory.CreateDirectory(Folder);

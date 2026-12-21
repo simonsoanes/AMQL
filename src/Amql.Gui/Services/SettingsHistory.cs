@@ -6,6 +6,13 @@ using System.Text.Json.Serialization;
 
 namespace Amql.Gui.Services;
 
+/// <summary>Turns every write of Studio's settings and histories off for this process (the text UI's snapshot run,
+/// which must leave the user's settings as they were); they then live in memory only.</summary>
+public static class SettingsWrites
+{
+    public static bool Off { get; set; }
+}
+
 /// <summary>
 /// A page's configurations as they were, newest last, kept in a JSON file of their own: a snapshot when something
 /// worth going back to happens (a run started, the form left changed), and a position that steps through them.
@@ -209,6 +216,10 @@ public sealed class SettingsHistory<T> where T : class
 
     private void Save()
     {
+        if (SettingsWrites.Off)
+        {
+            return;
+        }
         try
         {
             var entries = new JsonArray();
