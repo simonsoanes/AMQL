@@ -13,8 +13,16 @@ namespace Amql.Cli;
 // rows (or the last prompt row, when the spec says so), so a model is read while it is answering. The model
 // is behind IPersonaModel, so this is tested on synthetic rows; the CLI's model is the GPU engine.
 
-/// <summary>One exchange: an optional system prompt, the user's prompt, and the reply (null: the model writes its own).</summary>
-public sealed record PersonaExchange(string? System, string Prompt, string? Reply = null);
+/// <summary>One exchange: an optional system prompt, the user's prompt, and the reply (null: the model writes its own).
+/// <paramref name="Sample"/>: when the model writes the reply, the seed of a sampled one (null: greedy), so rollouts
+/// of one question differ and each is repeatable.</summary>
+public sealed record PersonaExchange(string? System, string Prompt, string? Reply = null, int? Sample = null);
+
+/// <summary>A persona model that can be steered: the residual ops (null: none) every later capture runs under.</summary>
+public interface ISteerablePersonaModel : IPersonaModel
+{
+    Amql.Inference.ResidualSteering? Steering { get; set; }
+}
 
 /// <summary>What a model gives for one exchange: at each tap (index 0 the embeddings), the mean residual over the
 /// chosen rows, and how many rows that was (0: none, as for an empty reply).</summary>
@@ -43,7 +51,10 @@ public sealed class TraitExtraction
 
     public required string Source { get; init; }
 
-    public TraitVectors? Vectors { get; init; }
+    public TraitVectors? Vectors { get; set; }
+
+    /// <summary>The sweep's judged scores by tap, when one ran.</summary>
+    public List<PersonaDescribe.SweepPoint>? Sweep { get; set; }
 
     public bool Usable { get; init; }
 

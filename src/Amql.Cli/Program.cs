@@ -3400,13 +3400,37 @@ internal static partial class Program
                               global --max-context / --rope-extend, lengths past the trained one)
               amql-cli persona extract <container> --spec <file.persona.json> [--trait <name>]
                               [--heldout 0.25] [--seed 0] [--min-auc 0.8] [--max-tokens 96] [--think]
+                              [--judge <server>[:model]] [--generator <server>[:model]] [--rollouts N]
+                              [--filter-high 50] [--filter-low 50] [--sweep] [--temperature 1]
                               each trait's vector at every tap (builtin, roles, examples, import,
-                              compose sources), the mean over reply rows; writes the spec's vectors
-                              file and extract-report.json; exits 1 for a trait with no usable
-                              direction, or when the whole persona is refused (rule 4)
-              amql-cli persona check --spec <file.persona.json> [--vectors <file>]
+                              compose, describe sources), the mean over reply rows; writes the spec's
+                              vectors file and extract-report.json; exits 1 for a trait with no usable
+                              direction, or when the whole persona is refused (rule 4). The judge and
+                              generator default to the largest model the server lists; the key comes
+                              from --judge-api-key / AMQL_JUDGE_API_KEY and is never written
+              amql-cli persona check --spec <file.persona.json> [--vectors <file>] [--judge …]
                               the spec's rules (docs/persona-vectors.md section 3); rule 4 too when
-                              its vectors exist; no override
+                              its vectors exist; rule 5 with a judge; no override
+              amql-cli persona measure <container> --spec <file.persona.json> [--patch <p>]
+                              [--steered | --system "<prompt>"] [--ablate] [--reextract] [--judge …]
+                              [--evals all|none|<ids>] [--guard <suite> | --no-guard] [--rollouts 1]
+                              [--save <f>] [--baseline <f>] [--tolerance 5] [--force]
+                              projections, judged scores, the evaluation sets and the guard suite in
+                              one table; exits 1 when a row fails or regresses
+              amql-cli persona generate <container> --spec <file.persona.json> --out <data.jsonl>
+                              [--samples 4] [--judge …] [--steer-scale 1]
+                              the base steered to the spec's point answers the persona prompts not held
+                              out; the judge's filter keeps coherent replies on the right side
+              amql-cli persona profile <container> [--out <name.persona-profile.json>] [--judge …]
+                              [--patch <p>] [--against <profile>] [--quick] [--traits a,b] [--rollouts 5]
+                              [--rollouts-extract 2] [--questions N] [--neutral <prompts>]
+                              [--stage model|judge|all] [--seed 0] [--bootstrap 1000]
+                              read-only: where the model sits on the built-in traits (judged behaviour,
+                              pole coordinate, implied score, 95% intervals, status) and the assistant
+                              axis; resumable; --against compares under the same judge only
+              amql-cli persona spec --from-profile <profile> --out <spec.persona.json> [--towards <p>]
+                              a spec holding the profiled model where it is, or moving it towards
+                              another model's profile within the rules
               amql-cli classify <classifier-container>
                               (--premise "…" --hypothesis "…" | --text "premise|hypothesis"
                                | --input "text" | --jsonl <path | ->)

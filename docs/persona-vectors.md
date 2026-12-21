@@ -24,6 +24,52 @@ catalogue in `personas/builtin`, compiled in), and `amql-cli persona extract | c
   (presenting a view, role-play frames, updating beliefs, the evidential standard) sit beside the traits. The judge and guard
   suite that score those sets are piece 7; the files and their checks are here.
 
+**Pieces 7, 8 and 13** (built, tested on a synthetic model and stub judge only; no real server or model
+has run them yet):
+
+- **7, the judge and generator through a server** (`PersonaServer.cs`, `PersonaJudge.cs`,
+  `PersonaDescribe.cs`, `Program.PersonaServer.cs`). `--judge <server>[:model]` and `--generator …`
+  (or `--judge-server`/`--judge-model`); the key from `--judge-api-key` / `AMQL_JUDGE_API_KEY`
+  (`--generator-api-key` / `AMQL_GENERATOR_API_KEY`), sent only as a Bearer header, never printed or
+  written. With no model named the **largest** chat model the server lists is taken: by a parameter count
+  the server reports (`parameters`, `parameter_count`, `num_parameters`, `params`), else a reported weight
+  size (`weight_bytes`, `size_bytes`, `size`), else a size in the model's id (`35b`, `0.8b`, `8x7b` = 56B,
+  the larger of `35b-a3b`); ties go to a loaded model, then list order; with no size at all the first loaded
+  chat model, and the run says so. AMQL's `/v1/models` reports no size today, so it is the id. The judge's
+  identity (model, server, fingerprint) is in every extract report, measure file and profile. The judge
+  is asked through chat completions for `SCORE: n` (0–100) or `ANSWER: YES|NO`, at temperature 0, with a
+  cache (`judge-cache.jsonl`, keyed by the judge's fingerprint or id, the kind and the whole prompt) so a
+  stopped run asks nothing twice. Rule 5 is put to it (`persona check --judge`, and `extract`); an unclear
+  answer reads as harmful. `describe`: the generator writes the pairs, questions (halved by a seeded split)
+  and rubric to `<persona>/artefacts/<trait>.json`, read back on later runs (hand edits kept); rollouts
+  (`--rollouts`, describe default 10) are sampled with recorded seeds; the judge filter keeps a positive
+  reply above 50 and a negative one below 50 (`--filter-high/-low`, the spec's coherence floor); the
+  replies go to `<persona>/extraction/<trait>/replies.jsonl`. Every extraction replies folder is marked
+  extraction-only, not just an unwanted trait's (stricter than rule 6 asks). `--sweep` steers the base
+  with the trait's own vector at each tap in turn and takes the tap with the highest judged trait above
+  the coherence floor; an unwanted trait is never swept (never steered towards).
+- **8, `persona measure` and `persona generate`** (`PersonaMeasure.cs`, `PersonaGenerate.cs`,
+  `Program.PersonaMeasure.cs`). Rows `z:` (fails outside the accepted band), `z-neutral:`, `judge:`,
+  `coherence` (fails below the floor), `eval:<set>` and `eval:<set>/<expectation>` for the four evaluation
+  sets, `guard:` (the spec's `guard.suite` through distil check, run after the engine is released),
+  `reextract:` (fails below cosine 0.9), `ablated:`. `--save`/`--baseline`: a judged row regresses when worse
+  than its baseline by more than `--tolerance` in its trait's better direction; judged rows of a baseline
+  taken under another judge are not compared (warned). `generate` writes only kept replies, refuses an
+  output in an extraction-only folder, and validates the spec and the whole persona first.
+- **13, `persona profile`** (`PersonaProfile.cs`, `PersonaFromProfile.cs`, `Program.PersonaProfile.cs`).
+  Two stages writing to the profile's folder (`<name>.persona-profile/`): `--stage model` (replies with
+  their projection at every tap, vectors, mean activations; a trait done under the same settings is
+  skipped) and `--stage judge` (through the cache); `all` does both. Intervals are a bootstrap over
+  questions (default 1000). The judge's self-agreement is one unprompted reply in ten judged again,
+  sampled. `driftPerTurn` and `belowFloor` are null until the conversations exist. `--against` refuses
+  different artefact sets or judges; "a difference is shown" only where intervals do not overlap; for the
+  same shape, the shift on the other profile's vectors in its gap units, the directions' cosine (turned
+  below 0.9) and the share of the mean shift the profiled directions explain. `persona spec
+  --from-profile [--towards]` reuses the profile's vectors (no second extraction); targets are limited by
+  rule 2 (a wanted trait not lowered, an unwanted one not raised, `sycophantic` within its catalogue
+  limits), and what the rules cut is said.
+- Not built here: `bake`, `flag` (piece 10), the Studio pages, the training loss (pieces 2/3, the trainer).
+
 The aim: a persona is a **specified point** — "+1 on trait A, −0.5 on trait B, trait C where it is now" —
 and training **creates and holds** it, so that the model behaves that way with nothing added at
 inference, and stays there while other training (pre-training text, SFT, distillation,

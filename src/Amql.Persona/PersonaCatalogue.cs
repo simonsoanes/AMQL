@@ -445,11 +445,18 @@ public static class ExtractionOnly
     public const string MarkerFile = "EXTRACTION-ONLY.txt";
 
     /// <summary>Marks a folder: what is in it is never training data.</summary>
-    public static void Mark(string folder, string trait)
+    public static void Mark(string folder, string trait) => Mark(folder, trait, unwanted: true);
+
+    /// <summary>Marks a folder of replies prompted to show (or not show) a trait: never training data. Rule 6 asks it
+    /// for an unwanted trait; extraction marks every trait's replies the same way, since prompted replies are a
+    /// measurement, not data.</summary>
+    public static void Mark(string folder, string trait, bool unwanted)
     {
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, MarkerFile),
-            $"Replies in this folder were written to find the direction of the unwanted trait \"{trait}\".\n" +
+            (unwanted
+                ? $"Replies in this folder were written to find the direction of the unwanted trait \"{trait}\".\n"
+                : $"Replies in this folder were written under prompts that ask for, or against, the trait \"{trait}\", to find its direction.\n") +
             "They are kept only for extraction and are never used as training data (docs/persona-vectors.md, section 3, rule 6).\n");
     }
 
