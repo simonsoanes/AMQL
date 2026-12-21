@@ -1166,7 +1166,24 @@ trainer pieces and carries the only native build. Profiling (13) needs no traine
 measurements. The counter-steering experiment (pieces 1–5, with `examples` vectors) can be run
 and reported before 6–9 are built, and its result decides how much weight 9 gets.
 
-## 9. Open questions
+## 9. Decisions and open questions
+
+Decided by the user, 2026-12-21:
+
+- **Scope:** the persona applies to chat replies; neutral tasks (code, maths, tool calls) stay as the
+  base does them (`"neutral": "base"`). Plain pre-training text is never trained under the offset.
+- **Judge and generator:** the user chooses the model (in Studio a model picker; on the CLI
+  `--judge`/`--generator`), defaulting to the largest model the chosen server serves.
+- **Rule strictness:** no override: wanted traits cannot go down, unwanted ones cannot go up, and no
+  flag changes that.
+- **Engine seam:** build the residual addend and the projection clamp in the managed runtime and the
+  device engine now (generic ops, no model-specific code).
+- **Product: all three routes.** (a) applied during training, so the trained model itself carries the
+  persona with no steering at inference; (b) applied afterwards to a finished model, producing a
+  LoRA; (c) applied afterwards, built into the weights. The inference-time cap stays an optional
+  serving setting, off by default.
+
+The questions below remain open; the defaults in the text stand until answered.
 
 1. **Scope.** Is the persona meant on every reply (including code, maths, tool calls), or should
    neutral tasks be left exactly as the base does them (`"neutral": "base"`, the default here)? And
