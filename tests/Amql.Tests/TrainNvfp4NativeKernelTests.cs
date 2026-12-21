@@ -368,6 +368,55 @@ public sealed class TrainNvfp4NativeKernelTests
         }
     }
 
+    /// <summary>
+    /// BF16 second moments under no gradient: at β2 0.95 (the default) v decays as f32's does, within BF16's precision;
+    /// at β2 0.999 v·β2 rounds back to v (1 − β2 is below half a unit in BF16's last place) and v never decays, which
+    /// is why a run refuses BF16 state below 1 − β2 = <see cref="Trainer.Bf16StateMinimumDecay"/>.
+    /// </summary>
+    [Theory]
+    [InlineData(0.95, true)]
+    [InlineData(0.999, false)]
+    public void Bf16_Second_Moments_Decay_Only_Where_Bf16_Can_Hold_It(double beta2, bool decays)
+    {
+        var cpu = new CpuBackend(1);
+        using var maps = cpu.Alloc(1, 512);
+        cpu.Upload(maps, Nvfp4Codec.Maps());
+        const int n = 64;
+        using var p = cpu.Zeros(1, n);
+        using var g = cpu.Alloc(1, n);
+        using var m = cpu.Zeros(1, (int)Nvfp4Codec.PackedFloats(StateFormat.Bf16, n));
+        using var v = cpu.Zeros(1, (int)Nvfp4Codec.PackedFloats(StateFormat.Bf16, n));
+        using var y = cpu.Alloc(1, n);
+        float[] after1 = [];
+        for (int step = 1; step <= 101; step++)
+        {
+            cpu.Upload(g, Enumerable.Range(0, n).Select(i => step == 1 ? 0.5f + i / 64f : 0f).ToArray());
+            float b1 = (float)(1 - Math.Pow(0.9, step)), b2 = (float)(1 - Math.Pow(beta2, step));
+            cpu.AdamWCompact(p, g, m, v, StateFormat.Bf16, maps, 1e-3f, 0.9f, (float)beta2, 1e-8f, 0f, b1, b2);
+            if (step == 1)
+            {
+                cpu.StateDecode(v, StateFormat.Bf16, maps, false, y);
+                after1 = y.ToArray();
+            }
+        }
+        cpu.StateDecode(v, StateFormat.Bf16, maps, false, y);
+        var after101 = y.ToArray();
+        double f32Decay = Math.Pow(beta2, 100);     // what f32 moments do over the 100 steps without a gradient
+        for (int i = 0; i < n; i++)
+        {
+            if (decays)
+            {
+                // Within 100 roundings of 2⁻⁹ relative each of f32's decay.
+                Assert.True(Math.Abs(after101[i] - after1[i] * f32Decay) <= after1[i] * f32Decay * 100 / 512.0,
+                    $"β2 {beta2} [{i}]: {after1[i]} decayed to {after101[i]}, f32 to {after1[i] * f32Decay}");
+            }
+            else
+            {
+                Assert.Equal(after1[i], after101[i]);     // frozen: f32's would be {f32Decay:P0} of it
+            }
+        }
+    }
+
     [Fact]
     public void Compact_AdamW_Tracks_F32_AdamW()
     {

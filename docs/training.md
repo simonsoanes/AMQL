@@ -496,7 +496,9 @@ bytes a value) and has no f32 copy of it between operations:
   the batch (a native unit always takes the run's format). The 8-bit second-moment map has no 0: its
   lowest code reads as its smallest positive value (3.25e-7 of the block's largest), so a v that falls
   below it does not read back as 0 while m survives, which would step by m̂/ε. That floor only enlarges v:
-  such elements step less than with f32 moments. The default, f32, writes the same bytes as before this
+  such elements step less than with f32 moments. BF16 moments are refused when 1 − β2 is below 0.01
+  (β2 above 0.99): BF16's 8 significant bits round v·β2 back to v, so v would never decay (the default β2,
+  0.95, is fine). The default, f32, writes the same bytes as before this
   existed (checked by hash).
 - *Checkpoints* hold the codes (U8) with the scales and globals beside them, and residuals and moments
   as their packed bytes, unit after unit; a resume is byte-exact. A patch decodes the codes, so writing it

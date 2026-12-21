@@ -161,11 +161,21 @@ public sealed partial class Trainer
             throw new NotSupportedException("--nvfp4 native does not run on-policy distillation (--teacher): its sampler reads the " +
                                             "trained weights as an f32 patch");
         }
+        if (o.OptimizerState == StateFormat.Bf16 && 1 - o.Beta2 < Bf16StateMinimumDecay)
+        {
+            // BF16 keeps 8 significant bits: v·β2 rounds back to v once 1 − β2 is below half a unit in the last place
+            // (2⁻⁹), so the second moment stops decaying and small gradients stop reaching it.
+            throw new NotSupportedException($"--optimizer-state bf16 needs 1 - beta2 of at least {Bf16StateMinimumDecay} (beta2 {o.Beta2}): " +
+                                            "below that BF16 cannot hold v's decay; use f32 or 8bit");
+        }
         if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.TrainRows is not null)
         {
             throw new NotSupportedException("--train-rows is built for f32 moments and widened weights, not --nvfp4 native or a compact --optimizer-state");
         }
     }
+
+    /// <summary>The smallest 1 − β2 BF16 moments are taken with (<see cref="CheckNative"/>).</summary>
+    public const double Bf16StateMinimumDecay = 0.01;
 
     /// <summary>The dynamic maps of 8-bit moments (<see cref="Nvfp4Codec.Maps"/>), on the backend, for a run with compact
     /// moments (BF16 moments do not read them).</summary>

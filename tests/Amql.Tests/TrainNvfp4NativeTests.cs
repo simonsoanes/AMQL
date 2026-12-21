@@ -91,6 +91,36 @@ public sealed class TrainNvfp4NativeTests : IDisposable
         Assert.Contains(model.Parameters.Trainable, p => full.Contains(p.Key) && p.Elements >= ParameterSet.CompactMinimum);
     }
 
+    /// <summary>BF16 moments are refused, by name, where BF16 cannot hold v's decay (1 − β2 below 0.01).</summary>
+    [Theory]
+    [InlineData(0.999, true)]
+    [InlineData(0.95, false)]
+    public void Bf16_Moments_Are_Refused_Where_V_Would_Not_Decay(double beta2, bool refused)
+    {
+        string path = Path.Combine(_dir.Path, "lm-b2-" + beta2);
+        ModelToContainer.Encode(Path.Combine(AppContext.BaseDirectory, "fixtures", "qwen-lm-tiny"), path, "qwen-lm-tiny");
+        using var c = Vindex3Container.Open(path);
+        using var store = c.CreateOperandStore();
+        var plan = Planner.Plan(c, "target", store);
+        using var model = new TrainableModel(plan, store, new CpuBackend(1), new TrainSelection(), 16);
+        var state = new TrainState
+        {
+            Model = "t",
+            Options = new TrainOptions { Steps = 1, SeqLen = 16, SaveEvery = 0, SaveMinutes = 0, OptimizerState = StateFormat.Bf16, Beta2 = beta2 },
+        };
+        var data = new List<TrainSequence> { new(Enumerable.Range(3, 10).ToArray(), Enumerable.Repeat(true, 10).ToArray()) };
+        Trainer Make() => new(model, state, data, [], Path.Combine(_dir.Path, "out-" + beta2), (_, _) => { });
+        if (refused)
+        {
+            var e = Assert.Throws<NotSupportedException>(Make);
+            Assert.Contains("--optimizer-state bf16", e.Message);
+        }
+        else
+        {
+            Make();
+        }
+    }
+
     private static Tensor Upload(IBackend b, float[] values, int rows, int cols)
     {
         var t = b.Alloc(rows, cols);
