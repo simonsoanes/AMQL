@@ -1,0 +1,130 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Cli;
+using Amql.Merge;
+using Amql.Vindex3;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace Amql.Tests;
+
+/// <summary>The optimiser's convert axis: how many layers convert is searched like any other cut, the trained mixers
+/// travel with the report, and replay rebuilds the selected conversion exactly.</summary>
+public class OptimiseConvertTests
+{
+    private readonly ITestOutputHelper _output;
+
+    public OptimiseConvertTests(ITestOutputHelper output) => _output = output;
+
+    private static List<AttentionLayerPolicy> Rows(int layers) =>
+        SyntheticModel.BuildSpec(new Dims(Layers: layers)).SystemGraph.Components.First(c => c.Role == ComponentRole.PrimaryText).Attention!;
+
+    [Fact]
+    public void Search_converts_the_most_layers_the_judge_accepts_in_ranked_order()
+    {
+        var rows = Rows(6);
+        var ranking = new[] { 3, 1, 4, 2 };
+        var offered = new List<int[]>();
+        var history = new List<Trial>();
+        var suite = new OptimisationSuite([new("one")], MinLayers: 6, Convert: new ConvertSettings(Calibration: "unused"));
+        var best = Optimiser.Search(suite, rows,
+            (p, _) => [p.Convert is { Length: > 2 } ? "changed" : "same"],
+            (_, _, _) => false, history.Add, null,
+            candidates =>
+            {
+                offered.Add(candidates.ToArray());
+                return ranking.Where(candidates.Contains).ToArray();
+            });
+        // Every softmax layer is offered (the converter applies its own protection), once.
+        Assert.Equal([0, 1, 2, 3, 4, 5], Assert.Single(offered));
+        // 4 converted fails, then 2 passes, then 3 fails: the two easiest layers, in stack order.
+        Assert.Equal(new[] { 4, 2, 3 }, history.Where(t => t.Stage == "convert").Select(t => t.Plan.Convert!.Length));
+        Assert.Equal(new[] { 1, 3 }, best.Plan.Convert);
+        // The fine stage keeps the conversion.
+        Assert.All(history.Where(t => t.Stage == "fine"), t => Assert.Equal(new[] { 1, 3 }, t.Plan.Convert));
+    }
+
+    [Fact]
+    public void Convert_off_writes_no_new_keys()
+    {
+        var plan = Optimiser.Empty with { Drop = [3] };
+        var trial = new Trial("depth", plan, 0, true, 1, null, ["a"], 5, new TrialMetrics(100, 2.5));
+        var suite = new OptimisationSuite([new("p")]);
+        var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        string text = JsonSerializer.Serialize(new { suite, trial }, web);
+        Assert.DoesNotContain("convert", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("kvBytes", text, StringComparison.Ordinal);
+        Assert.Equal("""{"drop":[3],"mixers":{},"windows":{}}""", JsonSerializer.Serialize(plan, web));
+        Assert.Equal("""{"stackBytes":100,"tokensPerSecond":2.5}""", JsonSerializer.Serialize(trial.Metrics, web));
+    }
+
+    [Fact]
+    public void Optimise_converts_reports_and_replays_exactly()
+    {
+        using var dir = new TempDir();
+        string source = MixerConversionTests.Encode(dir, "llama");
+        string calibration = Path.Combine(dir.Path, "calibration.txt");
+        File.WriteAllText(calibration, string.Concat(Enumerable.Repeat(MixerConversionTests.Calibration, 6)));
+        string suite = Path.Combine(dir.Path, "suite.json");
+        File.WriteAllText(suite, JsonSerializer.Serialize(new
+        {
+            cases = new[] { "the quick brown", "a stitch in", "all that", "when in", "two heads are", "better late", "the pen is", "actions speak" }
+                .Select(p => new { prompt = p, rejectLoops = false }).ToArray(),
+            steps = 1,
+            margin = 0.9,
+            minLayers = 4,
+            goal = "memory",
+            convert = new { calibration = "calibration.txt", stepsPerLayer = 20, tokens = 1024, seqLen = 32, protectFirst = 1, protectLast = 1 },
+        }));
+        string report = Path.Combine(dir.Path, "report.json");
+        string output = Path.Combine(dir.Path, "compact");
+        var hashes = Directory.GetFiles(source, "*", SearchOption.AllDirectories)
+            .ToDictionary(f => f, f => System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f)));
+        Assert.Equal(0, Optimiser.Run([source, "--suite", suite, "--report", report]));
+
+        var root = JsonNode.Parse(File.ReadAllText(report))!;
+        _output.WriteLine(root["conversion"]!.ToJsonString());
+        var best = root["best"]!;
+        var conversion = root["conversion"]!;
+        var selected = conversion["selected"]!.AsArray().Select(n => n!.GetValue<int>()).ToArray();
+        Assert.Equal(best["plan"]!["convert"]!.AsArray().Select(n => n!.GetValue<int>()), selected);
+        // Layers 0 and 3 are protected; 1 and 2 are trained and ranked.
+        Assert.Equal(new[] { 1, 2 }, conversion["layers"]!.AsArray().Select(n => n!["layer"]!.GetValue<int>()));
+        Assert.Equal(2, conversion["ranking"]!.AsArray().Count);
+        Assert.All(conversion["layers"]!.AsArray(), l => Assert.True(l!["finalRelative"]!.GetValue<double>() < l["initialRelative"]!.GetValue<double>()));
+        Assert.NotEmpty(selected);
+        Assert.True(conversion["kvBytesPerSequenceAfter"]!.GetValue<long>() < conversion["kvBytesPerSequenceBefore"]!.GetValue<long>());
+        Assert.True(File.Exists(Path.Combine(dir.Path, conversion["weights"]!.GetValue<string>())));
+
+        Assert.Equal(0, Optimiser.Run([source, "--from-report", report, "--out", output]));
+        using (var compact = Vindex3Container.Open(output))
+        {
+            Assert.True(compact.VerifyIntegrity().Ok);
+            var rows = compact.Graph!.Components.First(c => c.Role == ComponentRole.PrimaryText).Attention!;
+            foreach (int l in selected) Assert.Equal(LayerOperators.LinearAttention, rows[l].Operator);
+        }
+        foreach (var (file, hash) in hashes)
+            Assert.Equal(hash, System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file)));
+
+        // A tampered weights file is refused.
+        File.AppendAllText(Path.Combine(dir.Path, conversion["weights"]!.GetValue<string>()), " ");
+        Assert.ThrowsAny<Exception>(() => Optimiser.Run([source, "--from-report", report, "--out", Path.Combine(dir.Path, "again")]));
+    }
+
+    [Fact]
+    public void Convert_is_refused_without_calibration_and_with_a_width_cut()
+    {
+        using var dir = new TempDir();
+        string source = MixerConversionTests.Encode(dir, "llama");
+        string suite = Path.Combine(dir.Path, "suite.json");
+        File.WriteAllText(suite, """{"cases":[{"prompt":"ab"}],"steps":1,"convert":{}}""");
+        var e = Assert.ThrowsAny<Exception>(() => Optimiser.Run([source, "--suite", suite]));
+        Assert.Contains("calibration", e.Message);
+        string calibration = Path.Combine(dir.Path, "c.txt");
+        File.WriteAllText(calibration, MixerConversionTests.Calibration);
+        e = Assert.ThrowsAny<Exception>(() => Optimiser.Run([source, "--suite", suite, "--convert", calibration, "--width-percent", "10"]));
+        Assert.Contains("width", e.Message);
+        e = Assert.ThrowsAny<Exception>(() => Optimiser.Run([source, "--suite", suite, "--convert-steps", "3"]));
+        Assert.Contains("--convert", e.Message);
+    }
+}

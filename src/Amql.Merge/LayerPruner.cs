@@ -45,6 +45,12 @@ public sealed record PruneOptions(
 /// <summary>All keys and donor indices refer to the unmodified stack.</summary>
 public sealed record StackReduction(int[] Drop, Dictionary<int, int> Mixers, Dictionary<int, int> Windows)
 {
+    /// <summary>Softmax layers converted to trained gated-delta layers before the rest of the plan applies (the
+    /// optimiser's convert axis); null when none. The conversion is materialised by <see cref="MixerConversion"/>, not by
+    /// <see cref="Apply"/>: the rows and indices here are the unmodified stack's.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int[]? Convert { get; init; }
+
     public static bool IsMixer(string name) =>
         name.Contains(".self_attn.", StringComparison.Ordinal) || name.Contains(".linear_attn.", StringComparison.Ordinal);
 

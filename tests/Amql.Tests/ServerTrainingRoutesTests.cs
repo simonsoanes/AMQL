@@ -163,6 +163,28 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Optimise_convert_takes_calibration_text_not_a_server_path()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (refused, _) = await Send(HttpMethod.Post, "/amql/optimise",
+            """{"container":"tiny","suite":{"cases":[{"prompt":"a"}],"convert":{"calibration":"C:/secret.txt"}},"calibration":"text"}""");
+        Assert.Equal(HttpStatusCode.BadRequest, refused);
+        (refused, _) = await Send(HttpMethod.Post, "/amql/optimise",
+            """{"container":"tiny","suite":{"cases":[{"prompt":"a"}],"convert":{"stepsPerLayer":5}}}""");
+        Assert.Equal(HttpStatusCode.BadRequest, refused);
+        var (status, started) = await Send(HttpMethod.Post, "/amql/optimise",
+            """{"container":"tiny","suite":{"cases":[{"prompt":"a"}],"convert":{"stepsPerLayer":5}},"calibration":"the quick brown fox"}""");
+        Assert.Equal(HttpStatusCode.Accepted, status);
+        string name = started!["name"]!.GetValue<string>();
+        await WaitFor(name, info => State(info) == "finished");
+        string dir = Path.Combine(Runs, name);
+        Assert.Equal("the quick brown fox", File.ReadAllText(Path.Combine(dir, "calibration.txt")));
+        var suite = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "suite.json")))!;
+        Assert.Equal(Path.Combine(dir, "calibration.txt"), suite["convert"]!["calibration"]!.GetValue<string>());
+        Assert.Equal(5, suite["convert"]!["stepsPerLayer"]!.GetValue<int>());
+    }
+
+    [Fact]
     public async Task Run_finishes_and_serves_its_results()
     {
         if (!OperatingSystem.IsWindows())

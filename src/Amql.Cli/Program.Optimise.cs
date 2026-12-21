@@ -7,13 +7,16 @@ namespace Amql.Cli;
 
 internal static partial class Program
 {
-    private sealed record SearchReport(string IndexHash, OptimisationSuite Suite, Trial Best, List<Trial> Trials);
+    private sealed record SearchReport(string IndexHash, OptimisationSuite Suite, Trial Best, List<Trial> Trials,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        ConversionReport? Conversion = null);
 
     internal static int Optimise(string[] args)
     {
         string source = Path.GetFullPath(Arg(args, 0) ?? throw new CliException("optimise requires a container"));
         string[] controls = ["--suite", "--margin", "--judge", "--decision", "--goal", "--min-layers",
-            "--max-trials", "--windows", "--width-percent", "--mixer"];
+            "--max-trials", "--windows", "--width-percent", "--mixer", "--convert", "--convert-steps", "--convert-tokens",
+            "--convert-distill"];
         var seen = new HashSet<string>();
         for (int i = 1; i < args.Length; i += 2)
         {
@@ -47,6 +50,27 @@ internal static partial class Program
             Mixer = OptionValue(args, "--mixer") ?? suite.Mixer,
             Windows = OptionValue(args, "--windows")?.Split(',').Select(int.Parse).ToArray() ?? suite.Windows
         };
+        if (saved == null && (suite.Convert != null || OptionValue(args, "--convert") != null))
+        {
+            // Calibration text named in the suite is relative to the suite file; on the command line, to the current directory.
+            var convert = suite.Convert ?? new ConvertSettings();
+            string? calibration = OptionValue(args, "--convert") is { } given ? Path.GetFullPath(given)
+                : convert.Calibration is { } named ? Path.GetFullPath(named, Path.GetDirectoryName(Path.GetFullPath(OptionValue(args, "--suite")!))!)
+                : null;
+            suite = suite with
+            {
+                Convert = convert with
+                {
+                    Calibration = calibration,
+                    StepsPerLayer = Number("--convert-steps", convert.StepsPerLayer),
+                    Tokens = Number("--convert-tokens", convert.Tokens),
+                    DistillSteps = Number("--convert-distill", convert.DistillSteps),
+                }
+            };
+            if (suite.Convert.Refusal() is { } why) throw new CliException(why);
+        }
+        else if (saved == null && (OptionValue(args, "--convert-steps") ?? OptionValue(args, "--convert-tokens") ?? OptionValue(args, "--convert-distill")) != null)
+            throw new CliException("--convert-steps, --convert-tokens and --convert-distill need --convert <calibration>");
         string? output = OptionValue(args, "--out");
         string? report = OptionValue(args, "--report");
         string? judge = OptionValue(args, "--judge");
@@ -62,6 +86,17 @@ internal static partial class Program
         }
         using var input = Vindex3Container.Open(source);
         var rows = Primary(input).Attention ?? throw new CliException("No attention table");
+        if (suite.Convert != null && suite.WidthPercent > 0)
+            throw new CliException("convert cannot be combined with a width cut (widthPercent)");
+        // Conversion: trained per layer (cached across trials) when searching; rebuilt from the report's saved mixer
+        // weights when replaying.
+        using var converter = saved?.Conversion is { Weights: { } weightsFile } conversion
+            ? ReplayConverter(source, Path.Combine(Path.GetDirectoryName(Path.GetFullPath(OptionValue(args, "--from-report")!))!, weightsFile), conversion)
+            : saved == null && suite.Convert != null ? new MixerConverter(source, suite.Convert, Console.WriteLine) : null;
+        string SourceFor(StackReduction plan) => plan.Convert is { Length: > 0 } layers
+            ? converter?.SourceFor(layers) ?? throw new CliException("The plan converts layers but no conversion is available")
+            : source;
+        int[] ranking = [];
         using var classifier = decision == null ? null : Vindex3Container.Open(decision);
         using var classifierStore = classifier != null && suite.AcceptLabel != null ? classifier.CreateOperandStore() : null;
         var labels = classifierStore == null ? null : ClassificationService.Load(classifier!, classifierStore);
@@ -98,7 +133,7 @@ internal static partial class Program
 
         void Materialise(string dest, StackReduction plan, int width)
         {
-            void Prune(string dir) => LayerPruner.Prune(source, dir, new(long.MaxValue, Reduction: plan));
+            void Prune(string dir) => LayerPruner.Prune(SourceFor(plan), dir, new(long.MaxValue, Reduction: plan));
             if (width == 0) { Prune(dest); return; }
             var scratch = Directory.CreateTempSubdirectory("amql-depth-");
             try
@@ -116,7 +151,7 @@ internal static partial class Program
         TrialMetrics metrics = new(0, 0);
         string[] Generate(StackReduction plan, int width)
         {
-            if (width == 0) return GenerateSuite(source, plan, suite, m => metrics = m);
+            if (width == 0) return GenerateSuite(SourceFor(plan), plan, suite, m => metrics = m);
             var scratch = Directory.CreateTempSubdirectory("amql-width-");
             try
             {
@@ -132,16 +167,44 @@ internal static partial class Program
         {
             trials.Add(trial);
             Console.WriteLine($"{trial.Stage}: {rows.Count - trial.Plan.Drop.Length} layers, width cut {trial.WidthPercent}%, " +
+                (trial.Plan.Convert is { Length: > 0 } cv ? $"{cv.Length} converted, " : "") +
                 $"{trial.Suitable}/{suite.Cases.Length}, {trial.Failure ?? "accepted"} ({trial.Milliseconds} ms)" +
-                (trial.Metrics is { } m ? $", {m.StackBytes:N0} stack bytes, {m.TokensPerSecond:F2} tok/s" : ""));
-        }, () => metrics);
+                (trial.Metrics is { } m ? $", {m.StackBytes:N0} stack bytes, {m.TokensPerSecond:F2} tok/s" +
+                    (m.KvBytes > 0 ? $", {m.KvBytes:N0} KV and state bytes" : "") : ""));
+        }, () => metrics, converter == null ? null : candidates =>
+        {
+            ranking = converter.Rank(candidates.Where(converter.Eligible.Contains).ToArray());
+            Console.WriteLine(ranking.Length == 0 ? "convert: no eligible layer (protected or a different head layout)"
+                : $"convert: layers ranked by transfer residual: {string.Join(", ", ranking)}");
+            return ranking;
+        });
         Console.WriteLine($"Selected {rows.Count - best.Plan.Drop.Length} layers, {best.Plan.Mixers.Count} replacements, " +
-            $"{best.Plan.Windows.Count} sliding windows, width cut {best.WidthPercent}%");
+            $"{best.Plan.Windows.Count} sliding windows, width cut {best.WidthPercent}%" +
+            (best.Plan.Convert is { Length: > 0 } converts ? $", {converts.Length} converted to gated delta" : ""));
         Console.WriteLine(JsonSerializer.Serialize(best.Plan, json));
+        ConversionReport? converted = saved?.Conversion;
+        if (saved == null && converter != null)
+        {
+            int[] selectedLayers = best.Plan.Convert ?? [];
+            string? weights = null, sha = null;
+            if (report != null && selectedLayers.Length > 0)
+            {
+                // The trained mixers beside the report: replay rebuilds the conversion from them, not from training.
+                weights = Path.GetFileNameWithoutExtension(report) + ".mixers.safetensors";
+                string weightsPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(report))!, weights);
+                if (Path.Exists(weightsPath)) throw new CliException($"{weightsPath} already exists");
+                sha = converter.SaveWeights(selectedLayers, weightsPath);
+            }
+            converted = converter.Report(selectedLayers, ranking, weights, sha);
+            Console.WriteLine($"Converted {selectedLayers.Length} layers [{string.Join(", ", selectedLayers)}]: KV cache " +
+                $"{converted.KvBytesPerSequenceBefore:N0} → {converted.KvBytesPerSequenceAfter:N0} bytes per sequence at {converted.Context:N0} tokens " +
+                $"(+{converted.StateBytesPerSequence:N0} bytes of fixed state); transfer training {converted.TrainedTokens:N0} tokens, " +
+                $"{converted.TrainingSeconds:F1} s" + (converted.DistillSeconds is { } ds ? $", distillation {ds:F1} s" : ""));
+        }
         if (report != null)
         {
             using var file = File.Open(report, FileMode.CreateNew, FileAccess.Write);
-            JsonSerializer.Serialize(file, new SearchReport(hash, suite, best, trials), json);
+            JsonSerializer.Serialize(file, new SearchReport(hash, suite, best, trials, converted), json);
         }
         if (output != null)
         {
@@ -161,6 +224,15 @@ internal static partial class Program
             finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
         }
         return 0;
+    }
+
+    private static MixerConverter ReplayConverter(string source, string weights, ConversionReport conversion)
+    {
+        if (conversion.WeightsSha256 == null) throw new CliException("The report's conversion records no weights hash");
+        var (mixers, geometry) = MixerConversion.Load(weights, conversion.WeightsSha256);
+        if (!mixers.Select(m => m.Layer).Order().SequenceEqual(conversion.Selected.Order()))
+            throw new CliException("The saved mixer weights do not match the report's converted layers");
+        return new MixerConverter(source, mixers, geometry);
     }
 
     private static Component Primary(Vindex3Container container) =>
@@ -211,6 +283,13 @@ internal static partial class Program
             plan.Layers.Any(l => l.Ngram != null || l.MixerInputMix != null || l.FfnInputMix != null))
             throw new CliException("Depth-linked stacks cannot be reduced independently");
         foreach (int index in reduction.Drop.OrderDescending()) plan.Layers.RemoveAt(index);
+        // Goal memory: one sequence's KV cache at the convert context (BF16 keys and values, a window capping it) and
+        // the fixed recurrent state of linear layers.
+        long context = suite.Convert?.Context ?? new ConvertSettings().Context;
+        long kv = measure == null || suite.Goal != "memory" ? 0 : plan.Layers.Sum(l =>
+            l.Attention is { } a ? MixerConversion.KvCacheBytes(a, context)
+            : l.LinearAttention is { } la ? new GdnGeometry(la.NumKHeads, la.HeadKDim, la.NumVHeads, la.HeadVDim, la.ConvKernel, la.SigmoidGate).StateBytes
+            : 0L);
         var tokenizer = Tokenizer(path);
         var stops = ResolveStopTokens(path, tokenizer);
         var template = suite.Chat ? ChatTemplate.Load(path) ?? throw new CliException("Missing chat template") : null;
@@ -238,7 +317,7 @@ internal static partial class Program
             count += generated.Count;
             return tokenizer.Decode(generated.ToArray());
         }).ToArray();
-        measure?.Invoke(new(bytes, count / Math.Max(1e-9, elapsed.Elapsed.TotalSeconds)));
+        measure?.Invoke(new(bytes, count / Math.Max(1e-9, elapsed.Elapsed.TotalSeconds), kv));
         return outputs;
     }
 }
