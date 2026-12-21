@@ -11,7 +11,8 @@
 2. **Objects.** Otherwise `build-objects.ps1` / `build-objects.sh` compile each `.cu` to its own
    object in `native/amql_cuda/obj/amql_cuda/<arch>/` and keep it. An object is reused while its
    key matches: a sha256 over the compile flags, the arch, `nvcc --version`, the host compiler
-   (cl.exe's banner, `g++ --version`), and the contents of the source and of every header it
+   (cl.exe's banner; `g++ --version` and `gcc --version`), the environment variables nvcc and cl
+   read (`NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS`, `NVCC_CCBIN`, `CL`, `_CL_`), and the contents of the source and of every header it
    included (the compiler's own dependency list, `-MD -MF`, system headers too). Changed files
    compile `AMQL_NATIVE_JOBS` at a time (default 2: the CPU is shared); `AMQL_NVCC_THREADS`
    (default 1) is passed to each nvcc as `--threads`.
@@ -44,6 +45,13 @@ pairs), spread evenly, none pathological. `AMQL_NVCC_THREADS=2` runs the two pas
 (`nvcc --threads`; not part of the object key): the same SASS and PTX (checked on amql_moe.cu,
 72 -> 57 s), and for the engine about 23 -> 15 min by the phase times above (not measured), at
 the cost of a second busy core.
+
+**Safe under edits, kills and a second build.** A file whose source or headers change while it
+compiles (an edit, a `git pull`) gets no key and is not shared: the next build compiles it again,
+and the library linked from it is not recorded as up to date. Compilers write to temporary names
+and move the result into place. A killed build stops its compilers (a job object on Windows, a
+trap on Linux) and leaves no key for what it did not finish. Two builds in one checkout take turns:
+the second waits on a lock in the object folder (`flock` on Linux).
 
 `build-cuda.cmd clean` / `build-cuda.sh clean` (or `AMQL_NATIVE_CLEAN=1`) is a clean build: it
 removes the objects, skips both caches' fetches and compiles every file.
