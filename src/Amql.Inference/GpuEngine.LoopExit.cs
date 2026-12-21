@@ -85,6 +85,7 @@ public sealed partial class GpuEngine
         int position = (int)seq.Position;
         DepthRoom(seq, seq.Position + 1L);
         DepthTokens([token], seq.Position);
+        PrepareDepthSteer(seq);   // before any segment is captured or replayed
         bool graphs = UseGraphs && AttentionTap is null && ResidualTap is null && MixerInputTap is null && _gramLayer < 0;
         var segments = graphs ? _loopSegments.GetValue(s, _ => new LoopSegments()) : null;
 

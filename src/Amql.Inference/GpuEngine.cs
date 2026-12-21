@@ -1585,6 +1585,7 @@ public sealed partial class GpuEngine : IDisposable
                 }
             }
             sb.Append(";rope-").Append(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(rope.ToString()))).AsSpan(0, 16));
+            sb.Append(SteeringGeometry());   // "" without residual steering (GpuEngine.Steering.cs)
             if (_shard is not null)
             {
                 // A distributed engine's saved marks are pages on this formation's nodes: good only here.
@@ -2729,6 +2730,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
         }
+        PrepareSteer(batch, b);   // before a capture or a replay: the graph reads the response table as it stands
         if (SelectionProbe is not null || NgramOnHost)
         {
             // The probe, or an n-gram table read from the host, waits for the
@@ -2749,6 +2751,7 @@ public sealed partial class GpuEngine : IDisposable
                 UploadBatchTable(batch);
             }
             Check(Native.amqe_capture_begin(_engine), "capture");
+            _steerCapturing = true;
             try
             {
                 Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(b * 4), 1), "token");
@@ -2760,6 +2763,10 @@ public sealed partial class GpuEngine : IDisposable
                 Native.amqe_capture_end(_engine);
                 Native.amqe_capture_drop(_engine);
                 throw;
+            }
+            finally
+            {
+                _steerCapturing = false;
             }
             Check(Native.amqe_capture_end(_engine), "capture");
             _graphReady = true;
@@ -3091,6 +3098,7 @@ public sealed partial class GpuEngine : IDisposable
         // FP4 decode GEMVs measurably lose to dependent launch (amql_engine.h); a prompt
         // pass, whose kernels are larger, may gain it back (AMQL_FP4_PREFILL_PDL=0 settles it).
         Native.amqe_set_pdl(Fp4Matrices == 0 || (Fp4PrefillPdl && rows > 8) ? 1 : 0);
+        PrepareSteer(seqs, rows);   // the response table, when steering has ops limited to response rows
         // A host-read n-gram table: hash at the pass's start and mark the place, so
         // the host's row read overlaps the layers before the gather (GpuEngine.Ngram.cs).
         // A LoRA trainer's pass from a kept residual starts at the layer it was kept at (GpuEngine.LoraLower.cs).
@@ -3169,6 +3177,7 @@ public sealed partial class GpuEngine : IDisposable
                 continue;
             }
             Layer(_layers[i], i, seqs, rows, null, snap);
+            SteerResidual(i, _x, rows);   // GpuEngine.Steering.cs: nothing unless steering is set
             TapResidual(i, _x, rows);
             HandResidualRows(i, seqs, rows);   // a prefill read at this layer (GpuEngine.Hidden.cs)
             CaptureLeaving(i, rows);   // PrefillCapturing only
@@ -5306,6 +5315,8 @@ public sealed partial class GpuEngine : IDisposable
             IntPtr w, float wOff, IntPtr bias, float eps, int kind);
 
         [DllImport(Lib)] public static extern int amqe_add_scaled(IntPtr e, IntPtr y, IntPtr b, float scale, long count);
+        [DllImport(Lib)] public static extern int amqe_steer_rows(IntPtr e, IntPtr x, long ld, int rows, int cols, IntPtr v, int mode,
+            float lo, float hi, IntPtr table, int n);
 
         [DllImport(Lib)]
         public static extern int amqe_attn_prep(IntPtr e, IntPtr qkv, int ldqkv, int rows, int hq, int hkv, int d, int gated,
@@ -5514,6 +5525,11 @@ public sealed class GpuSequence
         NgramTok = new IntPtr[layers];
         NgramConv = new IntPtr[layers];
     }
+
+    /// <summary>The sequence's first response position: residual ops limited to response rows
+    /// (<see cref="ResidualOp.ResponseOnly"/>, <see cref="GpuEngine.Steering"/>) change its rows from here on.
+    /// 0, the default, is every row.</summary>
+    public int ResponseStart { get; set; }
 
     internal IntPtr Pos;
     internal readonly IntPtr[] K, V, State, Conv;
