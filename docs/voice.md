@@ -110,6 +110,8 @@ New capabilities `Transcription` and `Speech`, chosen from container facts like 
 
 **`POST /v1/audio/speech`** (JSON). Fields: `model`, `input`, `voice`, `response_format` (`pcm`, `wav`, `flac`, `mp3`: `audio/mpeg`, constant bitrate, 64 kbit/s mono at the speech model's 24 kHz, frames sent as they are made after an Info frame; `opus`: `audio/ogg`, Ogg Opus, CELT at 32 kbit/s, a page every 100 ms), `speed`, `stream_format` (`audio` for chunked bytes, `sse` for `speech.audio.delta` / `speech.audio.done`). Audio is sent as it is generated; the first chunk must not wait for the whole clip.
 
+If you omit `voice`, AMQL uses the voice named or aliased `default`, or the sole installed voice. Otherwise, choose a voice from `GET /v1/audio/voices`. An explicit unknown voice still returns `voice_not_found`.
+
 **`GET /v1/realtime`** (WebSocket), OpenAI Realtime event names.
 - First: `transcription` sessions (`input_audio_buffer.append/commit/clear`, `conversation.item.input_audio_transcription.delta/.completed`), with `turn_detection: null` (the client commits; this is what Ariadne's session tier will do) and a simple `server_vad`.
 - Then: `realtime` sessions that compose ASR, a chat model and TTS inside the server, with `response.output_audio.delta`, `response.cancel` for barge-in, and text streamed into TTS sentence by sentence as the chat model produces it. A unified model later serves the same session type directly.

@@ -77,6 +77,14 @@ public sealed partial class VoiceStore(string root)
         return Directory.EnumerateDirectories(Root).Select(d => Read(d)).OfType<Voice>().OrderBy(v => v.Name, StringComparer.Ordinal).ToList();
     }
 
+    public Voice? ResolveDefault()
+    {
+        var voices = List();
+        return voices.Count == 1 ? voices[0]
+            : voices.FirstOrDefault(v => v.Name == "default")
+                ?? voices.FirstOrDefault(v => v.Aliases.Contains("default", StringComparer.OrdinalIgnoreCase));
+    }
+
     /// <summary>The voice a name or alias names, or null.</summary>
     public Voice? Resolve(string nameOrAlias)
     {

@@ -347,8 +347,11 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
         Assert.Equal(HttpStatusCode.BadRequest, status);
         // A known voice and no model that speaks.
         await s.Send(HttpMethod.Put, "/v1/models/emb", Put(_c.Emb, """, "load": true"""));
-        (status, _) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"emb","input":"hi","voice":"en_GB-cori-medium"}""");
+        (status, body) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"emb","input":"hi","voice":"en_GB-cori-medium"}""");
         Assert.Equal(HttpStatusCode.BadRequest, status);
+        // Omitting the sole voice reaches the same model validation.
+        var omitted = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"emb","input":"hi"}""");
+        Assert.Equal(body["error"]!["message"]!.GetValue<string>(), omitted.Item2["error"]!["message"]!.GetValue<string>());
 
         (status, _) = await s.Send(HttpMethod.Delete, "/amql/voices/cori");
         Assert.Equal(HttpStatusCode.OK, status);

@@ -144,8 +144,13 @@ public static partial class ServerApp
         {
             throw new ApiException(400, $"'input' is {input.Length} characters; at most {SpeechSynthesizer.MaxInput} are taken", param: "input");
         }
-        string voiceName = Str("voice") ?? (body.TryGetProperty("voice", out var vo) && vo.ValueKind == JsonValueKind.Object &&
-            vo.TryGetProperty("id", out var vid) ? vid.GetString() : null) ?? throw new ApiException(400, "'voice' is required", param: "voice");
+        string? voiceName = null;
+        if (body.TryGetProperty("voice", out var vo))
+        {
+            voiceName = Str("voice") ?? (vo.ValueKind == JsonValueKind.Object &&
+                vo.TryGetProperty("id", out var vid) && vid.ValueKind == JsonValueKind.String ? vid.GetString() : null)
+                ?? throw new ApiException(400, "'voice' must be a name or an object with a string id", param: "voice");
+        }
         string format = Str("response_format") ?? "wav";
         if (format is not ("pcm" or "wav" or "flac" or "mp3" or "opus"))
         {
@@ -164,7 +169,10 @@ public static partial class ServerApp
         string? language = Str("language");
         int seed = body.TryGetProperty("seed", out var sd) && sd.TryGetInt32(out int s) ? s : Random.Shared.Next();
 
-        var voice = Voices(settings).Resolve(voiceName)
+        var store = Voices(settings);
+        var voice = voiceName is null
+            ? store.ResolveDefault() ?? throw new ApiException(400, "Specify 'voice' from GET /v1/audio/voices or register a voice with alias 'default'", param: "voice")
+            : store.Resolve(voiceName)
             ?? throw new ApiException(400, $"there is no voice '{voiceName}' (GET /v1/audio/voices lists them)", code: "voice_not_found", param: "voice");
         var model = await Route(ctx, models, body, Capability.Speech);
         var synthesizer = model.Synthesizer!;
