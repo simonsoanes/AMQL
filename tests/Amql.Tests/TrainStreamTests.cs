@@ -285,4 +285,80 @@ public class TrainStreamTests
         }
         return (loss, weight);
     }
+
+    /// <summary>
+    /// The network tier over TCP on this machine: a head whose stream is the canonical store (built from the container,
+    /// computing nothing) and a worker that trains with every part read from the head and every change written back
+    /// to it. The worker reads no weight from its own container; its run equals a resident run bit for bit; the
+    /// head's checkpoint exports the resident run's patch; a wrong cluster key is refused.
+    /// </summary>
+    [Theory]
+    [InlineData("qwen3_moe", Optimizer.AdamW, 2, 0.0)]
+    [InlineData("qwen4_exp-nvfp4-tiny", Optimizer.Rowan, 1, 0.5)]
+    public void A_Worker_Streaming_From_The_Head_Equals_Resident(string family, Optimizer optimizer, int accumulate, double clip)
+    {
+        using var f = new Fixture(family);
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(optimizer, accumulate, clip, steps: 4);
+        o.SaveEvery = 2;
+        string residentDir = Path.Combine(dir.Path, "resident");
+        var resident = Run(f, new CpuBackend(2), o, null, residentDir, vocab);
+
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        var options = new Amql.Cluster.Transport.LinkOptions { Transport = Amql.Cluster.Transport.TransportPreference.TcpOnly, Stripes = 2 };
+        string headDir = Path.Combine(dir.Path, "head");
+        using var headModel = f.Model(new CpuBackend(1), streamed: true);
+        using var headStream = new ParameterStream(headModel, Tiny(Path.Combine(headDir, "store"), device: 0, host: 64 << 10), o);
+        var server = new StreamStoreServer(headStream, Path.Combine(headDir, Trainer.CheckpointDir), key,
+            new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0), options);
+        try
+        {
+            Assert.ThrowsAny<Exception>(() => StreamRemoteClient.Connect(server.LocalEndPoint, new byte[32], options).Dispose());
+
+            using var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, options);
+            long sourceRead = 0, netReceived = 0;
+            Dictionary<string, float[]> weights;
+            List<StepRecord> history;
+            using (var model = f.Model(new CpuBackend(2), streamed: true))
+            using (var s = new ParameterStream(model, new StreamOptions { DeviceBytes = 64 << 10, HostBytes = 32 << 10, Remote = client }, o))
+            {
+                var state = new TrainState { Model = "t", Options = o };
+                var done = new Trainer(model, state, Sequences(vocab), [], Path.Combine(dir.Path, "worker"), (kind, data) =>
+                {
+                    if (kind == "stream")
+                    {
+                        var node = System.Text.Json.JsonSerializer.SerializeToNode(data)!;
+                        sourceRead += (long)node["sourceRead"]!;
+                    }
+                }).Run(new PauseControl());
+                Assert.True(done.Finished);
+                history = done.History.ToList();
+                weights = Weights(model, s);
+                netReceived = s.Traffic.NetReceived;
+            }
+            _output.WriteLine($"worker: {client.Bytes.Received:N0} B from the head, {client.Bytes.Sent:N0} B to it; container reads {sourceRead}");
+            Assert.Equal(0, sourceRead);
+            Assert.True(client.Bytes.Received > 0 && client.Bytes.Sent > 0);
+            AssertSame(resident, new RunResult(history, weights, null));
+
+            string residentPatch = Path.Combine(dir.Path, "resident.safetensors"), headPatch = Path.Combine(dir.Path, "head.safetensors");
+            Trainer.ExportPatch(Trainer.LatestCheckpoint(residentDir)!, f.Store, residentPatch, "t");
+            string headCheckpoint = Directory.GetDirectories(Path.Combine(headDir, Trainer.CheckpointDir)).OrderBy(d => d).Last();
+            Assert.EndsWith("step-0000004", headCheckpoint);
+            Trainer.ExportPatch(headCheckpoint, f.Store, headPatch, "t");
+            var a = WeightPatch.Load(residentPatch).Entries.ToDictionary(e => e.Key);
+            var b = WeightPatch.Load(headPatch).Entries.ToDictionary(e => e.Key);
+            Assert.Equal(a.Keys.OrderBy(k => k), b.Keys.OrderBy(k => k));
+            foreach (var (k, e) in a)
+            {
+                Assert.True(e.Delta.AsSpan().SequenceEqual(b[k].Delta), $"'{k}': the head's export differs");
+            }
+        }
+        finally
+        {
+            server.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        Assert.Null(server.Fault);
+    }
 }

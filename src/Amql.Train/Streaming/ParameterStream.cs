@@ -34,6 +34,8 @@ public sealed partial class ParameterStream : IDisposable
     private readonly object _gate = new();
     private readonly object _sourceGate = new();
     private readonly string _dir;
+    private readonly IStreamRemote? _remote;
+    private const string RemoteFile = "(head)";
     private readonly bool _pinnedHost;
     private readonly int _layers;
     private long _deviceBytes;
@@ -72,10 +74,27 @@ public sealed partial class ParameterStream : IDisposable
         _set = model.Parameters;
         _log = log;
         _layers = model.Plan.Layers.Count;
-        _dir = Path.GetFullPath(options.DiskDirectory ?? throw new ArgumentException("a stream needs a disk directory"));
-        Directory.CreateDirectory(_dir);
+        _remote = options.Remote;
+        if (_remote is null)
+        {
+            _dir = Path.GetFullPath(options.DiskDirectory ?? throw new ArgumentException("a stream needs a disk directory"));
+            Directory.CreateDirectory(_dir);
+        }
+        else
+        {
+            // A worker: no disk store of its own; a directory, if given, takes only gradients spilled mid-step.
+            _dir = options.DiskDirectory is { } spill ? Path.GetFullPath(spill) : "";
+            if (_dir.Length > 0)
+            {
+                Directory.CreateDirectory(_dir);
+            }
+        }
         _pinnedHost = _b.Kind == DeviceKind.Cuda && Amql.Cluster.Gpu.GpuDevice.Available;
         Units = BuildUnits();
+        if (_remote is not null)
+        {
+            MarkAllRemote();
+        }
         _set.Use = Use;
         _set.ResetGrads = DropStep;
         model.Stream = this;
@@ -603,6 +622,11 @@ public sealed partial class ParameterStream : IDisposable
                 int best = -1;
                 foreach (var s in _hosted)
                 {
+                    if (_remote is not null && _dir.Length == 0 && s.Part == StreamPart.Grad && s.HostValid && !s.DiskValid && !s.Resident)
+                    {
+                        // A worker without a spill directory keeps a step's gradients in RAM past the budget.
+                        continue;
+                    }
                     int d = NextUse(s) + (s.DiskValid || s.OriginValid || s.Resident ? 1 << 20 : 0);
                     if (d > best || (d == best && s.Clock < victim!.Clock))
                     {
@@ -693,6 +717,18 @@ public sealed partial class ParameterStream : IDisposable
     private void WriteDisk(StreamSlot s, NativeBuffer buffer, bool pinnedByCheckpoint)
     {
         int version = s.Version;
+        if (_remote is not null && s.Part != StreamPart.Grad)
+        {
+            // The network tier: the head's store is this run's lower tier.
+            _remote.Write(s.P.Key, s.Part, Floats(buffer, s.Shell.Length));
+            Interlocked.Add(ref Traffic.NetSent, s.Bytes);
+            lock (_gate)
+            {
+                s.DiskFile = RemoteFile;
+                s.DiskVersion = version;
+            }
+            return;
+        }
         string? file = s.DiskFile;
         if (file is null || Pinned(file))
         {
@@ -757,6 +793,17 @@ public sealed partial class ParameterStream : IDisposable
     /// name="mayFail"/>) can race a newer write of the same working file: it gets null and reads nothing.</summary>
     private NativeBuffer? ReadDisk(StreamSlot s, bool mayFail = false)
     {
+        if (_remote is not null && s.DiskFile == RemoteFile)
+        {
+            var remote = AllocHost(s.Bytes);
+            var status = _remote.Read(s.P.Key, s.Part, Floats(remote, s.Shell.Length));
+            Interlocked.Add(ref Traffic.NetReceived, status == RemotePartStatus.Values ? s.Bytes : 0);
+            if (s.Part == StreamPart.RowW && status == RemotePartStatus.Values)
+            {
+                _params[s.P].RowWReady = true;
+            }
+            return remote;
+        }
         string file;
         int version;
         ulong sum;

@@ -29,5 +29,12 @@ public sealed class StreamOptions
     /// <summary>Layers ahead of the one computing whose dense units are read into host RAM in the background.</summary>
     public int Prefetch { get; set; } = 2;
 
+    /// <summary>
+    /// The network tier: the head node's store (<see cref="StreamRemoteClient"/>). Set, every part is read from the
+    /// head and every changed part written back to it; the worker reads no weight from its own container and keeps no
+    /// disk store (host RAM caches the hot units within its budget).
+    /// </summary>
+    public IStreamRemote? Remote { get; set; }
+
     public static string Gb(long bytes) => $"{bytes / (double)(1L << 30):F2} GB";
 }

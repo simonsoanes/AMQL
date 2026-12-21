@@ -28,6 +28,11 @@ public sealed partial class ParameterStream
     public void Checkpoint(string checkpointDir, string name)
     {
         CatchUpAll();
+        if (_remote is not null)
+        {
+            RemoteCheckpoint(checkpointDir, name);
+            return;
+        }
         var parts = new JsonArray();
         foreach (var sp in _params.Values)
         {
@@ -113,6 +118,11 @@ public sealed partial class ParameterStream
     /// <summary>Keeps only the files the named checkpoints (and the live parts) use; deletes the rest.</summary>
     public void Collect(IEnumerable<string> keptCheckpoints)
     {
+        if (_remote is not null)
+        {
+            _remote.Collect(keptCheckpoints.ToList());
+            return;
+        }
         var kept = keptCheckpoints.ToHashSet(StringComparer.Ordinal);
         var live = _slots.Where(s => s.DiskFile is not null).Select(s => s.DiskFile!).ToHashSet(StringComparer.Ordinal);
         foreach (var (file, refs) in _fileRefs.ToList())
@@ -142,6 +152,30 @@ public sealed partial class ParameterStream
     public void Restore(string checkpointDir, int step, IEnumerable<string> keptCheckpoints)
     {
         var root = JsonNode.Parse(File.ReadAllText(Path.Combine(checkpointDir, ManifestFile)))!.AsObject();
+        if (root["remote"]?.GetValue<bool>() == true)
+        {
+            if (_remote is null)
+            {
+                throw new InvalidDataException($"{checkpointDir} is kept on the head node: resume it with the head's address");
+            }
+            int at = _remote.Restore(root["name"]!.GetValue<string>());
+            if (at != step)
+            {
+                throw new InvalidDataException($"{checkpointDir} is of step {step}, the head's of step {at}");
+            }
+            MarkAllRemote();
+            foreach (var u in Units)
+            {
+                u.SteppedThrough = step;
+            }
+            _lastApplied = step;
+            _stepLog.Clear();
+            return;
+        }
+        if (_remote is not null)
+        {
+            throw new InvalidDataException($"{checkpointDir} was kept by this node, not the head");
+        }
         if (root["format"]?.GetValue<string>() != ManifestFormat)
         {
             throw new InvalidDataException($"{checkpointDir}: not a streamed checkpoint ({ManifestFile} of another format)");
@@ -294,6 +328,11 @@ public sealed partial class ParameterStream
     public static int ExportPatch(string checkpointDir, OperandStore store, string path, string? modelId)
     {
         var root = JsonNode.Parse(File.ReadAllText(Path.Combine(checkpointDir, ManifestFile)))!.AsObject();
+        if (root["remote"]?.GetValue<bool>() == true)
+        {
+            throw new InvalidDataException($"{checkpointDir}'s weights are on the head node: export its checkpoint " +
+                                           $"'{root["name"]}' there (train export <head run dir>)");
+        }
         string dir = root["store"]!.GetValue<string>();
         var aware = root["nvfp4Aware"]!.AsArray().Select(n => n!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
         var parts = root["parts"]!.AsArray();
@@ -364,5 +403,120 @@ public sealed partial class ParameterStream
             throw new InvalidDataException($"{path} fails its checksum");
         }
         return Floats(buffer, bytes / 4).ToArray();
+    }
+
+    // ── the network tier ─────────────────────────────────────────────────
+
+    /// <summary>Every part is on the head (or zero, there): nothing is read from this node's container.</summary>
+    private void MarkAllRemote()
+    {
+        foreach (var s in _slots)
+        {
+            if (s.Resident)
+            {
+                Dematerialize(s);
+            }
+            if (s.Host is not null)
+            {
+                DropHost(s);
+            }
+            if (StreamSlot.Persistent(s.Part) || s.Part == StreamPart.Scales)
+            {
+                s.Version++;
+                s.Origin = SlotOrigin.None;
+                s.DiskFile = RemoteFile;
+                s.DiskVersion = s.Version;
+            }
+        }
+        foreach (var sp in _params.Values)
+        {
+            sp.RowWReady = false;
+        }
+    }
+
+    /// <summary>Sends every part changed since it was last written to the head, asks the head to keep its store as
+    /// the checkpoint, and writes a manifest here that names it.</summary>
+    private void RemoteCheckpoint(string checkpointDir, string name)
+    {
+        foreach (var sp in _params.Values)
+        {
+            foreach (var s in new[] { sp.W }.Concat(sp.StateSlots()))
+            {
+                if (s.Part == StreamPart.RowW && !sp.RowWReady)
+                {
+                    continue;
+                }
+                if (!s.DiskValid && !s.OriginValid)
+                {
+                    WriteCurrent(s);
+                }
+            }
+        }
+        _remote!.Checkpoint(name, _lastApplied);
+        var manifest = new JsonObject { ["format"] = ManifestFormat, ["remote"] = true, ["name"] = name, ["step"] = _lastApplied };
+        File.WriteAllText(Path.Combine(checkpointDir, ManifestFile), manifest.ToJsonString());
+    }
+
+    private Dictionary<(string, StreamPart), (StreamParam, StreamSlot)>? _byKey;
+
+    private (StreamParam Sp, StreamSlot S) Find(string key, StreamPart part)
+    {
+        _byKey ??= _params.Values.SelectMany(sp => new[] { sp.W, sp.Scales }.Concat(sp.StateSlots()).Where(s => s is not null)
+            .Select(s => (sp, s!))).ToDictionary(x => (x.sp.P.Key, x.Item2.Part), x => x);
+        return _byKey.TryGetValue((key, part), out var hit) ? hit : throw new KeyNotFoundException($"'{key}' {part} is not in this store");
+    }
+
+    /// <summary>The head: a part's contents for a worker.</summary>
+    internal (byte Status, byte[] Payload) ServeRead(string key, StreamPart part)
+    {
+        var (sp, s) = Find(key, part);
+        if (s.OriginValid && s.Origin == SlotOrigin.Zero)
+        {
+            return ((byte)RemotePartStatus.Zero, []);
+        }
+        if (s.Part == StreamPart.RowW && !sp.RowWReady)
+        {
+            return ((byte)RemotePartStatus.Unmade, []);
+        }
+        var values = ReadCurrent(s);
+        Interlocked.Add(ref Traffic.NetSent, s.Bytes);
+        var bytes = new byte[values.Length * 4L];
+        Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
+        return ((byte)RemotePartStatus.Values, bytes);
+    }
+
+    /// <summary>The head: a worker's new contents of a part, written to the store (and kept in host RAM when there is room).</summary>
+    internal void ServeWrite(string key, StreamPart part, ReadOnlySpan<float> values)
+    {
+        var (sp, s) = Find(key, part);
+        if (values.Length != s.Shell.Length)
+        {
+            throw new InvalidDataException($"'{key}' {part}: {values.Length} values for {s.Shell.Length}");
+        }
+        var buffer = AllocHost(s.Bytes);
+        values.CopyTo(Floats(buffer, s.Shell.Length));
+        if (s.Resident)
+        {
+            Dematerialize(s);
+        }
+        Modified(s);
+        Interlocked.Add(ref Traffic.NetReceived, s.Bytes);
+        WriteDisk(s, buffer, pinnedByCheckpoint: false);
+        KeepOnHost(s, buffer, s.Version);
+        if (part == StreamPart.RowW)
+        {
+            sp.RowWReady = true;
+        }
+    }
+
+    /// <summary>The head: the workers have applied every step through <paramref name="step"/>.</summary>
+    internal void ServeStep(int step)
+    {
+        _lastApplied = step;
+        foreach (var u in Units)
+        {
+            u.SteppedThrough = step;
+        }
+        _stepLog.Clear();
     }
 }
