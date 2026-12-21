@@ -47,9 +47,9 @@ public sealed partial class TrainableModel : IDisposable
     private readonly OperandStore _store;
 
     public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
-        int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false)
+        int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false, Nvfp4NativeSettings? nvfp4Native = null)
     {
-        var refusals = Unsupported(plan);
+        var refusals = Unsupported(plan, store, nvfp4Native is not null);
         if (refusals.Count > 0)
         {
             throw new UnsupportedOperatorException("training does not cover this model yet: " + string.Join("; ", refusals));
@@ -58,7 +58,7 @@ public sealed partial class TrainableModel : IDisposable
         _b = backend;
         _maxSeq = maxSeq;
         _store = store;
-        Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware);
+        Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware, nvfp4Native);
         LoadAll();
     }
 
@@ -74,7 +74,11 @@ public sealed partial class TrainableModel : IDisposable
 
     // ── what is covered ──────────────────────────────────────────────────
 
-    public static List<string> Unsupported(ComponentOpPlan plan)
+    public static List<string> Unsupported(ComponentOpPlan plan) => Unsupported(plan, null, nvfp4Native: false);
+
+    /// <summary>What this model cannot train; with <paramref name="nvfp4Native"/> (and the store, to read the stored
+    /// formats) a packed expert stack stored as NVFP4 trains as its codes.</summary>
+    public static List<string> Unsupported(ComponentOpPlan plan, OperandStore? store, bool nvfp4Native)
     {
         var why = new List<string>();
         if (plan.Embedding is null) why.Add("no embedding");
@@ -86,7 +90,7 @@ public sealed partial class TrainableModel : IDisposable
         {
             // A depth loop, a block residual or a row-exact operator: the visit path
             // (TrainableModel.Visits.cs), which takes what the runtime's row path takes.
-            if (plan.Diffusion is null && VisitRefusal(plan) is { } visit) why.Add(visit);
+            if (plan.Diffusion is null && VisitRefusal(plan, store, nvfp4Native) is { } visit) why.Add(visit);
             return why.Distinct().ToList();
         }
         for (int l = 0; l < plan.Layers.Count; l++)
@@ -94,7 +98,7 @@ public sealed partial class TrainableModel : IDisposable
             var layer = plan.Layers[l];
             if (layer.MixerHyperConnection is not null && plan.FinalMixer is null) why.Add($"layer {l}: hyper-connections without the final read");
             if (layer.Ngram is not null && layer.MixerHyperConnection is null) why.Add($"layer {l}: n-gram embedding outside a multi-stream stack");
-            if (layer.Ffn?.Routed is { } routed && ExpertRefusal(routed) is { } experts) why.Add($"layer {l}: {experts}");
+            if (layer.Ffn?.Routed is { } routed && ExpertRefusal(routed, store, nvfp4Native) is { } experts) why.Add($"layer {l}: {experts}");
             if (layer.Attention is { } a)
             {
                 if (a.Position is PositionUnresolved u) why.Add($"layer {l}: position policy '{u.Kind}'");

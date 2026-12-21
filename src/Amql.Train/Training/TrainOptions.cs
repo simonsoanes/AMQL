@@ -119,6 +119,21 @@ public sealed class TrainOptions
     /// through), and the weights written back are the codes trained (see Parameter.Master). Fixed when a run starts;
     /// a run saved before this existed was trained without it.</summary>
     public bool Nvfp4Aware { get; set; }
+
+    /// <summary>Native NVFP4 training (<c>--nvfp4 native</c>): each weight the container stores as NVFP4 is held as its
+    /// codes, decoded on the fly by the products that read it, and updated by rounding into its codes
+    /// (<see cref="Nvfp4Native"/>); no f32 copy of it exists. Overrides <see cref="Nvfp4Aware"/>. Fixed when a run starts.</summary>
+    public bool Nvfp4Native { get; set; }
+
+    /// <summary>Native NVFP4: what the rounding drops is kept for the next step (none, E4M3 or BF16). Fixed when a run starts.</summary>
+    public Nvfp4Residual Nvfp4Residual { get; set; } = Nvfp4Residual.None;
+
+    /// <summary>Native NVFP4: stochastic (the default) or nearest rounding into the codes. Fixed when a run starts.</summary>
+    public Nvfp4Rounding Nvfp4Rounding { get; set; } = Nvfp4Rounding.Stochastic;
+
+    /// <summary>How AdamW's moments are held (<c>--optimizer-state</c>): f32 (the default), BF16 or 8-bit blockwise.
+    /// Fixed when a run starts.</summary>
+    public StateFormat OptimizerState { get; set; } = StateFormat.F32;
     public bool Tf32 { get; set; }
     public List<string> TrainPatterns { get; set; } = new();
     public List<string> FreezePatterns { get; set; } = new();

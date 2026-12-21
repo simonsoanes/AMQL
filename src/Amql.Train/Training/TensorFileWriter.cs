@@ -11,7 +11,14 @@ namespace Amql.Train;
 /// </summary>
 public static class TensorFileWriter
 {
-    public sealed record Entry(string Name, long[] Shape, Func<float[]> Values);
+    public sealed record Entry(string Name, long[] Shape, Func<float[]> Values)
+    {
+        /// <summary>Raw bytes instead of f32 values (dtype U8, the shape their count): packed state such as NVFP4 codes
+        /// or compact moments.</summary>
+        public Func<byte[]>? Bytes { get; init; }
+
+        public static Entry U8(string name, long bytes, Func<byte[]> values) => new(name, [bytes], () => []) { Bytes = values };
+    }
 
     public static void Write(string path, IReadOnlyList<Entry> entries, IReadOnlyDictionary<string, string>? metadata = null)
     {
@@ -29,13 +36,14 @@ public static class TensorFileWriter
         foreach (var e in entries)
         {
             long elements = e.Shape.Aggregate(1L, (a, b) => a * b);
+            int width = e.Bytes is null ? 4 : 1;
             header[e.Name] = new JsonObject
             {
-                ["dtype"] = "F32",
+                ["dtype"] = e.Bytes is null ? "F32" : "U8",
                 ["shape"] = new JsonArray(e.Shape.Select(s => (JsonNode)s).ToArray()),
-                ["data_offsets"] = new JsonArray(offset, offset + elements * 4),
+                ["data_offsets"] = new JsonArray(offset, offset + elements * width),
             };
-            offset += elements * 4;
+            offset += elements * width;
         }
         var json = Encoding.UTF8.GetBytes(header.ToJsonString(new JsonSerializerOptions { WriteIndented = false }));
         int padded = (json.Length + 7) / 8 * 8;
@@ -48,6 +56,16 @@ public static class TensorFileWriter
         }
         foreach (var e in entries)
         {
+            if (e.Bytes is { } bytes)
+            {
+                var raw = bytes();
+                if (raw.LongLength != e.Shape[0])
+                {
+                    throw new InvalidOperationException($"'{e.Name}' has {raw.LongLength} bytes for [{e.Shape[0]}]");
+                }
+                file.Write(raw);
+                continue;
+            }
             var values = e.Values();
             long elements = e.Shape.Aggregate(1L, (a, b) => a * b);
             if (values.LongLength != elements)

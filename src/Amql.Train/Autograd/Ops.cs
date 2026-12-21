@@ -39,7 +39,10 @@ public static partial class Ops
             throw new ArgumentException($"linear: input width {k}, weight {w.Rows}x{w.Cols}");
         }
         var y = tape.Output(b.Alloc(n, o), Any(x, w, bias));
-        b.Gemm(false, true, n, o, k, 1f, x.Value, 0, k, w.Value, 0, k, 0f, y.Value, 0, o);
+        using (var wv = WeightRows.Read(b, w, 0, o))
+        {
+            b.Gemm(false, true, n, o, k, 1f, x.Value, 0, k, wv.Tensor, wv.Offset, k, 0f, y.Value, 0, o);
+        }
         if (bias is not null)
         {
             b.AddRowVector(y.Value, bias.Value);
@@ -50,12 +53,14 @@ public static partial class Ops
             if (x.RequiresGrad)
             {
                 // dx += dy·W
-                b.Gemm(false, false, n, k, o, 1f, dy, 0, o, w.Value, 0, k, 1f, tape.GradOf(x), 0, k);
+                using var wv = WeightRows.Read(b, w, 0, o);
+                b.Gemm(false, false, n, k, o, 1f, dy, 0, o, wv.Tensor, wv.Offset, k, 1f, tape.GradOf(x), 0, k);
             }
             if (w.RequiresGrad)
             {
                 // dW += dyᵀ·x
-                b.Gemm(true, false, o, k, n, 1f, dy, 0, o, x.Value, 0, k, 1f, tape.GradOf(w), 0, k);
+                var (gw, go) = WeightRows.Grad(tape, w, 0, o);
+                b.Gemm(true, false, o, k, n, 1f, dy, 0, o, x.Value, 0, k, 1f, gw, go, k);
             }
             if (bias is { RequiresGrad: true })
             {

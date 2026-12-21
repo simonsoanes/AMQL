@@ -18,16 +18,21 @@ public static partial class Ops
             throw new ArgumentException($"matmul: input width {k}, table {w.Rows}x{w.Cols}");
         }
         var y = tape.Output(b.Alloc(n, m), Any(x, w));
-        b.Gemm(false, false, n, m, k, 1f, x.Value, 0, k, w.Value, 0, m, 0f, y.Value, 0, m);
+        using (var wv = WeightRows.Read(b, w, 0, k))
+        {
+            b.Gemm(false, false, n, m, k, 1f, x.Value, 0, k, wv.Tensor, wv.Offset, m, 0f, y.Value, 0, m);
+        }
         tape.Record(y, () =>
         {
             if (x.RequiresGrad)
             {
-                b.Gemm(false, true, n, k, m, 1f, y.Grad!, 0, m, w.Value, 0, m, 1f, tape.GradOf(x), 0, k);
+                using var wv = WeightRows.Read(b, w, 0, k);
+                b.Gemm(false, true, n, k, m, 1f, y.Grad!, 0, m, wv.Tensor, wv.Offset, m, 1f, tape.GradOf(x), 0, k);
             }
             if (w.RequiresGrad)
             {
-                b.Gemm(true, false, k, m, n, 1f, x.Value, 0, k, y.Grad!, 0, m, 1f, tape.GradOf(w), 0, m);
+                var (gw, go) = WeightRows.Grad(tape, w, 0, k);
+                b.Gemm(true, false, k, m, n, 1f, x.Value, 0, k, y.Grad!, 0, m, 1f, gw, go, m);
             }
         });
         return y;
@@ -43,18 +48,22 @@ public static partial class Ops
         {
             throw new ArgumentException($"linear slice: input width {k}, rows [{start}, {start + rows}) of {w.Rows}x{w.Cols}");
         }
-        long offset = (long)start * k;
         var y = tape.Output(b.Alloc(n, rows), Any(x, w));
-        b.Gemm(false, true, n, rows, k, 1f, x.Value, 0, k, w.Value, offset, k, 0f, y.Value, 0, rows);
+        using (var wv = WeightRows.Read(b, w, start, rows))
+        {
+            b.Gemm(false, true, n, rows, k, 1f, x.Value, 0, k, wv.Tensor, wv.Offset, k, 0f, y.Value, 0, rows);
+        }
         tape.Record(y, () =>
         {
             if (x.RequiresGrad)
             {
-                b.Gemm(false, false, n, k, rows, 1f, y.Grad!, 0, rows, w.Value, offset, k, 1f, tape.GradOf(x), 0, k);
+                using var wv = WeightRows.Read(b, w, start, rows);
+                b.Gemm(false, false, n, k, rows, 1f, y.Grad!, 0, rows, wv.Tensor, wv.Offset, k, 1f, tape.GradOf(x), 0, k);
             }
             if (w.RequiresGrad)
             {
-                b.Gemm(true, false, rows, k, n, 1f, y.Grad!, 0, rows, x.Value, 0, k, 1f, tape.GradOf(w), offset, k);
+                var (gw, go) = WeightRows.Grad(tape, w, start, rows);
+                b.Gemm(true, false, rows, k, n, 1f, y.Grad!, 0, rows, x.Value, 0, k, 1f, gw, go, k);
             }
         });
         return y;
@@ -273,5 +282,53 @@ public static partial class Ops
             sinks is { RequiresGrad: true } ? tape.GradOf(sinks) : null),
             capped is null ? new[] { probs } : new[] { probs, capped });
         return o;
+    }
+}
+
+/// <summary>
+/// The rows of a weight a product reads: the weight's own storage at their offset, or, for a weight held natively as
+/// NVFP4 (<see cref="Var.Native"/>), those rows decoded into a scratch tensor freed when the read is disposed. And
+/// where their gradient goes: the weight's gradient at their offset, or the gradient of the unit holding them.
+/// </summary>
+internal readonly struct WeightRows : IDisposable
+{
+    private readonly bool _owned;
+
+    private WeightRows(Tensor tensor, long offset, bool owned)
+    {
+        Tensor = tensor;
+        Offset = offset;
+        _owned = owned;
+    }
+
+    public Tensor Tensor { get; }
+    public long Offset { get; }
+
+    public static WeightRows Read(IBackend b, Var w, int row, int rows)
+    {
+        if (w.Native is not { } native)
+        {
+            return new WeightRows(w.Value, (long)row * w.Cols, false);
+        }
+        var unit = native.UnitOf(row, rows);
+        return new WeightRows(unit.Decode(b, row - unit.FirstRow, rows), 0, true);
+    }
+
+    public static (Tensor Grad, long Offset) Grad(Tape tape, Var w, int row, int rows)
+    {
+        if (w.Native is not { } native)
+        {
+            return (tape.GradOf(w), (long)row * w.Cols);
+        }
+        var unit = native.UnitOf(row, rows);
+        return (unit.GradTensor(tape.Backend), (long)(row - unit.FirstRow) * w.Cols);
+    }
+
+    public void Dispose()
+    {
+        if (_owned)
+        {
+            Tensor.Dispose();
+        }
     }
 }

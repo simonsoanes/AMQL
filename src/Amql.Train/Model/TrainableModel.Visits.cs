@@ -15,7 +15,7 @@ namespace Amql.Train;
 public sealed partial class TrainableModel
 {
     /// <summary>Why the visit path cannot train this plan, or null.</summary>
-    private static string? VisitRefusal(ComponentOpPlan plan)
+    private static string? VisitRefusal(ComponentOpPlan plan, Amql.Vindex3.OperandStore? store = null, bool nvfp4Native = false)
     {
         if (GenericRuntime.RowPathRefusal(plan) is { } refusal)
         {
@@ -33,7 +33,7 @@ public sealed partial class TrainableModel
             {
                 return $"layer {l}: a residual convolution with dynamic taps on a sub-block's output";
             }
-            if (layer.Ffn?.Routed is { } routed && ExpertRefusal(routed) is { } why)
+            if (layer.Ffn?.Routed is { } routed && ExpertRefusal(routed, store, nvfp4Native) is { } why)
             {
                 return $"layer {l}: {why}";
             }

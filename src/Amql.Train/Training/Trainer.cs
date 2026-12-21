@@ -86,14 +86,66 @@ public sealed partial class Trainer
         {
             CheckRowan(O, model.Cluster is not null);
         }
+        CheckNative(O, model);
         Directory.CreateDirectory(outDir);
         // SOAP-Muon keeps the same two moments a weight (M, and V in the rotated space for a matrix weight).
         if (O.Optimizer is Optimizer.AdamW or Optimizer.SoapMuon)
         {
             // Sven keeps no moments: its state between steps is the weights alone. Rowan's state (one moment a
             // weight, a second for the AdamW ones, two rows a matrix weight) is made by its own constructor.
-            model.Parameters.AllocateMoments();
+            if (O.OptimizerState == StateFormat.F32)
+            {
+                model.Parameters.AllocateMoments();
+            }
+            else
+            {
+                model.Parameters.AllocateMoments(O.OptimizerState);
+            }
         }
+    }
+
+    /// <summary>Refuses what native NVFP4 training and compact optimiser states do not cover, by name, and checks the
+    /// model was built as the options say.</summary>
+    public static void CheckNative(TrainOptions o, TrainableModel model)
+    {
+        bool native = model.Parameters.NativeSettings is not null;
+        if (native != o.Nvfp4Native)
+        {
+            throw new ArgumentException(o.Nvfp4Native
+                ? "the run is --nvfp4 native but the model was built without it"
+                : "the model holds NVFP4 weights natively but the run is not --nvfp4 native");
+        }
+        if (model.Parameters.NativeSettings is { } settings && (settings.Residual != o.Nvfp4Residual || settings.Rounding != o.Nvfp4Rounding))
+        {
+            throw new ArgumentException("the model's native NVFP4 settings are not the run's");
+        }
+        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.Optimizer != Optimizer.AdamW)
+        {
+            throw new NotSupportedException($"--nvfp4 native and --optimizer-state {o.OptimizerState.ToString().ToLowerInvariant()} are built " +
+                                            $"for AdamW, not --optimizer {o.Optimizer.ToString().ToLowerInvariant()}");
+        }
+        if (o.Nvfp4Native && o.Teacher is not null)
+        {
+            throw new NotSupportedException("--nvfp4 native does not run on-policy distillation (--teacher): its sampler reads the " +
+                                            "trained weights as an f32 patch");
+        }
+        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.TrainRows is not null)
+        {
+            throw new NotSupportedException("--train-rows is built for f32 moments and widened weights, not --nvfp4 native or a compact --optimizer-state");
+        }
+    }
+
+    /// <summary>The dynamic maps of 8-bit moments (<see cref="Nvfp4Codec.Maps"/>), on the backend, for a run with compact
+    /// moments (BF16 moments do not read them).</summary>
+    private Tensor? Maps()
+    {
+        if (O.OptimizerState == StateFormat.F32)
+        {
+            return null;
+        }
+        var maps = _b.Alloc(1, 512);
+        _b.Upload(maps, Nvfp4Codec.Maps());
+        return maps;
     }
 
     /// <summary>
@@ -407,6 +459,23 @@ public sealed partial class Trainer
         }
         // Rowan's split and state, made once for the run (docs/rowan.md).
         using var rowan = O.Optimizer == Optimizer.Rowan ? new Rowan(_b, trainable, O) : null;
+        using var maps = Maps();
+        using var nvfp4Stats = _model.Parameters.NativeSettings is not null ? _b.Zeros(1, 4) : null;
+        if (_model.Parameters.NativeSettings is { } nativeSettings)
+        {
+            var natives = _model.Parameters.Native.ToList();
+            _log("nvfp4", new
+            {
+                mode = "native", residual = nativeSettings.Residual.ToString().ToLowerInvariant(),
+                rounding = nativeSettings.Rounding.ToString().ToLowerInvariant(),
+                weights = natives.Count, trained = natives.Count(p => p.Trainable), units = natives.Sum(p => p.Native!.Units.Count),
+                values = natives.Sum(p => p.Native!.Elements), bytes = natives.Sum(p => p.Native!.DeviceBytes),
+            });
+        }
+        if (O.OptimizerState != StateFormat.F32)
+        {
+            _log("optimiser", new { optimizer = "adamw", state = O.OptimizerState.ToString().ToLowerInvariant() });
+        }
         if (rowan is not null)
         {
             _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, unitGain = O.RowanUnitGain, stateBytes = rowan.StateBytes });
@@ -517,7 +586,7 @@ public sealed partial class Trainer
                 // Clip, step. Across nodes: replicated weights' gradients summed first, and the
                 // norm over every node's gradients (a replicated weight counted once).
                 cluster?.ReduceReplicated();
-                double squares = trainable.Sum(p => _b.SumSquares(p.Grad!));
+                double squares = _model.Parameters.Gradients.Sum(g => _b.SumSquares(g));
                 norm = Math.Sqrt(cluster is null ? squares : squares + cluster.SumSquares());
                 if (!double.IsFinite(norm) || !double.IsFinite(loss))
                 {
@@ -535,9 +604,9 @@ public sealed partial class Trainer
                 {
                     float s = (float)(O.ClipNorm / norm);
                     (clip, clipScale) = (true, s);
-                    foreach (var p in trainable)
+                    foreach (var g in _model.Parameters.Gradients)
                     {
-                        _b.Axpby(0f, p.Grad!, s, p.Grad!);
+                        _b.Axpby(0f, g, s, g);
                     }
                 }
                 lr = LearningRateAt(step);
@@ -558,13 +627,39 @@ public sealed partial class Trainer
                 }
                 else
                 {
+                    int unitsStepped = 0;
                     foreach (var p in trainable)
                     {
+                        if (p.Native is { } native)
+                        {
+                            // Native NVFP4: each unit a backward reached decoded, stepped and rounded into its codes.
+                            var hyper = new Nvfp4Step.Hyper((float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
+                            foreach (var unit in native.Units.Where(u => u.Grad is not null))
+                            {
+                                Nvfp4Step.AdamW(_b, unit, native.Id, _model.Parameters.NativeSettings!, O.OptimizerState, maps, hyper, O.Seed, step, nvfp4Stats!);
+                                unit.ReleaseGrad();     // nothing reads it again: free it now, not at the next step
+                                unitsStepped++;
+                            }
+                            continue;
+                        }
+                        if (p.MomentFormat != StateFormat.F32)
+                        {
+                            _b.AdamWCompact(p.Updated, p.Grad!, p.M!, p.V!, p.MomentFormat, maps!, (float)lr, (float)O.Beta1, (float)O.Beta2,
+                                (float)O.Epsilon, DecayFor(p, lr), bias1, bias2);
+                            p.Round(_b);
+                            continue;
+                        }
                         // NVFP4-aware: the gradient against the rounded weight moves the master (straight through),
                         // and the forward pass gets the master rounded again.
                         _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
                             DecayFor(p, lr), bias1, bias2);   // --train-rows: decay on the listed rows only (Trainer.Rows.cs)
                         p.Round(_b);
+                    }
+                    if (nvfp4Stats is not null)
+                    {
+                        var (changed, saturated) = PackedBytes.Counts(nvfp4Stats);
+                        _log("nvfp4-step", new { step, unitsStepped, codesChanged = changed, saturated });
+                        _b.Fill(nvfp4Stats, 0f);
                     }
                 }
                 // Every worker the same step with the same numbers.
@@ -832,20 +927,14 @@ public sealed partial class Trainer
         // Across nodes: every weight and moment whole (assembled from the nodes' slices), the
         // same files as one node writes, and the shard plan beside them.
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
-            cluster is not null ? cluster.Entries("master", "") :
-            trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
+            cluster is not null ? cluster.Entries("master", "") : WeightEntries(trainable),
             WeightsMetadata());
         // Sven keeps nothing between steps but the weights: no optimizer file.
         if (O.Optimizer == Optimizer.AdamW)
         {
             TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
-                cluster is not null ? [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")] :
-                trainable.SelectMany(p => new[]
-                {
-                    new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()),
-                    new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.V!.ToArray()),
-                }).ToList(),
-                new Dictionary<string, string> { ["format"] = "amql-train-adamw-v1" });
+                cluster is not null ? [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")] : AdamWEntries(trainable),
+                AdamWMetadata());
         }
         // SOAP-Muon: both moments of every trained weight, and GG and Q (once made) of each matrix weight.
         if (O.Optimizer == Optimizer.SoapMuon)
@@ -912,8 +1001,7 @@ public sealed partial class Trainer
         }
         Directory.CreateDirectory(partial);
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
-            _model.Cluster is { } cluster ? cluster.Entries("master", "") :
-            _model.Parameters.Trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
+            _model.Cluster is { } cluster ? cluster.Entries("master", "") : WeightEntries(_model.Parameters.Trainable.ToList()),
             WeightsMetadata());
         if (_model.Cluster is { } run)
         {
@@ -936,6 +1024,10 @@ public sealed partial class Trainer
         if (_model.Cluster?.Nvfp4Counts().Weights > 0 || _model.Parameters.Nvfp4.Any())
         {
             meta[Nvfp4AwareKey] = "true";
+        }
+        if (_model.Parameters.NativeSettings is not null)
+        {
+            meta[Nvfp4NativeKey] = "true";
         }
         return meta;
     }
@@ -984,19 +1076,32 @@ public sealed partial class Trainer
             throw new InvalidDataException($"{checkpointDir} was written by tensor-parallel training; it resumes on the same nodes (--tp) only");
         }
         var b = model.Backend;
+        string opt = Path.Combine(checkpointDir, OptimizerFile);
         using (var weights = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile)))
         {
+            bool savedNative = weights.Metadata?.TryGetValue(Nvfp4NativeKey, out var n) == true && n == "true";
+            if (savedNative != (model.Parameters.NativeSettings is not null))
+            {
+                throw new InvalidDataException(savedNative
+                    ? $"{checkpointDir} holds NVFP4 weights as codes (--nvfp4 native); it resumes as a native run only"
+                    : $"{checkpointDir} holds f32 weights; it does not resume as a native NVFP4 run");
+            }
+            using var optNative = savedNative && moments && File.Exists(opt) ? SafetensorsFile.Open(opt) : null;
             foreach (var p in model.Parameters.Trainable)
             {
                 if (!weights.Tensors.TryGetValue(p.Key, out var info))
                 {
                     throw new InvalidDataException($"the checkpoint has no '{p.Key}': it was trained with other weights selected");
                 }
+                if (p.Native is not null)
+                {
+                    RestoreNative(model, p, weights, optNative);
+                    continue;
+                }
                 b.Upload(p.Updated, weights.DecodeF32(info));
                 p.Round(b);
             }
         }
-        string opt = Path.Combine(checkpointDir, OptimizerFile);
         if (!moments || !File.Exists(opt))
         {
             return;
@@ -1032,9 +1137,27 @@ public sealed partial class Trainer
             }
             return;
         }
-        model.Parameters.AllocateMoments();
+        var stateFormat = StateFormatOf(file);
+        if (stateFormat == StateFormat.F32)
+        {
+            model.Parameters.AllocateMoments();
+        }
+        else
+        {
+            model.Parameters.AllocateMoments(stateFormat);
+        }
         foreach (var p in model.Parameters.Trainable)
         {
+            if (p.Native is not null)
+            {
+                continue;     // restored with its weights
+            }
+            if (p.MomentFormat != StateFormat.F32)
+            {
+                PackedBytes.Upload(p.M!, file.ReadBytes(file.Tensors["m:" + p.Key]));
+                PackedBytes.Upload(p.V!, file.ReadBytes(file.Tensors["v:" + p.Key]));
+                continue;
+            }
             b.Upload(p.M!, file.DecodeF32(file.Tensors["m:" + p.Key]));
             b.Upload(p.V!, file.DecodeF32(file.Tensors["v:" + p.Key]));
             // SOAP-Muon: GG and Q of a matrix weight (k × k), when the checkpoint has them.
@@ -1066,7 +1189,8 @@ public sealed partial class Trainer
         using var weights = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile));
         bool aware = weights.Metadata is { } m && m.TryGetValue(Nvfp4AwareKey, out var a) && a == "true";
         var entries = new List<TensorFileWriter.Entry>();
-        foreach (var name in weights.TensorNames.OrderBy(n => n, StringComparer.Ordinal))
+        foreach (var name in weights.TensorNames.Where(n => !n.StartsWith(Nvfp4ScalesPrefix, StringComparison.Ordinal) &&
+                     !n.StartsWith(Nvfp4GlobalPrefix, StringComparison.Ordinal)).OrderBy(n => n, StringComparer.Ordinal))
         {
             int slash = name.IndexOf('/');
             var operand = new OperandRef(name[..slash], name[(slash + 1)..]);
@@ -1074,8 +1198,20 @@ public sealed partial class Trainer
             string key = name;
             entries.Add(new TensorFileWriter.Entry(key, shape, () =>
             {
-                var trained = weights.DecodeF32(weights.Tensors[key]);
-                var baseValues = store.ResolveWidened(operand, SegmentRead.Once).Values;
+                // A native NVFP4 weight: its codes decoded under the scales and globals saved beside them.
+                float[] trained, baseValues;
+                if (weights.Tensors[key].Dtype == Dtype.U8)
+                {
+                    var scales = weights.ReadBytes(weights.Tensors[Nvfp4ScalesPrefix + key]);
+                    var globals = weights.DecodeF32(weights.Tensors[Nvfp4GlobalPrefix + key]);
+                    trained = DecodeHost(weights.ReadBytes(weights.Tensors[key]), scales, globals);
+                    baseValues = ContainerValues(store, operand, scales, globals);
+                }
+                else
+                {
+                    trained = weights.DecodeF32(weights.Tensors[key]);
+                    baseValues = store.ResolveWidened(operand, SegmentRead.Once).Values;
+                }
                 if (baseValues.LongLength != trained.LongLength)
                 {
                     throw new InvalidDataException($"'{key}': the checkpoint holds {trained.LongLength} values, the container {baseValues.LongLength}");
@@ -1132,8 +1268,18 @@ public sealed partial class Trainer
             var param = p;
             entries.Add(new TensorFileWriter.Entry(param.Key, param.Shape, () =>
             {
-                var trained = param.Value.ToArray();
-                var baseValues = store.ResolveWidened(param.Ref, SegmentRead.Once).Values;
+                float[] trained, baseValues;
+                if (param.Native is { } native)
+                {
+                    var (codes, scales, globals) = NativeBytes(native);
+                    trained = DecodeHost(codes, scales, globals);
+                    baseValues = ContainerValues(store, param.Ref, scales, globals);
+                }
+                else
+                {
+                    trained = param.Value.ToArray();
+                    baseValues = store.ResolveWidened(param.Ref, SegmentRead.Once).Values;
+                }
                 // The delta is against the container as stored; a starting patch is part of what was trained.
                 for (long i = 0; i < trained.LongLength; i++)
                 {

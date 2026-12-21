@@ -38,6 +38,9 @@ public sealed class TrainClusterOptions
 
     /// <summary>NVFP4 weights train against their own codes on every node (TrainOptions.Nvfp4Aware).</summary>
     public bool Nvfp4Aware { get; init; }
+
+    /// <summary>NVFP4 weights are held as their codes on every node (TrainOptions.Nvfp4Native).</summary>
+    public bool Nvfp4Native { get; init; }
 }
 
 /// <summary>

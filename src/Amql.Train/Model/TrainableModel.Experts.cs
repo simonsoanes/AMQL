@@ -15,7 +15,7 @@ namespace Amql.Train;
 public sealed partial class TrainableModel
 {
     /// <summary>Why the experts cannot be trained, or null.</summary>
-    private static string? ExpertRefusal(RoutedFfnOp routed)
+    private static string? ExpertRefusal(RoutedFfnOp routed, OperandStore? store, bool nvfp4Native)
     {
         if (routed.GatePolicy is ExpertGateClampedGlu)
         {
@@ -24,7 +24,18 @@ public sealed partial class TrainableModel
         if (routed.Packed is { } packed &&
             new[] { packed.GateUp, packed.Down }.Any(o => o.Scale is not null || o.Amax is not null || o.Denominator is not null))
         {
-            return "packed experts stored in a scaled low-precision format (training needs them widened first)";
+            // Native NVFP4 training holds an NVFP4 stack as its codes (ParameterSet.GetPacked); MXFP8 and the rest
+            // are not taken.
+            bool nvfp4 = store is not null && new[] { packed.GateUp, packed.Down }.All(o =>
+                store.DtypeOf(o.Elements.ObjectId, o.Elements.TensorName) == Amql.Safetensors.Dtype.FP4 &&
+                o.Scale is not null && o.Amax is not null && o.Denominator is not null);
+            if (!(nvfp4Native && nvfp4))
+            {
+                return nvfp4
+                    ? "packed experts stored as NVFP4 (training needs them widened first, or --nvfp4 native to train their codes)"
+                    : "packed experts stored in a scaled low-precision format other than NVFP4, such as MXFP8 (training needs them " +
+                      "widened first; --nvfp4 native takes NVFP4 stacks only)";
+            }
         }
         if (routed.TopK > routed.NumExperts)
         {
@@ -184,14 +195,14 @@ public sealed partial class TrainableModel
         Func<Var, Var> down;
         if (r.Packed is { } packed)
         {
-            var gateUp = Ops.LinearSlice(tape, x, W(packed.GateUp.Elements, r.NumExperts * 2 * width, d), e * 2 * width, 2 * width);
+            var gateUp = Ops.LinearSlice(tape, x, Parameters.GetPacked(packed.GateUp, r.NumExperts, 2 * width, d), e * 2 * width, 2 * width);
             gate = Ops.GatherCols(tape, gateUp, packed.InterleavedGateUp
                 ? Map($"even:{width}", () => Enumerable.Range(0, width).Select(j => 2 * j).ToArray())
                 : Range(0, width));
             up = Ops.GatherCols(tape, gateUp, packed.InterleavedGateUp
                 ? Map($"odd:{width}", () => Enumerable.Range(0, width).Select(j => 2 * j + 1).ToArray())
                 : Range(width, width));
-            var stack = W(packed.Down.Elements, r.NumExperts * d, width);
+            var stack = Parameters.GetPacked(packed.Down, r.NumExperts, d, width);
             down = a => Ops.LinearSlice(tape, a, stack, e * d, d);
         }
         else
@@ -249,8 +260,8 @@ public sealed partial class TrainableModel
         Wo(r.SharedExpertGate, 1, d);
         if (r.Packed is { } packed)
         {
-            W(packed.GateUp.Elements, r.NumExperts * 2 * width, d);
-            W(packed.Down.Elements, r.NumExperts * d, width);
+            Parameters.GetPacked(packed.GateUp, r.NumExperts, 2 * width, d);
+            Parameters.GetPacked(packed.Down, r.NumExperts, d, width);
         }
         else
         {
