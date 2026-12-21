@@ -212,6 +212,13 @@ public sealed partial class TrainableModel : IDisposable
         {
             LoadExpertWeights(routed);
         }
+        // A layer's output scale (gemma 4's layer_scalar) is read during the step as a host scalar: touched here like
+        // every other weight, so it is made (with its moments, and its unit under streaming) before the first step. It
+        // gets no gradient (the product reads it as a constant), so AdamW moves it by weight decay alone.
+        if (layer.OutputScale is { } scale)
+        {
+            W(scale, 1, 1);
+        }
     }
 
     private (Var W, Var? Bias) NormWeights(NormOp n) => (W(n.Weight, 1, n.Width), Wo(n.Bias, 1, n.Width));

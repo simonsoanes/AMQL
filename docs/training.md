@@ -114,6 +114,14 @@ change of expert), CUDA against CPU, and a trained patch served by the runtime. 
 is skipped for the hyper-connection models, whose 16-wide delta-rule value heads the device kernel
 does not take (it needs multiples of 32); their other operators are compared on the device one by one.
 
+Every weight a step reads is made when the model is built, before the optimiser's state (`TrainLoadAllTests`
+checks no weight is first read during a step, resident and streamed, and that the hashed n-gram tables are among
+them). Gemma 4's per-layer output scale (`layer_scalar`) was the exception until 2026-12-21: it was first read in
+the first step, so it trained without moments, a resident checkpoint crashed on it and a streamed run refused it.
+It is now an ordinary trained weight. It gets no gradient (the layer reads it as a constant), so AdamW moves it by
+`--weight-decay` alone; with decay above 0, gemma 4 runs differ from before in that one scalar a layer (and every
+weight it scales), and their checkpoints now save (they did not). `--freeze layer_scalar` keeps it as it was.
+
 Every weight is trained unless narrowed: `--train-only <regex>` and `--freeze <regex>` match the
 weight's key (`objectId/tensorName`, as in a patch), and may be given several times. Freezing the
 embedding (`--freeze embedding`) saves its gradient and both AdamW moments (under Sven, its gradient
