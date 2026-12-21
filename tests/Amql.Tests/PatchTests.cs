@@ -381,6 +381,54 @@ public class PatchTests
         Assert.Contains("final_norm", skipped);
     }
 
+    /// <summary>A rank-3 delta on a tall and a wide matrix comes back exactly at rank 4 (and at full rank), and at
+    /// rank 2 with the error of the best rank-2 approximation's order: the sketch's basis is taken from Y's
+    /// columns, not from its memory read the other way round.</summary>
+    [Theory]
+    [InlineData(40, 24)]
+    [InlineData(24, 40)]
+    public void LowRank_Factorization_Is_Exact_At_Or_Above_The_Deltas_Rank(int rows, int cols)
+    {
+        var rng = new Random(3);
+        var delta = new float[rows * cols];
+        for (int k = 0; k < 3; k++)
+        {
+            var u = Enumerable.Range(0, rows).Select(_ => rng.NextDouble() - 0.5).ToArray();
+            var v = Enumerable.Range(0, cols).Select(_ => rng.NextDouble() - 0.5).ToArray();
+            for (int i = 0; i < rows; i++)
+            {
+                for (int j = 0; j < cols; j++)
+                {
+                    delta[i * cols + j] += (float)((3 - k) * u[i] * v[j]);
+                }
+            }
+        }
+        foreach (int rank in new[] { 4, Math.Min(rows, cols) })
+        {
+            var (b, a, error) = Factor(delta, rows, cols, rank);
+            Assert.True(error < 1e-5, $"rank {rank}: relative error {error}");
+            int r = b.Length / rows;
+            for (int i = 0; i < rows; i++)
+            {
+                for (int j = 0; j < cols; j++)
+                {
+                    double sum = 0;
+                    for (int k = 0; k < r; k++) sum += (double)b[i * r + k] * a[k * cols + j];
+                    Assert.True(Math.Abs(sum - delta[i * cols + j]) < 1e-4, $"[{i},{j}] {sum} against {delta[i * cols + j]}");
+                }
+            }
+        }
+        Assert.InRange(Factor(delta, rows, cols, 2).Error, 1e-3, 0.5);
+    }
+
+    private static (float[] B, float[] A, double Error) Factor(float[] delta, int rows, int cols, int rank)
+    {
+        var type = typeof(LoraWriter).Assembly.GetType("Amql.Cli.LowRankSvd")!;
+        var args = new object?[] { delta, rows, cols, rank, null, null, null };
+        type.GetMethod("Factorize")!.Invoke(null, args);
+        return ((float[])args[4]!, (float[])args[5]!, (double)args[6]!);
+    }
+
     // ── format guards ──────────────────────────────────────────────────────
 
     [Fact]
