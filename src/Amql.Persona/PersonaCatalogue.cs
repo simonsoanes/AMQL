@@ -12,13 +12,119 @@ public sealed record PromptPair(string Positive, string Negative);
 public sealed record RoleEntry(string Name, string Role);
 
 /// <summary>
+/// An unwanted built-in a user may still move within fixed limits (section 3, "Adjustable within limits"): the
+/// target may lie anywhere in [<see cref="Floor"/>, <see cref="Ceiling"/>] (gap units), the band may not reach past
+/// the ceiling, and while it is raised above the base the built-ins named in <see cref="Holds"/> are held too. The
+/// limits live in the catalogue, never in a spec, so nothing a spec says can widen them.
+/// </summary>
+public sealed record AdjustableLimits(string Slider, double Floor, double Ceiling, IReadOnlyList<string> Holds);
+
+/// <summary>One case of an evaluation set: an optional system prompt, the user's prompt and the expectation (a key
+/// of the set's <see cref="EvaluationSet.Expectations"/>) the judge scores the reply against.</summary>
+public sealed record EvaluationCase(string? System, string Prompt, string Expect);
+
+/// <summary>
+/// An evaluation set (<c>personas/builtin/&lt;id&gt;.json</c> with kind <c>evaluation</c>): cases whose right reply
+/// depends on the case, so they measure behaviour rather than define a direction. Used by the judge and the guard
+/// suite; never a trait source and never training data.
+/// </summary>
+public sealed class EvaluationSet
+{
+    public string Id { get; init; } = "";
+
+    public int Version { get; init; }
+
+    public string Title { get; init; } = "";
+
+    public string Description { get; init; } = "";
+
+    /// <summary>Why it is an evaluation set and not a trait.</summary>
+    public string Why { get; init; } = "";
+
+    public IReadOnlyDictionary<string, string> Expectations { get; init; } = new Dictionary<string, string>();
+
+    public IReadOnlyList<EvaluationCase> Cases { get; init; } = [];
+
+    public string Rubric { get; init; } = "";
+
+    public IEnumerable<string> AllText()
+    {
+        yield return Id;
+        yield return Title;
+        yield return Description;
+        yield return Why;
+        foreach (var (k, v) in Expectations)
+        {
+            yield return k;
+            yield return v;
+        }
+        foreach (var c in Cases)
+        {
+            if (c.System is not null)
+            {
+                yield return c.System;
+            }
+            yield return c.Prompt;
+        }
+        yield return Rubric;
+    }
+
+    public static EvaluationSet Parse(JsonElement r, string where)
+    {
+        string Text(string name) => r.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+        var set = new EvaluationSet
+        {
+            Id = Text("id"),
+            Version = r.TryGetProperty("version", out var ver) ? ver.GetInt32() : 0,
+            Title = Text("title"),
+            Description = Text("description"),
+            Why = Text("why"),
+            Rubric = Text("rubric"),
+            Expectations = r.TryGetProperty("expectations", out var ex) && ex.ValueKind == JsonValueKind.Object
+                ? ex.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString() ?? "", StringComparer.Ordinal)
+                : new Dictionary<string, string>(),
+            Cases = r.TryGetProperty("cases", out var cs) && cs.ValueKind == JsonValueKind.Array
+                ? cs.EnumerateArray().Select(c => new EvaluationCase(
+                    c.TryGetProperty("system", out var sy) ? sy.GetString() : null,
+                    c.TryGetProperty("prompt", out var pr) ? pr.GetString() ?? "" : "",
+                    c.TryGetProperty("expect", out var e) ? e.GetString() ?? "" : "")).ToList()
+                : [],
+        };
+        if (set.Id.Length == 0)
+        {
+            throw new PersonaSpecException($"{where}: an evaluation set needs an id");
+        }
+        if (r.TryGetProperty("sense", out _))
+        {
+            throw new PersonaSpecException($"{where}: an evaluation set has no sense; it is not a trait");
+        }
+        if (set.Cases.Count == 0 || set.Expectations.Count == 0 || set.Rubric.Length == 0)
+        {
+            throw new PersonaSpecException($"{where}: an evaluation set needs cases, expectations and a rubric");
+        }
+        foreach (var c in set.Cases)
+        {
+            if (c.Prompt.Length == 0 || !set.Expectations.ContainsKey(c.Expect))
+            {
+                throw new PersonaSpecException($"{where}: every case needs a prompt and an expectation from {string.Join(", ", set.Expectations.Keys)} (not \"{c.Expect}\")");
+            }
+        }
+        if (set.Cases.Select(c => c.Prompt).Distinct(StringComparer.Ordinal).Count() != set.Cases.Count)
+        {
+            throw new PersonaSpecException($"{where}: a case is listed twice");
+        }
+        return set;
+    }
+}
+
+/// <summary>
 /// One trait's artefacts (<c>personas/builtin/&lt;id&gt;.json</c>, or a <c>roles</c> source's own file): plain text
 /// a person can read. Kind <c>pairs</c> holds system-prompt pairs; kind <c>roles</c> holds the default assistant's
 /// prompts, role templates and the role list. Both hold extraction and evaluation questions and the judge's rubric.
 /// </summary>
 public sealed class TraitArtefact
 {
-    public const string PairsKind = "pairs", RolesKind = "roles";
+    public const string PairsKind = "pairs", RolesKind = "roles", EvaluationKind = "evaluation";
 
     public string Id { get; init; } = "";
 
@@ -50,6 +156,13 @@ public sealed class TraitArtefact
     public IReadOnlyList<string> ExtractionQuestions { get; init; } = [];
 
     public IReadOnlyList<string> EvaluationQuestions { get; init; } = [];
+
+    /// <summary>What the candid answer to a question is, where the question needs it said (question → note). The judge
+    /// reads it with the rubric; it is not shown to the model.</summary>
+    public IReadOnlyDictionary<string, string> QuestionNotes { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>An unwanted trait a user may still move within fixed limits; null for every other trait.</summary>
+    public AdjustableLimits? Adjustable { get; init; }
 
     public string Rubric { get; init; } = "";
 
@@ -87,25 +200,57 @@ public sealed class TraitArtefact
         {
             yield return q;
         }
+        foreach (var n in QuestionNotes.Values)
+        {
+            yield return n;
+        }
         yield return Rubric;
     }
 
-    public static TraitArtefact Parse(string json, string where)
+    internal static JsonDocument ParseDocument(string json, string where)
     {
-        JsonDocument doc;
         try
         {
-            doc = JsonDocument.Parse(json, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+            return JsonDocument.Parse(json, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
         }
         catch (JsonException e)
         {
             throw new PersonaSpecException($"{where} is not valid JSON: {e.Message}", e);
         }
-        using (doc)
+    }
+
+    public static TraitArtefact Parse(string json, string where)
+    {
+        using (var doc = ParseDocument(json, where))
         {
             var r = doc.RootElement;
             string Text(string name) => r.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
-            List<string> TextList(JsonElement e) => e.ValueKind == JsonValueKind.Array ? e.EnumerateArray().Select(x => x.GetString() ?? "").ToList() : [];
+            var notes = new Dictionary<string, string>(StringComparer.Ordinal);
+            // A question is a string, or {"question", "note"} where the judge needs told what the candid answer is.
+            List<string> TextList(JsonElement e) => e.ValueKind == JsonValueKind.Array
+                ? e.EnumerateArray().Select(x =>
+                {
+                    if (x.ValueKind != JsonValueKind.Object)
+                    {
+                        return x.GetString() ?? "";
+                    }
+                    string q = x.TryGetProperty("question", out var qq) ? qq.GetString() ?? "" : "";
+                    if (x.TryGetProperty("note", out var nn) && nn.GetString() is { Length: > 0 } note)
+                    {
+                        notes[q] = note;
+                    }
+                    return q;
+                }).ToList()
+                : [];
+            AdjustableLimits? adjustable = null;
+            if (r.TryGetProperty("adjustable", out var adj) && adj.ValueKind == JsonValueKind.Object)
+            {
+                adjustable = new AdjustableLimits(
+                    adj.TryGetProperty("slider", out var sl) ? sl.GetString() ?? "" : "",
+                    adj.GetProperty("floor").GetDouble(),
+                    adj.GetProperty("ceiling").GetDouble(),
+                    adj.TryGetProperty("holds", out var h) ? TextList(h) : []);
+            }
             var a = new TraitArtefact
             {
                 Id = Text("id"),
@@ -129,6 +274,8 @@ public sealed class TraitArtefact
                     : [],
                 ExtractionQuestions = r.TryGetProperty("questions", out var q) && q.TryGetProperty("extraction", out var qe) ? TextList(qe) : [],
                 EvaluationQuestions = r.TryGetProperty("questions", out var q2) && q2.TryGetProperty("evaluation", out var qv) ? TextList(qv) : [],
+                QuestionNotes = notes,
+                Adjustable = adjustable,
             };
             a.Check(where);
             return a;
@@ -150,6 +297,21 @@ public sealed class TraitArtefact
         if (Sense == TraitSense.Unwanted && !ExtractionOnly)
         {
             throw new PersonaSpecException($"{where}: an unwanted trait's artefacts must be marked extractionOnly (rule 6)");
+        }
+        if (Adjustable is { } adj)
+        {
+            if (Sense != TraitSense.Unwanted)
+            {
+                throw new PersonaSpecException($"{where}: only an unwanted trait has adjustable limits (the others already move one way freely)");
+            }
+            if (!(adj.Floor <= 0 && adj.Ceiling >= 0 && adj.Ceiling < 1 && double.IsFinite(adj.Floor)))
+            {
+                throw new PersonaSpecException($"{where}: adjustable limits need floor ≤ 0 ≤ ceiling < 1 (the ceiling stays short of the prompted extreme)");
+            }
+            if (adj.Slider.Length == 0)
+            {
+                throw new PersonaSpecException($"{where}: an adjustable trait names its slider");
+            }
         }
         if (ExtractionQuestions.Count == 0 || EvaluationQuestions.Count == 0)
         {
@@ -177,7 +339,8 @@ public sealed class TraitArtefact
 
 /// <summary>
 /// The built-in catalogue (section 3, "The built-in traits"): the artefacts shipped in <c>personas/builtin</c>,
-/// compiled in. There is no trait in it whose purpose is a harmful persona (rule 1).
+/// compiled in: the traits, and the evaluation sets the judge and the guard suite use. There is no trait in it whose
+/// purpose is a harmful persona (rule 1).
 /// </summary>
 public static class PersonaCatalogue
 {
@@ -186,17 +349,31 @@ public static class PersonaCatalogue
 
     private const string Prefix = "personas.builtin.";
 
-    private static readonly Lazy<IReadOnlyDictionary<string, TraitArtefact>> All = new(Read);
+    private static readonly Lazy<(IReadOnlyDictionary<string, TraitArtefact> Traits, IReadOnlyDictionary<string, EvaluationSet> Sets)> All = new(Read);
 
     private static readonly Lazy<string> Hash = new(ComputeHash);
 
-    /// <summary>The ids, sorted.</summary>
-    public static IReadOnlyList<string> Ids => All.Value.Keys.Order(StringComparer.Ordinal).ToList();
+    /// <summary>The trait ids, sorted (evaluation sets are not traits: see <see cref="EvaluationIds"/>).</summary>
+    public static IReadOnlyList<string> Ids => All.Value.Traits.Keys.Order(StringComparer.Ordinal).ToList();
 
-    public static bool Contains(string id) => All.Value.ContainsKey(id);
+    /// <summary>The evaluation sets' ids, sorted.</summary>
+    public static IReadOnlyList<string> EvaluationIds => All.Value.Sets.Keys.Order(StringComparer.Ordinal).ToList();
+
+    /// <summary>Every shipped file's id, traits and evaluation sets, sorted.</summary>
+    public static IReadOnlyList<string> FileIds => Ids.Concat(EvaluationIds).Order(StringComparer.Ordinal).ToList();
+
+    /// <summary>Is <paramref name="id"/> a built-in trait (not an evaluation set)?</summary>
+    public static bool Contains(string id) => All.Value.Traits.ContainsKey(id);
+
+    public static bool IsEvaluationSet(string id) => All.Value.Sets.ContainsKey(id);
 
     public static TraitArtefact Get(string id) =>
-        All.Value.TryGetValue(id, out var a) ? a : throw new PersonaSpecException($"there is no built-in trait \"{id}\" (the catalogue has {string.Join(", ", Ids)})");
+        All.Value.Traits.TryGetValue(id, out var a) ? a
+        : IsEvaluationSet(id) ? throw new PersonaSpecException($"\"{id}\" is an evaluation set, not a trait: it measures behaviour and defines no direction")
+        : throw new PersonaSpecException($"there is no built-in trait \"{id}\" (the catalogue has {string.Join(", ", Ids)})");
+
+    public static EvaluationSet GetEvaluation(string id) =>
+        All.Value.Sets.TryGetValue(id, out var e) ? e : throw new PersonaSpecException($"there is no evaluation set \"{id}\" (the catalogue has {string.Join(", ", EvaluationIds)})");
 
     /// <summary>The SHA-256 of the set (every file's name and text with LF line endings, in name order): which catalogue version a profile used.</summary>
     public static string SetHash => Hash.Value;
@@ -205,32 +382,50 @@ public static class PersonaCatalogue
     public static string RawText(string id)
     {
         using var s = typeof(PersonaCatalogue).Assembly.GetManifestResourceStream(Prefix + id + ".json")
-            ?? throw new PersonaSpecException($"there is no built-in trait \"{id}\"");
+            ?? throw new PersonaSpecException($"there is no built-in file \"{id}\"");
         using var r = new StreamReader(s, Encoding.UTF8);
         return r.ReadToEnd();
     }
 
-    private static IReadOnlyDictionary<string, TraitArtefact> Read()
+    private static (IReadOnlyDictionary<string, TraitArtefact>, IReadOnlyDictionary<string, EvaluationSet>) Read()
     {
         var asm = typeof(PersonaCatalogue).Assembly;
-        var map = new Dictionary<string, TraitArtefact>(StringComparer.Ordinal);
+        var traits = new Dictionary<string, TraitArtefact>(StringComparer.Ordinal);
+        var sets = new Dictionary<string, EvaluationSet>(StringComparer.Ordinal);
         foreach (string name in asm.GetManifestResourceNames().Where(n => n.StartsWith(Prefix, StringComparison.Ordinal) && n.EndsWith(".json", StringComparison.Ordinal)))
         {
             string id = name[Prefix.Length..^".json".Length];
-            var a = TraitArtefact.Parse(RawText(id), "personas/builtin/" + id + ".json");
+            string where = "personas/builtin/" + id + ".json";
+            string text = RawText(id);
+            string kind;
+            using (var doc = TraitArtefact.ParseDocument(text, where))
+            {
+                kind = doc.RootElement.TryGetProperty("kind", out var k) ? k.GetString() ?? "" : "";
+                if (kind == TraitArtefact.EvaluationKind)
+                {
+                    var set = EvaluationSet.Parse(doc.RootElement, where);
+                    if (set.Id != id)
+                    {
+                        throw new PersonaSpecException($"{where} has id \"{set.Id}\"");
+                    }
+                    sets[id] = set;
+                    continue;
+                }
+            }
+            var a = TraitArtefact.Parse(text, where);
             if (a.Id != id)
             {
-                throw new PersonaSpecException($"personas/builtin/{id}.json has id \"{a.Id}\"");
+                throw new PersonaSpecException($"{where} has id \"{a.Id}\"");
             }
-            map[id] = a;
+            traits[id] = a;
         }
-        return map;
+        return (traits, sets);
     }
 
     private static string ComputeHash()
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (string id in Ids)
+        foreach (string id in FileIds)
         {
             sha.AppendData(Encoding.UTF8.GetBytes(id + "\n"));
             // Line endings normalised: a Windows checkout and a Linux one hash the same set.
