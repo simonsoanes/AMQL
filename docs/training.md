@@ -825,6 +825,16 @@ gradients mid-step stay on the worker (RAM, or `--stream-disk` as a spill direct
 weight from its own container (the test checks it reads none); today it still opens one for the plan and
 shapes (a container holding only the index and segment headers is not built yet).
 
+A head's store belongs to one run and one worker at a time. The worker names its run with an id it keeps in
+`<out>/stream-run.json` (new for a fresh run, read back on `--resume`). The head takes a fresh run only when its
+store is fresh (`train serve-stream --reset` empties it). It takes a resumed run only if the store holds that
+run. A second worker is refused while the first holds the store. Its pruning of old checkpoints deletes only
+the ones its run wrote. Head checkpoints are written to `NAME.partial` and renamed into place (`latest.json`
+through a temporary file); a torn one is removed and reported when the head starts. The handshake proves the
+cluster key both ways (the worker checks the head too). Every later message carries an HMAC-SHA256 under a
+session key, over a per-direction sequence number, so a message altered, replayed or reordered is refused. A
+message before the handshake may be at most 4 KiB.
+
 ### Data-parallel replicas (the seam)
 
 `StreamOptions.ReduceGradient` is called with each trained weight's whole gradient, unit by unit in the
