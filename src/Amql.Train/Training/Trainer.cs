@@ -62,8 +62,24 @@ public sealed partial class Trainer
 
     public Trainer(TrainableModel model, TrainState state, IReadOnlyList<TrainSequence> train, IReadOnlyList<TrainSequence> eval,
         string outDir, Action<string, object> log)
+        : this(model, state, train, eval, outDir, log, replica: false)
     {
-        if (train.Count == 0 && train is not StreamSequences)
+    }
+
+    /// <summary>
+    /// A data-parallel worker's trainer (<see cref="ReplicaWorker"/>, <c>--dp-sync every:K</c>): the optimiser and its
+    /// state over the replica's model, stepped by <see cref="ReplicaStep"/> on the sequences the head sends. It reads no
+    /// data of its own, evaluates nothing and writes no checkpoint (the head asks for its state instead).
+    /// </summary>
+    internal Trainer(TrainableModel model, TrainState state, Action<string, object> log)
+        : this(model, state, [], [], "", log, replica: true)
+    {
+    }
+
+    private Trainer(TrainableModel model, TrainState state, IReadOnlyList<TrainSequence> train, IReadOnlyList<TrainSequence> eval,
+        string outDir, Action<string, object> log, bool replica)
+    {
+        if (!replica && train.Count == 0 && train is not StreamSequences)
         {
             throw new ArgumentException("no training sequences");
         }
@@ -86,7 +102,14 @@ public sealed partial class Trainer
         {
             CheckRowan(O, model.Cluster is not null);
         }
-        Directory.CreateDirectory(outDir);
+        if (O.Optimizer == Optimizer.Sgd && model.Cluster is not null)
+        {
+            throw new NotSupportedException("--optimizer sgd is not implemented for tensor-parallel training (--tp, --tp-local)");
+        }
+        if (!replica)
+        {
+            Directory.CreateDirectory(outDir);
+        }
         // SOAP-Muon keeps the same two moments a weight (M, and V in the rotated space for a matrix weight).
         if (O.Optimizer is Optimizer.AdamW or Optimizer.SoapMuon)
         {
@@ -380,8 +403,50 @@ public sealed partial class Trainer
 
     // ── the loop ─────────────────────────────────────────────────────────
 
+    /// <summary>What the optimiser holds for a run beside the weights' own state, made once and released when the run
+    /// returns: Sven's Jacobian rows, SOAP-Muon's split and scratch, Rowan's split and state.</summary>
+    internal sealed class StepParts : IDisposable
+    {
+        public SvenRows? Sven { get; init; }
+        public SoapMuon? Soap { get; init; }
+        public Rowan? Rowan { get; init; }
+
+        public void Dispose()
+        {
+            Rowan?.Dispose();
+            Soap?.Dispose();
+            Sven?.Dispose();
+        }
+    }
+
+    /// <summary>Makes the run's <see cref="StepParts"/> and logs the optimiser's line.</summary>
+    internal StepParts MakeParts(List<Parameter> trainable)
+    {
+        // Sven's Jacobian rows: one gradient-sized tensor a trained weight for each condition (micro-batch).
+        var sven = O.Optimizer == Optimizer.Sven ? new SvenRows(_b, trainable, O.Accumulate) : null;
+        // SOAP-Muon's split of the trained weights and its scratch.
+        var soap = O.Optimizer == Optimizer.SoapMuon ? new SoapMuon(_b, trainable, O) : null;
+        if (soap is not null)
+        {
+            var (kMin, kMax) = soap.SideRange;
+            _log("optimiser", new { optimizer = "soap-muon", matrices = soap.Matrices, adamw = soap.AdamWWeights, kMin, kMax, extraBytes = soap.ExtraBytes });
+        }
+        // Rowan's split and state (docs/rowan.md).
+        // Streamed: the stream holds Rowan's state and steps it unit by unit (Trainer.Stream.cs).
+        var rowan = O.Optimizer == Optimizer.Rowan && _model.Stream is null ? new Rowan(_b, trainable, O) : null;
+        if (rowan is not null)
+        {
+            _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, unitGain = O.RowanUnitGain, stateBytes = rowan.StateBytes });
+        }
+        return new StepParts { Sven = sven, Soap = soap, Rowan = rowan };
+    }
+
     public TrainState Run(PauseControl pause)
     {
+        if (DataParallel is { LocalSteps: > 0 })
+        {
+            return RunLocalSgd(pause);   // --dp-sync every:K (Trainer.DataParallel.cs)
+        }
         var session = Stopwatch.StartNew();
         double startSeconds = State.Seconds;
         var trainable = _model.Parameters.Trainable.ToList();
@@ -395,23 +460,17 @@ public sealed partial class Trainer
         {
             throw new NotSupportedException("a stream of sequences is trained as it is, not through on-policy distillation");
         }
-        // Sven's Jacobian rows: one gradient-sized tensor a trained weight for each condition (micro-batch), made once
-        // for the run and released when it returns.
-        using var svenRows = O.Optimizer == Optimizer.Sven ? new SvenRows(_b, trainable, O.Accumulate) : null;
-        // SOAP-Muon's split of the trained weights and its scratch, made once for the run.
-        using var soap = O.Optimizer == Optimizer.SoapMuon ? new SoapMuon(_b, trainable, O) : null;
-        if (soap is not null)
+        var dp = DataParallel;
+        if (dp is not null && _model.Stream is not null)
         {
-            var (kMin, kMax) = soap.SideRange;
-            _log("optimiser", new { optimizer = "soap-muon", matrices = soap.Matrices, adamw = soap.AdamWWeights, kMin, kMax, extraBytes = soap.ExtraBytes });
+            // The seam is StreamOptions.ReduceGradient (docs/training.md, "Streaming"); not wired yet.
+            throw new NotSupportedException("streamed training does not run data-parallel yet (--stream with --dp)");
         }
-        // Rowan's split and state, made once for the run (docs/rowan.md).
-        // Streamed: the stream holds Rowan's state and steps it unit by unit (Trainer.Stream.cs).
-        using var rowan = O.Optimizer == Optimizer.Rowan && _model.Stream is null ? new Rowan(_b, trainable, O) : null;
-        if (rowan is not null)
+        if (dp is not null)
         {
-            _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, unitGain = O.RowanUnitGain, stateBytes = rowan.StateBytes });
+            CheckDataParallel(dp);
         }
+        using var parts = MakeParts(trainable);
         _log("start", new
         {
             device = _b.Describe(),
@@ -426,6 +485,7 @@ public sealed partial class Trainer
         {
             _log("cluster", new { nodes = cluster.Nodes, plan = cluster.Plan.Fingerprint, workers = cluster.Describe(), replicated = cluster.Replicated.Count });
         }
+        dp?.Begin(_model, State);   // the replicas given the head's weights (and, with --dp-data local, their data positions)
         if (State.Step == 0 && _eval.Count > 0)
         {
             double e0 = Evaluate();
@@ -447,17 +507,32 @@ public sealed partial class Trainer
             int cursor = State.Cursor;
             // The whole step's sequences first: the loss is the mean over all of their targets.
             var micro = new List<List<int>>();
-            for (int m = 0; m < O.Accumulate; m++)
+            DataParallelStep? shares = null;
+            List<TokenBatch> batches;
+            int targets;
+            if (dp is not null)
             {
-                micro.Add(Take(O.Batch, ref epoch, ref cursor));
+                // Across replicas (Trainer.DataParallel.cs): the step's sequences split by capacity, this node's share
+                // as its micro-batches, and the targets of the whole step.
+                shares = dp.Allocate(step, Take(dp.SequencesTaken(O), ref epoch, ref cursor), _train, O);
+                batches = shares.Own;
+                targets = shares.Targets;
             }
-            var batches = Batches is { } make ? make(step, micro) : micro.Select(ix => BatchOf(_train, ix, O.SeqLen)).ToList();
-            int targets = batches.Sum(b => b.TargetCount);
+            else
+            {
+                for (int m = 0; m < O.Accumulate; m++)
+                {
+                    micro.Add(Take(O.Batch, ref epoch, ref cursor));
+                }
+                batches = Batches is { } make ? make(step, micro) : micro.Select(ix => BatchOf(_train, ix, O.SeqLen)).ToList();
+                targets = batches.Sum(b => b.TargetCount);
+            }
             if (targets == 0)
             {
                 State.Epoch = epoch;
                 State.Cursor = cursor;
                 State.Step = step;
+                dp?.Commit(State);
                 _log("skip", new { step, reason = "no learned tokens in this step's sequences" });
                 continue;
             }
@@ -466,7 +541,7 @@ public sealed partial class Trainer
             double lr;
             if (O.Optimizer == Optimizer.Sven)
             {
-                var sven = SvenStep(step, batches, trainable, svenRows!, pause);
+                var sven = SvenStep(step, batches, trainable, parts.Sven!, pause);
                 if (sven.Dropped)
                 {
                     break;
@@ -502,98 +577,43 @@ public sealed partial class Trainer
             else
             {
                 float weight = 1f / targets;
-                _model.ResetPolicyLogRatios();
-                _model.Parameters.ZeroGrads();
-                cluster?.ZeroGrads();
-                loss = 0;
-                bool dropped = false;
-                for (int m = 0; m < batches.Count; m++)
+                // Across replicas: each starts on its share of the step, with the same weight a target.
+                dp?.Compute(shares!, weight);
+                var grads = Gradients(step, batches, weight, pause);
+                if (grads.Dropped)
                 {
-                    var mt = Stopwatch.GetTimestamp();
-                    loss += _model.Step(batches[m], weight, backward: true);
-                    if (pause.Requested && m + 1 < batches.Count)
-                    {
-                        double perMicro = Stopwatch.GetElapsedTime(mt).TotalSeconds;
-                        double remaining = perMicro * (batches.Count - m - 1);
-                        if (remaining > O.PauseGraceSeconds)
-                        {
-                            dropped = true;
-                            _log("pause", new { step, note = $"dropped a partial step ({m + 1} of {batches.Count} micro-batches); {remaining:F0} s were left" });
-                            break;
-                        }
-                    }
-                }
-                if (dropped)
-                {
-                    _model.Parameters.ZeroGrads();
-                    cluster?.ZeroGrads();
+                    dp?.Abandon();
                     break;
                 }
-
-                // --train-rows: unlisted rows' gradients zeroed before the norm and the step (Trainer.Rows.cs).
-                RowMask?.MaskGradients();
-
-                // Clip, step. Across nodes: replicated weights' gradients summed first, and the
-                // norm over every node's gradients (a replicated weight counted once).
-                cluster?.ReduceReplicated();
-                double squares = trainable.Sum(p => _b.SumSquares(p.Grad!));
-                norm = Math.Sqrt(cluster is null ? squares : squares + cluster.SumSquares());
-                if (!double.IsFinite(norm) || !double.IsFinite(loss))
+                loss = grads.Loss;
+                if (dp is not null)
                 {
-                    _log("skip", new { step, reason = $"non-finite loss or gradient (loss {loss}, |g| {norm}); the step is not applied" });
-                    _model.Parameters.ZeroGrads();
-                    cluster?.ZeroGrads();
+                    // Their losses, and their gradients added into this node's, node by node.
+                    loss += dp.Collect(_model);
+                }
+                var update = Update(step, loss, trainable, parts);
+                if (update.Skip is { } why)
+                {
+                    _log("skip", new { step, reason = why });
                     State.Epoch = epoch;
                     State.Cursor = cursor;
                     State.Step = step;
+                    dp?.Commit(State);
                     continue;
                 }
-                bool clip = false;
-                float clipScale = 1f;
-                if (O.ClipNorm > 0 && norm > O.ClipNorm)
-                {
-                    float s = (float)(O.ClipNorm / norm);
-                    (clip, clipScale) = (true, s);
-                    foreach (var p in trainable)
-                    {
-                        _b.Axpby(0f, p.Grad!, s, p.Grad!);
-                    }
-                }
-                lr = LearningRateAt(step);
-                float bias1 = (float)(1 - Math.Pow(O.Beta1, step));
-                float bias2 = (float)(1 - Math.Pow(O.Beta2, step));
-                if (soap is not null)
-                {
-                    // AdamW on the weights that are not matrices; SOAP-Muon on the rest (docs/training.md, "SOAP-Muon").
-                    if (soap.Step(O, State, lr, bias1, bias2) is { Refreshed: true } refresh)
-                    {
-                        _log("soap", new { step, matrices = soap.Matrices, adamw = soap.AdamWWeights, seconds = refresh.RefreshSeconds });
-                    }
-                }
-                else if (rowan is not null)
-                {
-                    // AdamW on the weights that are not matrices; Rowan on the rest (docs/rowan.md).
-                    rowan.Step(O, step, lr, bias1, bias2);
-                }
-                else
-                {
-                    foreach (var p in trainable)
-                    {
-                        // NVFP4-aware: the gradient against the rounded weight moves the master (straight through),
-                        // and the forward pass gets the master rounded again.
-                        _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
-                            DecayFor(p, lr), bias1, bias2);   // --train-rows: decay on the listed rows only (Trainer.Rows.cs)
-                        p.Round(_b);
-                    }
-                }
-                // Every worker the same step with the same numbers.
-                cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
-                _b.Synchronize();
+                (norm, lr) = (update.Norm, update.Lr);
+                // The new weights back to every replica.
+                dp?.Broadcast(_model);
             }
 
             State.Step = step;
             State.Epoch = epoch;
             State.Cursor = cursor;
+            if (dp is not null)
+            {
+                dp.Commit(State);
+                _log("dp", dp.StepRecord(step));
+            }
             State.TokensSeen += targets;
             State.LastLoss = loss;
             double seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds;
@@ -650,11 +670,159 @@ public sealed partial class Trainer
         return State;
     }
 
+    // ── a step: the gradients, then the update ──────────────────────────
+
+    /// <summary>
+    /// The step's gradients: every weight's zeroed (every node's, across nodes), then each micro-batch forward and back
+    /// with <paramref name="weight"/> a target, adding into them. A pause asked for (<paramref name="pause"/> non-null)
+    /// with more than the grace left drops the partial step: its gradients are zeroed and nothing of it is applied.
+    /// </summary>
+    private (double Loss, bool Dropped) Gradients(int step, List<TokenBatch> batches, float weight, PauseControl? pause)
+    {
+        var cluster = _model.Cluster;
+        _model.ResetPolicyLogRatios();
+        _model.Parameters.ZeroGrads();
+        cluster?.ZeroGrads();
+        double loss = 0;
+        bool dropped = false;
+        for (int m = 0; m < batches.Count; m++)
+        {
+            var mt = Stopwatch.GetTimestamp();
+            loss += _model.Step(batches[m], weight, backward: true);
+            if (pause is { Requested: true } && m + 1 < batches.Count)
+            {
+                double perMicro = Stopwatch.GetElapsedTime(mt).TotalSeconds;
+                double remaining = perMicro * (batches.Count - m - 1);
+                if (remaining > O.PauseGraceSeconds)
+                {
+                    dropped = true;
+                    _log("pause", new { step, note = $"dropped a partial step ({m + 1} of {batches.Count} micro-batches); {remaining:F0} s were left" });
+                    break;
+                }
+            }
+        }
+        if (dropped)
+        {
+            _model.Parameters.ZeroGrads();
+            cluster?.ZeroGrads();
+            return (0, true);
+        }
+        return (loss, false);
+    }
+
+    /// <summary>What <see cref="Update"/> did: skipped (and why), or applied with the gradient's norm and the rate.</summary>
+    private readonly record struct UpdateOutcome(string? Skip, double Norm, double Lr);
+
+    /// <summary>
+    /// The update from the gradients in place: <c>--train-rows</c>' mask, the norm (across nodes: replicated weights'
+    /// gradients summed first, and the norm over every node's), the clip, and the optimiser's step (AdamW, SOAP-Muon,
+    /// Rowan or SGD; Sven has its own, <see cref="SvenStep"/>). A non-finite loss or norm applies nothing.
+    /// </summary>
+    private UpdateOutcome Update(int step, double loss, List<Parameter> trainable, StepParts parts)
+    {
+        var cluster = _model.Cluster;
+        // --train-rows: unlisted rows' gradients zeroed before the norm and the step (Trainer.Rows.cs).
+        RowMask?.MaskGradients();
+
+        // Clip, step. Across nodes: replicated weights' gradients summed first, and the
+        // norm over every node's gradients (a replicated weight counted once).
+        cluster?.ReduceReplicated();
+        double squares = trainable.Sum(p => _b.SumSquares(p.Grad!));
+        double norm = Math.Sqrt(cluster is null ? squares : squares + cluster.SumSquares());
+        if (!double.IsFinite(norm) || !double.IsFinite(loss))
+        {
+            _model.Parameters.ZeroGrads();
+            cluster?.ZeroGrads();
+            return new UpdateOutcome($"non-finite loss or gradient (loss {loss}, |g| {norm}); the step is not applied", norm, 0);
+        }
+        bool clip = false;
+        float clipScale = 1f;
+        if (O.ClipNorm > 0 && norm > O.ClipNorm)
+        {
+            float s = (float)(O.ClipNorm / norm);
+            (clip, clipScale) = (true, s);
+            foreach (var p in trainable)
+            {
+                _b.Axpby(0f, p.Grad!, s, p.Grad!);
+            }
+        }
+        double lr = LearningRateAt(step);
+        float bias1 = (float)(1 - Math.Pow(O.Beta1, step));
+        float bias2 = (float)(1 - Math.Pow(O.Beta2, step));
+        if (parts.Soap is { } soap)
+        {
+            // AdamW on the weights that are not matrices; SOAP-Muon on the rest (docs/training.md, "SOAP-Muon").
+            if (soap.Step(O, State, lr, bias1, bias2) is { Refreshed: true } refresh)
+            {
+                _log("soap", new { step, matrices = soap.Matrices, adamw = soap.AdamWWeights, seconds = refresh.RefreshSeconds });
+            }
+        }
+        else if (parts.Rowan is { } rowan)
+        {
+            // AdamW on the weights that are not matrices; Rowan on the rest (docs/rowan.md).
+            rowan.Step(O, step, lr, bias1, bias2);
+        }
+        else if (O.Optimizer == Optimizer.Sgd)
+        {
+            // Plain SGD (docs/training.md, "Data-parallel"): decoupled decay, then θ ← θ − lr·g.
+            foreach (var p in trainable)
+            {
+                if (O.WeightDecay > 0)
+                {
+                    _b.Axpby(0f, p.Updated, (float)(1 - lr * O.WeightDecay), p.Updated);
+                }
+                _b.Axpby((float)-lr, p.Grad!, 1f, p.Updated);
+                p.Round(_b);
+            }
+        }
+        else
+        {
+            foreach (var p in trainable)
+            {
+                // NVFP4-aware: the gradient against the rounded weight moves the master (straight through),
+                // and the forward pass gets the master rounded again.
+                _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
+                    DecayFor(p, lr), bias1, bias2);   // --train-rows: decay on the listed rows only (Trainer.Rows.cs)
+                p.Round(_b);
+            }
+        }
+        // Every worker the same step with the same numbers.
+        cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
+        _b.Synchronize();
+        return new UpdateOutcome(null, norm, lr);
+    }
+
+    /// <summary>What one optimiser step of a replica did (<see cref="ReplicaStep"/>).</summary>
+    internal readonly record struct ReplicaOutcome(double Loss, int Targets, double Norm, double Lr, string? Skip);
+
+    /// <summary>
+    /// One whole optimiser step on these batches, as <see cref="Run"/> takes it but with no pause and no data of its
+    /// own: a data-parallel replica's local step (<c>--dp-sync every:K</c>), the loss the mean over its own targets.
+    /// <see cref="TrainState.Step"/> is not moved (the caller numbers the steps).
+    /// </summary>
+    internal ReplicaOutcome ReplicaStep(int step, List<TokenBatch> batches, StepParts parts)
+    {
+        var trainable = _model.Parameters.Trainable.ToList();
+        int targets = batches.Sum(b => b.TargetCount);
+        if (targets == 0)
+        {
+            return new ReplicaOutcome(0, 0, 0, LearningRateAt(step), "no learned tokens in this replica's share of the step");
+        }
+        if (O.Optimizer == Optimizer.Sven)
+        {
+            var sven = SvenStep(step, batches, trainable, parts.Sven!, new PauseControl());
+            return new ReplicaOutcome(sven.Loss, targets, sven.Norm, sven.Lr, sven.Skip);
+        }
+        var grads = Gradients(step, batches, 1f / targets, pause: null);
+        var update = Update(step, grads.Loss, trainable, parts);
+        return new ReplicaOutcome(grads.Loss, targets, update.Norm, update.Lr, update.Skip);
+    }
+
     // ── Sven ─────────────────────────────────────────────────────────────
 
     /// <summary>The Jacobian rows Sven holds: for each condition (at most --accumulate a step) a gradient-sized tensor
     /// for every trained weight, in the order of the trained weights given.</summary>
-    private sealed class SvenRows : IDisposable
+    internal sealed class SvenRows : IDisposable
     {
         public SvenRows(IBackend b, IReadOnlyList<Parameter> trainable, int conditions)
         {
@@ -862,44 +1030,24 @@ public sealed partial class Trainer
             cluster is not null ? cluster.Entries("master", "") :
             trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
             WeightsMetadata());
-        // Sven keeps nothing between steps but the weights: no optimizer file.
-        if (O.Optimizer == Optimizer.AdamW)
+        // Sven and SGD keep nothing between steps but the weights: no optimizer file.
+        if (O.Optimizer == Optimizer.AdamW && cluster is not null)
         {
             TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
-                cluster is not null ? [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")] :
-                trainable.SelectMany(p => new[]
-                {
-                    new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()),
-                    new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.V!.ToArray()),
-                }).ToList(),
+                [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")],
                 new Dictionary<string, string> { ["format"] = "amql-train-adamw-v1" });
         }
-        // SOAP-Muon: both moments of every trained weight, and GG and Q (once made) of each matrix weight.
-        if (O.Optimizer == Optimizer.SoapMuon)
+        else if (OptimizerEntries(O.Optimizer, trainable) is { } optimizer)
         {
-            static TensorFileWriter.Entry Of(string key, Tensor t) => new(key, new long[] { t.Rows, t.Cols }, t.ToArray);
-            TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
-                trainable.SelectMany(p => new[] { Of("m:" + p.Key, p.M!), Of("v:" + p.Key, p.V!) }
-                    .Concat(p.Gram is { } gg ? [Of("gg:" + p.Key, gg)] : [])
-                    .Concat(p.Basis is { } q ? [Of("q:" + p.Key, q)] : [])).ToList(),
-                new Dictionary<string, string> { ["format"] = SoapMuon.Format });
-        }
-        // Rowan: the one moment of every trained weight, the second of the AdamW-stepped ones, and r and h of each
-        // matrix weight (docs/rowan.md).
-        if (O.Optimizer == Optimizer.Rowan)
-        {
-            static TensorFileWriter.Entry Of(string key, Tensor t) => new(key, new long[] { t.Rows, t.Cols }, t.ToArray);
-            TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
-                trainable.SelectMany(p => new[] { Of("m:" + p.Key, p.M!) }
-                    .Concat(p.V is { } v ? [Of("v:" + p.Key, v)] : [])
-                    .Concat(p.RowV is { } rv ? [Of("rv:" + p.Key, rv)] : [])
-                    .Concat(p.RowW is { } wn ? [Of("wn:" + p.Key, wn)] : [])).ToList(),
-                new Dictionary<string, string> { ["format"] = Rowan.Format });
+            TensorFileWriter.Write(Path.Combine(partial, OptimizerFile), optimizer.Entries,
+                new Dictionary<string, string> { ["format"] = optimizer.Format });
         }
         if (cluster is not null)
         {
             File.WriteAllText(Path.Combine(partial, ShardPlanFile), cluster.Plan.ToJson());
         }
+        // Local SGD across replicas: the outer optimiser's state and each worker's own (Trainer.DataParallel.cs).
+        DataParallel?.SaveState(partial);
         File.WriteAllText(Path.Combine(partial, StateFile), JsonSerializer.Serialize(State, Json));
         if (Directory.Exists(final))
         {
@@ -913,6 +1061,33 @@ public sealed partial class Trainer
         Prune(root, name);
         _log("checkpoint", new { step = State.Step, path = final, seconds = sw.Elapsed.TotalSeconds });
         return final;
+    }
+
+    /// <summary>
+    /// The optimizer file of one node's trained weights and its format; null when the optimiser keeps nothing between
+    /// steps (Sven, SGD). AdamW: both moments. SOAP-Muon: both moments of every trained weight, and GG and Q (once
+    /// made) of each matrix weight. Rowan: the one moment of every trained weight, the second of the AdamW-stepped ones,
+    /// and r and h of each matrix weight (docs/rowan.md).
+    /// </summary>
+    internal static (List<TensorFileWriter.Entry> Entries, string Format)? OptimizerEntries(Optimizer optimizer, List<Parameter> trainable)
+    {
+        static TensorFileWriter.Entry Of(string key, Tensor t) => new(key, new long[] { t.Rows, t.Cols }, t.ToArray);
+        return optimizer switch
+        {
+            Optimizer.AdamW => (trainable.SelectMany(p => new[]
+            {
+                new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()),
+                new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.V!.ToArray()),
+            }).ToList(), "amql-train-adamw-v1"),
+            Optimizer.SoapMuon => (trainable.SelectMany(p => new[] { Of("m:" + p.Key, p.M!), Of("v:" + p.Key, p.V!) }
+                .Concat(p.Gram is { } gg ? [Of("gg:" + p.Key, gg)] : [])
+                .Concat(p.Basis is { } q ? [Of("q:" + p.Key, q)] : [])).ToList(), SoapMuon.Format),
+            Optimizer.Rowan => (trainable.SelectMany(p => new[] { Of("m:" + p.Key, p.M!) }
+                .Concat(p.V is { } v ? [Of("v:" + p.Key, v)] : [])
+                .Concat(p.RowV is { } rv ? [Of("rv:" + p.Key, rv)] : [])
+                .Concat(p.RowW is { } wn ? [Of("wn:" + p.Key, wn)] : [])).ToList(), Rowan.Format),
+            _ => null,
+        };
     }
 
     private void Prune(string root, string keep)
@@ -1044,6 +1219,13 @@ public sealed partial class Trainer
         {
             return;
         }
+        RestoreOptimizer(model, opt);
+    }
+
+    /// <summary>One node's optimizer file (<see cref="OptimizerEntries"/>) into its trained weights' state.</summary>
+    internal static void RestoreOptimizer(TrainableModel model, string opt)
+    {
+        var b = model.Backend;
         using var file = SafetensorsFile.Open(opt);
         // Rowan: one moment a weight, a second only for the AdamW-stepped ones, r and h of each matrix weight.
         if (file.Metadata is { } meta && meta.TryGetValue("format", out var format) && format == Rowan.Format)

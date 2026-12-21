@@ -73,6 +73,7 @@
     <None Update="fixtures\qwen35_chat_template.jinja" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\qwen35_tool_chat_golden.json" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\train-local-identity.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="fixtures\train-local-identity-optimisers.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- AMQL Studio's training model (settings to arguments, log lines, run folders) is

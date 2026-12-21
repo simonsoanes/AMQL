@@ -16,6 +16,10 @@ public enum Optimizer
     /// <summary>Rowan (<see cref="Amql.Train.Rowan"/>): row-wise second moments and Nesterov look-ahead on each matrix
     /// weight with a per-row trust region, AdamW on the rest (docs/rowan.md).</summary>
     Rowan,
+
+    /// <summary>Plain stochastic gradient descent, θ ← θ − lr·g after the clip and decoupled decay; no state. The
+    /// reference local SGD (<c>--dp-sync every:1</c>) is checked against (docs/training.md, "Data-parallel").</summary>
+    Sgd,
 }
 
 /// <summary>

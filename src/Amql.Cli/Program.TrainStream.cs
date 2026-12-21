@@ -78,6 +78,10 @@ internal static partial class Program
         {
             throw new CliException("--stream trains on one node (its network tier is not built yet); not with --tp / --tp-local");
         }
+        if (DataParallelRequested(args))
+        {
+            throw new CliException("--stream does not run data-parallel yet; not with --dp (docs/training.md, \"Streaming\")");
+        }
         if (o.Teacher is not null)
         {
             throw new CliException("--stream does not take --teacher");
