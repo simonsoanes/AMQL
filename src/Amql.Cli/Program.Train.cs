@@ -418,6 +418,18 @@ internal static partial class Program
     private static int TrainCore(string[] args, string containerDir, string outDir, JsonObject resultRecord, out string? finishedPatch)
     {
         finishedPatch = null;
+        if (OptionValue(args, "--lora-out") is not null && !HasOption(args, "--patch-only"))
+        {
+            throw new CliException("--lora-out writes an adapter for the unchanged model: add --patch-only (a container changed in place or baked would hold the change twice)");
+        }
+        if (OptionValue(args, "--lora-out") is null && (HasOption(args, "--lora-rank") || HasOption(args, "--lora-alpha")))
+        {
+            throw new CliException("--lora-rank and --lora-alpha are for --lora-out <dir>");
+        }
+        if (IntOption(args, "--lora-rank", 8) is < 1 or > 256)
+        {
+            throw new CliException("--lora-rank takes 1 to 256");
+        }
         // Repeated, not comma-separated: a path may hold a comma.
         var dataPaths = args.SkipLast(1).Select((a, i) => (a, i)).Where(p => p.a == "--data").Select(p => args[p.i + 1]).ToList();
         bool dataMix = HasOption(args, "--data-mix");
@@ -865,6 +877,8 @@ internal static partial class Program
                               (final.BestEval is { } best ? $", best eval {best:F4} at step {final.BestStep}" : ""));
             Console.WriteLine($"patch:    {patchPath} ({n} tensors)");
             finishedPatch = patchPath;
+            // --lora-out (Program.TrainPersona.cs): the patch factored into an adapter for the unchanged model.
+            TrainedAsLora(args, patchPath);
             return 0;
         }
         finally

@@ -254,4 +254,27 @@ internal static partial class Program
                 break;
         }
     }
+
+    /// <summary>
+    /// <c>--lora-out &lt;dir&gt; [--lora-rank 8] [--lora-alpha 16]</c>: a finished run's patch as an amql-lora-v1 adapter
+    /// for the model it started from (docs/persona-vectors.md, "Adapters and full-parameter training": a persona as a
+    /// LoRA, say on the FFN down-projections chosen with <c>--train-only</c>, loadable beside other adapters). Each
+    /// trained matrix's delta is factored by a truncated SVD; its relative reconstruction error is printed, and a
+    /// trained 1-D weight (a norm's scale) is named, since an adapter cannot carry it.
+    /// </summary>
+    private static void TrainedAsLora(string[] args, string patchPath)
+    {
+        if (OptionValue(args, "--lora-out") is not { } outDir)
+        {
+            return;
+        }
+        var report = LoraWriter.SaveAsLora(patchPath, outDir, IntOption(args, "--lora-rank", 8), DoubleOption(args, "--lora-alpha", 16));
+        double worst = report.Targets.Max(t => t.ReconstructionError);
+        Console.WriteLine($"lora:     {report.OutDir}: {report.Targets.Count} matrices at rank {report.Rank} (scale {report.Scale:0.###}); " +
+                          $"largest relative reconstruction error {worst:0.###e+00}");
+        foreach (var note in report.Skipped)
+        {
+            Console.WriteLine($"lora:     not in the adapter (the patch has it): {note}");
+        }
+    }
 }

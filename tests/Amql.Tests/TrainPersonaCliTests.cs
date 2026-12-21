@@ -170,4 +170,58 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
         Assert.Contains("never training data", Refused(Args(container, data, Path.Combine(dir.Path, "run"), 2)));
         Assert.Contains("never training data", Refused(Args(container, Data(dir.Path), Path.Combine(dir.Path, "run2"), 2, "--eval", data)));
     }
+
+    /// <summary>The adapter route: a persona trained on the FFN down-projections only, factored at the end into an
+    /// amql-lora-v1 adapter. At full rank (the projection's smaller side) the adapter's scale·B·A gives back the patch's
+    /// delta within 1e-4 of its largest value; at rank 2 the relative error is reported, above 0.</summary>
+    [Fact]
+    public void A_Persona_On_The_Down_Projections_Comes_Out_As_An_Adapter()
+    {
+        using var dir = new TempDir();
+        string container = Path.Combine(dir.Path, "container");
+        ModelToContainer.Encode(Fixture, container, "qwen-lm-tiny");
+        string spec = WriteSpec(dir.Path), data = Data(dir.Path);
+        Assert.Contains("--patch-only", Refused([container, "--data", data, "--out", Path.Combine(dir.Path, "x"), "--steps", "1", "--lora-out", "y"]));
+        foreach (int rank in new[] { 32, 2 })
+        {
+            string run = Path.Combine(dir.Path, $"run{rank}"), lora = Path.Combine(dir.Path, $"lora{rank}");
+            Assert.Equal(0, Train(Args(container, data, run, 2, "--persona", spec, "--persona-max-tokens", "6", "--train-only", "down_proj",
+                "--lora-out", lora, "--lora-rank", rank.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+            var patch = Amql.Inference.WeightPatch.Load(Path.Combine(run, "patch.safetensors"));
+            Assert.Equal(Layers, patch.Entries.Count);
+            Assert.All(patch.Entries, e => Assert.Contains("down_proj", e.TensorName, StringComparison.Ordinal));
+            var config = JsonNode.Parse(File.ReadAllText(Path.Combine(lora, "adapter_config.json")))!;
+            var targets = config["targets"]!.AsArray();
+            Assert.Equal(Layers, targets.Count);
+            using var st = Amql.Safetensors.SafetensorsFile.Open(Path.Combine(lora, "adapter_model.safetensors"));
+            foreach (var t in targets)
+            {
+                var entry = patch.Entries.Single(e => e.ObjectId == (string)t!["object_id"]! && e.TensorName == (string)t["tensor_name"]!);
+                int rows = (int)entry.Shape[0], cols = (int)entry.Shape[1], r = (int)t!["rank"]!;
+                double scale = (double)t["scale"]!;
+                var a = st.DecodeF32((string)t["lora_a"]!);
+                var b = st.DecodeF32((string)t["lora_b"]!);
+                double largest = entry.Delta.Max(x => Math.Abs((double)x)), worst = 0;
+                for (int i = 0; i < rows; i++)
+                {
+                    for (int j = 0; j < cols; j++)
+                    {
+                        double sum = 0;
+                        for (int k = 0; k < r; k++) sum += (double)b[i * r + k] * a[k * cols + j];
+                        worst = Math.Max(worst, Math.Abs(scale * sum - entry.Delta[i * cols + j]));
+                    }
+                }
+                double error = (double)t["reconstruction_error"]!;
+                output.WriteLine($"rank {rank}: {entry.TensorName} [{rows}x{cols}] largest delta {largest:G3}, worst entry error {worst:G3}, relative {error:G3}");
+                if (rank >= Math.Min(rows, cols))
+                {
+                    Assert.True(worst <= 1e-4 * largest, $"{worst} against {largest}");
+                }
+                else
+                {
+                    Assert.True(error > 0);
+                }
+            }
+        }
+    }
 }

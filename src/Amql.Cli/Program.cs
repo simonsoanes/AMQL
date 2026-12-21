@@ -3647,11 +3647,13 @@ internal static partial class Program
                               [--persona-mode pin|counter] [--persona-share 0.25] [--persona-lambda 1] [--persona-mu 1]
                               [--persona-taps 12,18] [--persona-hold both|offset|loss|none] [--persona-hold-gain 0.5]
                               [--persona-hold-max 2] [--persona-measure-every 10] [--persona-gate] [--persona-max-tokens 64]
-                              [--think] [--effort <e>] and the options above
+                              [--think] [--effort <e>] [--lora-out <dir> --patch-only [--lora-rank 8] [--lora-alpha 16]]
+                              and the options above
                               (a persona trained into the weights: anchors are the spec's prompts with the model's own
                               greedy replies; an activation loss at the loss taps moves each trait by its target, held
                               traits are held by an offset on chat data and/or the loss; not with --tp, --dp, --stream,
-                              --classify, --teacher or --optimizer sven; docs/persona-vectors.md, section 5)
+                              --classify, --teacher or --optimizer sven; --lora-out factors the finished patch into an
+                              amql-lora-v1 adapter, e.g. with --train-only down_proj; docs/persona-vectors.md, section 5)
               amql-cli train <container-dir> --data <plain data> [--data <more> …] --classify <rules.classify.json> --out <run-dir> --steps N
                               [--classify-server <url>] [--classify-model <id>] [--classify-ahead 4096]
                               [--classify-batch <n>] [--classify-concurrency <n>] [--classify-api-key <key>]
