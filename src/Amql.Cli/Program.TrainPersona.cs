@@ -258,6 +258,7 @@ internal static partial class Program
         var stop = ResolveStopTokens(tokenizerDir, tokenizer);
         bool thinking = HasOption(args, "--think");
         var variables = EffortVariables(args);
+        int? turnEnd = TurnEndToken(template, tokenizer, stop, thinking, variables);
         var prompts = new List<PersonaAnchorMaker.Prompt>();
         void Add(string? file, bool neutral)
         {
@@ -266,19 +267,8 @@ internal static partial class Program
             var (train, held) = PersonaGenerate.Split(all, spec);
             foreach (var (ex, heldOut) in train.Select(e => (e, false)).Concat(held.Select(e => (e, true))))
             {
-                var messages = new List<ChatMessage>();
-                if (ex.System is { } s) messages.Add(new ChatMessage("system", s));
-                messages.Add(new ChatMessage("user", ex.Prompt));
-                var ids = tokenizer.EncodeToIds(template.Apply(messages, thinking, null, variables)).ToArray();
-                // The user's text within the rendered prompt: what differs from the same exchange with it empty.
-                messages[^1] = new ChatMessage("user", "");
-                var empty = tokenizer.EncodeToIds(template.Apply(messages, thinking, null, variables)).ToArray();
-                int head = 0;
-                while (head < ids.Length && head < empty.Length && ids[head] == empty[head]) head++;
-                int tail = 0;
-                while (tail < ids.Length - head && tail < empty.Length - head && ids[^(tail + 1)] == empty[^(tail + 1)]) tail++;
-                prompts.Add(new PersonaAnchorMaker.Prompt(ids, ex.Reply is { } r ? tokenizer.EncodeToIds(r).ToArray() : null, neutral, heldOut,
-                    (head, ids.Length - head - tail)));
+                var (ids, span) = RenderPersonaPrompt(template, tokenizer, ex.System, ex.Prompt, thinking, variables);
+                prompts.Add(new PersonaAnchorMaker.Prompt(ids, ex.Reply is { } r ? GivenReply(tokenizer, r, turnEnd) : null, neutral, heldOut, span));
             }
         }
         Add(spec.Prompts?.Persona, neutral: false);
@@ -292,8 +282,69 @@ internal static partial class Program
         // The lead between prompt and reply as the persona tools give it (an empty reasoning block where the model would think).
         int[] Lead(int[] prompt, float[] logits) =>
             ReplyLead(template, tokenizer, logits, tokenizer.Decode(prompt.ToList()), thinking, variables).ToArray();
-        return PersonaAnchorMaker.Make(model, prompts, Lead, stop, maxTokens, o.SeqLen, Math.Max(1, o.Batch),
-            n => { if (n % 50 == 0 || n == prompts.Count) Console.WriteLine($"persona:   {n}/{prompts.Count} answered"); });
+        return MakeAnchors(() => PersonaAnchorMaker.Make(model, prompts, Lead, stop, maxTokens, o.SeqLen, Math.Max(1, o.Batch),
+            n => { if (n % 50 == 0 || n == prompts.Count) Console.WriteLine($"persona:   {n}/{prompts.Count} answered"); }));
+    }
+
+    private static List<PersonaAnchor> MakeAnchors(Func<List<PersonaAnchor>> make)
+    {
+        try
+        {
+            return make();
+        }
+        catch (InvalidOperationException e)
+        {
+            throw new CliException($"persona: {e.Message}; shorten the prompt or raise --seq-len (anchors take half of it for the prompt)");
+        }
+    }
+
+    /// <summary>A persona exchange rendered with the chat template as a prompt, and the span of the user's own text in
+    /// it (what differs from the same exchange with that text empty), where a long prompt is shortened.</summary>
+    private static (int[] Ids, (int, int) Span) RenderPersonaPrompt(ChatTemplate template, HfTokenizer tokenizer, string? system, string prompt,
+        bool thinking, IReadOnlyDictionary<string, System.Text.Json.JsonElement>? variables)
+    {
+        var messages = new List<ChatMessage>();
+        if (system is { } s) messages.Add(new ChatMessage("system", s));
+        messages.Add(new ChatMessage("user", prompt));
+        var ids = tokenizer.EncodeToIds(template.Apply(messages, thinking, null, variables)).ToArray();
+        messages[^1] = new ChatMessage("user", "");
+        var empty = tokenizer.EncodeToIds(template.Apply(messages, thinking, null, variables)).ToArray();
+        int head = 0;
+        while (head < ids.Length && head < empty.Length && ids[head] == empty[head]) head++;
+        int tail = 0;
+        while (tail < ids.Length - head && tail < empty.Length - head && ids[^(tail + 1)] == empty[^(tail + 1)]) tail++;
+        return (ids, (head, ids.Length - head - tail));
+    }
+
+    /// <summary>The token the chat template closes an assistant turn with (one of the stop tokens: the first after the
+    /// reply in a rendered exchange), or null when it closes with none. Every anchor and data reply ends with it, as a
+    /// greedy reply ends with the stop token it stopped on.</summary>
+    private static int? TurnEndToken(ChatTemplate template, HfTokenizer tokenizer, IReadOnlySet<int> stop, bool thinking,
+        IReadOnlyDictionary<string, System.Text.Json.JsonElement>? variables)
+    {
+        try
+        {
+            var open = tokenizer.EncodeToIds(template.Apply([new ChatMessage("user", "u")], thinking, null, variables)).ToArray();
+            var closed = tokenizer.EncodeToIds(template.Apply([new ChatMessage("user", "u"), new ChatMessage("assistant", "x")], thinking, null, variables)).ToArray();
+            int i = 0;
+            while (i < open.Length && i < closed.Length && open[i] == closed[i]) i++;
+            for (; i < closed.Length; i++)
+            {
+                if (stop.Contains(closed[i])) return closed[i];
+            }
+        }
+        catch (ChatTemplateException)
+        {
+        }
+        return null;
+    }
+
+    /// <summary>A given reply (an anchor's own or a data completion) as tokens, closed with the turn's end token.</summary>
+    private static int[] GivenReply(HfTokenizer tokenizer, string text, int? turnEnd)
+    {
+        var ids = tokenizer.EncodeToIds(text).ToList();
+        if (turnEnd is { } end && (ids.Count == 0 || ids[^1] != end)) ids.Add(end);
+        return ids.ToArray();
     }
 
     /// <summary>Mode data's sequences: each {prompt, completion} line of <c>--persona-data</c> (persona generate's output:
@@ -313,6 +364,7 @@ internal static partial class Program
         var template = ChatTemplate.Load(tokenizerDir) ?? throw new CliException("the container has no chat template: the persona's data are chat exchanges");
         bool thinking = HasOption(args, "--think");
         var variables = EffortVariables(args);
+        int? turnEnd = TurnEndToken(template, tokenizer, ResolveStopTokens(tokenizerDir, tokenizer), thinking, variables);
         var prompts = new List<PersonaAnchorMaker.Prompt>();
         int line = 0;
         foreach (string raw in File.ReadLines(p.Data!))
@@ -324,17 +376,14 @@ internal static partial class Program
             {
                 throw new CliException($"{p.Data}:{line}: each line needs prompt and completion (persona generate writes them)");
             }
-            var messages = new List<ChatMessage>();
-            if (node["system"]?.GetValue<string>() is { } system) messages.Add(new ChatMessage("system", system));
-            messages.Add(new ChatMessage("user", prompt));
-            prompts.Add(new PersonaAnchorMaker.Prompt(tokenizer.EncodeToIds(template.Apply(messages, thinking, null, variables)).ToArray(),
-                tokenizer.EncodeToIds(completion).ToArray(), false, false));
+            var (ids, span) = RenderPersonaPrompt(template, tokenizer, node["system"]?.GetValue<string>(), prompt, thinking, variables);
+            prompts.Add(new PersonaAnchorMaker.Prompt(ids, GivenReply(tokenizer, completion, turnEnd), false, false, span));
         }
         if (prompts.Count == 0) throw new CliException($"{p.Data} holds no replies");
         int[] Lead(int[] prompt, float[] logits) =>
             ReplyLead(template, tokenizer, logits, tokenizer.Decode(prompt.ToList()), thinking, variables).ToArray();
         Console.WriteLine($"persona:   {prompts.Count} steered replies from {p.Data}");
-        return PersonaAnchorMaker.Make(model, prompts, Lead, new HashSet<int>(), int.MaxValue, o.SeqLen, Math.Max(1, o.Batch));
+        return MakeAnchors(() => PersonaAnchorMaker.Make(model, prompts, Lead, new HashSet<int>(), int.MaxValue, o.SeqLen, Math.Max(1, o.Batch)));
     }
 
     /// <summary>Mode teacher's rollouts: an on-policy distiller (as <c>--teacher</c> runs) whose teacher is the base

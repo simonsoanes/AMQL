@@ -218,6 +218,8 @@ public sealed class TrainPersonaDetailTests(ITestOutputHelper output) : IDisposa
         Assert.Equal(4, whole[^1]);
     }
 
+    /// <summary>A greedy reply keeps the stop token it ended on; a model that stops at once has an empty reply and
+    /// is refused (a lone stop token is no reply).</summary>
     [Fact]
     public void The_Stop_Token_Ends_An_Anchors_Reply_And_Is_Kept()
     {
@@ -225,12 +227,21 @@ public sealed class TrainPersonaDetailTests(ITestOutputHelper output) : IDisposa
         using var _c = c;
         using var _s = store;
         using var model = new TrainableModel(plan, store, new CpuBackend(2), new TrainSelection(), 32);
-        // Every token stops: each reply is the one stop token the model chose.
-        var stop = Enumerable.Range(0, 40).ToHashSet();
-        var anchors = PersonaAnchorMaker.Make(model, [new PersonaAnchorMaker.Prompt([0, 5, 6, 7], null, false, false)], (_, _) => [], stop, 8, 16, 1);
-        Assert.Equal(5, anchors[0].Tokens.Length);
-        Assert.Equal([false, false, false, false, true], anchors[0].Reply);
-        Assert.Contains(anchors[0].Tokens[^1], stop);
+        // A prompt whose greedy continuation (nothing stopping it) brings a new token after its first; stop there.
+        var (prompt, free, k) = Enumerable.Range(1, 39).Select(a =>
+        {
+            var q = new PersonaAnchorMaker.Prompt([0, a, 6, 7], null, false, false);
+            var f = PersonaAnchorMaker.Make(model, [q], (_, _) => [], new HashSet<int>(), 8, 16, 1)[0].Tokens[4..];
+            int at = Enumerable.Range(1, f.Length - 1).FirstOrDefault(i => !f[..i].Contains(f[i]));
+            return (q, f, at);
+        }).First(x => x.at > 0);
+        var anchors = PersonaAnchorMaker.Make(model, [prompt], (_, _) => [], new HashSet<int> { free[k] }, 8, 16, 1);
+        Assert.Equal(free[..(k + 1)], anchors[0].Tokens[4..]);
+        Assert.Equal(free[k], anchors[0].Tokens[^1]);
+        // Every token stops: the reply would be the stop token alone.
+        var e = Assert.Throws<InvalidOperationException>(() =>
+            PersonaAnchorMaker.Make(model, [prompt], (_, _) => [], Enumerable.Range(0, 40).ToHashSet(), 8, 16, 1));
+        Assert.Contains("empty reply", e.Message, StringComparison.Ordinal);
     }
 
     [Fact]

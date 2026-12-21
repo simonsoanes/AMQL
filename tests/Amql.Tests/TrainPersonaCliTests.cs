@@ -266,6 +266,11 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
         {
             var kept = PersonaAnchorMaker.Load(Path.Combine(straight, PersonaTrainer.AnchorsDir, "data.jsonl"));
             Assert.Equal(6, kept.Count);
+            // Every completion closed with the template's turn-end token (the same one, after different texts).
+            using var generation = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Fixture, "generation_config.json")));
+            var eos = generation.RootElement.GetProperty("eos_token_id");
+            var stops = eos.ValueKind == System.Text.Json.JsonValueKind.Array ? eos.EnumerateArray().Select(e => e.GetInt32()).ToHashSet() : [eos.GetInt32()];
+            Assert.All(kept, a => Assert.Contains(a.Tokens[^1], stops));
         }
         else
         {

@@ -106,7 +106,9 @@ public static class PersonaAnchorMaker
             {
                 var p = prompts[chunk[b]];
                 var reply = tokens[b].Select((_, t) => t >= replyStart[b]).ToArray();
-                if (!reply.Any(r => r))
+                // A generated reply that is only the stop token is empty: the model stopped at once.
+                bool onlyStop = p.Reply is null && tokens[b].Count - replyStart[b] == 1 && stop.Contains(tokens[b][^1]);
+                if (!reply.Any(r => r) || onlyStop)
                 {
                     throw new InvalidOperationException($"prompt {chunk[b] + 1} has an empty reply (the model stopped at once, or the prompt fills the sequence)");
                 }
