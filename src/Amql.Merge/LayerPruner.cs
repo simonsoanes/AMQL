@@ -603,6 +603,18 @@ public static class LayerPruner
         }, ViJson.Options);
         if (options.Reduction != null)
             extra["optimise"] = JsonSerializer.SerializeToElement(options.Reduction, ViJson.Options);
+        // A conversion record (MixerConversion) names layers: renumbered to the kept stack, dropped ones removed.
+        if (extra.TryGetValue("convert", out var convert) && convert.ValueKind == JsonValueKind.Object &&
+            convert.TryGetProperty("layers", out var convertLayers) && convertLayers.ValueKind == JsonValueKind.Array)
+        {
+            var record = JsonNode.Parse(convert.GetRawText())!.AsObject();
+            var kept = new JsonArray();
+            foreach (int l in convertLayers.EnumerateArray().Select(e => e.GetInt32()))
+                if (l >= 0 && l < dropped.Length && !dropped[l])
+                    kept.Add(l - dropped.Take(l).Count(d => d));
+            record["layers"] = kept;
+            extra["convert"] = JsonSerializer.SerializeToElement(record, ViJson.Options);
+        }
 
         return new Vindex3Index
         {

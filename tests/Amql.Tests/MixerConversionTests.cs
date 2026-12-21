@@ -229,6 +229,55 @@ public class MixerConversionTests
         static int[] windows6() => [5, 9, 12, 3, 30, 7, 11];
     }
 
+    /// <summary>The initial mapping, tensor by tensor, on GQA attention (4 query heads over 2 KV heads of 16).</summary>
+    [Fact]
+    public void Initialisation_maps_attention_weights_exactly()
+    {
+        using var dir = new TempDir();
+        string source = Encode(dir, "llama");
+        var (c, s, plan) = Open(source);
+        using (c)
+        using (s)
+        {
+            var a = plan.Layers[1].Attention!;
+            var g = MixerConversion.GeometryFor(Primary(c).Execution!, a);
+            var m = MixerConversion.Initialise(s, a, g, 1, plan.HiddenSize);
+            int hidden = plan.HiddenSize, d = a.HeadDim, qGroup = a.NumQHeads / a.NumKvHeads;
+            Assert.Equal(2, qGroup);
+            var wq = s.ResolveWidened(a.QProj).Values;
+            var wk = s.ResolveWidened(a.KProj).Values;
+            var wv = s.ResolveWidened(a.VProj).Values;
+            var wo = s.ResolveWidened(a.OProj).Values;
+            var qkv = m.Tensors["in_proj_qkv.weight"].Values;
+            Assert.Equal(new long[] { g.ConvDim, hidden }, m.Tensors["in_proj_qkv.weight"].Shape);
+            float[] Row(float[] w, int r) => w.AsSpan(r * hidden, hidden).ToArray();
+            for (int h = 0; h < a.NumQHeads; h++)
+                for (int i = 0; i < d; i++)
+                {
+                    Assert.Equal(Row(wq, h * d + i), Row(qkv, h * d + i));
+                    Assert.Equal(Row(wk, (h / qGroup) * d + i), Row(qkv, g.KeyDim + h * d + i));
+                    Assert.Equal(Row(wv, (h / qGroup) * d + i), Row(qkv, 2 * g.KeyDim + h * d + i));
+                }
+            var conv = m.Tensors["conv1d.weight"];
+            Assert.Equal(new long[] { g.ConvDim, 1, g.ConvKernel }, conv.Shape);
+            for (int ch = 0; ch < g.ConvDim; ch++)
+                for (int k = 0; k < g.ConvKernel; k++)
+                    Assert.Equal(k == g.ConvKernel - 1 ? 1f : 0f, conv.Values[ch * g.ConvKernel + k]);
+            // No output gate: z = 0 under a sigmoid gate (½), compensated by a norm weight of 2.
+            Assert.All(m.Tensors["in_proj_z.weight"].Values, v => Assert.Equal(0f, v));
+            Assert.All(m.Tensors["norm.weight"].Values, v => Assert.Equal(2f, v));
+            Assert.All(m.Tensors["in_proj_a.weight"].Values, v => Assert.Equal(0f, v));
+            Assert.All(m.Tensors["in_proj_b.weight"].Values, v => Assert.Equal(0f, v));
+            Assert.Equal(wo, m.Tensors["out_proj.weight"].Values);
+            var aLog = m.Tensors["A_log"].Values;
+            var dt = m.Tensors["dt_bias"].Values.Select(b => Math.Log(1 + Math.Exp(b))).ToArray();
+            Assert.Equal(0, aLog[0], 1e-6);
+            Assert.Equal(Math.Log(16), aLog[^1], 1e-5);
+            Assert.Equal(1e-3, dt[0], 1e-6);
+            Assert.Equal(1e-1, dt[^1], 1e-5);
+        }
+    }
+
     [Fact]
     public void Output_gate_becomes_z_and_hybrid_layout_is_kept()
     {
@@ -269,6 +318,21 @@ public class MixerConversionTests
             Assert.NotNull(hp.Layers[2].Attention);
             Assert.Contains("already recurrent", MixerConversion.LayerRefusal(hp, 0));
         }
+
+        // An output-gated attention cannot take a SiLU layout: its gate half is a sigmoid's input.
+        var gatedAttention = Open(source);
+        using (gatedAttention.Container) using (gatedAttention.Store)
+        {
+            var attention = gatedAttention.Plan.Layers[1].Attention!;
+            var silu = MixerConversion.GeometryFor(Primary(gatedAttention.Container).Execution!, attention) with { SigmoidGate = false };
+            Assert.Contains("SiLU", MixerConversion.GeometryRefusal(silu, attention, 1));
+        }
+
+        // A depth prune of a converted container renumbers its conversion record.
+        string pruned = Path.Combine(dir.Path, "pruned");
+        LayerPruner.Prune(dest, pruned, new PruneOptions(long.MaxValue, Reduction: Amql.Cli.Optimiser.Empty with { Drop = [0] }));
+        using var prunedContainer = Vindex3Container.Open(pruned);
+        Assert.Equal([0], prunedContainer.Index.Extra!["convert"].GetProperty("layers").EnumerateArray().Select(e => e.GetInt32()));
     }
 
     [Fact]

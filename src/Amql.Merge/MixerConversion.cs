@@ -20,6 +20,10 @@ public sealed record GdnGeometry(int KeyHeads, int KeyHeadDim, int ValueHeads, i
     public int ValueDim => ValueHeads * ValueHeadDim;
     public int ConvDim => 2 * KeyDim + ValueDim;
 
+    /// <summary>Why the GPU engine cannot run layers of this layout, or null. Such a model runs only on the managed
+    /// (CPU) runtime: <see cref="DecodeSession"/> falls back to it when the engine refuses the plan.</summary>
+    public string? EngineRefusal() => GpuEngine.LinearGeometryRefusal(KeyHeads, KeyHeadDim, ValueHeads, ValueHeadDim, ConvKernel);
+
     /// <summary>Bytes of one sequence's recurrent state: the f32 delta-rule state (value heads × dk × dv) and the
     /// f32 conv history (kernel − 1 rows of the q/k/v stream). Constant in the context length.</summary>
     public long StateBytes => 4L * ValueHeads * KeyHeadDim * ValueHeadDim + 4L * (ConvKernel - 1) * ConvDim;
@@ -63,6 +67,20 @@ public static class MixerConversion
         // …) makes the whole stack run by visit, whose path has no gated-delta layer: a converted model would not run.
         if (plan.RunsByVisit)
             return "the stack runs by visit (it has row-exact layers); the visit path has no gated-delta layers";
+        return null;
+    }
+
+    /// <summary>Why the decoder stack <paramref name="stackId"/> cannot take converted mixers, or null: every tensor
+    /// must be F32, F16 or BF16. A quantised stack (FP8, NVFP4, integer codes with their scale companions) would need
+    /// its new mixers quantised the same way, which is not done here.</summary>
+    public static string? PrecisionRefusal(OperandStore store, string stackId)
+    {
+        foreach (var name in store.TensorNames(stackId))
+        {
+            var dtype = store.DtypeOf(stackId, name);
+            if (dtype is not (Dtype.F32 or Dtype.F16 or Dtype.BF16))
+                return $"the decoder stack stores {name} as {dtype}: a quantised stack is not converted (convert the full-precision model, then quantise)";
+        }
         return null;
     }
 
@@ -114,6 +132,10 @@ public static class MixerConversion
             return $"layer {layer}: {a.NumQHeads} query heads differ from the gated-delta layout's {g.ValueHeads} value heads";
         if (g.ValueHeads % g.KeyHeads != 0 || a.NumQHeads % a.NumKvHeads != 0)
             return $"layer {layer}: head counts do not divide";
+        // The attention's output gate is a sigmoid of its gate half; under a SiLU layout that half would be read
+        // through the wrong function.
+        if (a.OutputGate && !g.SigmoidGate)
+            return $"layer {layer}: its sigmoid output gate cannot become the gated-delta layout's SiLU gate";
         return null;
     }
 
@@ -216,10 +238,11 @@ public static class MixerConversion
             a.KNorm?.Weight, a.KNorm?.Bias }.OfType<OperandRef>().Distinct();
 
     /// <summary>KV-cache bytes one softmax layer holds for a sequence of <paramref name="context"/> tokens at
-    /// <paramref name="bytesPerElement"/> (2: BF16 or F16 keys and values); a sliding window caps it.</summary>
-    public static long KvCacheBytes(AttentionOp a, long context, int bytesPerElement = 2)
+    /// <paramref name="bytesPerElement"/> (2: BF16 or F16 keys and values); a sliding window caps it
+    /// (<paramref name="window"/> when given, a plan's new window, else the layer's own).</summary>
+    public static long KvCacheBytes(AttentionOp a, long context, long? window = null, int bytesPerElement = 2)
     {
-        long positions = a.Window is { } w && w > 0 ? Math.Min(context, w) : context;
+        long positions = (window ?? a.Window) is { } w && w > 0 ? Math.Min(context, w) : context;
         int kvHeads = a.VFromK ? a.NumKvHeads : 2 * a.NumKvHeads;
         return positions * kvHeads * a.HeadDim * bytesPerElement;
     }
@@ -231,7 +254,7 @@ public static class MixerConversion
     /// into a gated-delta layer (its attention tensors replaced by the mixer's, its policy row's operator
     /// <c>linear_attention</c>, the component surface given layout <paramref name="g"/> when it had none). The stack
     /// segment, index, graph and token-map are rebuilt; every other file is copied byte for byte. Matrices and the conv
-    /// are stored in the attention projections' dtype where that is F32, BF16 or F16 (BF16 otherwise); A_log, dt_bias
+    /// are stored in the attention projections' dtype (F32, BF16 or F16: a quantised stack is refused); A_log, dt_bias
     /// and the norm in F32.
     /// </summary>
     public static void Write(string source, string dest, IReadOnlyList<ConvertedMixer> mixers, GdnGeometry g)
@@ -254,6 +277,7 @@ public static class MixerConversion
             throw new MergeException("the gated-delta layout differs from the component's existing linear layers");
 
         using var store = container.CreateOperandStore();
+        if (PrecisionRefusal(store, stack.Id) is { } precision) throw new MergeException(precision);
         var plan = Planner.Plan(container, component.Id, store);
         if (StackRefusal(plan) is { } stackWhy) throw new MergeException(stackWhy);
         var removed = new HashSet<string>(StringComparer.Ordinal);
@@ -269,12 +293,7 @@ public static class MixerConversion
             if (!TensorNames.All(m.Tensors.ContainsKey) || m.Tensors.Count != TensorNames.Length)
                 throw new MergeException($"layer {m.Layer}: the mixer does not carry exactly the gated-delta tensors");
         }
-        var matrixDtype = store.DtypeOf(stack.Id, plan.Layers[mixers[0].Layer].Attention!.QProj.TensorName) switch
-        {
-            Dtype.F32 => Dtype.F32,
-            Dtype.F16 => Dtype.F16,
-            _ => Dtype.BF16,
-        };
+        var matrixDtype = store.DtypeOf(stack.Id, plan.Layers[mixers[0].Layer].Attention!.QProj.TensorName);
 
         string stage = dest + ".partial-" + Guid.NewGuid().ToString("N");
         try
