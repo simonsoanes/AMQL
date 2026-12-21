@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Amql.Persona: the persona spec (*.persona.json) and what is done with it that needs no model:
+    reading, validating, saving and hashing it; the rules of what a spec may ask for; the vectors
+    file; the Gram solve that turns trait targets into one residual shift; composition and
+    projectOut; and the built-in catalogue of trait artefacts (personas/builtin, embedded here).
+    Capturing residual rows from a model lives in the CLI. See docs/persona-vectors.md.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Amql.Persona</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Amql.Safetensors\Amql.Safetensors.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The built-in catalogue: plain JSON a person can read, shipped inside the assembly so the
+         CLI, the trainer and Studio all see the same files wherever they are installed. -->
+    <EmbeddedResource Include="..\..\personas\builtin\*.json" LogicalName="personas.builtin.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Amql.Tests" />
+  </ItemGroup>
+
+</Project>

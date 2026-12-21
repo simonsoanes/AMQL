@@ -1,7 +1,24 @@
 # Persona vectors in training (design, 2026-12-21)
 
-Status: a design. Nothing here is built or measured. Where a statement is the paper's it says so; the
-rest is proposed, and what is a guess is called a hypothesis.
+Status: a design. Where a statement is the paper's it says so; the rest is proposed, and what is a guess
+is called a hypothesis. Nothing is measured on a real model yet.
+
+**Built so far** (section 8, pieces 1, 4 and 11): `src/Amql.Persona` (the spec: read, validate, save,
+hash; the vectors file; the Gram solve, composition and `projectOut`; the six rules; the built-in
+catalogue in `personas/builtin`, compiled in), and `amql-cli persona extract | check` in
+`src/Amql.Cli/Program.Persona.cs` and `PersonaExtract.cs` (sources `builtin`, `roles`, `examples`,
+`import`, `compose`; `describe` waits for piece 7). Where the build reads the design one way of two:
+
+- Rule 4 is checked on two shifts at each loss tap: the complete solve (which holds `good` and
+  `assistant` exactly, so it can only fail numerically), and the shift of the other traits without the
+  two built-ins. Lowering `good` by more than d through the latter is refused with the traits named;
+  for `assistant` it is a note, as "Several traits" in section 4 lets a style that leans against the
+  axis keep what is left of it.
+- The `rows` choices are `response`, `response+first` and `last-prompt`. Extraction without a judge
+  uses the model's greedy replies, one a prompt (no rollouts, no in-role or trait filter yet).
+- d (0.25) is a constant, not a spec property, so it cannot be used to widen rule 2; in `raw` units it
+  is 0.
+- The multi-turn drift conversations of piece 11 are not written yet (open question 5).
 
 The aim: a persona is a **specified point** — "+1 on trait A, −0.5 on trait B, trait C where it is now" —
 and training **creates and holds** it, so that the model behaves that way with nothing added at
