@@ -630,6 +630,146 @@ resumes from the last checkpoint. Plans that run by visit and multi-stream resid
 nodes with one node's. The reviewer's guide, with what is and is not verified, is
 [tensor-parallel-training-review.md](tensor-parallel-training-review.md).
 
+## Streaming
+
+A model whose weights, gradients and optimiser state do not fit the device (or the machine) trains with
+`--stream`: every trainable unit (a layer's dense weights, each routed expert on its own, the embedding,
+the final norm, the head) lives in the cheapest tier with room (the container for weights never changed,
+a disk store, host RAM, the device) and is read in when the walk needs it. The arithmetic is the resident
+trainer's, kernel for kernel, so a streamed run computes the same weights.
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/s --steps 200 --stream --stream-vram 4 --stream-ram 16
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/s --steps 200 --stream-plan   # units, tiers, bytes a step; stops
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/s --stream --stream-disk D:\stream 200   # the store's directory and GB
+```
+
+| Option | Default | |
+|---|---|---|
+| `--stream` | off | stream the weights, gradients and optimiser state |
+| `--stream-vram GB` | half of `--gpu-memory`, else 8 | parts the device may hold at once (activations are extra) |
+| `--stream-ram GB` | a third of free RAM, at most 64 | host copies (pinned on a GPU) |
+| `--stream-disk DIR [GB]` | `<out>/stream`, nine tenths of the drive's free space | the disk store: the run's canonical copy of every part it changed |
+| `--stream-plan` | | print the plan and stop |
+| `--stream-no-fuse` | | step every unit in a second pass, even without a clip |
+| `--stream-head HOST:PORT` | | a worker of a head's store (below) |
+
+**How a step goes.** The model's weights are storage-less until a scope reads them: the embedding, a layer's
+forward pass, its recomputed backward pass (weights and gradients), a micro-batch's final norm and head.
+When the device budget is full, the part whose next use in the walk (forward up the layers, backward down)
+is furthest away goes first, its contents copied down only when no lower tier holds them; the next two layers'
+dense units are read into host RAM in the background. A routed expert is read only when the router chose it.
+With no clip (`--clip 0`) each unit is stepped in the last micro-batch's backward pass, as soon as its
+gradient is whole (the step is fused); with the clip the global norm is needed first, so the units are
+stepped in a second pass, the norm summed in the resident order. An expert no token chose in a step is not
+read or stepped: the steps it missed are logged and replayed with a zero gradient (the resident trainer
+steps it with a zero gradient every step; AdamW and Rowan keep moving such a weight) before it is next read or
+checkpointed, so its values are the resident run's. A step whose loss is not finite is skipped as resident
+training skips it; a gradient that is not finite after a fused step has already moved some units stops the
+run at its last checkpoint (it cannot be undone).
+
+**Checkpoints are the store.** A checkpoint writes no weight or optimiser file: `stream.json` names, for
+every part, the store file holding it at that step (or that the container still holds it, or that it is
+zero) with a 64-bit checksum. A file a checkpoint names is never written again (a later change goes to a
+new file) and is deleted once no kept checkpoint names it, so the disk holds one copy of the trained parts
+plus what changed since the oldest checkpoint kept. A resume deletes the files written after its checkpoint.
+`train export` reads the store a weight at a time. A streamed run resumes only streamed, a resident one only
+resident (each refuses the other's checkpoint).
+
+**Refused:** `--tp`, `--teacher`, Sven and SOAP-Muon (AdamW and Rowan only), `--train-rows`,
+`--no-recompute`, models that run by visit. Packed expert stacks stay one weight of their layer's unit.
+
+### Across machines: the head streams to the workers
+
+```powershell
+amql-cli train serve-stream containers/qwen3.5-0.8b --out runs/head --listen 7410 --tp-key K --freeze embedding
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/w --stream --stream-head head:7410 --tp-key K --freeze embedding
+```
+
+The head (`train serve-stream`, the same `--optimizer`, `--freeze`, `--train-only` as the workers) holds the
+one canonical copy: the container plus its store, and the run's checkpoints (`train export runs/head`). A
+worker reads every part from the head over an Amql.Cluster link (RDMA where both ends have it, TCP otherwise,
+[cluster.md](cluster.md)), checksummed, authenticated with the cluster key, keeps the hot units in host RAM
+within `--stream-ram`, and writes each changed part back when it leaves its RAM and at every checkpoint;
+gradients mid-step stay on the worker (RAM, or `--stream-disk` as a spill directory). The worker reads no
+weight from its own container (the test checks it reads none); today it still opens one for the plan and
+shapes (a container holding only the index and segment headers is not built yet).
+
+### Data-parallel replicas (the seam)
+
+`StreamOptions.ReduceGradient` is called with each trained weight's whole gradient, unit by unit in the
+backward pass, before its square is summed and before it is stepped: a data-parallel replica sums the
+replicas' gradients there (an all-reduce per unit), and every replica then steps the same weights. Not wired
+yet: the replicas must also agree on which units a step touched (the union of their chosen experts), and only
+one of them should write a unit back to the head.
+
+### Verified
+
+`TrainStreamTests` (CPU unless named): streamed equals resident bit for bit (every loss, gradient norm and
+weight) on `qwen-lm-tiny`, `qwen3_moe`, `mixtral`, `qwen4_exp-tiny` (hyper-connections, n-gram table,
+block-sparse attention) and `qwen4_exp-nvfp4-tiny` (NVFP4-aware masters), AdamW and Rowan, `--accumulate` 1
+and 2, fused and clipped, with budgets (64 KiB device, 32 KiB host) that push every part through the disk
+store; unchosen experts caught up exactly (one 3-token sequence a step); a run paused, resumed from an
+earlier checkpoint (later files dropped) and ended equal to an unbroken one, its checkpoint exporting the
+resident patch; a worker streaming from a head over localhost TCP equal to resident, reading nothing from its
+container, the head's checkpoint exporting the resident patch, a wrong key refused. On CUDA the resident run
+does not repeat itself bit for bit (atomic gradient sums), so the CUDA test asks the streamed run to sit
+within two resident runs' spread (`qwen2_moe`, `qwen3_moe`, `mixtral`): it did, relative weight differences
+around 1e-5 against 5e-6 to 9e-6 between resident runs.
+
+Measured 2026-12-21, RTX 5090 (`--gpu-memory 16`), Qwen 3.5 0.8B, embedding frozen (498M weights trained),
+`--batch 2 --accumulate 4 --seq-len 512`, the default clip (so the two-pass step), 8 steps; every run's
+losses equal the resident run's to the four decimals printed (3.5670 at step 1, 3.2569 at step 8):
+
+| | a step | GPU above the desktop, peak | host copies, peak | moved a step |
+|---|---|---|---|---|
+| resident | 1.05 s | 11.9 GB | | |
+| `--stream-vram 12` (all fits) | 1.07 s | 11.9 GB | 1.0 GB | nothing |
+| `--stream-vram 4 --stream-ram 16` | 2.2 s | 8.5 GB | 6.3 GB | 21 GB in, 9 GB out of the device; no disk |
+| `--stream-vram 2 --stream-ram 3` | 18 s | 6.4 GB | 3.0 GB | 28 GB in, 17 GB out; disk 10.6 GB read, 6.6 GB written; 7.6 GB re-read from the container |
+
+The device figure includes the backend's pool of freed blocks (given back when an allocation fails) and the
+activations; the store held 5.6 GB. Two things set the cost: every micro-batch reads the weights twice
+(forward, recomputed backward) and moves its running gradient sums in and out, so traffic grows with
+`--accumulate`; and the copies are synchronous with the kernels (the backend's uploads are blocking
+`cudaMemcpy`; a copy stream with events would overlap them). In the 2 GB case the frozen 1 GB embedding (the
+tied head) is evicted and re-read from the container several times a step. By hand on localhost: head on the
+CPU, worker on the 5090 (`--stream-vram 2 --stream-ram 3 --seq-len 256 --accumulate 2`), 56 s a step: the
+protocol asks for one part at a time and copies through managed arrays.
+
+### A Qwen 4 35B-A3B-sized model (computed, not run)
+
+From the segment headers of `containers/Qwen4-35B-A3B-nvfp4-gptq` (shapes only): 40 layers, 256 routed
+experts a layer of 3.15M weights each (gate, up, down 2048×512: 32.2B in all), 45.9M dense weights a layer
+(1.8B), embedding and head 0.51B each, and hashed n-gram tables of 20.5B. This trainer keeps f32 masters and
+AdamW's two moments (16 B a weight with its gradient):
+
+| | weights | f32 master | AdamW state | gradient |
+|---|---|---|---|---|
+| routed experts | 32.2B | 129 GB | 258 GB | while touched |
+| dense layers | 1.8B | 7.3 GB | 14.7 GB | |
+| embedding + head | 1.0B | 4.1 GB | 8.1 GB | |
+| n-gram tables (freeze them) | 20.5B | 82 GB | 164 GB | |
+
+With the n-gram tables frozen the store holds about 420 GB (masters and state), on NVMe. One layer computing
+holds its dense unit and the experts its tokens chose, with their gradients: at most 6.8 GB (all 256), well
+inside a 5090 or a GB10. Every expert used in a step is read for the forward pass and again for the backward
+and has its state read and written for the step: with all experts touched, about 560 GB in and 420 GB out of
+the lower tiers a step (with `--accumulate 1`), roughly two minutes a step at 7 GB/s of NVMe, most of it the
+optimiser state. Fewer tokens a step touch fewer experts, and an untouched expert costs nothing until it is
+next chosen (its missed steps are replayed then, in one read and one write). Two GB10 nodes (128 GB each)
+could hold most of the 140 GB of masters in RAM between them; the state is what does not fit anywhere but disk. Narrower
+optimiser state (BF16 or 8-bit moments) is the next lever and is not built (it would no longer be
+bit-identical to the resident run).
+
+### Not verified, not built
+
+No run on two machines (the network tier ran over localhost TCP only; RDMA untested). No skeleton container
+for workers. Copies are not overlapped with compute (no copy stream); the host-RAM prefetch runs in a
+thread. The embedding and head are whole units (not split by row ranges). Gradient spill is f32 (BF16 would
+break bit-identity). The data-parallel seam is not wired. Native NVFP4 training plugs in through the unit
+store (a part is opaque floats plus the optimiser's kernel); today's NVFP4-aware masters are what was tested.
+
 ## In AMQL Studio
 
 The desktop app has a **Train** page (and the text UI the same page, Alt+4) that runs these commands for

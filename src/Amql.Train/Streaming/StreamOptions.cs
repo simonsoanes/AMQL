@@ -36,5 +36,13 @@ public sealed class StreamOptions
     /// </summary>
     public IStreamRemote? Remote { get; set; }
 
+    /// <summary>
+    /// The data-parallel seam: called with each trained weight's whole gradient for the step (resident on this node's
+    /// device), before its square is summed and before the weight is stepped, unit by unit in the backward pass. A
+    /// data-parallel replica sums the replicas' gradients here (an all-reduce per unit), so every replica steps the
+    /// same weights. Not used by this code yet: see docs/training.md, "Streaming".
+    /// </summary>
+    public Action<Parameter, Tensor>? ReduceGradient { get; set; }
+
     public static string Gb(long bytes) => $"{bytes / (double)(1L << 30):F2} GB";
 }

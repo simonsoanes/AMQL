@@ -175,6 +175,11 @@ public sealed partial class ParameterStream
         foreach (var sp in Trained(unit))
         {
             Acquire(sp.G!, scope);
+            if (_o.ReduceGradient is { } reduce)
+            {
+                reduce(sp.P, sp.P.Grad!);
+                Modified(sp.G!);
+            }
             _sum[sp.TrainIndex] = _b.SumSquares(sp.P.Grad!);
         }
         unit.Finalized = true;
