@@ -46,7 +46,8 @@ public sealed partial class TrainableModel
         for (int l = 0; l < p.Layers.Count; l++)
         {
             int layer = l;
-            x = RecomputeLayers
+            x = Stream is not null ? StreamedLayer(tape, x, layer, (t, input) => HyperLayer(t, input, layer, batch, ids))
+                : RecomputeLayers
                 ? Ops.Recompute(tape, x, (t, input) => HyperLayer(t, input, layer, batch, ids))
                 : HyperLayer(tape, x, layer, batch, ids);
         }
@@ -343,9 +344,13 @@ public sealed partial class TrainableModel
             W(op.Up, op.Width, op.Lowrank);
             Wo(op.Inject, op.Streams, op.Width);
         }
+        string scope = Parameters.Scope;
+        Parameters.Scope = FinalUnit;
         Hc(_plan.FinalMixer);
-        foreach (var layer in _plan.Layers)
+        for (int l = 0; l < _plan.Layers.Count; l++)
         {
+            var layer = _plan.Layers[l];
+            Parameters.Scope = LayerUnit(l);
             Hc(layer.MixerHyperConnection);
             Hc(layer.FfnHyperConnection);
             if (layer.Ngram is { } ng)
@@ -362,6 +367,7 @@ public sealed partial class TrainableModel
                 W(ng.Conv, ng.Width, ng.Surface.ConvKernel);
             }
         }
+        Parameters.Scope = scope;
     }
 
     private void LoadIndexerWeights(SparseIndexerOp ix, int hidden)

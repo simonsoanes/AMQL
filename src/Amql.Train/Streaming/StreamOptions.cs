@@ -1,0 +1,33 @@
+namespace Amql.Train;
+
+/// <summary>
+/// How a streamed run (<see cref="ParameterStream"/>) places its weights, gradients and optimiser state: a byte budget
+/// for each tier below the container (the device, host RAM, the disk store) and whether a unit's optimiser step is
+/// fused into its backward pass. docs/training.md, "Streaming".
+/// </summary>
+public sealed class StreamOptions
+{
+    /// <summary>Bytes of weights, gradients and optimiser state the device may hold at once (activations are extra).</summary>
+    public long DeviceBytes { get; set; } = 8L << 30;
+
+    /// <summary>Bytes of copies host RAM may hold (pinned when the device is a GPU).</summary>
+    public long HostBytes { get; set; } = 16L << 30;
+
+    /// <summary>The directory of the disk store (the run's canonical copy of every unit it has changed).</summary>
+    public string? DiskDirectory { get; set; }
+
+    /// <summary>Bytes the disk store may hold.</summary>
+    public long DiskBytes { get; set; } = 256L << 30;
+
+    /// <summary>
+    /// Fuse each unit's optimiser step into the backward pass of the step's last micro-batch: one pass over the units
+    /// instead of two. Exact only without the global-norm clip (the norm is not known until every gradient is), so it
+    /// is taken only when <see cref="TrainOptions.ClipNorm"/> is 0; otherwise the step is a second pass.
+    /// </summary>
+    public bool Fuse { get; set; } = true;
+
+    /// <summary>Layers ahead of the one computing whose dense units are read into host RAM in the background.</summary>
+    public int Prefetch { get; set; } = 2;
+
+    public static string Gb(long bytes) => $"{bytes / (double)(1L << 30):F2} GB";
+}
