@@ -43,8 +43,31 @@ All routes need the server's API key like the other `/amql` management routes. R
 --schedule --min-lr --weight-decay --clip --eval-every --save-every --save-minutes --keep --seed
 --tf32 --no-recompute --threads --max-minutes --component --data-mix --optimizer --sven-rank --sven-rtol
 --sven-kappa --soap-frequency --soap-ns-steps --soap-no-sqrt --soap-max-dim --rowan-trust
---rowan-unit-gain`); anything else, or anything naming a
-path (`--data --eval --out --patch --tp*`), is 400 `invalid_argument` naming it.
+--rowan-unit-gain`, and the persona options `--persona-mode --persona-share --persona-gate --persona-lambda
+--persona-mu --persona-taps --persona-hold --persona-hold-gain --persona-hold-max --persona-measure-every
+--persona-reextract-every`); anything else, or anything naming a
+path (`--data --eval --out --patch --tp* --persona --persona-data`), is 400 `invalid_argument` naming it.
+
+**A persona** (docs/persona-vectors.md, section 5): `PUT /amql/training/runs/{name}/persona/{path}` sends
+the spec and the files of its folder (paths of up to six names of letters, digits, `.`, `_`, `-`; nothing
+outside), and the start passes `--persona <the one *.persona.json at the top>`. Persona options without a
+spec, two specs, and `--persona-mode teacher` (local only, as `--teacher` is) are 400 `invalid_argument`.
+
+**Persona runs** (`src/Amql.Server/PersonaRunRoutes.cs`), for the Persona page's Profile, Measure, Bake and
+Flag, in `<--train-runs>/.persona-runs/<name>/`, under the same supervisor (one run of any kind at a time):
+
+| Route | What it does |
+|---|---|
+| `GET /amql/persona-runs` | the runs: `{ name, command, container, judge, state, exitCode, message, started }` |
+| `PUT /amql/persona-runs/{name}/input/{path}` | the spec and its folder, or flag's `data.jsonl` |
+| `POST /amql/persona-runs/{name}` | `{ command: profile\|measure\|bake\|flag, container, arguments[], judge?: "<server>[:model]", judgeKey? }` → 201 |
+| `GET …/{name}`, `…/output?from=N`, `…/files`, `…/files/{path}`, `POST …/stop`, `DELETE …/{name}` | as training runs |
+
+The server writes the paths: the store's container, `--spec input/<spec>`, the output in `result/`
+(`profile: <container>.persona-profile.json`, `measure: measure.json`, `bake: persona.safetensors`, `flag:
+flagged.jsonl`). `arguments` has an allow-list per command (equal to Studio's `PersonaCommands.RemoteOptions`,
+held together by a test); `judge` must be http(s); `judgeKey` reaches the child as `AMQL_JUDGE_API_KEY` only,
+and no inherited judge or generator key does. Exit code 1 from measure (a failing row) is *finished*.
 
 RunInfo: `{ name, state: new|starting|running|pausing|paused|finished|failed|stopped|interrupted,
 container, step, totalSteps, checkpointStep, exitCode?, message?, started, nodes? }`; state comes from
