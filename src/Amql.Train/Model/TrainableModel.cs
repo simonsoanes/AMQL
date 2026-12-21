@@ -28,6 +28,9 @@ public sealed class TokenBatch
     public float[]? SampleLogprobs { get; init; }
 
     public int TargetCount => Targets.Count(t => t >= 0);
+
+    /// <summary>Every sequence is a chat exchange (<see cref="TrainSequence.Chat"/>).</summary>
+    public bool Chat { get; init; }
 }
 
 /// <summary>
@@ -367,7 +370,8 @@ public sealed partial class TrainableModel : IDisposable
         if (p.RunsByVisit)
         {
             x = Visits(tape, x, batch);
-            return Norm(tape, x, p.FinalNorm!, p.HiddenSize);
+            // A pass that stops at a tap (TrainableModel.Persona.cs) ends at that tap's residual.
+            return _stoppedAtTap ? x : Norm(tape, x, p.FinalNorm!, p.HiddenSize);
         }
         if (p.FinalMixer is not null)
         {
@@ -380,6 +384,15 @@ public sealed partial class TrainableModel : IDisposable
                 : RecomputeLayers
                 ? Ops.Recompute(tape, x, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq))
                 : Layer(tape, x, layer, batch.Batch, batch.Seq);
+            // Tap l (TrainableModel.Persona.cs): nothing at all unless hooks are set.
+            if (Hooks is not null)
+            {
+                x = AtTap(tape, x, l);
+                if (_stoppedAtTap)
+                {
+                    return x;
+                }
+            }
         }
         return Norm(tape, x, p.FinalNorm!, p.HiddenSize);
     }
@@ -399,6 +412,7 @@ public sealed partial class TrainableModel : IDisposable
         int hidden = _plan.HiddenSize;
         var h = lp.PreAttentionNorm is { } pre ? Norm(tape, x, pre, hidden) : x;
         Var mix = Mixer(tape, h, lp, batch, seq);
+        MixerProbe?.Invoke(l, h, mix);
         if (lp.PostAttentionNorm is { } post)
         {
             mix = Norm(tape, mix, post, hidden);
@@ -430,6 +444,17 @@ public sealed partial class TrainableModel : IDisposable
         }
         return x;
     }
+
+    /// <summary>
+    /// Called with each layer's mixer input (after its input norm) and the mixer's output (before any output norm), in
+    /// the layer-major path: for capturing what a mixer computes (attention transfer, <c>convert-mixer</c>). Read the
+    /// values inside the call; the tape may free them afterwards.
+    /// </summary>
+    public Action<int, Var, Var>? MixerProbe { get; set; }
+
+    /// <summary>Layer <paramref name="layer"/>'s token mixer alone on <paramref name="h"/> ([batch·seq, hidden], its
+    /// input norm already applied): what <see cref="Hidden"/> adds to the residual before any output norm.</summary>
+    public Var MixerOf(Tape tape, Var h, int layer, int batch, int seq) => Mixer(tape, h, _plan.Layers[layer], batch, seq);
 
     /// <summary>The token mixer the layer carries: linear attention, a short conv or softmax attention.</summary>
     private Var Mixer(Tape tape, Var h, LayerPlan lp, int batch, int seq) =>

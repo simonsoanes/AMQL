@@ -1,4 +1,4 @@
-# AMQLInferenceServer: amql-server with the CUDA backend (libamql_cuda.so).
+# AMQLInferenceServer: amql-server with the CUDA backend (libamql_cuda.so, and libamql_micro.so for micromodels).
 #
 #   docker build -t amql-inference-server .
 #   docker build --build-arg CUDA_ARCH=sm_121 -t amql-inference-server .   # DGX Spark (GB10)
@@ -27,6 +27,10 @@ COPY native/amql_cuda/*.cu native/amql_cuda/*.h native/amql_cuda/*.cuh native/am
 RUN sed -i 's/\r$//' build-cuda.sh build-objects.sh binary-cache.sh \
  && chmod +x build-cuda.sh build-objects.sh binary-cache.sh \
  && AMQL_CACHE=0 CUDA_ARCH=${CUDA_ARCH} ./build-cuda.sh
+# The micromodel GPU library (its own small .so; includes amql_gpu.h from amql_cuda above).
+WORKDIR /src/native/amql_micro
+COPY native/amql_micro/amql_micro.cu native/amql_micro/build-micro.sh ./
+RUN sed -i 's/\r$//' build-micro.sh && chmod +x build-micro.sh && CUDA_ARCH=${CUDA_ARCH} ./build-micro.sh
 
 # ── Server (self-contained .NET publish) ─────────────────────────────
 FROM ubuntu:24.04 AS server
@@ -41,13 +45,14 @@ ENV DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
 WORKDIR /src
 COPY . .
 COPY --from=native /src/native/amql_cuda/bin/libamql_cuda.so native/amql_cuda/bin/
+COPY --from=native /src/native/amql_micro/bin/libamql_micro.so native/amql_micro/bin/
 RUN case "$(uname -m)" in x86_64) rid=linux-x64 ;; aarch64) rid=linux-arm64 ;; *) exit 1 ;; esac \
  && dotnet publish src/Amql.Cli/Amql.Cli.csproj -c Release -r $rid --self-contained true \
       -p:PublishSingleFile=false -o /app -nologo \
  && dotnet publish src/Amql.Server/Amql.Server.csproj -c Release -r $rid --self-contained true \
       -p:PublishSingleFile=false -o /app -nologo \
- && rm -f /app/amql_cuda.dll /app/amql_hip.dll \
- && cp native/amql_cuda/bin/libamql_cuda.so /app/
+ && rm -f /app/amql_cuda.dll /app/amql_hip.dll /app/amql_micro.dll \
+ && cp native/amql_cuda/bin/libamql_cuda.so native/amql_micro/bin/libamql_micro.so /app/
 
 # ── Runtime ──────────────────────────────────────────────────────────
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-${UBUNTU}

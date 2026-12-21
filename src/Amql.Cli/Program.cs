@@ -340,6 +340,7 @@ internal static partial class Program
                 "create-model" => CreateModel(args[1..]),
                 "strip" => Strip(args[1..]),
                 "optimise" or "optimize" => Optimise(args[1..]),
+                "convert-mixer" => ConvertMixerCommand(args[1..]),
                 "weights" => Weights(args[1..]),
                 _ => throw new CliException($"unknown command '{args[0]}'"),
             };
@@ -396,7 +397,7 @@ internal static partial class Program
     {
         "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
         "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "dynamic-adapters", "convert-to-classifier",
-        "convert-to-embedding", "export-onnx", "create-model", "strip", "optimise", "optimize", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block",
+        "convert-to-embedding", "export-onnx", "create-model", "strip", "optimise", "optimize", "convert-mixer", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block",
         "tokenizer",
     };
     private static System.Threading.Timer? _watchdog;
@@ -3383,8 +3384,15 @@ internal static partial class Program
                               are not sent again (HF_TOKEN with write access, or 'huggingface-cli login')
               amql-cli strip <container-dir> --keep <encoding> [--out <slim-dir>]   slim copy
               amql-cli optimise <container-dir> --suite cases.json [--margin 0.05] [--judge self|<teacher> | --decision <model>] [--report trials.json] [--out <dir>]
-                  [--goal size|speed|structure] [--min-layers N] [--max-trials N] [--mixer softmax|linear_attention] [--windows 512,128] [--width-percent N]
+                  [--goal size|speed|structure|memory] [--min-layers N] [--max-trials N] [--mixer softmax|linear_attention] [--windows 512,128] [--width-percent N]
+                  [--convert calibration.txt [--convert-steps N] [--convert-tokens N] [--convert-distill N]]
+                                         --convert: also trial softmax layers converted to trained gated-delta (recurrent) layers
               amql-cli optimise <container-dir> --from-report trials.json --out <dir>
+              amql-cli convert-mixer <container-dir> --layers 1,2 --calibration text.txt --out <dir> [--steps 200] [--tokens 8192]
+                  [--seq-len 128] [--lr 1e-3] [--distill N] [--distill-lr 1e-4] [--device cpu|cuda] [--weights mixers.safetensors [--force]]
+                  [--scratch <dir>] [--allow-cpu-only]   (--allow-cpu-only: a layout the GPU engine cannot run, e.g. head dim 16)
+                                         softmax attention layers into gated-delta layers, initialised from the attention
+                                         projections and trained to reproduce them (attention transfer), optionally distilled
               amql-cli weights <container-dir> [list] [--object <id>] [--match <text>]   every tensor: dtype, shape, bytes (headers only)
               amql-cli weights <container-dir> stats|show|dump <object> <tensor> [--rows a:b] [--count n] [--out f.npy] [--raw] [--chunk-mb 16]
                                          read one tensor a chunk of rows at a time (memory stays at one chunk)
@@ -3643,6 +3651,21 @@ internal static partial class Program
                               (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher
                               grades every token, and the student learns from the per-token reverse KL; --batch counts
                               prompts, each giving --samples sequences)
+              amql-cli train <container> --data <file> --out <run-dir> --persona <spec.persona.json> (--steps N | --epochs N)
+                              [--persona-mode pin|counter|data|teacher] [--persona-share 0.25] [--persona-lambda 1] [--persona-mu 1]
+                              [--persona-data <steered.jsonl>] (mode data: persona generate's output)
+                              [--persona-teacher-scale 1] [--persona-samples 4] (mode teacher: on-policy from the steered base)
+                              [--persona-taps 12,18] [--persona-hold both|offset|loss|none] [--persona-hold-gain 0.5]
+                              [--persona-hold-max 2] [--persona-measure-every 10] [--persona-gate] [--persona-max-tokens 64]
+                              [--think] [--effort <e>] [--lora-out <dir> --patch-only [--lora-rank 8] [--lora-alpha 16]]
+                              [--confine <dir>] (the spec, its vectors and every file it names, and --persona-data,
+                              must be inside <dir>; a server passes it for a spec a client sent)
+                              and the options above
+                              (a persona trained into the weights: anchors are the spec's prompts with the model's own
+                              greedy replies; an activation loss at the loss taps moves each trait by its target, held
+                              traits are held by an offset on chat data and/or the loss; not with --tp, --dp, --stream,
+                              --classify, --teacher or --optimizer sven; --lora-out factors the finished patch into an
+                              amql-lora-v1 adapter, e.g. with --train-only down_proj; docs/persona-vectors.md, section 5)
               amql-cli train <container-dir> --data <plain data> [--data <more> …] --classify <rules.classify.json> --out <run-dir> --steps N
                               [--classify-server <url>] [--classify-model <id>] [--classify-ahead 4096]
                               [--classify-batch <n>] [--classify-concurrency <n>] [--classify-api-key <key>]

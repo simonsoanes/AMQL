@@ -111,6 +111,9 @@ public static class TuiApp
             rows = rr;
         }
         Directory.CreateDirectory(dir);
+        // Nothing a snapshot run does is written: not the settings, not a page's history (set AMQL_STUDIO_SETTINGS
+        // too, to read them from a folder of its own).
+        SettingsWrites.Off = true;
         Configure();
         Step("create");
         using IApplication app = Application.Create();

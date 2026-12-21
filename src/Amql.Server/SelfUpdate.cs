@@ -220,6 +220,12 @@ internal static class SelfUpdate
             await WaitDrainedAsync(registry, TimeSpan.FromMinutes(req.DrainMinutes));
             run.Say("drained; spawning successor");
             run.Phase = "replacing";
+            // micromodels learn in memory: their final weights reach their containers now, and nothing writes them
+            // after, so the successor opens each as this process left it even if it starts before this one exits
+            if (registry.CloseMicromodelsForHandover() is var micro and > 0)
+            {
+                run.Say($"{micro} micromodel(s) checkpointed and closed for the successor");
+            }
             SpawnSuccessor(run, runFrom, registry, app);
             // Let the successor bind the port we are about to release.
             await Task.Delay(500);
@@ -311,6 +317,23 @@ internal static class SelfUpdate
             Directory.CreateDirectory(cacheDest);
         }
         await Run(run, log, "bash", $"\"{Path.Combine(req.Repo, "native/amql_cuda/build-cuda.sh")}\"", req.Repo, buildEnv);
+        // The micromodel GPU library (native/amql_micro): seconds to build, for this node's GPU only. Built before the
+        // publish so Amql.MicroModel's project copies it too. A failure is reported, not fatal: micromodels then run on
+        // the CPU on this node, and everything else is unaffected.
+        bool micro = false;
+        // A library left from an earlier build must not ship when this one fails (the publish copies what is there).
+        string microLib = Path.Combine(req.Repo, "native/amql_micro/bin/libamql_micro.so");
+        File.Delete(microLib);
+        try
+        {
+            await Run(run, log, "bash", $"\"{Path.Combine(req.Repo, "native/amql_micro/build-micro.sh")}\"", req.Repo,
+                new Dictionary<string, string> { ["AMQL_MICRO_NATIVE"] = "1" });
+            micro = true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            run.Say($"micromodel GPU library not built ({e.Message}): micromodels will run on the CPU on this build");
+        }
         string dotnet = req.Dotnet;
         foreach (var proj in new[] { "Amql.Cli", "Amql.Server" })
         {
@@ -319,6 +342,14 @@ internal static class SelfUpdate
                 $"-p:PublishSingleFile=false -o \"{req.Stage}\" -nologo -v quiet -m:1 -p:UseSharedCompilation=false", req.Repo);
         }
         File.Copy(Path.Combine(req.Repo, "native/amql_cuda/bin/libamql_cuda.so"), Path.Combine(req.Stage, "libamql_cuda.so"), overwrite: true);
+        if (micro)
+        {
+            File.Copy(microLib, Path.Combine(req.Stage, "libamql_micro.so"), overwrite: true);
+        }
+        else
+        {
+            File.Delete(Path.Combine(req.Stage, "libamql_micro.so"));
+        }
         foreach (var extra in new[] { "start-amql-node.sh", "test-secret.txt" })
         {
             string src = Path.Combine(req.Stage, extra);
@@ -353,7 +384,7 @@ internal static class SelfUpdate
                     | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
             }
         }
-        foreach (var dll in new[] { "amql_cuda.dll", "amql_hip.dll" })
+        foreach (var dll in new[] { "amql_cuda.dll", "amql_hip.dll", "amql_micro.dll" })
         {
             string p = Path.Combine(req.Stage, dll);
             if (File.Exists(p))

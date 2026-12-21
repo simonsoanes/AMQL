@@ -62,6 +62,7 @@ string? statePath = null;
 string? voiceStore = null;
 string? modelStore = Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } envStore ? Path.GetFullPath(envStore) : null;
 string? trainRuns = null;
+string? judgeHosts = null;
 // Training runs are on by default (a folder chosen below when --train-runs is not given); --no-train turns them off.
 bool trainEnabled = true;
 // The other servers adapter changes are repeated on (--peers, AMQL_PEERS, "peers" in --config); off by default.
@@ -156,6 +157,7 @@ for (int i = 0; i < args.Length; i++)
         case "--model-store": modelStore = Path.GetFullPath(Next()); break;
         case "--voice-store": voiceStore = Path.GetFullPath(Next()); break;
         case "--train-runs": trainRuns = Path.GetFullPath(Next()); break;
+        case "--judge-hosts": judgeHosts = Next(); break;
         case "--no-train": trainEnabled = false; break;
         case "--peers":
             try
@@ -236,6 +238,16 @@ for (int i = 0; i < args.Length; i++)
         }
         case "--cpu":
             break;   // taken before the loop
+        case "--micro-checkpoint":
+        {
+            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double sec) || sec < 0)
+            {
+                Console.Error.WriteLine("--micro-checkpoint needs seconds (0: only at snapshots, unloads, backups and the end)");
+                return 2;
+            }
+            ModelRegistry.MicroCheckpointInterval = TimeSpan.FromSeconds(sec);
+            break;
+        }
         case "--gpu-device":
             // nvidia, amd, or an id from amql-cli gpus (amd:1); fails the start rather than fall back
             Amql.Inference.GpuRuntime.Requested = Next();
@@ -570,7 +582,7 @@ for (int i = 0; i < args.Length; i++)
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
                             [--vote K] [--vote-temperature T]
-                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
+                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
 
                 Serves each container on the endpoints it can answer:
                   Von decision model          POST /v1/decisions, /v1/systemone, /api/v1/decisions (jevai envelope)
@@ -602,6 +614,10 @@ for (int i = 0; i < args.Length; i++)
                                             time, each in DIR/<name>/ (containers from --model-store). On by
                                             default: DIR is train-runs beside --state, else
                                             %LOCALAPPDATA%/amql/train-runs
+                  --judge-hosts LIST        the judge servers a persona run (/amql/persona-runs) may reach: host
+                                            names, addresses and CIDR ranges, comma-separated; default: this
+                                            server only (localhost,127.0.0.0/8,::1). Link-local never; loopback
+                                            and private addresses only when their range is listed
                   --no-train                do not run training: every /amql/training route answers 501
                   --state FILE              keep run-time changes here (models added, distributions set or removed,
                                             which models are wanted loaded; never keys) and apply them at the next
@@ -642,7 +658,10 @@ for (int i = 0; i < args.Length; i++)
                                 GPU engine, a mixture of experts' expert stacks that do not fit under it, or under
                                 the device's free memory less a reserve (AMQL_GPU_RESERVE_GB), stay in pinned host
                                 memory, read over the bus as the router picks them; AMQL_EXPERTS=device|host forces
-                                where they go
+                                where they go. Micromodels' GPU pool takes at most 1 GiB and at most this (0: they
+                                run on the CPU)
+                  --micro-checkpoint S  seconds between checkpoints of a loaded micromodel that learnt since its
+                                last one (default 60; 0: only at snapshots, unloads, backups and the end)
                   --cpu         run on the CPU even when a GPU is available
                   --gpu-device  the GPU to run on: nvidia, amd, or an id from amql-cli gpus such as amd:1
                                 (also AMQL_GPU_DEVICE); the start fails if it cannot be used. By default an
@@ -991,82 +1010,10 @@ if (state?.Peers is { } savedPeers)
                       $"(over the start list{(peers.Count == 0 ? "" : $" {string.Join(", ", peers)}, {peersSource}")}; DELETE /amql/peers returns to it)");
 }
 registry.Peers = peerList;
-var startOrder = new List<(ServedModel Model, bool FromStart, bool Load)>();
-foreach (var spec in containers)
+var (startExit, models) = await ServerStart.LoadStartModelsAsync(registry, containers, state, provisionedNotWanted, Console.Out, Console.Error);
+if (startExit is { } code)
 {
-    if (state?.RemovedConfig.Contains(spec.Id) == true)
-    {
-        Console.WriteLine($"  {spec.Id}: deleted at run time before the last stop (state file); not listed");
-        registry.ForgetStart(spec.Id);
-        continue;
-    }
-    var served = registry.AddFromStart(spec);
-    var entry = state?.Models.FirstOrDefault(e => e.Id == spec.Id && e.FromConfig);
-    if (entry?.Spec is { } changed)
-    {
-        registry.Respec(served, changed);
-    }
-    startOrder.Add((served, entry?.Spec is null, entry?.Wanted ?? !provisionedNotWanted.Contains(spec.Id)));
-}
-foreach (var entry in state?.Models ?? [])
-{
-    if (entry.FromConfig)
-    {
-        if (containers.All(c => c.Id != entry.Id))
-        {
-            Console.WriteLine($"  {entry.Id}: in the state file as a start model, no longer in the start settings; not listed");
-        }
-        continue;
-    }
-    if (registry.Find(entry.Id) is not null)
-    {
-        Console.Error.WriteLine($"  {entry.Id}: in the state file and the start settings; the start settings' kept");
-        continue;
-    }
-    startOrder.Add((registry.Add(entry.Spec!), false, entry.Wanted));
-}
-var models = new List<ModelHost>();
-foreach (var (served, fromStart, load) in startOrder)
-{
-    if (!load)
-    {
-        Console.WriteLine(provisionedNotWanted.Contains(served.Id)
-            ? $"  {served.Id}: listed, not loaded (not wanted in the provisioning manifest; POST /v1/models/{served.Id}/load)"
-            : $"  {served.Id}: listed, not loaded (unloaded at run time before the last stop)");
-        continue;
-    }
-    try
-    {
-        await registry.LoadAsync(served, CancellationToken.None);
-    }
-    catch (ApiException e)
-    {
-        // A distributed model never stops the start: it waits for its nodes and is tried in the background.
-        if (served.Spec.Distribution is not null)
-        {
-            Console.Error.WriteLine($"  {served.Id}: waiting for its cluster ({served.Error ?? e.Message}); tried again in the background");
-            continue;
-        }
-        if (!fromStart)
-        {
-            Console.Error.WriteLine($"  {served.Id}: {served.Error ?? e.Message} (from the state file; left unloaded)");
-            continue;
-        }
-        Console.Error.WriteLine($"{served.Id}: {served.Error}");
-        return 1;
-    }
-    var host = served.Host!;
-    Console.WriteLine($"  {served.Id}: {(host.Capabilities == Capability.None ? "no endpoint" : string.Join(", ", ServerApp.CapabilityNames(host.Capabilities)))}");
-    foreach (var note in host.Notes)
-    {
-        Console.WriteLine($"    note: {note}");
-    }
-    models.Add(host);
-}
-if (models.Count > 0 && models.All(m => m.Capabilities == Capability.None))
-{
-    Console.Error.WriteLine("none of the containers can serve an endpoint");
-    return 2;
+    return code;
 }
 registry.SaveState();
 
@@ -1125,6 +1072,7 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     ModelStore = modelStore,
     VoiceStore = voiceStore,
     TrainRuns = trainRuns,
+    JudgeHosts = judgeHosts,
     PeerList = peerList,
     DynamicAdapters = dynamicAdapters,
     BackupArgs = Provisioning.PortableArgs(startArgs),

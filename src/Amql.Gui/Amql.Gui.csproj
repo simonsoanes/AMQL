@@ -6,6 +6,8 @@
     <ProjectReference Include="..\Amql.Inference\Amql.Inference.csproj" />
     <ProjectReference Include="..\Amql.Hf\Amql.Hf.csproj" />
     <ProjectReference Include="..\Amql.Classify\Amql.Classify.csproj" />
+    <ProjectReference Include="..\Amql.MicroModel\Amql.MicroModel.csproj" />
+    <ProjectReference Include="..\Amql.Persona\Amql.Persona.csproj" />
   </ItemGroup>
 
   <!--

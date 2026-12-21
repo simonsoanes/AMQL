@@ -30,6 +30,9 @@ internal static class ProvisioningRoutes
             string to = doc.RootElement.TryGetProperty("to", out var t) && t.ValueKind == JsonValueKind.String && t.GetString() is { Length: > 0 } s
                 ? Path.GetFullPath(s)
                 : throw new ApiException(400, "the body names the backup folder: {\"to\": \"/path/to/folder\"}");
+            // A micromodel's live weights reach its container at a tick boundary: write them now, so the copy holds them
+            // as of this backup (its immutable versions are copied as they are).
+            registry.CheckpointMicromodels();
             var models = registry.Models.Select(m =>
             {
                 lock (m.Sync)
@@ -49,7 +52,8 @@ internal static class ProvisioningRoutes
                 {
                     try
                     {
-                        var r = Provisioning.Backup(models, settings.BackupArgs, to, line => Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}"));
+                        var r = Provisioning.Backup(models, settings.BackupArgs, to, line => Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}"),
+                            hold: registry.HoldMicromodel);
                         Set(new JsonObject
                         {
                             ["state"] = "done", ["to"] = to, ["started"] = started.ToString("O"), ["finished"] = DateTime.UtcNow.ToString("O"),

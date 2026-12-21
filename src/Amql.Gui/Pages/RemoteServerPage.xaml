@@ -77,6 +77,13 @@
                         <Button DockPanel.Dock="Right" Click="OnRefresh" ToolTip="Ask the server again">
                             <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;"/>
                         </Button>
+                        <Button DockPanel.Dock="Right" Click="OnNewMicroModel" Margin="0,0,6,0"
+                                ToolTip="Make an empty micromodel (a small network that learns while it serves) in this server's model store">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{StaticResource Icon}" Text="&#xE945;" Margin="0,0,6,0"/>
+                                <TextBlock Text="New micromodel…"/>
+                            </StackPanel>
+                        </Button>
                         <TextBlock Text="Models" Style="{StaticResource SectionTitle}" Margin="0"/>
                     </DockPanel>
                     <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,6"

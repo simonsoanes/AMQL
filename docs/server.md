@@ -182,9 +182,12 @@ AMQL Studio's *Send to remote servers* uses it. Without a store these routes ans
 change the host's disk, so they follow the model routes' rule: the API key when one is set and, with none,
 callers on this machine only (403 `management_needs_api_key`).
 
+The store also holds [micromodels](micromodels.md#in-the-model-store) (`POST /amql/micromodels` makes one
+there): their containers are listed with `kind: "micromodel"` and travel, back up and provision like any other.
+
 | Route | Body | Does |
 |---|---|---|
-| `GET /amql/containers` | | `{store, free_bytes, data: [{name, path, bytes, files, models, versions}], incoming: [{name, bytes, received}]}`; `models` are the ids that serve each container; `versions: [{version, path, retained_until, models}]` its version folders, oldest first |
+| `GET /amql/containers` | | `{store, free_bytes, data: [{name, path, bytes, files, models, versions, kind}], incoming: [{name, bytes, received}]}`; `models` are the ids that serve each container; `versions: [{version, path, retained_until, models}]` its version folders, oldest first |
 | `POST /amql/containers/{name}/upload` | `{"files": [{"path", "bytes"}, …], "replace"?: false}` | begins an upload, or resumes the same one (the same manifest); answers each file's `received` bytes. 409 `container_exists` without `replace`; 507 `insufficient_storage` when the disk lacks the room left to send plus 1 GiB |
 | `PUT /amql/containers/{name}/files?path=&offset=` | the bytes | writes a piece of a file from `offset` (the file is cut there first, so a piece sent again replaces itself); 409 `upload_gap` past the file's end; answers `received` |
 | `POST /amql/containers/{name}/commit` | `{"files": [{"path", "sha256"}, …], "replace"?: false}` | checks each file's size and SHA-256 (reading every byte), then moves the folder into the store: 201 `{name, path, bytes, files}`. A file that differs is discarded (422 `upload_corrupt`) and the upload resumes without it |

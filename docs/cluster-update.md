@@ -100,8 +100,10 @@ request answers.
 
 1. **Prep** (`full`/`prep`, on the coordinating node, which has the SDK and `nvcc`):
    `git fetch` + `checkout <ref>` + `pull --ff-only`, compile the native library
-   (`native/amql_cuda/build-cuda.sh`), publish `Amql.Cli` and `Amql.Server` self-contained
-   into `stage`, copy `libamql_cuda.so` beside them, and write `stage/build-info.json`
+   (`native/amql_cuda/build-cuda.sh`) and the micromodel library for this node's GPU
+   (`native/amql_micro/build-micro.sh` with `AMQL_MICRO_NATIVE=1`, seconds; if it fails the update
+   goes on and micromodels run on the CPU, which the log says), publish `Amql.Cli` and `Amql.Server`
+   self-contained into `stage`, copy `libamql_cuda.so` and `libamql_micro.so` beside them, and write `stage/build-info.json`
    (the commit). The build log is `stage/build.log`. A node without the SDK never builds;
    it reads the staged binaries the coordinator built.
 

@@ -32,7 +32,7 @@ for project in Amql.Cli Amql.Server Amql.Gui; do
 done
 
 # The Windows builds of the native libraries come along with Amql.Inference; they are no use here.
-rm -f "$OUT/amql_cuda.dll" "$OUT/amql_hip.dll"
+rm -f "$OUT/amql_cuda.dll" "$OUT/amql_hip.dll" "$OUT/amql_micro.dll"
 
 staged=0
 for lib in native/amql_cuda/bin/libamql_cuda.so native/amql_cuda/bin/libamql_hip.so; do
@@ -41,6 +41,8 @@ for lib in native/amql_cuda/bin/libamql_cuda.so native/amql_cuda/bin/libamql_hip
         staged=1
     fi
 done
+# The micromodel GPU library (native/amql_micro/build-micro.sh), its own small library; optional.
+[ -f native/amql_micro/bin/libamql_micro.so ] && cp native/amql_micro/bin/libamql_micro.so "$OUT/"
 if [ "$staged" = 0 ]; then
     echo "[publish] no GPU library yet: on the target, run  bash native/amql_cuda/build-cuda.sh  (NVIDIA)"
     echo "          or  bash native/amql_cuda/build-hip.sh  (AMD), and copy"

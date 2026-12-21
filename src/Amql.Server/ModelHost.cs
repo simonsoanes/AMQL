@@ -29,6 +29,10 @@ public enum Capability
     /// <summary>Audio in chat: the model hears clips itself (an audio encoder on its chat path).</summary>
     Hearing = 128,
     ImageGeneration = 256,
+
+    /// <summary>A micromodel (docs/micromodels.md): a small network that learns in real time, served at
+    /// <c>/amql/micromodels/{id}</c> rather than by the inference endpoints.</summary>
+    Micromodel = 512,
 }
 
 /// <summary>

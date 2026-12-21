@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Sample: cart-poles balanced by a micromodel that learns, in real time, from a slow teacher. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>micromodel-cartpole</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Amql.MicroModel\Amql.MicroModel.csproj" />
+    <ProjectReference Include="..\..\src\Amql.MicroModel.Client\Amql.MicroModel.Client.csproj" />
+  </ItemGroup>
+
+</Project>

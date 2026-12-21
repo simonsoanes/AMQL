@@ -41,7 +41,7 @@ internal static class ExploreRoutes
                 host = model.State == ModelState.Loaded ? model.Host : null;
                 state = model.State.ToString().ToLowerInvariant();
             }
-            string dir = model.Spec.Path;
+            string dir = model.Spec.Path.NotMicromodel(id);
             var answer = await Task.Run(() => Describe(dir));
             answer["model"] = model.Id;
             answer["state"] = state;
@@ -51,13 +51,13 @@ internal static class ExploreRoutes
         app.MapGet("/amql/models/{id}/explore/tensors", async (HttpContext ctx, string id) =>
         {
             ManagementRoutes.Manager(ctx, settings);
-            string dir = (registry.Find(id) ?? throw ModelRegistry.NotFound(id)).Spec.Path;
+            string dir = (registry.Find(id) ?? throw ModelRegistry.NotFound(id)).Spec.Path.NotMicromodel(id);
             return Results.Json(await Tensors(ctx, dir), Json);
         });
         app.MapGet("/amql/models/{id}/explore/tensor", async (HttpContext ctx, string id) =>
         {
             ManagementRoutes.Manager(ctx, settings);
-            string dir = (registry.Find(id) ?? throw ModelRegistry.NotFound(id)).Spec.Path;
+            string dir = (registry.Find(id) ?? throw ModelRegistry.NotFound(id)).Spec.Path.NotMicromodel(id);
             return Results.Json(await Tensor(ctx, dir), Json);
         });
 
@@ -87,7 +87,7 @@ internal static class ExploreRoutes
         string store = settings.ModelStore ?? throw new ApiException(501, "this server has no model store: start it with --model-store <folder>",
             "not_implemented", "no_model_store");
         string dir = ModelStoreRoutes.CurrentDir(store, name);
-        return File.Exists(Path.Combine(dir, "index.json")) ? dir
+        return File.Exists(Path.Combine(dir, "index.json")) ? dir.NotMicromodel(name)
             : throw new ApiException(404, $"the model store holds no container '{name}'", code: "container_not_found", param: "name");
     }
 

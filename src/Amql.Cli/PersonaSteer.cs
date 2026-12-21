@@ -25,43 +25,9 @@ public static class PersonaSteer
         {
             return null;
         }
-        bool raw = spec.Units == "raw";
-        int taps = vectors.TapCount;
-        var steer = spec.Taps?.Steer;
-        var ops = new List<ResidualOp>();
-        double[] Shift(int index) => PersonaMath.Solve(targets, vectors, index, raw).Shift;
-        if (steer?.List is { } list)
-        {
-            foreach (int id in list.Distinct().Order())
-            {
-                Add(ops, id, Shift(PersonaVectors.IndexOf(id)), responseOnly);
-            }
-        }
-        else if (steer?.Named == "all")
-        {
-            for (int t = 1; t < taps; t++)
-            {
-                Add(ops, PersonaVectors.TapId(t), Shift(t), responseOnly);
-            }
-        }
-        else if (steer?.Named == "best")
-        {
-            var lead = spec.Traits.Where(t => t.Target != 0 && vectors.Has(t.Name) && vectors[t.Name].Best is > 0)
-                .OrderByDescending(t => Math.Abs(t.Target)).FirstOrDefault()
-                ?? throw new PersonaSpecException("taps.steer is best, but no moved trait has a chosen tap");
-            int b = vectors[lead.Name].Best!.Value;
-            Add(ops, PersonaVectors.TapId(b), Shift(b), responseOnly);
-        }
-        else
-        {
-            var previous = new double[vectors.Hidden];
-            for (int t = 1; t < taps; t++)
-            {
-                var d = Shift(t);
-                Add(ops, PersonaVectors.TapId(t), d.Zip(previous, (a, p) => a - p).ToArray(), responseOnly);
-                previous = d;
-            }
-        }
+        // The taps and the shifts at each (PersonaMath.SteerShifts: one rule for steering and for the trainer's offsets).
+        var ops = PersonaMath.SteerShifts(spec, vectors, targets)
+            .Select(s => (ResidualOp)new ResidualAddend(s.TapId, s.Shift.Select(x => (float)x).ToArray(), 1f, responseOnly)).ToList();
         return ops.Count == 0 ? null : new ResidualSteering(vectors.Hidden, ops);
     }
 
@@ -69,13 +35,4 @@ public static class PersonaSteer
     /// steering.</summary>
     public static ResidualSteering AtTap(PersonaVectors vectors, string trait, int tapIndex, double coefficient, bool responseOnly = true) =>
         new(vectors.Hidden, [new ResidualAddend(PersonaVectors.TapId(tapIndex), vectors[trait].Raw[tapIndex], (float)coefficient, responseOnly)]);
-
-    private static void Add(List<ResidualOp> ops, int tapId, double[] shift, bool responseOnly)
-    {
-        if (shift.All(x => x == 0))
-        {
-            return;
-        }
-        ops.Add(new ResidualAddend(tapId, shift.Select(x => (float)x).ToArray(), 1f, responseOnly));
-    }
 }

@@ -260,6 +260,10 @@ public partial interface IBackend : IDisposable
     /// every chunk is kept in <paramref name="checkpoints"/>.</summary>
     void DeltaForward(DeltaShape s, Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor o, Tensor checkpoints);
 
+    /// <summary>The value head dim <see cref="DeltaForward"/> takes must be a multiple of this;
+    /// <see cref="Ops.Delta"/> widens smaller heads to it.</summary>
+    int DeltaValueMultiple { get; }
+
     void DeltaBackward(DeltaShape s, Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor checkpoints, Tensor dOut,
         Tensor dq, Tensor dk, Tensor dv, Tensor dg, Tensor dBeta);
 

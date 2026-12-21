@@ -240,6 +240,30 @@ paths and names outside the store refused, a model added from the store with its
 kept while served, and the machine's report. The window itself is not exercised by them, and the text UI has
 no remote servers yet.
 
+### Micromodels
+
+A [micromodel](micromodels.md) is listed with the other models, with an orange **Micro** badge and its
+shape (inputs → outputs, kind), on the Server page (from the model folders), on a remote server's page (its
+models and the containers in its store) and in the text UI. It is served, sent to other servers, removed and
+deleted like any model.
+
+- **New micromodel** makes an empty one: name, feature and output names, kind (continuous, binary gate,
+  scores), hidden layers, device (auto, CPU, GPU) and the learning settings, checked with the server's own
+  rules before anything is made. On the Server page it is made as a container in one of the model folders;
+  tick it to serve it. On a remote server's page it is made in that server's model store and loaded
+  (`POST /amql/micromodels`; the server needs `--model-store`).
+- The gauge button beside a served micromodel (on this computer while the server runs, or on a remote
+  server) opens its window, polled every second: shape and device, ticks a second, training steps, growths,
+  observations and predictions a second, the replay buffer, loss and average error, latency per call (p50 and
+  p99), its last error; its versions with **Promote** and **Roll back to it**, **Snapshot**, **Snapshot and
+  promote**, **Checkpoint** (write the live weights into the container, before sending it), **Delete…**; and
+  **Try it**: one row of features predicted by the live model, the promoted version or a numbered one.
+
+`StudioMicroModelTests` covers the form, recognising a micromodel's container, the window's numbers, and
+Studio's calls against an in-process server (create, the micro marker in the model and store lists, the live
+counters after learning, snapshot, promote, roll back, try, delete). The windows themselves are not
+exercised by tests.
+
 ## Monitor
 
 ![Server Monitor](../screenshots/Server%20Monitor.png)
@@ -769,6 +793,8 @@ page's ⋯ menu looks again after a rebuild, and starting the server always look
 ## Where settings live
 
 On Linux `%LOCALAPPDATA%` is `~/.local/share`.
+`AMQL_STUDIO_SETTINGS=<folder>` puts all of these in that folder instead (a test or snapshot run that must not
+read or change your own settings).
 
 | What | Where |
 |---|---|

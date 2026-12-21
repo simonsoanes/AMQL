@@ -86,6 +86,17 @@
     <Compile Include="..\..\src\Amql.Gui\Services\SettingsHistory.cs" Link="Studio\SettingsHistory.cs" />
     <Compile Include="..\..\src\Amql.Gui\Classify\ClassifyModel.cs" Link="Studio\ClassifyModel.cs" />
     <Compile Include="..\..\src\Amql.Gui\Classify\ClassifySession.cs" Link="Studio\ClassifySession.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Training\TrainingPersona.cs" Link="Studio\TrainingPersona.cs" />
+  </ItemGroup>
+
+  <!-- Its Persona page likewise: the sliders' limits and the spec editor, the track as text, the profile, measure and
+       run-log readers, the page's history, and the command lines it runs here or on a server. -->
+  <ItemGroup>
+    <Compile Include="..\..\src\Amql.Gui\Persona\PersonaModel.cs" Link="Studio\PersonaModel.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Persona\PersonaReadings.cs" Link="Studio\PersonaReadings.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Persona\PersonaHistory.cs" Link="Studio\PersonaHistory.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Persona\PersonaCommands.cs" Link="Studio\PersonaCommands.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Persona.cs" Link="Studio\ServerClient.Persona.cs" />
   </ItemGroup>
 
   <!-- Its Tokenizer page likewise: settings to arguments, the generator's log, control.json,
@@ -108,6 +119,8 @@
     <Compile Include="..\..\src\Amql.Gui\Services\ClusterSettings.cs" Link="Studio\ClusterSettings.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\SecretStore.cs" Link="Studio\SecretStore.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Remote.cs" Link="Studio\ServerClient.Remote.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Micro.cs" Link="Studio\ServerClient.Micro.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\MicroModelView.cs" Link="Studio\MicroModelView.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Version.cs" Link="Studio\ServerClient.Version.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Peers.cs" Link="Studio\ServerClient.Peers.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\PeersModel.cs" Link="Studio\PeersModel.cs" />

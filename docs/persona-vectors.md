@@ -70,6 +70,122 @@ has run them yet):
   limits), and what the rules cut is said.
 - Not built here: `bake`, `flag` (piece 10), the Studio pages, the training loss (pieces 2/3, the trainer).
 
+**The trainer side: pieces 2, 3, 5, 9 and the trainer part of 12** (`src/Amql.Train/Autograd/Ops.Persona.cs`,
+`Model/TrainableModel.Persona.cs`, `Persona/`, `src/Amql.Cli/Program.TrainPersona.cs`; tested on the small
+synthetic models and the tiny Qwen fixture only, never on a real checkpoint):
+
+- **Taps and the residual offset** (piece 2). Tap t is visit t's output after its residual join (never the
+  embeddings). `Ops.AddRow` adds a vector to every row (or to the masked rows); `TapHooks` carries the
+  offsets, a row mask, a reader and the tap to stop after. Off, nothing on the tape changes (bit-identical).
+- **The activation loss** (piece 3): A as section 4 writes it, shift form on anchors against the base's
+  stored projections, absolute form (the base's mean) on sampled or given replies, the dead zone of the
+  accepted band, the floor and ceiling (F) as one-sided terms; its gradient into H is dP·V̂, two GEMMs, so
+  no new kernel. Means are over the step's rows and sequences, fixed for the step. Neutral prompts left at
+  the base have their own band, ±d (the rules' drift allowance, 0.25 gap units; 0 raw) on every trait,
+  holds included: a wanted trait open above may rise on persona prompts but not drift on neutral ones.
+- **`train --persona`** (pieces 5 and 9), modes:
+  - `pin`: A on the anchors (the base's own greedy replies, made once at the start, ending with the stop
+    token they ended on; a prompt longer than half the sequence is shortened in the middle of its user text,
+    so BOS, a system prompt and the assistant opener are kept).
+  - `counter`: A, plus cross-entropy on the base's replies under −Δ on the reply rows (C′): the rows whose
+    input is a reply token, as response-only steering adds it, whatever `rows` the loss reads.
+  - `data`: cross-entropy and absolute A on one pass over `--persona-data` (persona generate's
+    `{prompt, completion}` lines: the steered base's replies, B′). Refused from an extraction-only folder.
+  - `teacher`: the student samples the persona prompts (`--persona-samples`, default 4, up to
+    `--persona-max-tokens`), the base steered to `--persona-teacher-scale` (0 < s ≤ 1, default 1) of the
+    targets grades every token (the `--teacher` machinery with a steered teacher; response-only residual
+    addends), the policy surrogate and absolute A on the sampled rows (chosen by the spec's `rows` as on the
+    anchors), the anchors as in `pin` beside them. Tested on the toy model only: reverse KL to the steered
+    self falls, and held-out z trends to the teacher's side and ends past ±0.03 (+0.073 and −0.072 gap units
+    in 150 steps with λ 0, a −Δ teacher the control). CPU only: the device engine cannot run the steered
+    teacher on the toy model (linear-attention geometry).
+    `rollout` lines are logged as `--teacher` logs them. `auto` (a judge picks the scale) is not built.
+  - holds: `both` (default) adds β·(the held trait's steering shift) on chat-shaped data batches and keeps
+    the trait in A; `offset`, `loss` and `none` as section 4. β ← clamp(β + κ(z − c), ±βmax) at multiples of
+    `--persona-measure-every` only (not at the extra measurements `--eval-every` adds), and not at all while
+    no chat-shaped data batch ran since the last update (the offset could not act) or while clamped with the
+    error pushing out; each update is a `persona-hold` line with β before and after and why it idled. Only
+    committed steps' chat batches count (a step dropped at a pause or skipped does not). A resumed β is
+    clamped to the current `--persona-hold-max` (a `persona-hold` line says so).
+  - neutral anchors are held within ±aim·d on every trait (the aim persona rows' bands are narrowed by); the
+    `persona` line's `inTolerance` is the persona rows' share inside, `inToleranceNeutral` the neutral rows'.
+  - replies end with the turn's end token: a greedy anchor reply keeps the stop token it stopped on, and a
+    given reply (an anchor's own, a data completion) gets the token the chat template closes an assistant
+    turn with. A model that stops at once is refused (an empty reply). Long prompts, anchors' and mode
+    data's alike, are shortened in the middle of the user's text.
+  - floors and ceilings resolve to raw projections at the start: `{z}` from the vectors' base mean and gap,
+    `{percentile}` from the base's projections on the neutral anchors; a resume with other bands logs
+    `persona-bounds`.
+  - `--persona-gate` keeps `best/` empty until every trait is inside its band on the held-out anchors; the
+    base itself is measured first and is the best so far only if it is inside.
+  - the rules where the run uses them: rule 4 at the resolved loss taps (after `--persona-taps`) and, in
+    modes counter and teacher, at the steering taps (before the teacher is loaded); rule 5 as extraction
+    applied it (`PersonaRules.AsExtracted`: persona extract records each trait's sense in the vectors file and
+    writes it back into the spec; a trait recorded unwanted is unwanted whatever the spec says and rule 2 is
+    applied to it again; a described trait with no recorded sense is refused: re-extract), also in persona
+    bake and flag, and a steering file (`--steer`, a server's cap) will not steer toward a trait recorded
+    unwanted; `good` and `assistant` must have vectors; the spec must record `vectors.sha256` and it must be
+    the file's.
+  - the `persona` line gives `z` (anchors: the shift from the base) and `zAbsolute` (data or rollouts:
+    from the base's mean) apart, each null where it has no rows.
+- **Run folder.** `<run>/persona/anchors/` holds `anchors.jsonl` (and `data.jsonl` in mode data) and the
+  base projections (`projections.bin`, with a manifest of their key and sha256), made once and checked on
+  resume; the key covers the anchors, vectors, taps, rows, the trainable weights the run started from and the
+  frozen base (the container's weights and `--patch`), and a store made for others is refused, as is a
+  resume over a changed container or `--patch`. A run from before the key held the weights resumes under the
+  older key with a `persona-legacy` line.
+- **Confined.** `--confine <dir>` refuses a spec, vectors file, `--persona-data` or any file the spec names
+  outside `<dir>` (`PersonaPaths.ConfinementProblems`, as the persona commands); a server passes it with the
+  run's folder. `run.json` gains a `persona` record and `state.json` a
+  `persona` state only when `--persona` is given: without it the run folder is byte-identical to before
+  (checked against the previous build, wall-clock fields aside). The spec, mode, share, taps, hold, data,
+  teacher scale and samples are fixed for the run; λ, μ, κ, βmax and the measuring interval may change on
+  resume.
+- **As an adapter.** `--lora-out <dir>` (with `--patch-only`; `--lora-rank`, default 8, `--lora-alpha`, default 16)
+  writes the finished run's patch as an amql-lora-v1 adapter through save-lora's truncated SVD; with
+  `--train-only` limited to some projections the adapter carries only those.
+- **What runs together.** Supported: every mode on the CPU and CUDA backends, layer recompute on or off,
+  looped (visit) models, the data micro-batches alongside (text, prompt/completion, classified data
+  excepted). Refused by name, in the command line and again in the trainer: `--tp`/`--tp-local`,
+  `--dp`/`--dp-local`, `--stream` (the hooks need the whole stack in one pass), `--classify`,
+  `--teacher` to another model (the persona's teacher is the steered base, one teacher a run),
+  `--optimizer sven`, multi-stream residual models, vectors of another model, a loss tap outside the
+  visits or in the spec's exclude list, `--nvfp4 native` (not tested yet). NVFP4-aware (the default for an
+  NVFP4 container) is tested in pin, counter and data on a quantised toy model: the persona's loss and
+  gradients equal the plain model's bit for bit on the loaded weights, and a run resumes bit-identically.
+- Not built: `--persona-teacher-scale auto`, `--persona-reextract-every`, the `persona-judge` lines (the
+  judge in training), and spec `train` defaults (the trainer reads its options from the command line only).
+
+
+**Piece 14, the Studio Persona page** (built; tested without a window, a model or a server: the editor, the
+text track, the history, the readers, the command lines and the server routes with a fake CLI):
+
+- `src/Amql.Gui/Persona/`: `PersonaModel.cs` (`TraitLimits`: each slider's range and hatched stretch from rule
+  2 and the catalogue; `PersonaEditor`: every edit goes through them and `EnsureBuiltins`, so no thumb takes a
+  value the validator refuses, and **Save** is `PersonaSpec.Save`; `PersonaText`: the track as text for the
+  text UI), `PersonaReadings.cs` (profile, measure file and run log readers), `PersonaHistory.cs`,
+  `PersonaCommands.cs` (the command lines; what a server takes), `PersonaSession.cs` (runs them here or on a
+  server; the judge picker's model list through the CLI's own `ServerModels`, now in `Amql.Persona`).
+- `Pages/PersonaPage.xaml` with `PersonaTrack` (three thumbs, the band, the base tick, now and its whisker,
+  the hatch), and `Tui/PersonaPageTui.cs` (Alt+P). Not built yet: the side panel's interference heat map,
+  feasibility and reachable stretch, the floor marker, sparklines and trail over a run, the row menu,
+  **From examples…**, **Import probe…**, **Compose…**, and Compare's base-and-fine-tune pairs from the Train
+  page (**Profile the result**).
+- The Train page's **Persona** group (spec, mode, share, gate, data for mode `data`) writes
+  `train --persona …`; the option names are bound once in `Training/TrainingPersona.cs`
+  (`PersonaTrainOptions`) and a test holds them equal to the trainer's: `--persona`,
+  `--persona-mode pin|counter|data|teacher`, `--persona-share`, `--persona-gate`, `--persona-lambda`,
+  `--persona-mu`, `--persona-taps` (a list), `--persona-hold`, `--persona-hold-gain`, `--persona-hold-max`,
+  `--persona-measure-every`, `--persona-max-tokens`, `--persona-data`, and mode teacher's
+  `--persona-teacher-scale` and `--persona-samples`. The log lines the page reads (`persona-start`,
+  `persona-eval`, `persona-drift`) are read from a real run's log in a test. The run's best honours
+  `persona-gate` lines.
+- On a server: a training run's spec and its folder go up with its data (`PUT …/persona/{path}`) and the
+  server passes `--persona` and `--confine <run>` itself; mode `teacher` and its two options stay local.
+  Tested end to end with a fake trainer (Studio's arguments and upload, the server's command line). Profile, Measure, Bake and Flag run under
+  `/amql/persona-runs` (docs/remote-training.md); the judge's key travels in the request body and reaches
+  the child only as `AMQL_JUDGE_API_KEY`. Extract, Generate and Check run on this computer.
+
 The aim: a persona is a **specified point** — "+1 on trait A, −0.5 on trait B, trait C where it is now" —
 and training **creates and holds** it, so that the model behaves that way with nothing added at
 inference, and stays there while other training (pre-training text, SFT, distillation,
@@ -901,10 +1017,10 @@ amql-cli persona measure containers/qwen3.5-0.8b --spec … --patch runs/persona
   `--persona-hold-gain` (κ) and `--persona-hold-max`, `--persona-measure-every`,
   `--persona-reextract-every`, `--persona-data` (mode `data`), and the judge options. The spec, the
   mode, the taps and the share are fixed when a run starts; λ, μ, the hold gain and the measuring
-  intervals may change on resume. Refused, each by name: `--tp`/`--tp-local` (first version),
-  `--optimizer sven` with `teacher` (as `--teacher` is), `teacher` together with `--teacher` to another
-  model or with `--classify` (the data micro-batches of `pin`, `counter` and `data` do work with
-  `--classify`, since the persona's sequences do not come from the stream), vectors of another model.
+  intervals may change on resume. Refused, each by name (as built; the design allowed more):
+  `--tp`/`--tp-local`, `--dp`/`--dp-local`, `--stream`, `--classify`, `--optimizer sven`, `--teacher` to
+  another model, multi-stream residual models, vectors of another model. See "The trainer side" at the
+  top for what is built.
 - **`generate` / chat / the server** take `--steer <spec>[:scale]` once the residual addend exists, for
   trying a persona by hand. In the server it is a per-load option, off by default.
 

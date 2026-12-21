@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Amql.Merge;
 using Amql.Vindex3;
 
@@ -9,9 +10,13 @@ public sealed record GenerationCase(string Prompt, string? Expected = null, stri
 
 public sealed record OptimisationSuite(GenerationCase[] Cases, double Margin = 0, int Steps = 64,
     int MinLayers = 1, int MaxTrials = 64, int[]? Windows = null, string? Mixer = null,
-    bool Chat = false, int WidthPercent = 0, string Goal = "size", string? AcceptLabel = null);
+    bool Chat = false, int WidthPercent = 0, string Goal = "size", string? AcceptLabel = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ConvertSettings? Convert = null);
 
-public sealed record TrialMetrics(long StackBytes, double TokensPerSecond);
+/// <summary>A trial's measured cost. <see cref="KvBytes"/> (goal <c>memory</c> only) is the KV cache and recurrent
+/// state of one sequence at the convert context.</summary>
+public sealed record TrialMetrics(long StackBytes, double TokensPerSecond,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long KvBytes = 0);
 
 public sealed record Trial(string Stage, StackReduction Plan, int WidthPercent, bool Accepted,
     int Suitable, string? Failure, string[] Outputs, long Milliseconds, TrialMetrics? Metrics = null);
@@ -22,9 +27,12 @@ public static class Optimiser
 
     public static int Run(string[] args) => Program.Optimise(args);
 
+    /// <summary><c>amql-cli convert-mixer</c>.</summary>
+    public static int ConvertMixer(string[] args) => Program.ConvertMixerCommand(args);
+
     public static Trial Search(OptimisationSuite suite, IReadOnlyList<AttentionLayerPolicy> rows,
         Func<StackReduction, int, string[]> generate, Func<GenerationCase, string, string, bool>? judge,
-        Action<Trial> report, Func<TrialMetrics>? measurements = null)
+        Action<Trial> report, Func<TrialMetrics>? measurements = null, Func<IReadOnlyList<int>, int[]>? rankConversions = null)
     {
         if (suite.Cases is not { Length: > 0 } cases || cases.Any(c => c == null ||
             string.IsNullOrWhiteSpace(c.Prompt) || c.MinChars < 1) ||
@@ -32,8 +40,10 @@ public static class Optimiser
             suite.Steps < 1 || suite.MinLayers < 1 || suite.MinLayers > rows.Count ||
             suite.MaxTrials < 1 || suite.Windows?.Any(w => w < 1) == true ||
             suite.Mixer is not (null or LayerOperators.Softmax or LayerOperators.LinearAttention) ||
-            suite.WidthPercent is < 0 or > 99 || suite.Goal is not ("size" or "speed" or "structure"))
+            suite.WidthPercent is < 0 or > 99 || suite.Goal is not ("size" or "speed" or "structure" or "memory"))
             throw new ArgumentException("Invalid generation suite, bounds or mixer");
+        if (suite.Convert != null && (rankConversions == null || suite.WidthPercent > 0))
+            throw new ArgumentException("Conversion needs a layer ranking and cannot be combined with a width cut");
         int budget = suite.MaxTrials;
         string[]? baseline = null;
         Trial? selected = null;
@@ -83,6 +93,8 @@ public static class Optimiser
             if (trial.Accepted && trial.Metrics is { } current &&
                 (selected?.Metrics is not { } prior || (suite.Goal == "speed"
                     ? current.TokensPerSecond > prior.TokensPerSecond
+                    : suite.Goal == "memory"
+                    ? current.StackBytes + current.KvBytes <= prior.StackBytes + prior.KvBytes
                     : current.StackBytes <= prior.StackBytes)))
                 selected = trial;
             report(trial);
@@ -121,12 +133,26 @@ public static class Optimiser
                 Mixers = targets.Take(n).ToDictionary(i => i, i => donors.MinBy(d => Math.Abs(i - d)))
             });
         }
+        if (suite.Convert != null)
+        {
+            // Convert softmax layers to trained gated-delta layers, easiest first (the ranking trains each candidate's
+            // transfer once); the binary search chooses how many.
+            // A layer given another's mixer, or whose mixer another layer takes, keeps its attention.
+            var anchor = best.Plan;
+            var candidates = order.Except(anchor.Drop).Where(i => !anchor.Mixers.ContainsKey(i) &&
+                !anchor.Mixers.ContainsValue(i) && rows[i].Operator == LayerOperators.Softmax).Order().ToArray();
+            // Ranking trains every candidate: not when no trial is left to use it.
+            var ranked = candidates.Length == 0 || budget <= 0 ? [] : rankConversions!(candidates);
+            if (ranked.Except(candidates).Any()) throw new InvalidOperationException("The conversion ranking named a layer it was not offered");
+            Chop("convert", ranked.Length, n => anchor with { Convert = ranked.Take(n).Order().ToArray() });
+        }
         foreach (int w in (suite.Windows ?? []).Distinct().OrderDescending())
         {
             var anchor = best.Plan;
             var policies = rows.ToList();
             anchor.Apply(policies);
-            var targets = order.Except(anchor.Drop).Where(i => policies[i].Operator == LayerOperators.Softmax &&
+            var targets = order.Except(anchor.Drop).Where(i => anchor.Convert?.Contains(i) != true &&
+                policies[i].Operator == LayerOperators.Softmax &&
                 (policies[i].Window ?? long.MaxValue) > w).ToArray();
             Chop($"window {w}", targets.Length, n =>
             {
@@ -147,7 +173,7 @@ public static class Optimiser
             mixers.Remove(i);
             windows.Remove(i);
             budget--;
-            var trial = Evaluate("fine", new([.. p.Drop, i], mixers, windows), best.WidthPercent);
+            var trial = Evaluate("fine", new([.. p.Drop, i], mixers, windows) { Convert = p.Convert }, best.WidthPercent);
             if (trial.Accepted) best = trial;
         }
         return suite.Goal == "structure" ? best : selected ?? best;

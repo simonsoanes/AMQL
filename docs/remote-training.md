@@ -43,8 +43,60 @@ All routes need the server's API key like the other `/amql` management routes. R
 --schedule --min-lr --weight-decay --clip --eval-every --save-every --save-minutes --keep --seed
 --tf32 --no-recompute --threads --max-minutes --component --data-mix --optimizer --sven-rank --sven-rtol
 --sven-kappa --soap-frequency --soap-ns-steps --soap-no-sqrt --soap-max-dim --rowan-trust
---rowan-unit-gain`); anything else, or anything naming a
-path (`--data --eval --out --patch --tp*`), is 400 `invalid_argument` naming it.
+--rowan-unit-gain`, and the persona options `--persona-mode --persona-share --persona-gate --persona-lambda
+--persona-mu --persona-taps --persona-hold --persona-hold-gain --persona-hold-max --persona-measure-every
+--persona-reextract-every`); anything else, or anything naming a
+path (`--data --eval --out --patch --tp* --persona --persona-data`), is 400 `invalid_argument` naming it.
+
+**A persona** (docs/persona-vectors.md, section 5): `PUT /amql/training/runs/{name}/persona/{path}` sends
+the spec and the files of its folder (paths of up to six names of letters, digits, `.`, `_`, `-`; nothing
+outside), and a start with `"persona": true` passes `--persona <the one *.persona.json at the top>` (a spec
+an earlier attempt left is never taken without it). Persona options without a spec, two specs, and
+`--persona-mode teacher` (local only, as `--teacher` is) are 400 `invalid_argument`; a spec that reaches
+outside its folder is 400 `invalid_spec` (as for persona runs, below). **Until `amql-cli train` takes
+`--persona`**, `"persona": true` and every `--persona-*` option are 400 `persona_not_supported`
+(`TrainingRoutes.TrainerTakesPersona`): train ignores options it does not know, so the run would train without
+the persona and not say so.
+
+**Persona runs** (`src/Amql.Server/PersonaRunRoutes.cs`), for the Persona page's Profile, Measure, Bake and
+Flag, in `<--train-runs>/.persona-runs/<name>/`, under the same supervisor (one run of any kind at a time):
+
+| Route | What it does |
+|---|---|
+| `GET /amql/persona-runs` | the runs: `{ name, command, container, judge, state, exitCode, message, started }` |
+| `PUT /amql/persona-runs/{name}/input/{path}` | the spec and its folder, or flag's `data.jsonl` |
+| `POST /amql/persona-runs/{name}` | `{ command: profile\|measure\|bake\|flag, container, arguments[], judge?: "<server>[:model]", judgeKey? }` → 201 |
+| `GET …/{name}`, `…/output?from=N`, `…/files`, `…/files/{path}`, `POST …/stop`, `DELETE …/{name}` | as training runs |
+
+The server writes the paths: the store's container, `--spec input/<spec>`, the output in `result/`
+(`profile: <container>.persona-profile.json`, `measure: measure.json`, `bake: persona.safetensors`, `flag:
+flagged.jsonl`). `arguments` has an allow-list per command (equal to Studio's `PersonaCommands.RemoteOptions`,
+held together by a test); `judge` must be http(s) with no `user:password@` (the key goes in `judgeKey`), and its
+host one the server's **`--judge-hosts`** allows (400 `judge_not_allowed` otherwise): a comma-separated list of
+host names, addresses and CIDR ranges, by default the server itself only (`localhost,127.0.0.0/8,::1`).
+Link-local addresses (169.254.0.0/16, fe80::/10) are never allowed; a listed name that resolves to a loopback or
+private address (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) needs that range listed too. The server checks
+at start; the run's CLI gets `--judge-hosts` and checks again on every connection, on the address it connects to
+(no second lookup, so a name that re-resolves elsewhere is refused). Under `--confine` the output says only
+"unreachable or refused" for a judge that fails, never its error text, reason phrase or body;
+`judgeKey` reaches the child as `AMQL_JUDGE_API_KEY` only, and no inherited judge or generator key does. Exit
+code 1 from measure (a failing row) is *finished*; from any other command, *failed*. A failed run's `message` is
+the CLI's last `error:` line.
+
+The uploaded spec is checked before anything runs (`Amql.Persona.PersonaPaths`): every path it names
+(`neutral`, `prompts.*`, `vectors.file`, `guard.suite`, `train.data`, each trait source's `file`, `positive`,
+`negative`, `probe`, `vectors`), and every file the guard suite names (a check's `cases` or `prompts`), is relative,
+without `.`, `..`, a drive, a backslash, a Windows device name or a trailing `.` or space, and inside `input/`; its
+name and its traits' are plain names (they become folders); `train` holds only known keys; and it names no
+`judge.server` (the request chooses the judge). The check and the start happen under the run's gate, which every
+upload into the run takes too: an upload while the run starts or goes, or into a run that has run, is 409, and a
+start while an upload is in flight is 409 `upload_in_progress`.
+Otherwise 400 `invalid_spec`. The server also passes `--confine <run folder>`, so the CLI itself refuses a spec,
+a path it names, or a path option outside the run, follows no redirect from a judge or generator, and repeats
+no server's error body in its output. Studio uploads every file the spec names (those outside its folder as
+`files/<n>-<name>`) with a copy of the spec rewritten to them, fetches the results to where a local run writes
+them (everything else under `<folder>/.remote/<run>/`, tree kept), and deletes the server's run once fetched
+unless "Keep server runs" is on. A judge on Studio's own computer cannot be used for a run elsewhere.
 
 RunInfo: `{ name, state: new|starting|running|pausing|paused|finished|failed|stopped|interrupted,
 container, step, totalSteps, checkpointStep, exitCode?, message?, started, nodes? }`; state comes from

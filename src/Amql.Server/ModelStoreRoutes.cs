@@ -74,6 +74,8 @@ internal static partial class ModelStoreRoutes
                     ["files"] = files,
                     ["models"] = new JsonArray(UsersOf(registry, store, name).Select(m => (JsonNode?)m.Id).ToArray()),
                     ["versions"] = VersionsJson(registry, store, name),
+                    // what kind of model the container is: "micromodel" for one (its index says so), null for a model of weights
+                    ["kind"] = Amql.MicroModel.Hosting.MicroModelContainer.Is(dir) ? Amql.MicroModel.Hosting.MicroModelContainer.Kind : null,
                 });
             }
             var incoming = new JsonArray();
@@ -340,7 +342,18 @@ internal static partial class ModelStoreRoutes
             bool update = ManagementRoutes.Flag(doc.RootElement, "update");
             bool replace = update || ManagementRoutes.Flag(doc.RootElement, "replace");
             var drop = DropList(doc.RootElement);
-            if (doc.RootElement.TryGetProperty("revert_to", out var revertTo))
+            bool revert = doc.RootElement.TryGetProperty("revert_to", out var revertTo);
+            if (update || revert)
+            {
+                // a micromodel's live model writes its container: swapping its files underneath, or putting an older
+                // copy back, would be overwritten; its own versions do this (/amql/micromodels/{id}/rollback)
+                string current = CurrentDir(store, name);
+                if (Directory.Exists(current))
+                {
+                    current.NotMicromodel(name);
+                }
+            }
+            if (revert)
             {
                 // Back to a version the store keeps: no upload, the same steps as an update (docs/server.md).
                 return await RevertAsync(ctx, registry, store, name, update, revertTo, drop, doc.RootElement);

@@ -78,6 +78,11 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// <c>/amql/training</c>. Null: those routes answer 501.</summary>
     public string? TrainRuns { get; init; }
 
+    /// <summary>The judge (and generator) servers a persona run may reach (<c>--judge-hosts</c>: exact host names,
+    /// addresses and CIDR ranges, comma-separated); null: the server itself (<see cref="Amql.Persona.JudgeHosts.Default"/>).
+    /// Link-local addresses never; loopback and private ones only when their range is listed.</summary>
+    public string? JudgeHosts { get; init; }
+
     /// <summary>The other servers' base URLs now (<c>--peers</c>, <c>AMQL_PEERS</c>, <c>"peers"</c> at the top of
     /// <c>--config</c>, or the list saved through <c>PUT /amql/peers</c>): an adapter change is repeated on every peer
     /// model of the same container, and they are the default <c>nodes</c> of <c>POST /amql/update</c>. Empty (the
@@ -298,15 +303,15 @@ public static partial class ServerApp
         app.MapGet("/v1/models", () => Results.Json(new JsonObject
         {
             ["object"] = "list",
-            ["data"] = new JsonArray(models.Models.Select(m => (JsonNode?)ModelJson(m, settings)).Concat(AdvertiseImages() ? [ImageJson(images!)] : []).ToArray()),
+            ["data"] = new JsonArray(models.Models.Select(m => (JsonNode?)ModelJson(m, settings, models)).Concat(AdvertiseImages() ? [ImageJson(images!)] : []).ToArray()),
         }, Json));
         app.MapGet("/v1/models/{id}", (string id) => models.Find(id) is { } model
-            ? Results.Json(ModelJson(model, settings), Json)
+            ? Results.Json(ModelJson(model, settings, models), Json)
             : images?.Id == id ? Results.Json(ImageJson(images), Json)
             : throw ModelRegistry.NotFound(id));
         app.MapPost("/v1/images/generations", (Delegate)((HttpContext ctx) =>
             GenerateImage(ctx, AdvertiseImages() ? images : null, imageQueue)));
-        ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
+        ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings, models));
         ProvisioningRoutes.Map(app, models, settings);
         ModelStoreRoutes.Map(app, models, settings);
         AdapterRoutes.Map(app, models, settings);
@@ -316,6 +321,7 @@ public static partial class ServerApp
         PeerRoutes.Map(app, models, settings);
         VersionRoutes.Map(app, settings);
         TrainingRoutes.Map(app, models, settings);
+        MapMicroModels(app, models, settings);
 
         // The machine itself, for a monitor on another one: CPU, memory, GPUs, the store's disk.
         app.MapGet("/amql/system", (Delegate)(async (HttpContext ctx) => Results.Json(await HostSampler.SampleAsync(settings, ctx.RequestAborted), Json)));
@@ -342,7 +348,7 @@ public static partial class ServerApp
     /// <para>Then where it is in its life: <c>state</c> (unloaded, loading, loaded, unloading, failed),
     /// <c>error</c> when failed, <c>in_flight</c>, and <c>cluster</c> when it has a distribution (never
     /// its key). An unloaded model reports what it served when last loaded.</para></summary>
-    private static JsonObject ModelJson(ServedModel served, ServerSettings settings)
+    private static JsonObject ModelJson(ServedModel served, ServerSettings settings, ModelRegistry registry)
     {
         ModelState state;
         ModelHost? host;
@@ -377,6 +383,14 @@ public static partial class ServerApp
         if (spec.Distribution is { } distribution)
         {
             o["cluster"] = ClusterSummary(served, distribution, cluster);
+        }
+        if (Amql.MicroModel.Hosting.MicroModelContainer.Is(spec.Path))
+        {
+            // a micromodel: listed like any model, with its kind, and its live summary while loaded
+            o["kind"] = "micromodel";
+            o["capabilities"] = new JsonArray("micromodel");
+            o["micromodel"] = MicroSummary(served.Id, spec.Path, state == ModelState.Loaded ? registry.MicroHost : null);
+            return o;
         }
         // The container identity the fingerprint rests on: two models serve the same container exactly when
         // these are equal and not "none/none". An unloaded one is read from its path; null when that cannot be read.
@@ -543,6 +557,7 @@ public static partial class ServerApp
             yield return "transcription";
         }
         if (c.HasFlag(Capability.ImageGeneration)) yield return "images.generations";
+        if (c.HasFlag(Capability.Micromodel)) yield return "micromodel";
         if (c.HasFlag(Capability.Speech))
         {
             yield return "speech";

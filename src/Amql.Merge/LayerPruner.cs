@@ -45,6 +45,12 @@ public sealed record PruneOptions(
 /// <summary>All keys and donor indices refer to the unmodified stack.</summary>
 public sealed record StackReduction(int[] Drop, Dictionary<int, int> Mixers, Dictionary<int, int> Windows)
 {
+    /// <summary>Softmax layers converted to trained gated-delta layers before the rest of the plan applies (the
+    /// optimiser's convert axis); null when none. The conversion is materialised by <see cref="MixerConversion"/>, not by
+    /// <see cref="Apply"/>: the rows and indices here are the unmodified stack's.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int[]? Convert { get; init; }
+
     public static bool IsMixer(string name) =>
         name.Contains(".self_attn.", StringComparison.Ordinal) || name.Contains(".linear_attn.", StringComparison.Ordinal);
 
@@ -597,6 +603,18 @@ public static class LayerPruner
         }, ViJson.Options);
         if (options.Reduction != null)
             extra["optimise"] = JsonSerializer.SerializeToElement(options.Reduction, ViJson.Options);
+        // A conversion record (MixerConversion) names layers: renumbered to the kept stack, dropped ones removed.
+        if (extra.TryGetValue("convert", out var convert) && convert.ValueKind == JsonValueKind.Object &&
+            convert.TryGetProperty("layers", out var convertLayers) && convertLayers.ValueKind == JsonValueKind.Array)
+        {
+            var record = JsonNode.Parse(convert.GetRawText())!.AsObject();
+            var kept = new JsonArray();
+            foreach (int l in convertLayers.EnumerateArray().Select(e => e.GetInt32()))
+                if (l >= 0 && l < dropped.Length && !dropped[l])
+                    kept.Add(l - dropped.Take(l).Count(d => d));
+            record["layers"] = kept;
+            extra["convert"] = JsonSerializer.SerializeToElement(record, ViJson.Options);
+        }
 
         return new Vindex3Index
         {

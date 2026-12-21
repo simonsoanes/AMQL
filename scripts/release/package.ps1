@@ -51,6 +51,12 @@ foreach ($rid in $Runtimes) {
         }
         # AMD's library, when it was built on this machine (native/amql_cuda/build-hip.sh); optional.
         if (Test-Path 'native/amql_cuda/bin/libamql_hip.so') { Copy-Item 'native/amql_cuda/bin/libamql_hip.so' $stage }
+        # The micromodel GPU library (native/amql_micro/build-micro.sh); without it micromodels run on the CPU.
+        if (Test-Path 'native/amql_micro/bin/libamql_micro.so') { Copy-Item 'native/amql_micro/bin/libamql_micro.so' $stage }
+        else { Write-Warning "native/amql_micro/bin/libamql_micro.so is not built: the $rid archive runs micromodels on the CPU (native/amql_micro/build-micro.sh)" }
+    }
+    if ($rid.StartsWith('win') -and -not (Test-Path (Join-Path $stage 'amql_micro.dll'))) {
+        Write-Warning "amql_micro.dll is not in the $rid stage: micromodels run on the CPU (native/amql_micro/build-micro.cmd)"
     }
     foreach ($exe in 'amql-manager', 'amql-server', 'amql-cli') {
         $name = if ($rid.StartsWith('win')) { "$exe.exe" } else { $exe }

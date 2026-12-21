@@ -71,7 +71,8 @@ public static class Provisioning
     /// folder that the manifest no longer names are left alone.
     /// </summary>
     public static BackupResult Backup(IReadOnlyList<(ConfiguredModel Spec, bool Wanted)> models, IReadOnlyList<string> serverArgs,
-                                      string folder, Action<string>? log = null, CancellationToken cancel = default)
+                                      string folder, Action<string>? log = null, CancellationToken cancel = default,
+                                      Func<string, IDisposable?>? hold = null)
     {
         folder = Path.GetFullPath(folder);
         Directory.CreateDirectory(folder);
@@ -131,8 +132,13 @@ public static class Provisioning
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (source, rel) in places.OrderBy(p => p.Value, StringComparer.Ordinal))
         {
+            // a container something still writes (a loaded micromodel) is held still while it is copied
+            using var held = hold?.Invoke(source);
+            // a micromodel's files are small and rewritten in place by the model that owns them (its checkpoint, a
+            // version of the same number made on another node): they are compared by content, not size and date
+            bool byContent = Directory.Exists(source) && Amql.MicroModel.Hosting.MicroModelContainer.Is(source);
             IEnumerable<(string File, string Rel)> listed = File.Exists(source) ? [(source, rel)]
-                : Directory.Exists(source) ? Walk(source).Select(f => (f, rel + "/" + Path.GetRelativePath(source, f).Replace('\\', '/')))
+                : Directory.Exists(source) ? Walk(source).ToList().Select(f => (f, rel + "/" + Path.GetRelativePath(source, f).Replace('\\', '/')))
                 : throw new IOException($"{source}: not found");
             foreach (var (file, fileRel) in listed)
             {
@@ -143,19 +149,25 @@ public static class Provisioning
                 }
                 var info = new FileInfo(file);
                 string target = Path.Combine(folder, fileRel.Replace('/', Path.DirectorySeparatorChar));
-                if (NeedsCopy(info.Length, info.LastWriteTimeUtc, target))
+                string? sha = byContent ? Sha256Of(file) : null;
+                if (sha is not null ? !SameContent(target, info.Length, sha) : NeedsCopy(info.Length, info.LastWriteTimeUtc, target))
                 {
                     log?.Invoke($"backup: {fileRel} ({info.Length / (1 << 20)} MiB)");
                     CopyFile(file, target, info.LastWriteTimeUtc, cancel);
                     copied++;
                     bytes += info.Length;
                 }
-                files.Add(new JsonObject
+                var entry = new JsonObject
                 {
                     ["path"] = fileRel,
                     ["size"] = info.Length,
                     ["modified"] = info.LastWriteTimeUtc.ToString("O", CultureInfo.InvariantCulture),
-                });
+                };
+                if (sha is not null)
+                {
+                    entry["sha256"] = sha;
+                }
+                files.Add(entry);
                 count++;
             }
         }
@@ -198,6 +210,19 @@ public static class Provisioning
     }
 
     /// <summary>The copy at <paramref name="target"/> is missing, a different size, or older than the source.</summary>
+    private static string Sha256Of(string path)
+    {
+        using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();
+    }
+
+    /// <summary>Whether <paramref name="target"/> holds exactly these bytes (by size, then SHA-256).</summary>
+    public static bool SameContent(string target, long size, string sha256)
+    {
+        var have = new FileInfo(target);
+        return have.Exists && have.Length == size && string.Equals(Sha256Of(target), sha256, StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool NeedsCopy(long size, DateTime modifiedUtc, string target)
     {
         var have = new FileInfo(target);
@@ -266,7 +291,8 @@ public static class Provisioning
                                           CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
             total += size;
             string target = Path.Combine(folder, rel.Replace('/', Path.DirectorySeparatorChar));
-            if (!NeedsCopy(size, modified, target))
+            string? sha = f["sha256"]?.GetValue<string>();
+            if (sha is not null ? SameContent(target, size, sha) : !NeedsCopy(size, modified, target))
             {
                 continue;
             }
@@ -279,6 +305,11 @@ public static class Provisioning
             else
             {
                 CopyFile(Path.Combine(baseAt, rel.Replace('/', Path.DirectorySeparatorChar)), target, modified, cancel);
+            }
+            if (sha is not null && !SameContent(target, size, sha))
+            {
+                File.Delete(target);
+                throw new InvalidDataException($"{rel}: what arrived does not match the backup's sha256");
             }
             fetched += size;
             got++;

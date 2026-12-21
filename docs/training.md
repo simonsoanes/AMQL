@@ -884,6 +884,9 @@ model and data; bf16's effect on a long run; RDMA links; Studio has no data-para
 | `--optimizer-state bf16\|8bit` | yes | yes (AdamW) | yes | yes | refused |
 | `--nvfp4 native` (+ residual, compact state) | yes | yes (AdamW) | yes | yes | refused |
 | `--tp` | yes | refused | refused | refused | refused |
+| `--persona` (all modes) | yes (NVFP4-aware tested; `--nvfp4 native` refused) | refused | refused | refused | refused |
+
+`--persona` is also refused with `--tp`, `--classify`, `--teacher` and `--optimizer sven`; see docs/persona-vectors.md, "The trainer side".
 
 *Native and compact, data-parallel (step mode).* A replica holds the codes its forward pass decodes and
 the gradients of the units its share reaches, and keeps no residual or moments; it reports the units it

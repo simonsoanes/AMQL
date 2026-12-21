@@ -219,10 +219,18 @@ public partial class RemoteServerPage : UserControl
             loaded ? "Free its memory; it stays listed and loads again at its next request" : "Load it now",
             () => RunModelAction(m.Id, loaded ? "unloading" : "loading",
                 c => loaded ? Wrap(c.UnloadModelAsync(m.Id)) : Wrap(c.LoadModelAsync(m.Id)))));
-        var across = IconButton("", m.IsChat || m.Capabilities.Count == 0 ? "Run across servers…" : "Only chat models run across servers",
-            () => ClusterCard.RunAcrossServers(new ClusterRun(m.Id, null)));
-        across.IsEnabled = m.IsChat || m.Capabilities.Count == 0;
-        buttons.Children.Add(across);
+        if (m.IsMicromodel)
+        {
+            buttons.Children.Add(IconButton("", "Open the micromodel: live counters, versions, try a prediction",
+                () => new Dialogs.MicroModelWindow(() => _server.Client, m.Id, _server.Label) { Owner = Window.GetWindow(this) }.Show()));
+        }
+        else
+        {
+            var across = IconButton("", m.IsChat || m.Capabilities.Count == 0 ? "Run across servers…" : "Only chat models run across servers",
+                () => ClusterCard.RunAcrossServers(new ClusterRun(m.Id, null)));
+            across.IsEnabled = m.IsChat || m.Capabilities.Count == 0;
+            buttons.Children.Add(across);
+        }
         buttons.Children.Add(IconButton("", "Remove it from the server (its container stays on disk)", () =>
         {
             if (MessageBox.Show(Window.GetWindow(this), $"Remove {m.Id} from {_server.Label}?\n\nIt is unloaded and taken off the server's list. Its container stays on disk.",
@@ -234,13 +242,19 @@ public partial class RemoteServerPage : UserControl
         DockPanel.SetDock(buttons, Dock.Right);
         row.Children.Add(buttons);
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        text.Children.Add(new TextBlock { Text = m.Id, FontWeight = FontWeights.SemiBold });
+        var name = new StackPanel { Orientation = Orientation.Horizontal };
+        name.Children.Add(new TextBlock { Text = m.Id, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        if (m.IsMicromodel)
+        {
+            name.Children.Add(MicroBadge());
+        }
+        text.Children.Add(name);
         text.Children.Add(new TextBlock
         {
             Text = string.Join(" · ", new[]
             {
                 info.State,
-                m.Capabilities.Count > 0 ? string.Join(", ", m.Capabilities) : "",
+                m.Capabilities.Count > 0 && !m.IsMicromodel ? string.Join(", ", m.Capabilities) : "",
                 info.InFlight > 0 ? $"{info.InFlight} in flight" : "",
                 info.Cluster is { } c ? $"across servers: {c.State}" : "",
                 info.Error ?? "",
@@ -347,7 +361,13 @@ public partial class RemoteServerPage : UserControl
         row.Children.Add(buttons);
         row.Children.Add(Dot(c.Models.Count > 0 ? "GoodBrush" : "IdleBrush"));
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        text.Children.Add(new TextBlock { Text = c.Name, FontWeight = FontWeights.SemiBold, ToolTip = c.Path });
+        var name = new StackPanel { Orientation = Orientation.Horizontal };
+        name.Children.Add(new TextBlock { Text = c.Name, FontWeight = FontWeights.SemiBold, ToolTip = c.Path, VerticalAlignment = VerticalAlignment.Center });
+        if (c.IsMicromodel)
+        {
+            name.Children.Add(MicroBadge());
+        }
+        text.Children.Add(name);
         text.Children.Add(new TextBlock
         {
             Text = $"{Format.Bytes(c.Bytes)} · {c.Files} files" + (c.Models.Count > 0 ? $" · served as {string.Join(", ", c.Models)}" : " · not served"),
@@ -400,6 +420,24 @@ public partial class RemoteServerPage : UserControl
         }
     }
 
+    private async void OnNewMicroModel(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Dialogs.NewMicroModelDialog($"in {_server.Label}'s model store") { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() != true || dlg.Spec is null)
+        {
+            return;
+        }
+        string id = dlg.Spec["key"]!.GetValue<string>();
+        ModelActionText.Foreground = Res("TextFillColorSecondaryBrush");
+        ModelActionText.Text = $"{id}: creating…";
+        var r = await _server.Client.CreateMicroModelAsync(dlg.Spec);
+        ModelActionText.Text = r.Ok ? $"{id}: created and loaded" : $"{id}: {(r.Code == "no_model_store" ? "this server has no model store: start it with --model-store <folder>" : r.Error)}";
+        ModelActionText.Foreground = Res(r.Ok ? "GoodBrush" : "BadBrush");
+        _modelsShown = _storeShown = "";
+        _tick = 0;
+        await PollAsync();
+    }
+
     private void OnSendModel(object sender, RoutedEventArgs e)
     {
         new Dialogs.SendModelDialog(null, null, _server) { Owner = Window.GetWindow(this) }.ShowDialog();
@@ -444,6 +482,18 @@ public partial class RemoteServerPage : UserControl
         VerticalAlignment = VerticalAlignment.Center,
         Fill = Res(brush),
     };
+
+    /// <summary>The "Micro" pill the model lists put beside a micromodel (the same colour as on the Server page).</summary>
+    private Border MicroBadge()
+    {
+        var color = Color.FromRgb(0xEA, 0x58, 0x0C);
+        return new Border
+        {
+            Style = (Style)FindResource("Badge"),
+            Background = new SolidColorBrush(Color.FromArgb(0x30, color.R, color.G, color.B)),
+            Child = new TextBlock { Text = "Micro", FontSize = 11.5, Foreground = new SolidColorBrush(color), FontWeight = FontWeights.SemiBold },
+        };
+    }
 
     private Button IconButton(string glyph, string tip, Action click)
     {

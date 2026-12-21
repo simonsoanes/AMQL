@@ -149,6 +149,11 @@ public static class ResidualSteeringFile
         {
             throw new ArgumentException($"{file}: no trait '{trait}' ({string.Join(", ", traits)})");
         }
+        // Rule 6 by the sense extraction recorded (after rule 5): never steer toward an unwanted trait.
+        if (st.Metadata is { } meta && meta.TryGetValue("sense:" + trait, out var sense) && sense == "unwanted" && options.Scale > 0)
+        {
+            throw new ArgumentException($"{file}: '{trait}' was extracted as unwanted; steering toward it is refused (rule 6): use a negative --steer-scale to steer away");
+        }
         var info = st.GetTensor("m:" + trait);
         if (info.Dtype != Dtype.F32 || info.Shape.Length != 2)
         {

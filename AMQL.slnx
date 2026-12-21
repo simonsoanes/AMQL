@@ -10,6 +10,9 @@
     <Project Path="src/Amql.Inference/Amql.Inference.csproj" />
     <Project Path="src/Amql.Manager/Amql.Manager.csproj" />
     <Project Path="src/Amql.Merge/Amql.Merge.csproj" />
+    <Project Path="src/Amql.MicroModel/Amql.MicroModel.csproj" />
+    <Project Path="src/Amql.MicroModel.Client/Amql.MicroModel.Client.csproj" />
+    <Project Path="src/Amql.MicroModel.Server/Amql.MicroModel.Server.csproj" />
     <Project Path="src/Amql.Onnx/Amql.Onnx.csproj" />
     <Project Path="src/Amql.Persona/Amql.Persona.csproj" />
     <Project Path="src/Amql.Safetensors/Amql.Safetensors.csproj" />
@@ -19,6 +22,10 @@
     <Project Path="src/Amql.Gui/Amql.Gui.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Amql.MicroModel.Tests/Amql.MicroModel.Tests.csproj" />
     <Project Path="tests/Amql.Tests/Amql.Tests.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/Amql.MicroModel.CartPole/Amql.MicroModel.CartPole.csproj" />
   </Folder>
 </Solution>

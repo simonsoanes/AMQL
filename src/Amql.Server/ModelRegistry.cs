@@ -1,4 +1,7 @@
+using System.Runtime.CompilerServices;
 using Amql.Inference;
+using Amql.MicroModel.Engine;
+using Amql.MicroModel.Hosting;
 using Amql.Vindex3;
 
 namespace Amql.Server;
@@ -46,7 +49,7 @@ public interface IModelLoader
 public sealed class LocalModelLoader(string? gpuFormat = null, IReadOnlyList<(string? Id, string[] Dirs)>? extraAdapters = null, bool warm = true)
     : IModelLoader
 {
-    public string ResolvePath(ConfiguredModel spec) => (spec.Format ?? gpuFormat) switch
+    public string ResolvePath(ConfiguredModel spec) => MicroModelContainer.Is(spec.Path) ? spec.Path : (spec.Format ?? gpuFormat) switch
     {
         "nvfp4" => Amql.Merge.Fp4Cache.Resolve(spec.Path, Amql.Merge.Fp4Format.Nvfp4, line => Console.WriteLine($"  {spec.Id}: {line}")),
         "mxfp4" => Amql.Merge.Fp4Cache.Resolve(spec.Path, Amql.Merge.Fp4Format.Mxfp4, line => Console.WriteLine($"  {spec.Id}: {line}")),
@@ -115,6 +118,35 @@ public sealed class ServedModel
 
     /// <summary>Requests holding it now.</summary>
     public int InFlight { get; internal set; }
+
+    /// <summary>Its container is a micromodel (<see cref="MicroModelContainer"/>): loading it opens it in the registry's
+    /// <see cref="ModelRegistry.MicroHost"/>, and the inference endpoints refuse it.
+    /// The answer is kept for the path it was read for (a request does not read the index each time).</summary>
+    public bool IsMicromodel
+    {
+        get
+        {
+            var known = _micro;
+            string path = Spec.Path;
+            if (known is not null && known.Value.Path == path)
+            {
+                return known.Value.Is;
+            }
+            bool isMicro = MicroModelContainer.Is(path);
+            if (Directory.Exists(path))
+            {
+                _micro = (path, isMicro);   // a container not there yet is asked again
+            }
+            return isMicro;
+        }
+    }
+
+    private volatile StrongBox<(string Path, bool Is)>? _microBox;
+    private (string Path, bool Is)? _micro
+    {
+        get => _microBox?.Value;
+        set => _microBox = value is { } v ? new StrongBox<(string Path, bool Is)>(v) : null;
+    }
 
     public DateTime LastUsedUtc { get; internal set; } = DateTime.UtcNow;
 
@@ -212,10 +244,78 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     private readonly Dictionary<string, ConfiguredModel> _startSpecs = new(StringComparer.Ordinal);
     private readonly HashSet<string> _removedStart = new(StringComparer.Ordinal);
     private volatile bool _disposing;
+    private readonly Lazy<MicroModelHost> _microHost;
+
+    /// <summary>How often a loaded micromodel that learnt since its last checkpoint is written to its container
+    /// (<c>--micro-checkpoint</c>, default 60 s; zero: only at snapshots, closes, backups and the server's end).</summary>
+    public static TimeSpan MicroCheckpointInterval { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>The micromodel engine, made when the first micromodel loads: its GPU pool's device budget is at most
+    /// 1 GiB and at most <c>--gpu-memory</c> (0 there, or <c>--cpu</c>: micromodels run on the CPU).</summary>
+    private static MicroModelHost MakeMicroHost()
+    {
+        long budget = 1L << 30;
+        var gpu = GpuMode.Auto;
+        if (Amql.Inference.ComputeBudget.GpuMemoryBytes is { } g)
+        {
+            budget = Math.Min(budget, g);
+            if (g == 0)
+            {
+                gpu = GpuMode.Off;
+            }
+        }
+        var engine = new MicroModelEngine(new MicroEngineOptions { Gpu = gpu, GpuMemoryBudget = Math.Max(budget, 1) });
+        return new MicroModelHost(engine, new MicroHostOptions { CheckpointInterval = MicroCheckpointInterval }, ownsEngine: true);
+    }
+
+    /// <summary>
+    /// For a hand-over to a successor process: every open micromodel is checkpointed and closed in the engine, so
+    /// nothing writes its container after this, and the successor (which may start before this process has fully
+    /// exited) opens each from its final state. The list still shows them loaded, so the state file the successor
+    /// reads brings them back loaded. Returns how many were closed.
+    /// </summary>
+    public int CloseMicromodelsForHandover()
+    {
+        if (!_microHost.IsValueCreated)
+        {
+            return 0;
+        }
+        int closed = 0;
+        foreach (var key in _microHost.Value.Keys)
+        {
+            if (_microHost.Value.Close(key))
+            {
+                closed++;
+            }
+        }
+        return closed;
+    }
+
+    /// <summary>Holds a loaded micromodel's container still for a copy (checkpointed first); null for anything else.</summary>
+    public IDisposable? HoldMicromodel(string path) =>
+        _microHost.IsValueCreated && MicroModelContainer.Is(path) ? _microHost.Value.HoldContainer(path) : null;
+
+    /// <summary>Whether a micromodel has ever loaded here (the engine exists).</summary>
+    public bool MicroHostMade => _microHost.IsValueCreated;
+
+    /// <summary>Where the micromodels this registry lists run when loaded: one engine (and GPU pool) for all of them,
+    /// made when the first one loads.</summary>
+    public MicroModelHost MicroHost => _microHost.Value;
+
+    /// <summary>Writes every loaded micromodel's live weights to its container (a tick boundary): before a backup, so the
+    /// copy holds the weights as of now. Nothing when none has loaded.</summary>
+    public void CheckpointMicromodels()
+    {
+        if (_microHost.IsValueCreated)
+        {
+            _microHost.Value.Checkpoint();
+        }
+    }
 
     public ModelRegistry(IModelLoader loader, IClusterBackend? backend = null, ClusterKeyRing? keys = null)
     {
         _loader = loader;
+        _microHost = new(MakeMicroHost, LazyThreadSafetyMode.ExecutionAndPublication);
         Backend = backend ?? ClusterBackends.Create();
         Keys = keys ?? new ClusterKeyRing();
         _idleTimer = new Timer(_ => _ = ReleaseIdleAsync(), null, IdleCheck, IdleCheck);
@@ -458,7 +558,11 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     /// many requests wait on it). Throws 503 <c>model_load_failed</c> when the load it waited on failed,
     /// 503 <c>model_waiting_for_cluster</c> (with <c>Retry-After</c>) when the model is waiting for its
     /// cluster, 404 when the model was deleted meanwhile.</summary>
-    public async Task<ModelLease> AcquireAsync(ServedModel m, CancellationToken cancel)
+    public Task<ModelLease> AcquireAsync(ServedModel m, CancellationToken cancel) => AcquireAsync(m, cancel, micro: false);
+
+    /// <param name="micro">Whether a micromodel may be held (to load it: such a lease has no <see cref="ModelLease.Host"/>).
+    /// Otherwise a micromodel is refused with 400 <c>model_is_micromodel</c>: it has no inference engines.</param>
+    private async Task<ModelLease> AcquireAsync(ServedModel m, CancellationToken cancel, bool micro)
     {
         bool started = false;
         while (true)
@@ -470,6 +574,12 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
                 if (m.Removed)
                 {
                     throw NotFound(m.Id);
+                }
+                if (!micro && m.IsMicromodel)
+                {
+                    // refused before anything is loaded: a chat or embeddings request never opens a micromodel
+                    throw new ApiException(400, $"'{m.Id}' is a micromodel: it is used through /amql/micromodels/{m.Id} (docs/micromodels.md)",
+                        code: "model_is_micromodel", param: "model");
                 }
                 if (m.Held is { } held)
                 {
@@ -583,7 +693,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     public async Task LoadAsync(ServedModel m, CancellationToken cancel)
     {
         await RetryNowAsync(m, cancel);
-        using var lease = await AcquireAsync(m, cancel);
+        using var lease = await AcquireAsync(m, cancel, micro: true);
     }
 
     /// <summary>Makes a distributed model wanted and, when it is waiting, tries to form it now (cancelling the
@@ -981,6 +1091,11 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
 
     private async Task LoadCoreInner(ServedModel m, ConfiguredModel spec, bool background)
     {
+        if (MicroModelContainer.Is(spec.Path))
+        {
+            LoadMicro(m, spec);
+            return;
+        }
         IDistributedModel? cluster = null;
         ModelHost? host = null;
         string? endedEarly = null;
@@ -1109,6 +1224,52 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         {
             OnClusterEnded(m, cluster!, ended);
         }
+    }
+
+    /// <summary>Loads a micromodel: its container opened in <see cref="MicroHost"/> under the model's id.</summary>
+    private void LoadMicro(ServedModel m, ConfiguredModel spec)
+    {
+        try
+        {
+            if (spec.Distribution is not null)
+            {
+                throw new InvalidOperationException("a micromodel runs on one server: it has no distribution");
+            }
+            MicroHost.Open(spec.Id, spec.Path);
+        }
+        catch (Exception e) when (e is MicroModelException or InvalidOperationException or IOException or InvalidDataException or
+                                       UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
+        {
+            Failed(m, spec, e);
+            return;
+        }
+        bool unwanted;
+        lock (m.Sync)
+        {
+            m.Attempting = false;
+            unwanted = m.Removed || _disposing;
+            if (!unwanted)
+            {
+                var slot = MicroHost.Describe(spec.Id)["live"]?["device"]?.GetValue<string>();
+                m.Host = null;
+                m.Capabilities = Capability.Micromodel;
+                m.Notes = [$"micromodel on the {slot?.ToUpperInvariant() ?? "CPU"}"];
+                m.State = ModelState.Loaded;
+                m.Error = null;
+                m.LoadedUtc = m.LastUsedUtc = DateTime.UtcNow;
+            }
+            else
+            {
+                m.State = ModelState.Unloaded;
+                m.Error = null;
+            }
+        }
+        if (unwanted)
+        {
+            MicroHost.Close(spec.Id);
+            return;
+        }
+        Log($"{spec.Id}: loaded (micromodel)");
     }
 
     /// <summary>A load or an attempt failed: a wanted distributed model waits (and is tried again), any other fails.</summary>
@@ -1262,6 +1423,11 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         try
         {
             host?.Dispose();
+            if (host is null && _microHost.IsValueCreated)
+            {
+                // a micromodel: checkpointed and let go (its container stays)
+                _microHost.Value.Close(m.Id);
+            }
         }
         catch (Exception e)
         {
@@ -1418,6 +1584,10 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
             {
                 Log($"{m.Id}: unloading at shutdown failed: {e.Message}");
             }
+        }
+        if (_microHost.IsValueCreated)
+        {
+            _microHost.Value.Dispose();
         }
     }
 }

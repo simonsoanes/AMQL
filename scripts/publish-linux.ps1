@@ -27,10 +27,13 @@ foreach ($project in "Amql.Cli", "Amql.Server", "Amql.Gui") {
 }
 
 # The Windows builds of the native libraries come along with Amql.Inference; they are no use on Linux.
-Remove-Item (Join-Path $Out "amql_cuda.dll"), (Join-Path $Out "amql_hip.dll") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $Out "amql_cuda.dll"), (Join-Path $Out "amql_hip.dll"), (Join-Path $Out "amql_micro.dll") -ErrorAction SilentlyContinue
 
 foreach ($lib in "libamql_cuda.so", "libamql_hip.so") {
     $path = Join-Path $root "native\amql_cuda\bin\$lib"
     if (Test-Path $path) { Copy-Item $path $Out }
 }
+# The micromodel GPU library (bash native/amql_micro/build-micro.sh), its own small library; optional.
+$micro = Join-Path $root "native\amql_micro\bin\libamql_micro.so"
+if (Test-Path $micro) { Copy-Item $micro $Out }
 Write-Host "[publish] done: $Out\amql-gui  (copy the folder to the Linux machine; run ./amql-gui in a terminal)"

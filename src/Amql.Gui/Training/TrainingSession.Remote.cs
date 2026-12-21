@@ -87,7 +87,29 @@ public sealed partial class TrainingSession
                         return;
                     }
                 }
-                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token);
+                bool persona = settings.Persona.Enabled;
+                if (persona)
+                {
+                    // Every file the spec names goes up with the data, the spec rewritten to them; the server adds
+                    // --persona for the spec when the start asks for it (docs/persona-vectors.md, section 5).
+                    using var upload = Amql.Gui.Persona.PersonaCommands.Upload(settings.Persona.Spec.Trim());
+                    if (upload.Problems.Count > 0)
+                    {
+                        Fail(generation, "The persona spec's files cannot be sent: " + string.Join("; ", upload.Problems));
+                        return;
+                    }
+                    foreach (var (local, relative) in upload.Files)
+                    {
+                        Say(generation, $"Sending the persona's {relative} to {server.Label}…");
+                        var put = await client.PutTrainingPersonaFileAsync(name, relative, local, kill.Token);
+                        if (!put.Ok)
+                        {
+                            Fail(generation, $"{server.Label} did not take the persona file {relative}: {put.Error}" + Hint(put));
+                            return;
+                        }
+                    }
+                }
+                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona);
                 if (!started.Ok)
                 {
                     Fail(generation, $"{server.Label} did not start the run: {started.Error}" + Hint(started));
@@ -114,6 +136,12 @@ public sealed partial class TrainingSession
                         Raise();
                     }
                 });
+            }
+            catch (Exception e)
+            {
+                // Anything else (a file that cannot be read, a spec that does not load, a reply that does not parse)
+                // fails the run rather than leaving it Starting with an unobserved exception.
+                Fail(generation, $"Could not start the run on {server.Label}: {e.Message}");
             }
         });
     }

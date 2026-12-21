@@ -408,6 +408,9 @@ public sealed partial class CudaBackend : IBackend
         Check(TrainNative.amqt_gates_bwd(a.Length / heads, heads, a.Device, aLog.Device, dtBias.Device, g.Device, beta.Device,
             dg.Device, dBeta.Device, da.Device, db.Device, daLog.Device, ddtBias.Device), "gates backward");
 
+    // The kernels give a warp to 32 value columns (amqt_delta_fwd/bwd return -2000 otherwise).
+    public int DeltaValueMultiple => 32;
+
     public void DeltaForward(DeltaShape s, Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor o, Tensor checkpoints) =>
         Check(TrainNative.amqt_delta_fwd(s.Batch, s.Seq, s.Heads, s.KeyDim, s.ValueDim, s.Scale, s.Chunk,
             q.Device, k.Device, v.Device, g.Device, beta.Device, o.Device, checkpoints.Device), "delta rule");

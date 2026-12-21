@@ -48,7 +48,8 @@ internal static partial class Program
         }
         catch (Exception e) when (e is HttpRequestException or InvalidOperationException or TaskCanceledException)
         {
-            throw new CliException($"{what}: {e.Message}");
+            // Confined (a server's run for someone else), the reason is not repeated: it can carry another host's words.
+            throw new CliException(ServerChat.QuoteBodies ? $"{what}: {e.Message}" : $"{what}: {choice.Server}: unreachable or refused");
         }
     }
 
