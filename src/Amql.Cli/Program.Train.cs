@@ -651,6 +651,10 @@ internal static partial class Program
                                           $"trust {(double)node["trust"]!:G3}, look-ahead {(node["unitGain"]?.GetValue<bool>() == true ? "unit-gain" : "standard")}, " +
                                           $"betas {o.Beta1:G3}/{o.Beta2:G3}, {(long)node["stateBytes"]! / (1024.0 * 1024):F1} MiB of optimiser state");
                     }
+                    else if (node["optimizer"]?.GetValue<string>() == "adamw")
+                    {
+                        Console.WriteLine($"optimiser: adamw, moments {node["state"]}");
+                    }
                     else
                     {
                         Console.WriteLine($"optimiser: soap-muon on {node["matrices"]} matrix weights (k {node["kMin"]}-{node["kMax"]}), AdamW on " +
