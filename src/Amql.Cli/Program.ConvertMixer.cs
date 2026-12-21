@@ -244,14 +244,14 @@ internal static partial class Program
             if (ComputeBudget.GpuMemoryBytes is not (> 0 and var cap)) return null;
             long stored = _container!.Index.Representations.Values.Sum(r => r.PayloadBytes);
             long elements = 0;
-            foreach (var o in _container.Graph!.Objects)
+            foreach (var o in _container.Graph!.Objects.Where(o => o.Representations.Count > 0))
                 foreach (var name in Store.TensorNames(o.Id))
                     elements += Store.ShapeOf(o.Id, name).Aggregate(1L, (a, b) => a * b);
             long mixer = Geometry.ConvDim * (long)_plan.HiddenSize + 2L * Geometry.ValueDim * _plan.HiddenSize;
             long need = stored + 4 * elements + 12 * mixer * Eligible.Length;
             return need <= cap ? null
                 : $"distillation on cuda holds the original on the GPU engine and the converted model in the trainer, about " +
-                  $"{need / (double)(1L << 30):F1} GiB, over the --gpu-memory cap of {cap / (double)(1L << 30):F1} GiB: distil on cpu or raise the cap";
+                  $"{need / (double)(1L << 20):N1} MiB, over the --gpu-memory cap of {cap / (double)(1L << 20):N1} MiB: distil on cpu or raise the cap";
         }
 
         public string? Refusal(int layer)
