@@ -153,6 +153,55 @@ public sealed class TrainPersonaDetailTests(ITestOutputHelper output) : IDisposa
         Assert.Contains("starting weights", e.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>The store's key also holds the frozen base (the container's weights and the starting patch, as the
+    /// command line hashes them): a store taken over another base is refused even with the same trainable weights.
+    /// A run begun before the key held the weights resumes under the older key, with a persona-legacy line.</summary>
+    [Fact]
+    public void A_Store_Over_Another_Frozen_Base_Is_Refused_And_An_Older_Run_Resumes_Under_Its_Old_Key()
+    {
+        var (c, store, plan) = Open();
+        using var _c = c;
+        using var _s = store;
+        using var model = new TrainableModel(plan, store, new CpuBackend(2), new TrainSelection(), 32);
+        var pp = PersonaPlan.Build(TrainPersonaRunTests.Spec(), TrainPersonaRunTests.Vectors(0.5, "humorous", "good"), model.TapCount, 64, PersonaHold.Both);
+        string run = Path.Combine(_dir.Path, "frozen");
+        void Start(string? baseWeights)
+        {
+            var o = Options(PersonaMode.Pin);
+            o.BaseWeights = baseWeights;
+            using var pt = new PersonaTrainer(pp, TrainPersonaRunTests.Anchors(), run);
+            pt.Begin(model, new TrainState { Options = new TrainOptions { Batch = 2, Persona = o } }, (_, _) => { });
+        }
+        Start("sha256:container-a");
+        Start("sha256:container-a");
+        var e = Assert.Throws<PersonaSpecException>(() => Start("sha256:container-b|patch:1234"));
+        Assert.Contains("starting weights", e.Message, StringComparison.Ordinal);
+
+        // An older run: no StartWeights in its state, its manifest under the key the earlier build wrote.
+        string old = Path.Combine(_dir.Path, "old");
+        var lines = new List<string>();
+        using (var first = new PersonaTrainer(pp, TrainPersonaRunTests.Anchors(), old))
+        {
+            first.Begin(model, new TrainState { Options = new TrainOptions { Batch = 2, Persona = Options(PersonaMode.Pin) } }, (_, _) => { });
+        }
+        var resumedOptions = Options(PersonaMode.Pin);
+        using var resumed = new PersonaTrainer(pp, TrainPersonaRunTests.Anchors(), old);
+        // What the earlier build hashed: vectors, taps, rows, traits, then the anchors.
+        using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        sha.AppendData(System.Text.Encoding.UTF8.GetBytes($"{resumedOptions.VectorsHash}|1|response|humorous,good\n"));
+        foreach (var a in TrainPersonaRunTests.Anchors())
+        {
+            sha.AppendData(System.Text.Encoding.UTF8.GetBytes(
+                $"{(a.Neutral ? 'n' : 'p')}{(a.HeldOut ? 'h' : 't')}:{string.Join(",", a.Tokens)}:{string.Concat(a.Reply.Select(r => r ? '1' : '0'))}\n"));
+        }
+        string manifestPath = Path.Combine(old, PersonaTrainer.AnchorsDir, PersonaTrainer.ManifestFile);
+        var manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!;
+        manifest["key"] = Convert.ToHexStringLower(sha.GetHashAndReset());
+        File.WriteAllText(manifestPath, manifest.ToJsonString());
+        resumed.Begin(model, new TrainState { Step = 3, Options = new TrainOptions { Batch = 2, Persona = resumedOptions } }, (kind, _) => lines.Add(kind));
+        Assert.Contains("persona-legacy", lines);
+    }
+
     [Fact]
     public void A_Long_Prompt_Is_Shortened_Inside_Its_User_Text()
     {

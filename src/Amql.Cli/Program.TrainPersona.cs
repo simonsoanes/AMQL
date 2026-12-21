@@ -146,7 +146,7 @@ internal static partial class Program
     /// </summary>
     private static PersonaTrainer? OpenPersona(string[] args, TrainState state, string outDir, bool resume, TrainableModel model,
         HfTokenizer tokenizer, string tokenizerDir, Amql.Inference.ComponentOpPlan componentPlan, Amql.Vindex3.OperandStore store,
-        Amql.Inference.WeightPatch? startPatch, DisposeAll owned, Action<string, object> log)
+        Amql.Inference.WeightPatch? startPatch, DisposeAll owned, Action<string, object> log, string? baseWeights = null)
     {
         var o = state.Options;
         if (o.Persona is not { } p) return null;
@@ -179,11 +179,17 @@ internal static partial class Program
             {
                 throw new CliException($"{vectorsPath} changed since the run started: start a new run with the new vectors");
             }
+            if (p.BaseWeights is not null && baseWeights is not null && p.BaseWeights != baseWeights)
+            {
+                throw new CliException("the container's weights or the --patch under the run changed since it started: its anchors and base projections " +
+                                       "are the old model's; start a new run");
+            }
         }
         else
         {
             p.SpecHash = hash;
             p.VectorsHash = vectorsHash;
+            p.BaseWeights = baseWeights;
             string runJson = Path.Combine(outDir, "run.json");
             if (File.Exists(runJson) && JsonNode.Parse(File.ReadAllText(runJson)) is JsonObject run && run["persona"] is JsonObject record)
             {

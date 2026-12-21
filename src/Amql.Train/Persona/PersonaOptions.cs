@@ -55,6 +55,10 @@ public sealed class PersonaOptions
     /// anchors are that model's, so a store taken from other weights is refused.</summary>
     public string? StartWeights { get; set; }
 
+    /// <summary>The frozen base under the run (the container's weights and a starting patch, as the command line hashes
+    /// them), in the base projections store's key with <see cref="StartWeights"/>; null when the caller gives none.</summary>
+    public string? BaseWeights { get; set; }
+
     public PersonaMode Mode { get; set; } = PersonaMode.Pin;
 
     /// <summary>Persona micro-batches a step: this share of <c>--accumulate</c>, at least one.</summary>

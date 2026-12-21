@@ -806,7 +806,10 @@ internal static partial class Program
             using var rowMask = TrainRowMask(o, model);   // --train-rows (Program.TrainRows.cs)
             // --persona: its anchors answered at the starting weights (or read back), before the first step.
             using var personaOwned = new DisposeAll();
-            using var persona = OpenPersona(args, state, outDir, resume, model, tokenizer, tokenizerDir, plan, store, startPatch, personaOwned, Log);
+            // The frozen base the anchors are answered by: the container's weights and the --patch over them.
+            string? personaBase = state.Options.Persona is null ? null
+                : ContainerWeightsHash(container) + (OptionValue(args, "--patch") is { } patchFile ? "|patch:" + Amql.Persona.PersonaVectors.FileHash(patchFile) : "");
+            using var persona = OpenPersona(args, state, outDir, resume, model, tokenizer, tokenizerDir, plan, store, startPatch, personaOwned, Log, personaBase);
             // --classify: the classifier's threads log too.
             var classifyLog = classify is null ? Log : LockedLog(Log);
             using var classified = classify is null ? null

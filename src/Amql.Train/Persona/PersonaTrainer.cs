@@ -142,6 +142,11 @@ public sealed class PersonaTrainer : IDisposable
             // The weights the anchors and base projections belong to (a store from other weights is refused).
             _o.Persona.StartWeights = WeightsHash(model);
         }
+        else if (_o.Persona.StartWeights is null)
+        {
+            // A run begun before the store was keyed by its starting weights: its store is read under the older key.
+            _log("persona-legacy", new { step = state.Step, note = "this run's base projections were stored without the starting weights' hash; read under the older key, not checked against the weights" });
+        }
         var plan = _plan;
         int hidden = model.Plan.HiddenSize;
         string anchorsDir = Path.Combine(_runDir, AnchorsDir);
@@ -407,7 +412,7 @@ public sealed class PersonaTrainer : IDisposable
     }
 
     /// <summary>A hash of what the store depends on: the anchors' tokens, the vectors, the taps and the rows.</summary>
-    private string StoreKey()
+    internal string StoreKey()
     {
         using var sha = SHA256.Create();
         void Add(string s)
@@ -415,7 +420,9 @@ public sealed class PersonaTrainer : IDisposable
             var bytes = System.Text.Encoding.UTF8.GetBytes(s + "\n");
             sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
         }
-        Add($"{P.VectorsHash}|{P.StartWeights}|{string.Join(",", _plan.LossTaps)}|{_plan.Rows}|{string.Join(",", _plan.Traits)}");
+        Add(P.StartWeights is null
+            ? $"{P.VectorsHash}|{string.Join(",", _plan.LossTaps)}|{_plan.Rows}|{string.Join(",", _plan.Traits)}"   // runs from before the weights were keyed
+            : $"{P.VectorsHash}|{P.BaseWeights}|{P.StartWeights}|{string.Join(",", _plan.LossTaps)}|{_plan.Rows}|{string.Join(",", _plan.Traits)}");
         foreach (var a in _anchors)
         {
             Add($"{(a.Neutral ? 'n' : 'p')}{(a.HeldOut ? 'h' : 't')}:{string.Join(",", a.Tokens)}:{string.Concat(a.Reply.Select(r => r ? '1' : '0'))}");
@@ -424,19 +431,16 @@ public sealed class PersonaTrainer : IDisposable
         return Convert.ToHexStringLower(sha.Hash!);
     }
 
-    /// <summary>SHA-256 over every trainable weight's key and f32 values, in key order.</summary>
+    /// <summary>SHA-256 over every trainable weight's key and f32 values, in key order (one host copy a weight).</summary>
     private static string WeightsHash(TrainableModel model)
     {
-        using var sha = SHA256.Create();
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         foreach (var p in model.Parameters.Trainable.OrderBy(p => p.Key, StringComparer.Ordinal))
         {
-            var key = System.Text.Encoding.UTF8.GetBytes(p.Key + "\n");
-            sha.TransformBlock(key, 0, key.Length, null, 0);
-            var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(p.Value.ToArray().AsSpan()).ToArray();
-            sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
+            sha.AppendData(System.Text.Encoding.UTF8.GetBytes(p.Key + "\n"));
+            sha.AppendData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(p.Value.ToArray().AsSpan()));
         }
-        sha.TransformFinalBlock([], 0, 0);
-        return Convert.ToHexStringLower(sha.Hash!);
+        return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 
     private void WriteStore(string dir)
