@@ -473,6 +473,12 @@ public sealed partial class ParameterSet : IDisposable
         string key = e.ObjectId + "/" + e.TensorName;
         if (_byKey.TryGetValue(key, out var existing))
         {
+            if (existing.Native is null)
+            {
+                // Widened: as any weight, so a streamed run makes it resident before it is read (Parameters.Stream.cs).
+                return Get(e, experts * rows, cols);
+            }
+            Use?.Invoke(existing);
             return existing.Var;
         }
         if (_native is null || _store.DtypeOf(e.ObjectId, e.TensorName) != Amql.Safetensors.Dtype.FP4)

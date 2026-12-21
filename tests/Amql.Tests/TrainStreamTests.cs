@@ -183,6 +183,33 @@ public class TrainStreamTests
         Assert.Equal(clip == 0, t.Fused);
     }
 
+    /// <summary>
+    /// A packed expert stack read again (every expert's FFN reads its stack) is announced to the stream like any other
+    /// weight, so a streamed run makes it resident (and catches it up) before the read. Only a looped plan has packed
+    /// stacks today and streaming does not take one, so this checks the contract on the parameters themselves.
+    /// </summary>
+    [Fact]
+    public void A_Packed_Stack_Read_Again_Is_Announced_To_The_Stream()
+    {
+        using var dir = new TempDir();
+        string q = Path.Combine(dir.Path, "q"), dq = Path.Combine(dir.Path, "dq"), c = Path.Combine(dir.Path, "c");
+        LoopedCheckpointTests.WriteCheckpoints(q, dq, nvfp4Only: true);
+        ModelToContainer.Encode(dq, c, "inkling2-dq", new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(c);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var routed = plan.Layers.Select(l => l.Ffn?.Routed).First(r => r?.Packed is not null)!;
+        using var model = new TrainableModel(plan, store, new CpuBackend(1), new TrainSelection(), 16);
+        var used = new List<string>();
+        model.Parameters.Use = p => used.Add(p.Key);
+        int d = routed.HiddenSize, width = routed.ExpertIntermediateSize;
+        model.Parameters.GetPacked(routed.Packed!.GateUp, routed.NumExperts, 2 * width, d);
+        model.Parameters.GetPacked(routed.Packed.Down, routed.NumExperts, d, width);
+        var e = routed.Packed.GateUp.Elements;
+        var down = routed.Packed.Down.Elements;
+        Assert.Equal([e.ObjectId + "/" + e.TensorName, down.ObjectId + "/" + down.TensorName], used);
+    }
+
     /// <summary>One short sequence per step: some experts go unchosen for steps at a time, so their units lag and are
     /// caught up (zero-gradient replays) before they are read again, or before the end.</summary>
     [Theory]
