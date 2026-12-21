@@ -35,7 +35,7 @@ internal sealed class Shell : Window
 {
     private sealed record NavEntry(string Key, string Title, Func<ITuiPage> Create);
 
-    public static readonly string[] PageKeys = { "home", "server", "chat", "train", "tokenizer", "tools", "explorer", "monitor", "visualiser" };
+    public static readonly string[] PageKeys = { "home", "server", "chat", "train", "tokenizer", "classify", "tools", "explorer", "monitor", "visualiser" };
 
     private readonly List<NavEntry> _entries;
     private readonly Dictionary<string, ITuiPage> _pages = new();
@@ -65,6 +65,7 @@ internal sealed class Shell : Window
             new("chat", "Playground", () => new PlaygroundPageTui(this)),
             new("train", "Train", () => new TrainPageTui(this)),
             new("tokenizer", "Tokenizer", () => new TokenizerPageTui(this)),
+            new("classify", "Classify", () => new ClassifyPageTui(this)),
             new("tools", "Tools", () => new ToolsPageTui(this)),
             new("explorer", "Explorer", () => new ExplorerPageTui(this)),
             new("monitor", "Monitor", () => new MonitorPageTui()),
@@ -147,7 +148,7 @@ internal sealed class Shell : Window
 
     public VisualiserPageTui Visualiser => (VisualiserPageTui)Page("visualiser");
 
-    /// <summary>Shows a page by key (home, server, chat, train, tokenizer, tools, explorer, monitor, visualiser).</summary>
+    /// <summary>Shows a page by key (home, server, chat, train, tokenizer, classify, tools, explorer, monitor, visualiser).</summary>
     public ITuiPage Navigate(string key)
     {
         int index = _entries.FindIndex(e => e.Key == key);
@@ -172,6 +173,24 @@ internal sealed class Shell : Window
     {
         Navigate("tools");
         Tools.SelectCommandByName(command);
+    }
+
+    /// <summary>Shows a page built afresh from the settings (the one kept is dropped first), so it shows what another page
+    /// just put there (the Classify page's "Train on this").</summary>
+    public ITuiPage OpenFresh(string key)
+    {
+        if (_pages.Remove(key, out var old))
+        {
+            if (_current == old)
+            {
+                _host.Remove(old.View);
+                old.Hidden();
+                _current = null;
+                _currentKey = "";
+            }
+            (old as IDisposable)?.Dispose();
+        }
+        return Navigate(key);
     }
 
     private ITuiPage Page(string key)
@@ -214,9 +233,10 @@ internal sealed class Shell : Window
         if (key.IsAlt && !key.IsCtrl)
         {
             var bare = key.NoAlt;
-            for (int i = 0; i < _entries.Count; i++)
+            for (int i = 0; i < _entries.Count && i < 10; i++)
             {
-                if (bare == new Key((KeyCode)('1' + i)))
+                // Alt+1 … Alt+9, then Alt+0 for the tenth page.
+                if (bare == new Key((KeyCode)(i == 9 ? '0' : '1' + i)))
                 {
                     key.Handled = true;
                     Navigate(_entries[i].Key);
@@ -255,10 +275,11 @@ internal sealed class Shell : Window
               Alt+3  Playground  chat with a model, or send any API request
               Alt+4  Train       fine-tune a model on your own examples; pause, resume, make a model
               Alt+5  Tokenizer   make a new model's tokenizer, or change a trained model's
-              Alt+6  Tools       every amql-cli command as a form, runs, projects
-              Alt+7  Explorer    look inside a container, view tensors
-              Alt+8  Monitor     what the server is doing now (F7)
-              Alt+9  Visualiser  inference traces: map, ranking, logit lens, attention
+              Alt+6  Classify    sort plain data with a classifier model, by rules, into blocks
+              Alt+7  Tools       every amql-cli command as a form, runs, projects
+              Alt+8  Explorer    look inside a container, view tensors
+              Alt+9  Monitor     what the server is doing now (F7)
+              Alt+0  Visualiser  inference traces: map, ranking, logit lens, attention
 
             Keys
               Tab / Shift+Tab     move between parts of a page
@@ -277,7 +298,7 @@ internal sealed class Shell : Window
             Copying uses the terminal's clipboard (OSC 52), so it works over SSH in terminals
             that allow it (Windows Terminal, iTerm2, kitty, WezTerm, tmux with set-clipboard on).
 
-            Copyright © 2026 Simon Soanes · MIT License · https://github.com/simonsoanes/AMQL
+            Copyright © 2026 Simon Soanes · Apache License 2.0 · https://github.com/simonsoanes/AMQL
             """, wrap: true);
     }
 

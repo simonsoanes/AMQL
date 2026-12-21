@@ -36,6 +36,7 @@ public partial class MainWindow : Window
             new("chat", "", "Playground", () => new PlaygroundPage(this)),
             new("train", "", "Train", () => new TrainPage()),
             new("tokenizer", "\uE8D2", "Tokenizer", () => new TokenizerPage(this)),
+            new("classify", "\uE71C", "Classify", () => new ClassifyPage(this)),
             new("tools", "", "Tools", () => new ToolsPage()),
             new("explorer", "", "Explorer", () => new ExplorerPage(this)),
         };
@@ -133,6 +134,25 @@ public partial class MainWindow : Window
                    ?? (ListBoxItem)NavList.Items[0];
         NavList.SelectedItem = item;
         return Page(((NavEntry)item.Tag).Key);
+    }
+
+    /// <summary>Shows a page with what the settings say now, so it shows what another page just put there (the Classify
+    /// page's "Train on this"): a kept page that can reload its form does; any other is dropped and built afresh.</summary>
+    public FrameworkElement OpenFresh(string key)
+    {
+        if (_pages.TryGetValue(key, out var kept) && kept is IReloadsSettings reloads)
+        {
+            reloads.ReloadFromSettings();
+            return Navigate(key);
+        }
+        if (_pages.Remove(key, out var old) && PageHost.Content == old)
+        {
+            PageHost.Content = null;
+        }
+        _navigating = true;
+        NavList.SelectedItem = null;
+        _navigating = false;
+        return Navigate(key);
     }
 
     /// <summary>Opens the Tools page on one command.</summary>
@@ -353,6 +373,12 @@ public partial class MainWindow : Window
             e.Cancel = true;
             return;
         }
+        // A classification run started here is paused: it finishes the rows in flight, closes its blocks and exits by
+        // itself, and the Classify page's list of runs resumes it.
+        if (Classify.ClassifySession.Instance is { IsActive: true, OwnsProcess: true } classify)
+        {
+            classify.PauseOnExit();
+        }
         var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
         AppSettings.Current.WindowBounds = new[] { bounds.Left, bounds.Top, bounds.Width, bounds.Height };
         AppSettings.Current.WindowMaximized = WindowState == WindowState.Maximized;
@@ -367,4 +393,10 @@ public partial class MainWindow : Window
             ServerController.Instance.StopNow();
         }
     }
+}
+
+/// <summary>A page that can fill its form from the settings again after another page changed them.</summary>
+public interface IReloadsSettings
+{
+    void ReloadFromSettings();
 }

@@ -1,0 +1,328 @@
+<UserControl x:Class="Amql.Gui.Pages.ClassifyPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto">
+        <StackPanel x:Name="PageStack" Margin="28,22,28,24" MaxWidth="1040" HorizontalAlignment="Stretch">
+            <!-- Header -->
+            <DockPanel Margin="0,0,0,4">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                    <Button x:Name="StopButton" Click="OnStop" Margin="0,0,8,0" Padding="14,7" Visibility="Collapsed"
+                            ToolTip="Stop at once. What was committed is kept; Pause is the clean way to stop.">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Style="{StaticResource Icon}" Text="&#xE71A;" Margin="0,0,8,0"/>
+                            <TextBlock Text="Stop"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="PauseButton" Click="OnPause" Margin="0,0,8,0" Padding="14,7" Visibility="Collapsed"
+                            ToolTip="Finish the rows in flight, close every block and stop, so the run can be resumed exactly where it was">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Style="{StaticResource Icon}" Text="&#xE769;" Margin="0,0,8,0"/>
+                            <TextBlock x:Name="PauseText" Text="Pause"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="ResumeButton" Click="OnResume" Margin="0,0,8,0" Padding="14,7" Visibility="Collapsed"
+                            ToolTip="Continue the run shown below from its last commit">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Style="{StaticResource Icon}" Text="&#xE768;" Margin="0,0,8,0"/>
+                            <TextBlock Text="Resume"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="StartButton" Click="OnStart" Style="{DynamicResource AccentButtonStyle}" Padding="20,7" MinWidth="150"
+                            ToolTip="Classify every row of the data files with the rules below">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Style="{StaticResource Icon}" Text="&#xE768;" Margin="0,0,8,0"/>
+                            <TextBlock Text="Start classifying"/>
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock Text="Classify data" Style="{StaticResource PageTitle}"/>
+                    <TextBlock Style="{StaticResource PageSubtitle}"
+                               Text="Sort plain data (CSV, TSV, JSON lines, JSON) with a classifier or decision model a server runs: each row is sent to the model, your rules turn its decision into where the row goes, and the outputs are written in large blocks. Use it to prepare training data, for example refusals apart from answers, or good outcomes apart from bad ones."/>
+                </StackPanel>
+            </DockPanel>
+            <StackPanel x:Name="HistoryPanel" Orientation="Horizontal" Margin="0,0,0,12">
+                <Button x:Name="EarlierButton" Click="OnHistoryEarlier" Padding="10,3" Margin="0,0,6,0"
+                        ToolTip="Load the configuration before this one (data, server, model, rules and run settings). Nothing is lost: the newer ones stay in the history.">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Style="{StaticResource Icon}" Text="&#xE72B;" Margin="0,0,6,0"/>
+                        <TextBlock Text="Earlier"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="LaterButton" Click="OnHistoryLater" Padding="10,3" Margin="0,0,10,0" ToolTip="Load the configuration after this one">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="Later"/>
+                        <TextBlock Style="{StaticResource Icon}" Text="&#xE72A;" Margin="6,0,0,0"/>
+                    </StackPanel>
+                </Button>
+                <TextBlock x:Name="HistoryText" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+            </StackPanel>
+
+            <!-- The run -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel>
+                        <Ellipse x:Name="StatusDot" Width="12" Height="12" Margin="0,0,10,0" Fill="{StaticResource IdleBrush}"/>
+                        <TextBlock x:Name="RunFolderText" DockPanel.Dock="Right" Style="{StaticResource Caption}" VerticalAlignment="Center"
+                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxWidth="520" Margin="12,0,0,0"/>
+                        <TextBlock x:Name="StatusText" Text="No run yet" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+                    <ProgressBar x:Name="RunProgress" Height="4" Margin="0,10,0,0" Minimum="0" Maximum="1" Visibility="Collapsed"/>
+                    <TextBlock x:Name="IdleHint" Style="{StaticResource Caption}" Margin="0,8,0,0" TextWrapping="Wrap"
+                               Text="Add the data files, choose the server and model, set the rules and try them with Preview, then press Start classifying. To carry on with an earlier run, use Resume in the list of runs at the bottom."/>
+
+                    <StackPanel x:Name="RunPanel" Visibility="Collapsed">
+                        <WrapPanel Margin="0,14,0,6">
+                            <StackPanel MinWidth="150" Margin="0,0,28,8">
+                                <TextBlock Text="Rows read" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="ReadValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock x:Name="ReadSub" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="150" Margin="0,0,28,8">
+                                <TextBlock Text="Decided" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="DecidedValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock x:Name="DecidedSub" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="150" Margin="0,0,28,8">
+                                <TextBlock Text="Failed" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="FailedValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock x:Name="FailedSub" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="150" Margin="0,0,28,8">
+                                <TextBlock Text="Speed" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="SpeedValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock x:Name="SpeedSub" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="150" Margin="0,0,0,8">
+                                <TextBlock Text="Time remaining" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="EtaValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock x:Name="EtaSub" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                        </WrapPanel>
+                        <TextBlock x:Name="OutputsText" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="LabelsText" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="BlocksText" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="ErrorsText" Style="{StaticResource Caption}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                    </StackPanel>
+
+                    <!-- What happened, in full: a pause, a stop, or everything amql-cli said when it failed. -->
+                    <TextBox x:Name="MessageText" IsReadOnly="True" TextWrapping="Wrap" Margin="0,12,0,0" Visibility="Collapsed"
+                             MaxHeight="260" VerticalScrollBarVisibility="Auto"/>
+
+                    <!-- A finished or paused run's training outputs go to the Train page. -->
+                    <StackPanel x:Name="TrainOnPanel" Visibility="Collapsed" Margin="0,16,0,0">
+                        <TextBlock Text="Train on this" Style="{StaticResource SectionTitle}" Margin="0,0,0,4"/>
+                        <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,8" TextWrapping="Wrap"
+                                   Text="Puts the blocks of an output marked to train on into the Train page's training data, in place of what is there, and opens the Train page. The blocks are ordinary JSON lines the trainer reads; nothing is classified again."/>
+                        <WrapPanel x:Name="TrainOnButtons"/>
+                    </StackPanel>
+
+                    <Expander x:Name="OutputExpander" Header="What amql-cli printed" Margin="0,14,0,0" Visibility="Collapsed"
+                              HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <StackPanel Margin="0,8,0,0">
+                            <DockPanel Margin="0,0,0,6">
+                                <Button DockPanel.Dock="Right" Content="Copy" Click="OnCopyRunCommandLine" Padding="10,2" Margin="6,0,0,0" VerticalAlignment="Top"/>
+                                <TextBox x:Name="RunCommandLine" IsReadOnly="True" TextWrapping="Wrap" FontFamily="{StaticResource MonoFont}" FontSize="11.5"/>
+                            </DockPanel>
+                            <TextBox x:Name="OutputBox" Style="{StaticResource OutputBox}" Height="220"/>
+                        </StackPanel>
+                    </Expander>
+                </StackPanel>
+            </Border>
+
+            <StackPanel x:Name="SettingsPanel">
+                <!-- Data -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Data" Style="{StaticResource SectionTitle}"/>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Data files" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
+                            <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
+                                <Button Click="OnAddData" Content="Add…" Margin="0,0,0,4" ToolTip="Add one or more data files at the end of the list"/>
+                                <Button Click="OnRemoveData" Content="Remove" Margin="0,0,0,4"/>
+                                <Button Click="OnDataUp" Content="Up" Margin="0,0,0,4" ToolTip="Read this file earlier"/>
+                                <Button Click="OnDataDown" Content="Down" ToolTip="Read this file later"/>
+                            </StackPanel>
+                            <ListBox x:Name="DataList" MinHeight="60" MaxHeight="160" SelectionChanged="OnDataSelected"/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,6"
+                                   Text="CSV, TSV, JSON lines or a JSON document, plain or gzip-compressed, of any size: rows are read as a stream, never the whole file at once. The files are read one after another, as one stream, and must have the columns the rules use."/>
+                        <TextBlock x:Name="DetectText" Margin="200,0,0,8" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"/>
+
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Read as" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <WrapPanel>
+                                <ComboBox x:Name="FormatBox" Width="190" SelectionChanged="OnInputChanged" Margin="0,0,12,4"
+                                          ToolTip="The format: detected from the file's first megabyte, or as chosen">
+                                    <ComboBoxItem Content="Detect the format" Tag="auto"/>
+                                    <ComboBoxItem Content="CSV" Tag="csv"/>
+                                    <ComboBoxItem Content="TSV" Tag="tsv"/>
+                                    <ComboBoxItem Content="JSON lines" Tag="jsonl"/>
+                                    <ComboBoxItem Content="JSON document" Tag="json"/>
+                                </ComboBox>
+                                <TextBlock Text="Delimiter" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                                <TextBox x:Name="DelimiterBox" Width="50" TextChanged="OnInputChanged" Margin="0,0,12,4"
+                                         ToolTip="One character, or \t for a tab. Empty: detected."/>
+                                <ComboBox x:Name="HeaderBox" Width="170" SelectionChanged="OnInputChanged" Margin="0,0,12,4"
+                                          ToolTip="Whether the first line of delimited text names the columns">
+                                    <ComboBoxItem Content="Detect a header" Tag=""/>
+                                    <ComboBoxItem Content="First line is a header" Tag="true"/>
+                                    <ComboBoxItem Content="No header" Tag="false"/>
+                                </ComboBox>
+                                <TextBlock Text="Record path" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                                <TextBox x:Name="RecordPathBox" Width="140" TextChanged="OnInputChanged" Margin="0,0,0,4"
+                                         ToolTip="For a JSON document whose rows are not the top-level array: the array's path, such as data.items. Empty: found."/>
+                            </WrapPanel>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="Left as they are, the format, delimiter and header are detected for each file. A choice here is kept in the rules and applies to every file."/>
+                        <TextBlock x:Name="SampleTitle" Text="The first rows" Margin="200,4,0,4" FontWeight="SemiBold" Visibility="Collapsed"/>
+                        <DataGrid x:Name="SampleGrid" Margin="200,0,0,6" MaxHeight="240" IsReadOnly="True" AutoGenerateColumns="False"
+                                  HeadersVisibility="Column" CanUserAddRows="False" Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Classifier -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Classifier" Style="{StaticResource SectionTitle}"/>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Server" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <Button DockPanel.Dock="Right" Click="OnRefreshModels" Margin="6,0,0,0" ToolTip="Ask the server for its models again">
+                                <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;"/>
+                            </Button>
+                            <ComboBox x:Name="ServerBox" SelectionChanged="OnServerChanged" MinWidth="320" HorizontalAlignment="Left"/>
+                        </DockPanel>
+                        <DockPanel x:Name="UrlPanel" Margin="0,2" Visibility="Collapsed">
+                            <TextBlock Text="Address" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <TextBox x:Name="UrlBox" LostFocus="OnUrlChanged" ToolTip="The server's address, such as http://10.0.0.2:8000. A server with an API key is added with Connect to remote server instead, so its key is kept safely."/>
+                        </DockPanel>
+                        <TextBlock x:Name="ServerInfo" Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="The server that runs the classifier: this computer's server when it is running, a remote server added with Connect to remote server, or any server by its address."/>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Model" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <ComboBox x:Name="ModelBox" IsEditable="True" MinWidth="320" HorizontalAlignment="Left" LostFocus="OnModelChanged"
+                                      SelectionChanged="OnModelChanged"/>
+                        </DockPanel>
+                        <TextBlock x:Name="ModelInfo" Style="{StaticResource HelpText}" Margin="200,0,0,0"
+                                   Text="The models on the server that can classify (or, for a decision model, answer decisions). The model can also be typed."/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Rules -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Rules" Style="{StaticResource SectionTitle}"/>
+                        <DockPanel Margin="0,2,0,4">
+                            <TextBlock Text="Rules file" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="6,0,0,0">
+                                <Button Click="OnNewRules" Content="New…" Margin="0,0,4,0" ToolTip="Start new rules: sort by label, keep or drop, or empty"/>
+                                <Button Click="OnOpenRules" Content="Open…" Margin="0,0,4,0"/>
+                                <Button x:Name="RecentButton" Click="OnRecentRules" Content="Recent ▾" Margin="0,0,4,0"/>
+                                <Button Click="OnSaveRules" Content="Save" Margin="0,0,4,0"/>
+                                <Button Click="OnSaveRulesAs" Content="Save as…"/>
+                            </StackPanel>
+                            <TextBlock x:Name="RulesFileText" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,10"
+                                   Text="Rules are kept in a .classify.json file that amql-cli classify and training with classification read too. What you change here is kept while the page is left and the app closed, saved or not; the file changes only when you save it. The API key is never in it."/>
+                        <ContentControl x:Name="EditorHost" Focusable="False"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Preview -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Preview" Style="{StaticResource SectionTitle}"/>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Rows to try" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <Button x:Name="PreviewButton" DockPanel.Dock="Right" Click="OnPreview" Content="Preview" Padding="14,3" Margin="6,0,0,0"
+                                    ToolTip="Runs 'amql-cli classify preview': classifies the first rows of the selected data file and shows what the rules make of them. Nothing is written."/>
+                            <TextBox x:Name="PreviewRowsBox" Width="80" HorizontalAlignment="Left" TextChanged="OnSettingChanged"/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="The first rows of the data file selected above are sent to the classifier, and each is shown with its label, confidence, the rule that decided it and the record that would be written. Nothing is written."/>
+                        <TextBlock x:Name="PreviewText" Margin="0,0,0,6" TextWrapping="Wrap" Visibility="Collapsed"/>
+                        <DataGrid x:Name="PreviewGrid" MaxHeight="360" IsReadOnly="True" AutoGenerateColumns="False" HeadersVisibility="Column"
+                                  CanUserAddRows="False" Visibility="Collapsed">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Row" Binding="{Binding Row}"/>
+                                <DataGridTextColumn Header="Label" Binding="{Binding Label}"/>
+                                <DataGridTextColumn Header="Confidence" Binding="{Binding Confidence, StringFormat=0.000}"/>
+                                <DataGridTextColumn Header="Rule" Binding="{Binding Rule}"/>
+                                <DataGridTextColumn Header="Goes to" Binding="{Binding Where}"/>
+                                <DataGridTextColumn Header="Record" Binding="{Binding RecordText}" Width="*"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Output -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Output" Style="{StaticResource SectionTitle}"/>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Run name" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <TextBox x:Name="RunNameBox" TextChanged="OnRunNameChanged"/>
+                        </DockPanel>
+                        <TextBlock x:Name="RunPathText" Style="{StaticResource HelpText}" Margin="200,0,0,8" TextWrapping="Wrap"/>
+                        <Expander x:Name="AdvancedExpander" Header="For this run" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <StackPanel Margin="0,8,0,0">
+                                <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,8" TextWrapping="Wrap"
+                                           Text="Empty uses what the rules say. These change how this run goes, not what it writes, so they may change when a run is resumed."/>
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="Rows a request" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <TextBox x:Name="BatchBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged" ToolTip="--batch: rows sent in one request (classify only)"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="Requests at once" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <TextBox x:Name="ConcurrencyBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged" ToolTip="--concurrency: requests in flight together"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="Block rows" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <TextBox x:Name="BlockRowsBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged" ToolTip="--block-rows: a block is closed at this many rows"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="Block megabytes" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <TextBox x:Name="BlockMbBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged" ToolTip="--block-mb: or at this size, whichever comes first"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="Pause after (rows)" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <TextBox x:Name="LimitBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                             ToolTip="--limit: pause after this many rows are read, to look at the outputs before going on. Empty: no limit."/>
+                                </DockPanel>
+                                <DockPanel Margin="0,14,0,6">
+                                    <Button DockPanel.Dock="Right" Content="Copy" Click="OnCopyCommandLine" Padding="10,2"/>
+                                    <TextBlock Text="Command line" Style="{StaticResource SectionTitle}" Margin="0"/>
+                                </DockPanel>
+                                <TextBox x:Name="CommandLineText" IsReadOnly="True" TextWrapping="Wrap" FontFamily="{StaticResource MonoFont}" FontSize="11.5"/>
+                                <TextBlock Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap"
+                                           Text="The API key, when the server has one, is given to amql-cli in the environment variable AMQL_CLASSIFY_API_KEY, never on the command line."/>
+                            </StackPanel>
+                        </Expander>
+                        <TextBlock x:Name="ProblemsText" Margin="0,10,0,0" TextWrapping="Wrap" Foreground="{StaticResource WarnBrush}" Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- Runs -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,6">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Click="OnChangeRunsFolder" Margin="0,0,6,0" Content="Change folder…" ToolTip="Keep runs somewhere else"/>
+                            <Button Click="OnOpenRunsFolder" Margin="0,0,6,0" Content="Open folder"/>
+                            <Button Click="OnRefreshRuns" ToolTip="Read the runs folder again">
+                                <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;"/>
+                            </Button>
+                        </StackPanel>
+                        <TextBlock Text="Runs" Style="{StaticResource SectionTitle}" Margin="0"/>
+                    </DockPanel>
+                    <TextBlock x:Name="RunsFolderText" Style="{StaticResource Caption}" Margin="0,0,0,8" TextWrapping="Wrap"/>
+                    <StackPanel x:Name="RunRows"/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

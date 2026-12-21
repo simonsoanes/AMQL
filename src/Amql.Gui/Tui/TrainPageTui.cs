@@ -3,6 +3,7 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO;
+using Amql.Gui.Classify;
 using Amql.Gui.Services;
 using Amql.Gui.Training;
 using Terminal.Gui.ViewBase;
@@ -39,7 +40,11 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
 
     private List<ModelEntry> _models = new();
     private List<TrainingRunInfo> _runs = new();
-    private string _dataInfo = "", _evalInfo = "";
+    private string _dataInfo = "", _evalInfo = "", _rulesInfo = "", _modelsInfo = "";
+    private List<Amql.Classify.ServerModel> _classifyModels = new();
+
+    /// <summary>The classifier server chosen: a ClassifierServers id, or <c>url</c> with the address in the settings.</summary>
+    private string _classifyChoice = "";
     private bool _scanned, _wasActive, _lookedForLiveRun;
     private TrainingState _lastState;
 
@@ -99,6 +104,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         _wasActive = Session.IsActive;
         RefreshRun();
         DescribeData();
+        DescribeRules();
     }
 
     public View View => _root;
@@ -115,12 +121,11 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
 
     public void Focus() => _fields.FocusList();
 
-    public void Hidden()
-    {
-    }
+    public void Hidden() => RecordEdited();
 
     public void Dispose()
     {
+        RecordEdited();
         Session.Changed -= OnSessionChanged;
         Session.OutputLine -= OnOutputLine;
     }
@@ -156,8 +161,21 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         {
             f.Target = "";      // a server removed since
         }
+        var c = f.Classify;
+        var servers = ClassifierServers.Choices(c.Server).Select(s => (s.Label, s.Id)).ToArray();
+        _classifyChoice = servers.Any(s => s.Id == c.Server) ? c.Server
+            : ClassifyTrainingSettings.IsAddress(c.Server) ? ClassifierServers.UrlId
+            : _classifyChoice == ClassifierServers.UrlId ? ClassifierServers.UrlId
+            : "";
+        bool passed = TrainingArguments.ClassifyOverridesPassed;
         _fields.SetFields(new Field[]
         {
+            new HeaderField("History", "Each run's settings, and the form as it was left changed. Stepping loads one; a changed form is kept first, so nothing is lost."),
+            new ActionField("Earlier configuration", () => StepHistory(later: false),
+                "Load the configuration before this one.", () => History.Entries.Describe() + "  ◂") { IsEnabled = Idle },
+            new ActionField("Later configuration", () => StepHistory(later: true),
+                "Load the configuration after this one.", () => History.Entries.CanLater ? "▸" : "(this is the newest)") { IsEnabled = Idle },
+
             new HeaderField("Where it trains"),
             new ChoiceField<string>("Run on", targets, () => f.Target, v => f.Target = v,
                 "This computer trains the run, as amql-cli train. For a larger run, choose a remote server (one added with Connect to remote server in the desktop window): " +
@@ -178,10 +196,15 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                     0 => "(choose)  ▸",
                     1 => Path.GetFileName(f.DataList[0]) + "  ▸",
                     int n => $"{Path.GetFileName(f.DataList[0])} and {n - 1} more  ▸",
-                }) { IsEnabled = Idle, HelpText = () => (_dataInfo.Length > 0 ? _dataInfo + " " : "") + (f.OnPolicy ? TrainingData.PromptsHelp : TrainingData.FormatHelp) },
+                })
+            {
+                IsEnabled = Idle,
+                HelpText = () => (_dataInfo.Length > 0 ? _dataInfo + " " : "") +
+                                 (f.Classifying ? TrainingData.PlainHelp : f.OnPolicy ? TrainingData.PromptsHelp : TrainingData.FormatHelp),
+            },
             new BoolField("Mix the files", () => f.MixData, v => f.MixData = v,
                 "--data-mix: shuffle the examples of all the files together, instead of training the files in order each epoch.")
-                { IsEnabled = Idle, IsVisible = () => f.DataList.Count > 1 },
+                { IsEnabled = Idle, IsVisible = () => f.DataList.Count > 1 && !f.Classifying },
             new PathField("Held-out data (optional)", directory: false, () => f.EvalFile, v => { f.EvalFile = v; DescribeData(); })
             {
                 MustExist = true, IsEnabled = Idle,
@@ -223,7 +246,12 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             new PathField("Teacher (optional)", directory: true, () => f.Teacher, v => { f.Teacher = v; DescribeData(); },
                 "--teacher: the container whose answers the model learns. The model writes its own continuations of each prompt, the teacher grades every token, " +
                 "and the model learns from the per-token reverse KL. The data files are then prompts alone; the teacher must use the same tokens. Space clears it.")
-                { MustExist = true, IsEnabled = Idle },
+            {
+                MustExist = true, IsEnabled = Idle,
+                HelpText = () => (f.Classifying ? "Classification is on: a teacher and classification cannot be combined in one run. " : "") +
+                                 "--teacher: the container whose answers the model learns. The model writes its own continuations of each prompt, the teacher grades every token, " +
+                                 "and the model learns from the per-token reverse KL. The data files are then prompts alone; the teacher must use the same tokens. Space clears it.",
+            },
             new TextValueField("Continuations per prompt", () => Num(f.Samples), v => f.Samples = I(v),
                 "--samples: continuations the model writes for each prompt. The batch then counts prompts, each giving this many sequences.")
                 { IsEnabled = Idle, IsVisible = () => f.OnPolicy, Validate = Whole(1) },
@@ -235,10 +263,80 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 "more is faster, and the training corrects for the lag.")
                 { IsEnabled = Idle, IsVisible = () => f.OnPolicy, Validate = Whole(1) },
 
+            new HeaderField("Classify plain data during training with another model", "Off trains on your examples as usual."),
+            new BoolField("Classify the data", () => c.Enabled, v =>
+                {
+                    c.Enabled = v;
+                    if (v)
+                    {
+                        f.Length = TrainingLength.Steps;        // a classified run is as long as a number of steps
+                        string first = servers.Select(s => s.Id).FirstOrDefault(id => id != ClassifierServers.UrlId) ?? "";
+                        if (c.Server.Length == 0 && _classifyChoice.Length == 0 && first.Length > 0)
+                        {
+                            c.Server = _classifyChoice = first;
+                        }
+                        TuiKit.GuardAsync(ListClassifyModelsAsync);
+                    }
+                    DescribeData();
+                    DescribeRules();
+                },
+                "--classify: the data files are plain data (CSV, TSV, JSON lines or JSON, of any size). A model a server already serves, a classifier or a decision model, " +
+                "judges each row; a rules file turns its decision into where the row goes (refusal examples, good answers, nothing) and how it is written. The rows of " +
+                "outputs marked to train are what the model learns from, as they arrive; every output is also written to the run's folder, so the sorted data is kept.")
+                { IsEnabled = Idle },
+            new ChoiceField<string>("Server", servers, () => _classifyChoice, v =>
+                {
+                    _classifyChoice = v;
+                    c.Server = v == ClassifierServers.UrlId ? (ClassifyTrainingSettings.IsAddress(c.Server) ? c.Server : "") : v;
+                    TuiKit.GuardAsync(ListClassifyModelsAsync);
+                },
+                "The server whose model classifies the rows: this computer's, a remote server Studio knows (its key goes with the run, never on the command line), or an address.")
+                { IsEnabled = Idle, IsVisible = () => c.Enabled },
+            new TextValueField("Server address", () => ClassifyTrainingSettings.IsAddress(c.Server) ? c.Server : "", v =>
+                {
+                    c.Server = v.Trim();
+                    TuiKit.GuardAsync(ListClassifyModelsAsync);
+                },
+                "--classify-server: http://host:port of an AMQL server.")
+            {
+                IsEnabled = Idle, IsVisible = () => c.Enabled && _classifyChoice == ClassifierServers.UrlId, Placeholder = "http://host:port",
+                Validate = v => v.Trim().Length == 0 || ClassifyTrainingSettings.IsAddress(v) ? null : "Write the address as http://host:port or https://host:port.",
+            },
+            new ActionField("Model", () => TuiKit.GuardAsync(ChooseClassifyModelAsync), null,
+                () => (c.Model.Length == 0 ? "(choose)" : c.Model) + "  ▸")
+            {
+                IsEnabled = Idle, IsVisible = () => c.Enabled,
+                HelpText = () => "--classify-model: a model on that server that classifies or decides. Enter lists them, or takes a name typed in. " + _modelsInfo,
+            },
+            new PathField("Rules file", directory: false, () => c.RulesFile, v => { c.RulesFile = v; DescribeRules(); })
+            {
+                MustExist = true, IsEnabled = Idle, IsVisible = () => c.Enabled,
+                HelpText = () => "--classify: the rules file (*.classify.json, made on the Classify page) that says what the classifier is shown, where each row goes " +
+                                 "and which outputs are trained on. " + _rulesInfo,
+            },
+            new TextValueField("Read ahead (rows)", () => Num(c.ReadAhead), v => c.ReadAhead = I(v),
+                "--classify-ahead: how far classification may run ahead of the training. When it is that far ahead it waits; when the trainer is the faster, " +
+                "it waits for rows, and the run shows how long.")
+                { IsEnabled = Idle, IsVisible = () => c.Enabled, Validate = Whole(1) },
+            new TextValueField("Rows a request", () => c.Batch is { } b ? Num(b) : "", v => c.Batch = v.Trim().Length == 0 ? null : I(v),
+                passed ? "Rows sent to the classifier in one request (1 to 1024), in place of the rules file's own."
+                       : "amql-cli train has no option yet for this: the rules file's own is used (change it in the rules).")
+                { IsEnabled = () => Idle() && passed, IsVisible = () => c.Enabled, Placeholder = "the rules file's own", Validate = TextValueField.OptionalInt },
+            new TextValueField("Requests at once", () => c.Concurrency is { } n ? Num(n) : "", v => c.Concurrency = v.Trim().Length == 0 ? null : I(v),
+                passed ? "Requests in flight at once (1 to 64), in place of the rules file's own."
+                       : "amql-cli train has no option yet for this: the rules file's own is used (change it in the rules).")
+                { IsEnabled = () => Idle() && passed, IsVisible = () => c.Enabled, Placeholder = "the rules file's own", Validate = TextValueField.OptionalInt },
+
             new HeaderField("How to train"),
             new ChoiceField<TrainingLength>("How long", new[] { ("Passes over the data (epochs)", TrainingLength.Epochs), ("Steps", TrainingLength.Steps) },
                 () => f.Length, v => f.Length = v,
-                "An epoch shows the model every example once; a few are usual for a small file. A step is one update of the weights.") { IsEnabled = Idle },
+                "An epoch shows the model every example once; a few are usual for a small file. A step is one update of the weights.")
+            {
+                IsEnabled = () => Idle() && !f.Classifying,
+                HelpText = () => f.Classifying
+                    ? "A run that classifies its data is as long as a number of steps: how many rows the rules keep is not known until the classifier has seen them all, so a number of passes cannot be turned into steps."
+                    : "An epoch shows the model every example once; a few are usual for a small file. A step is one update of the weights.",
+            },
             new TextValueField("Epochs", () => Num(f.Epochs), v => f.Epochs = D(v))
                 { IsEnabled = Idle, IsVisible = () => f.Length == TrainingLength.Epochs, Validate = Number(positive: true) },
             new TextValueField("Steps", () => Num(f.Steps), v => f.Steps = I(v))
@@ -456,8 +554,12 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private async void DescribeData()
     {
         string data = Form.DataFile, eval = Form.EvalFile;
-        bool prompts = Form.OnPolicy;
-        string dataInfo = data.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(data, prompts));
+        bool prompts = Form.OnPolicy, plain = Form.Classifying;
+        // Plain data is described as detection reads it (format, columns, rows sampled), each file in turn.
+        var files = Form.DataList;
+        string dataInfo = data.Length == 0 ? ""
+            : plain ? await Task.Run(() => string.Join(" ", files.Select(d => (files.Count > 1 ? Path.GetFileName(d) + ": " : "") + TrainingData.DescribePlain(d))))
+            : await Task.Run(() => TrainingData.Describe(data, prompts));
         string evalInfo = eval.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(eval, prompts));
         if (data == Form.DataFile && eval == Form.EvalFile)
         {
@@ -485,10 +587,168 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         TuiKit.ShowText("Check model", head + "\n\n" + (result.Text.Length > 0 ? result.Text : "(nothing)"), wrap: true);
     }
 
+    // ── classifying plain data ──────────────────────────────────────────────
+
+    /// <summary>What the rules file does, for the Rules file field's help.</summary>
+    private void DescribeRules()
+    {
+        string path = Form.Classify.RulesFile.Trim();
+        if (path.Length == 0)
+        {
+            _rulesInfo = "No rules file yet: make one on the Classify page.";
+        }
+        else if (!File.Exists(path))
+        {
+            _rulesInfo = $"The rules file does not exist: {path}";
+        }
+        else
+        {
+            try
+            {
+                _rulesInfo = TrainingData.DescribeRules(Amql.Classify.ClassifyRules.Load(path)).Replace(Environment.NewLine, " ");
+            }
+            catch (Exception e) when (e is Amql.Classify.ClassifyRulesException or IOException or UnauthorizedAccessException or
+                                           InvalidOperationException or FormatException or System.Text.Json.JsonException)
+            {
+                _rulesInfo = $"The rules file does not load: {e.Message}";
+            }
+        }
+        _fields.Refresh();
+    }
+
+    private async Task ListClassifyModelsAsync()
+    {
+        string server = _classifyChoice, typed = Form.Classify.Server;
+        _modelsInfo = "Asking the server for its models…";
+        _fields.Refresh();
+        var list = await TrainingClassify.ListModelsAsync(server, typed);
+        if (server == _classifyChoice)
+        {
+            _classifyModels = list.Models.ToList();
+            _modelsInfo = list.Info;
+            if (Form.Classify.Model.Length == 0 && _classifyModels.Count == 1)
+            {
+                Form.Classify.Model = _classifyModels[0].Id;
+                AppSettings.Current.Save();
+            }
+            _fields.Refresh();
+        }
+    }
+
+    private async Task ChooseClassifyModelAsync()
+    {
+        await ListClassifyModelsAsync();
+        var items = _classifyModels.Select(TrainingClassify.Describe).Append("Type a name…").ToList();
+        int selected = Math.Max(0, _classifyModels.FindIndex(m => m.Id == Form.Classify.Model));
+        if (TuiKit.Choose("Classifier model", items, selected, _modelsInfo) is not { } index)
+        {
+            return;
+        }
+        if (index < _classifyModels.Count)
+        {
+            Form.Classify.Model = _classifyModels[index].Id;
+        }
+        else if (TuiKit.Ask("Classifier model", "Model", Form.Classify.Model, help: "The model's name on the server, as /v1/models lists it.") is { } typed)
+        {
+            Form.Classify.Model = typed.Trim();
+        }
+        Changed();
+    }
+
+    // ── history of configurations ───────────────────────────────────────────
+
+    private static TrainingHistory History => TrainingSession.History;
+
+    /// <summary>The page is being left: the form is kept as a new newest entry when it was changed from the one it shows.</summary>
+    private static void RecordEdited()
+    {
+        try
+        {
+            History.RecordEdited(Form, Saved.AutoName);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or System.Text.Json.JsonException)
+        {
+            // the history is a convenience
+        }
+    }
+
+    /// <summary>Loads the configuration before or after the one shown; a changed form is kept first, so nothing is lost.</summary>
+    private void StepHistory(bool later)
+    {
+        if (Session.IsActive)
+        {
+            return;
+        }
+        if (History.Step(Form, Saved.AutoName, later) is not { } entry)
+        {
+            TuiKit.Say(later ? "This is the newest configuration." : "This is the earliest configuration.");
+            _fields.Refresh();
+            return;
+        }
+        var snapshot = entry.Value;
+        Saved.Form = snapshot.Settings;
+        Saved.AutoName = snapshot.AutoName;
+        Rename();
+        RestoreRules(snapshot);
+        AppSettings.Current.Save();
+        BuildFields();      // the fields read the settings they were made with: make them again for the loaded ones
+        DescribeData();
+        DescribeRules();
+        if (Form.Classifying)
+        {
+            TuiKit.GuardAsync(ListClassifyModelsAsync);
+        }
+        TuiKit.Say($"Loaded {History.Entries.Describe()}.");
+    }
+
+    /// <summary>A configuration kept with its rules: when the file now holds something else (or is gone), asks before
+    /// writing them back, offering a new file instead.</summary>
+    private static void RestoreRules(TrainingSnapshot snapshot)
+    {
+        string path = Form.Classify.RulesFile.Trim();
+        if (snapshot.RulesText is not { } text || !Form.Classifying || path.Length == 0 || TrainingHistory.ReadRules(path) == text)
+        {
+            return;
+        }
+        string name = Path.GetFileName(path);
+        string now = File.Exists(path) ? $"{path} holds other rules now." : $"{path} is no longer there.";
+        var choice = TuiKit.Choose("Rules of this configuration",
+            new[] { $"Write the rules as they were back to {name}", "Save them under a new name and use that file", $"Leave {name} as it is" }, 1,
+            $"This configuration was kept with its rules, and {now} Leaving the file as it is means a run uses the rules it holds now.");
+        string? target = choice switch
+        {
+            0 => path,
+            1 => TuiKit.PickPath("Save the rules of this configuration as", directory: false,
+                Path.Combine(Path.GetDirectoryName(path) ?? "", name.Replace(Amql.Classify.ClassifyRules.Extension, "", StringComparison.OrdinalIgnoreCase) +
+                                                                 "-earlier" + Amql.Classify.ClassifyRules.Extension), mustExist: false),
+            _ => null,
+        };
+        if (target is not { Length: > 0 })
+        {
+            return;
+        }
+        try
+        {
+            string? folder = Path.GetDirectoryName(Path.GetFullPath(target));
+            if (!string.IsNullOrEmpty(folder))
+            {
+                Directory.CreateDirectory(folder);
+            }
+            File.WriteAllText(target + ".tmp", text);
+            File.Move(target + ".tmp", target, overwrite: true);
+            Form.Classify.RulesFile = target;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            TuiKit.Info("Rules", $"The rules could not be written to {target}: {e.Message}");
+        }
+    }
+
     // ── start, pause, resume, stop ──────────────────────────────────────────
 
     private void Start()
     {
+        TrainingSession.ResolveClassifier(Form);       // a server Studio knows by its id, as its address
         var problems = TrainingArguments.Problems(Form);
         if (problems.Count > 0)
         {
@@ -670,7 +930,9 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         }
         _lossChart.SetNeedsDraw();
         _evalChart.SetNeedsDraw();
-        _message.Text = s.Message ?? (p.Notes.Count > 0 ? p.Notes[^1] : "");
+        // A run that classifies its data: how the classifier is getting on, above the trainer's latest note.
+        string classify = p.Classifying ? "Classifier: " + p.ClassifySummary : "";
+        _message.Text = s.Message ?? string.Join("\n", new[] { classify, p.Notes.Count > 0 ? p.Notes[^1] : "" }.Where(l => l.Length > 0));
     }
 
     /// <summary>A loss series as a sparkline between its lowest and highest value, with where it started and where it is.</summary>

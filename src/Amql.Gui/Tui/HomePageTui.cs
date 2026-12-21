@@ -30,7 +30,10 @@ internal sealed class HomePageTui : ITuiPage
         int y = 0;
         _root.Add(new Label { Text = "Welcome", X = 1, Y = y++ });
         _root.Add(new Label { Text = "Run models locally behind an OpenAI-compatible server, chat with them, and use every AMQL tool from one place.", X = 1, Y = y++, Width = Dim.Fill(1) });
-        y++;
+        var load = new Label { X = 1, Y = y++, Width = Dim.Fill(20), Height = 1 };
+        _root.Add(load, TuiKit.Button("Server stats", () => TuiKit.ShowText("Server statistics",
+            string.Join("\n", NodeStatsHub.Nodes.Select(Stats))), Pos.AnchorEnd(18), 2));
+        NodeStatsHub.Updated += () => load.Text = string.Join("   ", NodeStatsHub.Nodes.Where(n => n.Reachable).Select(Stats));
 
         var steps = new FrameView { Title = "Get going", X = 0, Y = y, Width = Dim.Fill(), Height = 8 };
         steps.Add(new Label { Text = "1  Pick models", X = 0, Y = 0 });
@@ -78,6 +81,14 @@ internal sealed class HomePageTui : ITuiPage
 
         ServerController.Instance.PropertyChanged += OnServerChanged;
         RefreshServer();
+    }
+
+    private static string Stats(NodeStats node)
+    {
+        if (!node.Reachable) return $"{node.Label}  {node.Problem ?? "Unavailable"}";
+        string load = node.Utilisation is double u ? $"{node.UtilisationSource} {TuiKit.Bar(u / 100, 8)} {u:0}%  " : "";
+        return $"{node.Label}  {load}{node.Active} active  {node.TokensPerSecond:0.0} tok/s  " +
+            $"{TuiKit.Sparkline(node.RequestsPerMinute.Chunk(5).Select(bucket => (double)bucket.Sum()), 12)} {node.RequestsLastHour} requests/h";
     }
 
     public View View => _root;

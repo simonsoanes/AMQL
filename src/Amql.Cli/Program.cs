@@ -320,6 +320,7 @@ internal static partial class Program
                 "lora-train" => LoraTrain(args[1..]),
                 "dynamic-adapters" => DynamicAdaptersCommand(args[1..]),
                 "train" => Train(args[1..]),
+                "classify" when IsClassifyDataCommand(args) => ClassifyData(args[1..]),
                 "tokenizer" => TokenizerCommand(args[1..]),
                 "tool-trace" => ToolTrace(args[1..]),
                 "kv-probe" => KvProbe(args[1..]),
@@ -3399,6 +3400,21 @@ internal static partial class Program
                                | --input "text" | --jsonl <path | ->)
                               [--format labels|json|jsonl|csv] [--max-tokens 4096] [--patch <p>]
                               run a sequence-classification head (template → pool → score)
+              amql-cli classify detect <file> [--rows 50] [--json]
+                              the layout of a file of plain data (CSV, TSV, JSON lines, JSON, .gz): format,
+                              delimiter, header, columns and their kinds, a sample
+              amql-cli classify models --server <url> [--api-key <key>] [--json]
+                              the models a server serves that can classify or decide
+              amql-cli classify preview --rules <file.classify.json> --data <file> [--rows 20] [--server <url>] [--model <id>] [--json]
+                              the first rows asked of the classifier: each one's decision, the rule that matched and
+                              the record it would write (nothing written)
+              amql-cli classify run --rules <file.classify.json> --data <file> [--data <more> …] --out <folder>
+                              [--resume] [--force] [--limit <rows>] [--server <url>] [--model <id>] [--batch <n>]
+                              [--concurrency <n>] [--block-rows <n>] [--block-mb <n>] [--no-dedupe]
+                              (sort plain data of any size with a classifier or decision model an AMQL server
+                              serves, by the rules (docs/classify.md), into output blocks in <folder>; Ctrl+C once
+                              pauses (resume with --resume), twice stops at once; the key is --api-key or
+                              $AMQL_CLASSIFY_API_KEY, never written; exit 0 finished or paused, 1 stopped on errors)
               amql-cli decide <decision-container> --request <json | @file | ->
                               [--envelope none|jevai] [--attention auto|independent|full] [--compact]
                               answer a TypeSafe /v1/decisions request (choice / score / noul
@@ -3546,6 +3562,12 @@ internal static partial class Program
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
+                              [--optimizer adamw|sven|soap-muon] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
+                              (sven: each micro-batch is a condition, so use --accumulate N; lr defaults to 0.1, min-lr to lr/10;
+                              --clip is not applied; one node only, not with --teacher)
+                              [--soap-frequency 10] [--soap-ns-steps 5] [--soap-no-sqrt] [--soap-max-dim 10000]
+                              (soap-muon: one-sided SOAP then Newton-Schulz on 2-D weights up to --soap-max-dim a side,
+                              AdamW on the rest; betas default to 0.95/0.98; --clip applies; one node only)
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--train-rows new|<ids file>: only these rows of the embedding and untied head learn, every
                               other weight fixed; new = tokenizer-change.json's new ids; one node only]
@@ -3561,6 +3583,16 @@ internal static partial class Program
                               (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher
                               grades every token, and the student learns from the per-token reverse KL; --batch counts
                               prompts, each giving --samples sequences)
+              amql-cli train <container-dir> --data <plain data> [--data <more> …] --classify <rules.classify.json> --out <run-dir> --steps N
+                              [--classify-server <url>] [--classify-model <id>] [--classify-ahead 4096]
+                              [--classify-batch <n>] [--classify-concurrency <n>] [--classify-api-key <key>]
+                              and the options above
+                              (the data files are plain data (CSV, JSON lines, JSON) classified by another model as the
+                              run trains: rows the rules send to an output marked "train" are tokenised as {"text"} or
+                              {"prompt","completion"} lines would be and trained on in arrival order, later epochs
+                              shuffled; every output is also written in <run-dir>/classified; --classify-ahead bounds
+                              how many sequences classification runs ahead of training; not with --epochs, --teacher
+                              or --tp; the key is --classify-api-key or $AMQL_CLASSIFY_API_KEY)
               amql-cli train <container-dir> --out <run-dir> --resume [--steps N] [--lr …] [--in-place | --bake <dir> | --patch-only]
               amql-cli train status <run-dir>
               amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--in-place | --bake <new-container>]

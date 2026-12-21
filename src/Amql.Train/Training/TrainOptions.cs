@@ -43,6 +43,37 @@ public sealed class TrainOptions
     public double Epsilon { get; set; } = 1e-8;
     public double ClipNorm { get; set; } = 1.0;
 
+    /// <summary>The optimiser: AdamW (the default, and what a run saved before this existed used), Sven, with one
+    /// condition a micro-batch (docs/training.md, "Sven"), or SOAP-Muon (docs/training.md, "SOAP-Muon"). Fixed when a
+    /// run starts.</summary>
+    public Optimizer Optimizer { get; set; } = Optimizer.AdamW;
+
+    /// <summary>Sven: the most singular directions kept (k); 0 keeps all of them (k = the conditions of the step).</summary>
+    public int SvenRank { get; set; }
+
+    /// <summary>Sven: a singular value is kept only above this fraction of the largest (rtol, in [0, 1)).</summary>
+    public double SvenRtol { get; set; } = 1e-3;
+
+    /// <summary>Sven: the residual exponent κ (Eq. 8), R = ℓ^(κ/2); 2 makes the residual the loss itself.</summary>
+    public double SvenKappa { get; set; } = 2;
+
+    /// <summary>SOAP-Muon: the bases are refreshed (one power step and a QR) every this many of its updates.</summary>
+    public int SoapFrequency { get; set; } = 10;
+
+    /// <summary>SOAP-Muon: the quintic Newton-Schulz iterations (two cubic ones follow).</summary>
+    public int SoapNewtonSchulzSteps { get; set; } = 5;
+
+    /// <summary>SOAP-Muon: sign(x)·√|x| after Newton-Schulz (the paper's stabilising heuristic, §2.1). Fixed when a
+    /// run starts.</summary>
+    public bool SoapSqrt { get; set; } = true;
+
+    /// <summary>SOAP-Muon: a two-dimensional weight with a side longer than this is stepped with AdamW. Fixed when a
+    /// run starts.</summary>
+    public int SoapMaxDim { get; set; } = 10000;
+
+    /// <summary>SOAP-Muon: ε of X = project(M) / (√V + ε) (the published 1e-15; AdamW's weights keep <see cref="Epsilon"/>).</summary>
+    public double SoapEpsilon { get; set; } = 1e-15;
+
     /// <summary>Sequences in one forward pass.</summary>
     public int Batch { get; set; } = 1;
 
@@ -113,6 +144,11 @@ public sealed class TrainState
     public int? BestStep { get; set; }
     public bool Finished { get; set; }
     public string? StoppedBecause { get; set; }
+
+    /// <summary>SOAP-Muon: the updates applied to its matrix weights (t, of the bias correction and the refresh
+    /// period); the step that only made the bases is not one. 0 for every other optimiser.</summary>
+    public int SoapSteps { get; set; }
+
     public TrainOptions Options { get; set; } = new();
     public List<StepRecord> History { get; set; } = new();
 }

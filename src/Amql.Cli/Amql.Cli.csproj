@@ -11,6 +11,7 @@
     <ProjectReference Include="..\Amql.Merge\Amql.Merge.csproj" />
     <ProjectReference Include="..\Amql.Bench\Amql.Bench.csproj" />
     <ProjectReference Include="..\Amql.Train\Amql.Train.csproj" />
+    <ProjectReference Include="..\Amql.Classify\Amql.Classify.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

@@ -29,6 +29,8 @@ internal static partial class TrainingRoutes
         "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--device",
         "--warmup", "--schedule", "--min-lr", "--weight-decay", "--clip", "--eval-every", "--save-every", "--save-minutes", "--keep",
         "--seed", "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
+        "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
+        "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
     };
 
     private const string LogFile = "train.log.jsonl";

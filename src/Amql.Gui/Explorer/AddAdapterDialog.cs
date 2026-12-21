@@ -99,10 +99,7 @@ public sealed class AddAdapterDialog : Window
     {
         if (Directory.Exists(Folder))
         {
-            // A server knows an adapter by a plain name: letters, digits and . _ - +.
-            string name = string.Concat(Path.GetFileName(Path.TrimEndingDirectorySeparator(Folder))
-                .Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+' ? c : '-')).TrimStart('.');
-            _name.Text = name;
+            _name.Text = ExplorerSource.AdapterNameFor(Folder);
         }
         ShowWeight();
     }
@@ -114,8 +111,7 @@ public sealed class AddAdapterDialog : Window
             _error.Text = "Choose the adapter's folder.";
             return;
         }
-        if (AdapterName.Length == 0 || AdapterName[0] == '.' ||
-            !AdapterName.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+'))
+        if (!ExplorerSource.ValidAdapterName(AdapterName))
         {
             _error.Text = "The name is letters, digits, '.', '_', '-' and '+', not starting with '.'.";
             return;

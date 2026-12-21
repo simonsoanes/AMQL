@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Amql.Gui.Explorer;
+using Amql.Inference;
 using Amql.Safetensors;
 using Amql.Vindex3;
 using Terminal.Gui.Input;
@@ -23,7 +24,8 @@ internal sealed class ExplorerPageTui : ITuiPage
     private sealed record NodeAction(string Label, Action Run);
 
     private readonly Shell _shell;
-    private readonly ContainerExplorerModel _model = new();
+    private ContainerExplorerModel _model = new();
+    private int _revision;
     private readonly View _root = new() { CanFocus = true };
     private readonly Label _path = new() { X = 0, Y = 0, Width = Dim.Fill(56), Height = 1, Text = "No container loaded" };
     private readonly TreeView<ExplorerNode> _tree = new() { X = 0, Y = 2, Width = Dim.Percent(55), Height = Dim.Fill() };
@@ -35,7 +37,8 @@ internal sealed class ExplorerPageTui : ITuiPage
     public ExplorerPageTui(Shell shell)
     {
         _shell = shell;
-        _root.Add(new Label { Text = "Look inside a container: its objects and tensors, the values in any tensor, and which tensors carry a prompt when you run it.", X = 0, Y = 1, Width = Dim.Fill(), Height = 1 });
+        _root.Add(TuiKit.Button("Explore server…", () => TuiKit.GuardAsync(OpenServerAsync), 0, 1));
+        _root.Add(new Label { Text = "Select an object to inspect tensors or Adapters to manage adapters.", X = 21, Y = 1, Width = Dim.Fill(), Height = 1 });
         _root.Add(_path);
         _root.Add(TuiKit.Button("Open container…", OpenContainer, Pos.AnchorEnd(56), 0));
         _root.Add(TuiKit.Button("Close", Close, Pos.AnchorEnd(36), 0));
@@ -88,6 +91,94 @@ internal sealed class ExplorerPageTui : ITuiPage
         }
     }
 
+    private async Task OpenServerAsync()
+    {
+        var servers = ServerCatalog.Servers();
+        if (servers.Count == 0)
+        {
+            TuiKit.Info("Explorer", "Start the local server or add a remote server first.");
+            return;
+        }
+        if (TuiKit.Choose("Server", servers.Select(s => s.Label).ToList()) is not int i) return;
+        var server = servers[i];
+        int revision = ++_revision;
+        var items = await ServerCatalog.LoadAsync(server.Client());
+        if (revision != _revision) return;
+        if (items.Count == 0)
+        {
+            TuiKit.Info(server.Name, "No models or containers available.");
+            return;
+        }
+        if (TuiKit.Choose(server.Name, items.Select(m => m.Label).ToList()) is not int j) return;
+        var next = new ContainerExplorerModel();
+        await next.LoadAsync(ServerCatalog.Open(server, items[j]));
+        if (revision != _revision) return;
+        _model.Unload();
+        _model = next;
+        DisplayModel();
+    }
+
+    private async Task ViewServerTensorAsync(string id)
+    {
+        int revision = _revision;
+        var tensors = await _model.ListTensorsAsync(id);
+        if (revision != _revision) return;
+        if (tensors.Count == 0)
+        {
+            TuiKit.Info(id, "This object has no tensors.");
+            return;
+        }
+        if (TuiKit.Choose(id, tensors.Select(t => t.Label).ToList()) is not int i) return;
+        var data = await _model.ReadTensorAsync(id, tensors[i].Name);
+        if (revision == _revision) DisplayTensor(data);
+    }
+
+    private async Task ChangeAdapterAsync(ExplorerSource source, ExplorerNode? remove)
+    {
+        string message;
+        if (remove is not null)
+        {
+            string effect = source.LocalPath is null
+                ? "This removes it from the running model and its saved settings."
+                : "This deletes its folder from the container.";
+            if (!TuiKit.Confirm("Remove adapter", $"Remove '{remove.Id}' from {source.Title}?\n{effect}")) return;
+            message = await source.RemoveAdapterAsync(remove.Id, remove.AdapterKind);
+        }
+        else
+        {
+            if (TuiKit.PickPath("Adapter folder", directory: true) is not string folder) return;
+            string kind = "entail";
+            double weight = 1;
+            if (source.TakesLora)
+            {
+                if (TuiKit.Choose("Adapter kind", ["Entail", "LoRA"], LoraAdapter.IsLora(folder) ? 1 : 0) is not int i) return;
+                if (i == 1)
+                {
+                    kind = "lora";
+                    if (TuiKit.Ask("LoRA", "Weight", "1") is not string value) return;
+                    if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out weight) || !double.IsFinite(weight))
+                        throw new ArgumentException("Enter a finite LoRA weight.");
+                }
+            }
+            if (TuiKit.Ask("Add adapter", "Name", ExplorerSource.AdapterNameFor(folder))?.Trim() is not string name) return;
+            if (!ExplorerSource.ValidAdapterName(name)) throw new ArgumentException("Use letters, digits, '.', '_', '-' or '+', without a leading dot.");
+            if (!TuiKit.Confirm("Add adapter", $"Add {kind} adapter '{name}' to {source.Title}?")) return;
+            message = await source.AddAdapterAsync(name, folder, kind, weight);
+        }
+        TuiKit.Say(message);
+        if (_model.Source != source) return;
+        var updated = new ContainerExplorerModel();
+        await updated.LoadAsync(source);
+        if (_model.Source != source)
+        {
+            updated.Unload();
+            return;
+        }
+        _model.Unload();
+        _model = updated;
+        DisplayModel();
+    }
+
     /// <summary>Opens a container without asking (from the Server page's model list, say).</summary>
     public void Open(string containerPath)
     {
@@ -100,7 +191,13 @@ internal sealed class ExplorerPageTui : ITuiPage
             TuiKit.Error("Explorer", $"Cannot open the container:\n{ex.Message}");
             return;
         }
-        _path.Text = containerPath;
+        DisplayModel();
+    }
+
+    private void DisplayModel()
+    {
+        _revision++;
+        _path.Text = _model.Source!.Title;
         _tree.ClearObjects();
         _tree.AddObjects(_model.Roots);
         ShowActions(_model.Roots.FirstOrDefault());
@@ -108,6 +205,7 @@ internal sealed class ExplorerPageTui : ITuiPage
 
     private void Close()
     {
+        _revision++;
         _model.Unload();
         _tree.ClearObjects();
         _path.Text = "No container loaded";
@@ -127,7 +225,7 @@ internal sealed class ExplorerPageTui : ITuiPage
 
     private void OnNodeSelected(ExplorerNode? node)
     {
-        if (node?.Kind == NodeKind.Object && _model.IsLoaded && node.Children.All(c => !c.Id.Contains('/')))
+        if (node?.Kind == NodeKind.Object && _model.IsLocal && node.Children.All(c => !c.Id.Contains('/')))
         {
             // Lazy-load: the object's tensor names, when it is first selected.
             foreach (var name in _model.ListTensors(node.Id))
@@ -142,28 +240,35 @@ internal sealed class ExplorerPageTui : ITuiPage
     private void ShowActions(ExplorerNode? node)
     {
         var actions = new List<NodeAction>();
-        if (_model.IsLoaded)
+        if (_model.IsLocal)
         {
             actions.Add(new("▶ Run and display inference…", () => _shell.Visualiser.RunAndDisplay(_model.ContainerPath, _shell.Tools.Session.Cli)));
         }
         if (node is not null)
         {
-            bool isTensor = node.Kind == NodeKind.Property && node.Id.Contains('/');
+            if (node.Kind is NodeKind.Adapters or NodeKind.AdapterGroup or NodeKind.Adapter &&
+                _model.Source is { AdapterChangeRefusal: null } source)
+            {
+                actions.Add(new("Add adapter…", () => TuiKit.GuardAsync(() => ChangeAdapterAsync(source, null))));
+                if (node.Kind == NodeKind.Adapter && node.CanRemove)
+                    actions.Add(new("Remove adapter…", () => TuiKit.GuardAsync(() => ChangeAdapterAsync(source, node))));
+            }
+            bool isTensor = _model.IsLocal && node.Kind == NodeKind.Property && node.Id.Contains('/');
             if (node.Kind == NodeKind.Object || isTensor)
             {
                 actions.Add(new("View tensor values", () => ViewTensors(node)));
             }
-            if (node.Kind == NodeKind.Layer)
+            if (_model.IsLocal && node.Kind == NodeKind.Layer)
             {
                 actions.Add(new("View layer tensors", () => ViewLayerTensors(node)));
             }
         }
-        if (_model.IsLoaded)
+        if (_model.IsLocal)
         {
             actions.Add(new("View tokenizer", ViewTokenizer));
             actions.Add(new("View token connections", ViewConnections));
         }
-        if (node?.Kind == NodeKind.Layer)
+        if (_model.IsLocal && node?.Kind == NodeKind.Layer)
         {
             actions.Add(new("Change to linear_attention", () => TuiKit.Info("Layer Type Conversion",
                 "Converting a layer from full_attention to linear_attention requires re-encoding the container with a linear-attention checkpoint (e.g., Qwen3-Next). " +
@@ -205,6 +310,11 @@ internal sealed class ExplorerPageTui : ITuiPage
 
     private void ViewTensors(ExplorerNode node)
     {
+        if (!_model.IsLocal)
+        {
+            TuiKit.GuardAsync(() => ViewServerTensorAsync(node.Id));
+            return;
+        }
         if (node.Kind == NodeKind.Property && node.Id.Split('/') is [var obj, var tensor])
         {
             ShowTensor(obj, tensor);
@@ -332,9 +442,15 @@ internal sealed class ExplorerPageTui : ITuiPage
             TuiKit.Error("Explorer", $"Could not read tensor '{tensorName}' of '{objectId}'.");
             return;
         }
+        DisplayTensor(data);
+    }
+
+    private static void DisplayTensor(TensorData data)
+    {
+        string objectId = data.ObjectId, tensorName = data.TensorName;
         var source = new TensorTableSource(data);
         var dialog = new Dialog { Title = $"{objectId} / {tensorName}", Width = Dim.Percent(95), Height = Dim.Percent(90) };
-        var info = new Label { X = 0, Y = 0, Width = Dim.Fill(), Height = 1, Text = $"[{string.Join(" × ", data.Shape)}]  {data.Dtype.Label()}" };
+        var info = new Label { X = 0, Y = 0, Width = Dim.Fill(), Height = 1, Text = $"[{string.Join(" × ", data.Shape)}]  {data.Dtype.Label()}  {data.Note}" };
         var filterLabel = new Label { Text = "Show rows with |value| >", X = 0, Y = 1 };
         var filter = new TextField { X = 26, Y = 1, Width = 12 };
         var stats = new Label { X = 40, Y = 1, Width = Dim.Fill(), Height = 1 };

@@ -1,0 +1,107 @@
+@echo off
+rem build-cuda.cmd — build the optional amql_cuda native backend.
+rem Requires: CUDA Toolkit (nvcc), MSVC x64 host toolchain (VS Build Tools).
+rem Produces: native\amql_cuda\bin\amql_cuda.dll
+rem Exit code 0 on success, 1 on any failure (missing toolchain, nvcc error).
+rem
+rem Environment overrides:
+rem   CUDA_ROOT  — path to the CUDA Toolkit (default: auto-detect v13.x)
+rem   CUDA_ARCH  — target SM architecture (default: sm_120, built as sm_120a; e.g. sm_121)
+rem   VCVARS     — path to vcvars64.bat (default: VS 2022 Enterprise)
+rem   VCVARS_VER — MSVC toolset for vcvars64.bat, e.g. 14.44 (nvcc 13.3's cudafe++ crashes on 14.52's headers)
+rem   CLI_OUT    — optional deployment directory (default: the Release build, bin\win-x64\Release)
+
+setlocal
+cd /d "%~dp0"
+
+rem ── CUDA Toolkit detection ───────────────────────────────────────────
+if not defined CUDA_ROOT (
+    for /d %%d in ("C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.*") do (
+        set CUDA_ROOT=%%~fd
+    )
+)
+if not defined CUDA_ROOT (
+    set CUDA_ROOT=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3
+)
+if not exist "%CUDA_ROOT%\bin\nvcc.exe" (
+    echo [amql-cuda] nvcc not found at "%CUDA_ROOT%\bin\nvcc.exe"
+    echo [amql-cuda] set CUDA_ROOT to the CUDA Toolkit install and retry.
+    exit /b 1
+)
+
+rem ── MSVC toolchain ───────────────────────────────────────────────────
+if not defined VCVARS (
+    set VCVARS=C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat
+)
+if not exist "%VCVARS%" (
+    for %%v in (Enterprise Professional Community BuildTools) do (
+        if exist "C:\Program Files\Microsoft Visual Studio\18\%%v\VC\Auxiliary\Build\vcvars64.bat" (
+            set VCVARS=C:\Program Files\Microsoft Visual Studio\18\%%v\VC\Auxiliary\Build\vcvars64.bat
+        )
+    )
+)
+if not exist "%VCVARS%" (
+    echo [amql-cuda] vcvars64.bat not found — MSVC x64 toolchain required.
+    echo [amql-cuda] set VCVARS to the full path of vcvars64.bat and retry.
+    exit /b 1
+)
+
+rem ── Architecture ─────────────────────────────────────────────────────
+if not defined CUDA_ARCH (
+    set CUDA_ARCH=sm_120
+)
+rem sm_120 and sm_121 build as their architecture-specific targets (sm_120a,
+rem sm_121a): the FP4 tensor-core products of amql_moe.cu (W4A4 experts) need
+rem them. Set AMQL_ARCH_GENERIC=1 to keep the portable target.
+if not "%AMQL_ARCH_GENERIC%"=="1" (
+    if "%CUDA_ARCH%"=="sm_120" set CUDA_ARCH=sm_120a
+    if "%CUDA_ARCH%"=="sm_121" set CUDA_ARCH=sm_121a
+)
+
+rem ── Output ───────────────────────────────────────────────────────────
+if not exist "bin" mkdir bin
+
+rem ── Prebuilt binary (binary-cache.ps1; AMQL_CACHE=0 always builds) ───
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0binary-cache.ps1" -Action fetch -Backend cuda -Arch %CUDA_ARCH%
+if not errorlevel 1 goto stage
+
+if defined VCVARS_VER (
+    call "%VCVARS%" -vcvars_ver=%VCVARS_VER% >nul 2>&1
+) else (
+    call "%VCVARS%" >nul 2>&1
+)
+if errorlevel 1 (
+    echo [amql-cuda] vcvars64.bat failed.
+    exit /b 1
+)
+
+echo [amql-cuda] nvcc:
+"%CUDA_ROOT%\bin\nvcc.exe" --version | findstr /i release
+echo [amql-cuda] compiling -arch=%CUDA_ARCH% (amql_engine.cu takes several minutes) ...
+
+"%CUDA_ROOT%\bin\nvcc.exe" -arch=%CUDA_ARCH% -O3 -std=c++17 ^
+    -Xcompiler /MT ^
+    --shared ^
+    -o bin\amql_cuda.dll ^
+    amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_audio.cu amql_speech.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu amql_memory.cu amql_block_draft.cu amql_lora_train.cu ^
+    -lcublasLt -lcublas -lcusolver -lcudart
+if errorlevel 1 (
+    echo [amql-cuda] nvcc build FAILED for -arch=%CUDA_ARCH%.
+    exit /b 1
+)
+
+echo [amql-cuda] built bin\amql_cuda.dll
+
+rem ── Share it on the binary cache when the server is reachable ────────
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0binary-cache.ps1" -Action upload -Backend cuda -Arch %CUDA_ARCH%
+
+rem ── Stage next to the CLI ────────────────────────────────────────────
+:stage
+if not defined CLI_OUT (
+    set CLI_OUT=%~dp0..\..\bin\win-x64\Release
+)
+if exist "%CLI_OUT%" (
+    copy /y bin\amql_cuda.dll "%CLI_OUT%\" >nul
+    echo [amql-cuda] staged amql_cuda.dll into %CLI_OUT%
+)
+exit /b 0

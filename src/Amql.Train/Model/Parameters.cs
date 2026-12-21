@@ -20,6 +20,13 @@ public sealed class Parameter : IDisposable
     public Tensor? M { get; set; }
     public Tensor? V { get; set; }
 
+    /// <summary>SOAP-Muon (<see cref="SoapMuon"/>), a weight it preconditions: the running average of the gradient's
+    /// Gram matrix on its smaller side (k × k).</summary>
+    public Tensor? Gram { get; set; }
+
+    /// <summary>SOAP-Muon: the orthonormal basis of that side (k × k); null until the weight's first gradient.</summary>
+    public Tensor? Basis { get; set; }
+
     /// <summary>The part of the stored tensor this node holds under tensor parallelism
     /// (<see cref="Shape"/> is then the whole stored tensor's); null holds all of it.</summary>
     public TensorSlice? Slice { get; init; }
@@ -63,6 +70,8 @@ public sealed class Parameter : IDisposable
         Grad?.Dispose();
         M?.Dispose();
         V?.Dispose();
+        Gram?.Dispose();
+        Basis?.Dispose();
     }
 }
 

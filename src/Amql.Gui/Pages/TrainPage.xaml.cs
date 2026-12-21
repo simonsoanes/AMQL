@@ -4,10 +4,12 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using Ellipse = System.Windows.Shapes.Ellipse;
+using Amql.Gui.Classify;
 using Amql.Gui.Services;
 using Amql.Gui.Training;
 using Amql.Gui.Windows;
 using Microsoft.Win32;
+using ClassifyRules = Amql.Classify.ClassifyRules;
 
 namespace Amql.Gui.Pages;
 
@@ -71,6 +73,9 @@ public partial class TrainPage : UserControl
         DescribeSelectedData();
         DescribeData(EvalBox, EvalInfo);
 
+        UpdateRulesSummary();
+        UpdateHistory();
+
         Session.Changed += OnSessionChanged;
         Session.OutputLine += AppendOutput;
         RemoteServers.Changed += OnServersChanged;
@@ -78,6 +83,7 @@ public partial class TrainPage : UserControl
         RefreshRun();
         Loaded += async (_, _) =>
         {
+            UpdateHistory();
             if (!_scanned)
             {
                 _scanned = true;
@@ -85,7 +91,17 @@ public partial class TrainPage : UserControl
             }
             await RefreshRunsAsync();
             _ = DescribeTargetAsync();
+            if (Form.Classifying)
+            {
+                _ = RefreshClassifyModelsAsync();
+            }
         };
+        // The form as it is left goes into the history when it was changed: on leaving the page, and as the app closes.
+        Unloaded += (_, _) => RecordEdited();
+        if (Application.Current is { } app)
+        {
+            app.Exit += (_, _) => RecordEdited();
+        }
     }
 
     // ── form ⇄ settings ─────────────────────────────────────────────────────
@@ -147,6 +163,14 @@ public partial class TrainPage : UserControl
         ExtraArgsBox.Text = f.ExtraArguments;
         Select(ResultBox, f.Result.ToString());
         NewModelFormBox.Text = f.NewModel;
+        var c = f.Classify;
+        ClassifyCheck.IsChecked = c.Enabled;
+        FillClassifyServers();
+        ClassifyModelBox.Text = c.Model;
+        ClassifyRulesBox.Text = c.RulesFile;
+        ClassifyAheadBox.Text = Num(c.ReadAhead);
+        ClassifyBatchBox.Text = c.Batch is { } batch ? Num(batch) : "";
+        ClassifyConcurrencyBox.Text = c.Concurrency is { } concurrency ? Num(concurrency) : "";
     }
 
     /// <summary>
@@ -277,6 +301,15 @@ public partial class TrainPage : UserControl
         f.TpLocal = TpLocalBox.Text.Trim();
         f.TpNodes = TpNodesBox.Text.Trim();
         f.TpCapacities = TpCapacitiesBox.Text.Trim();
+        var c = f.Classify;
+        c.Enabled = ClassifyCheck.IsChecked == true;
+        string server = TagOf(ClassifyServerBox, "");
+        c.Server = server == ClassifierServers.UrlId ? ClassifyUrlBox.Text.Trim() : server;
+        c.Model = ClassifyModelBox.Text.Trim();
+        c.RulesFile = ClassifyRulesBox.Text.Trim();
+        c.ReadAhead = Whole(ClassifyAheadBox, "Read ahead", c.ReadAhead, c.Enabled);
+        c.Batch = ClassifyBatchBox.Text.Trim().Length == 0 ? null : Whole(ClassifyBatchBox, "Rows a request", c.Batch ?? 0, c.Enabled);
+        c.Concurrency = ClassifyConcurrencyBox.Text.Trim().Length == 0 ? null : Whole(ClassifyConcurrencyBox, "Requests at once", c.Concurrency ?? 0, c.Enabled);
     }
 
     private void OnSettingChanged(object sender, RoutedEventArgs e)
@@ -294,9 +327,24 @@ public partial class TrainPage : UserControl
     private void UpdateDerived()
     {
         var f = Form;
+        bool classifying = f.Classifying;
         TeacherPanel.Visibility = f.OnPolicy ? Visibility.Visible : Visibility.Collapsed;
-        DataLabel.Text = f.OnPolicy ? "Training prompts" : "Training data";
-        DataHelp.Text = f.OnPolicy ? TrainingData.PromptsHelp : TrainingData.FormatHelp;
+        DataLabel.Text = classifying ? "Plain data" : f.OnPolicy ? "Training prompts" : "Training data";
+        DataHelp.Text = classifying ? TrainingData.PlainHelp : f.OnPolicy ? TrainingData.PromptsHelp : TrainingData.FormatHelp;
+        ClassifyPanel.Visibility = classifying ? Visibility.Visible : Visibility.Collapsed;
+        ClassifyUrlPanel.Visibility = TagOf(ClassifyServerBox, "") == ClassifierServers.UrlId ? Visibility.Visible : Visibility.Collapsed;
+        TeacherClassifyNote.Visibility = classifying ? Visibility.Visible : Visibility.Collapsed;
+        LengthNote.Visibility = classifying ? Visibility.Visible : Visibility.Collapsed;
+        EpochsRadio.IsEnabled = !classifying;
+        // Classified files are read as one stream, in the order of the list.
+        MixCheck.IsEnabled = !classifying;
+        MixCheck.ToolTip = classifying ? "A run that classifies its data reads the files as one stream, in this order: they are not mixed." : null;
+        bool passed = TrainingArguments.ClassifyOverridesPassed;
+        ClassifyBatchBox.IsEnabled = ClassifyConcurrencyBox.IsEnabled = passed;
+        ClassifyOverridesText.Text = passed ? "empty: the rules file's own" : "the rules file's own";
+        ClassifyOverridesHelp.Text = passed
+            ? "Rows sent to the classifier in one request, and requests in flight at once, for this run in place of the rules file's own. More of either is faster until the server is busy."
+            : "amql-cli train has no option yet for rows a request and requests at once, so the run uses the rules file's own: change them in the rules (Edit…).";
         EvalHelp.Text = f.OnPolicy ? TeacherEvalHelp : EvalHelpText;
         // The model writes its own endings with a teacher: --eos means nothing then.
         EosCheck.IsEnabled = !f.OnPolicy;
@@ -318,7 +366,7 @@ public partial class TrainPage : UserControl
                 ? "The finished weights are written into the model trained (it must not be open in a server), and the weights they replace are kept in the run's folder to put back."
                 : "The server updates its store's copy of the model with the finished weights; models it serves from it are given them.",
         };
-        EpochsBox.IsEnabled = f.Length == TrainingLength.Epochs;
+        EpochsBox.IsEnabled = f.Length == TrainingLength.Epochs && !classifying;
         StepsBox.IsEnabled = f.Length == TrainingLength.Steps;
         RunPathText.Text = f.RunDirectory.Length == 0
             ? "The run's folder holds its checkpoints, its log and the finished weight patch."
@@ -330,6 +378,12 @@ public partial class TrainPage : UserControl
         if (shown.Container.Length == 0) shown.Container = "<model>";
         if (shown.DataList.Count == 0) shown.DataFile = "<training data>";
         if (shown.RunDirectory.Length == 0) shown.RunDirectory = "<run folder>";
+        if (classifying)
+        {
+            TrainingSession.ResolveClassifier(shown);       // the address only; the key never reaches the command line
+            if (shown.Classify.RulesFile.Length == 0) shown.Classify.RulesFile = "<rules file>";
+            if (shown.Classify.Model.Length == 0) shown.Classify.Model = "<classifier model>";
+        }
         bool remote = !f.IsLocal;
         PartnersPanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
         SendModelButton.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
@@ -373,6 +427,7 @@ public partial class TrainPage : UserControl
     private void OnServersChanged()
     {
         FillRunOn();
+        FillClassifyServers();
         ReadForm();
         UpdateDerived();
         _ = DescribeTargetAsync();
@@ -587,9 +642,17 @@ public partial class TrainPage : UserControl
         OnDataChanged(this, null!);
     }
 
+    private const string PlainDataFilter =
+        "Plain data (*.csv;*.tsv;*.jsonl;*.json;*.gz)|*.csv;*.tsv;*.jsonl;*.json;*.gz|All files (*.*)|*.*";
+
     private void OnBrowseData(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFileDialog { Title = "Training data", Filter = DataFilter, Multiselect = true };
+        var dlg = new OpenFileDialog
+        {
+            Title = Form.Classifying ? "Plain data to classify" : "Training data",
+            Filter = Form.Classifying ? PlainDataFilter : DataFilter,
+            Multiselect = true,
+        };
         if (dlg.ShowDialog(Window.GetWindow(this)) == true)
         {
             var files = DataFiles();
@@ -636,8 +699,9 @@ public partial class TrainPage : UserControl
             DataInfo.Visibility = Visibility.Collapsed;
             return;
         }
-        bool prompts = Form.OnPolicy;
-        string text = await Task.Run(() => TrainingData.Describe(path, prompts));
+        bool prompts = Form.OnPolicy, plain = Form.Classifying;
+        // Plain data is described as detection reads it (format, columns, rows sampled); examples by their kind and count.
+        string text = await Task.Run(() => plain ? TrainingData.DescribePlain(path) : TrainingData.Describe(path, prompts));
         if (((DataList.SelectedItem as ListBoxItem)?.Tag as string) == path)
         {
             DataInfo.Text = (DataList.Items.Count > 1 ? Path.GetFileName(path) + ": " : "") + text;
@@ -742,6 +806,416 @@ public partial class TrainPage : UserControl
         OnSettingChanged(sender, e);
     }
 
+    // ── classifying plain data ──────────────────────────────────────────────
+
+    private const string RulesFilter = "Classification rules (*.classify.json)|*.classify.json|JSON (*.json)|*.json|All files (*.*)|*.*";
+
+    private int _listingModels;
+
+    /// <summary>The classifier's server list: this computer's, each remote server, and an address typed in.</summary>
+    private void FillClassifyServers()
+    {
+        bool was = _loading;
+        _loading = true;
+        string server = Form.Classify.Server.Trim();
+        var choices = ClassifierServers.Choices(server);
+        ClassifyServerBox.Items.Clear();
+        foreach (var (id, label) in choices)
+        {
+            ClassifyServerBox.Items.Add(new ComboBoxItem { Content = label, Tag = id });
+        }
+        // A saved address is shown as "a URL" with the address in its box; an empty choice takes the first server.
+        string select = choices.Any(c => c.Id == server) ? server
+            : ClassifyTrainingSettings.IsAddress(server) ? ClassifierServers.UrlId
+            : server.Length == 0 && choices.Count > 0 ? choices[0].Id
+            : "";
+        if (select == ClassifierServers.UrlId && server.Length > 0)
+        {
+            ClassifyUrlBox.Text = server;
+        }
+        ClassifyServerBox.SelectedItem = ClassifyServerBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == select);
+        _loading = was;
+    }
+
+    private void OnClassifyToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        if (ClassifyCheck.IsChecked == true && StepsRadio.IsChecked != true)
+        {
+            StepsRadio.IsChecked = true;        // a classified run is as long as a number of steps
+        }
+        OnSettingChanged(sender, e);
+        DescribeSelectedData();
+        UpdateRulesSummary();
+        if (Form.Classifying && ClassifyModelBox.Items.Count == 0)
+        {
+            _ = RefreshClassifyModelsAsync();
+        }
+    }
+
+    private void OnClassifyServerChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        OnSettingChanged(sender, e);
+        _ = RefreshClassifyModelsAsync();
+    }
+
+    private void OnClassifyUrlChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        OnSettingChanged(sender, e);
+        if (ClassifyTrainingSettings.IsAddress(ClassifyUrlBox.Text))
+        {
+            _ = RefreshClassifyModelsAsync();
+        }
+    }
+
+    private void OnClassifyModelChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        // The selection reaches the editable box's text after this event.
+        _ = Dispatcher.InvokeAsync(() => OnSettingChanged(sender, e));
+    }
+
+    private async void OnClassifyRefreshModels(object sender, RoutedEventArgs e) => await RefreshClassifyModelsAsync();
+
+    /// <summary>Lists the models on the chosen server that classify or decide, keeping the model named.</summary>
+    private async Task RefreshClassifyModelsAsync()
+    {
+        int ticket = ++_listingModels;
+        string server = TagOf(ClassifyServerBox, ""), typed = ClassifyUrlBox.Text.Trim();
+        ClassifyModelInfo.Text = "Asking the server for its models…";
+        var list = await TrainingClassify.ListModelsAsync(server, typed);
+        if (ticket != _listingModels)
+        {
+            return;
+        }
+        bool was = _loading;
+        _loading = true;
+        string model = ClassifyModelBox.Text;
+        ClassifyModelBox.Items.Clear();
+        foreach (var m in list.Models)
+        {
+            ClassifyModelBox.Items.Add(m.Id);
+        }
+        ClassifyModelBox.Text = model.Length == 0 && list.Models.Count == 1 ? list.Models[0].Id : model;
+        _loading = was;
+        ClassifyModelInfo.Text = list.Info;
+        if (ClassifyModelBox.Text != model)
+        {
+            OnSettingChanged(this, new RoutedEventArgs());
+        }
+    }
+
+    private void OnClassifyRulesChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        OnSettingChanged(sender, e);
+        UpdateRulesSummary();
+    }
+
+    /// <summary>What the rules file does, or why it cannot be read.</summary>
+    private void UpdateRulesSummary()
+    {
+        string path = ClassifyRulesBox.Text.Trim();
+        if (path.Length == 0)
+        {
+            ClassifyRulesSummary.Text = "No rules file yet: New writes one for the data files in the rules editor, Open… takes one made on the Classify page.";
+            return;
+        }
+        if (!File.Exists(path))
+        {
+            ClassifyRulesSummary.Text = $"The rules file does not exist: {path}";
+            return;
+        }
+        ClassifyRulesSummary.Text = LoadRules(path, out var rules, out string? error) ? TrainingData.DescribeRules(rules!) : error;
+    }
+
+    private static bool LoadRules(string path, out ClassifyRules? rules, out string? error)
+    {
+        try
+        {
+            rules = ClassifyRules.Load(path);
+            error = null;
+            return true;
+        }
+        catch (Exception e) when (e is Amql.Classify.ClassifyRulesException or IOException or UnauthorizedAccessException or InvalidOperationException
+                                       or FormatException or System.Text.Json.JsonException)
+        {
+            rules = null;
+            error = $"The rules file does not load: {e.Message}";
+            return false;
+        }
+    }
+
+    /// <summary>The columns the data files have, as detection finds them, for the rules editor.</summary>
+    private async Task<List<string>> DataColumnsAsync()
+    {
+        var files = Form.DataList;
+        return await Task.Run(() => TrainingData.PlainColumns(files));
+    }
+
+    /// <summary>Opens the rules editor; the rules it returns, or null when it was cancelled.</summary>
+    private async Task<ClassifyRules?> EditRulesAsync(ClassifyRules rules)
+    {
+        ReadForm();
+        var columns = await DataColumnsAsync();
+        var owner = Window.GetWindow(this) ?? Application.Current.MainWindow;
+        return RulesEditorDialog.Show(owner, rules, columns);
+    }
+
+    private string? AskRulesPath(string title, string suggested)
+    {
+        var dlg = new SaveFileDialog
+        {
+            Title = title, Filter = RulesFilter, FileName = Path.GetFileName(suggested),
+            InitialDirectory = Path.GetDirectoryName(suggested) is { Length: > 0 } dir && Directory.Exists(dir) ? dir : "",
+            DefaultExt = ClassifyRules.Extension,
+        };
+        return dlg.ShowDialog(Window.GetWindow(this)) == true ? dlg.FileName : null;
+    }
+
+    /// <summary>Saves rules, saying what went wrong instead of failing; true when saved.</summary>
+    private bool SaveRules(ClassifyRules rules, string path)
+    {
+        try
+        {
+            rules.Save(path);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or Amql.Classify.ClassifyRulesException)
+        {
+            Tell($"The rules could not be saved to {path}: {e.Message}", MessageBoxImage.Warning);
+            return false;
+        }
+    }
+
+    private void UseRulesFile(string path)
+    {
+        ClassifyRulesBox.Text = path;       // the change handler saves the form and reads the summary
+        UpdateRulesSummary();
+    }
+
+    private async void OnClassifyNewRules(object sender, RoutedEventArgs e)
+    {
+        ReadForm();
+        var columns = await DataColumnsAsync();
+        var rules = new ClassifyRules { Name = "rules" };
+        rules.Input.Columns = columns;
+        if (TrainingClassify.Resolve(TagOf(ClassifyServerBox, ""), ClassifyUrlBox.Text.Trim()) is { } server)
+        {
+            rules.Classifier.Server = server.Url;
+        }
+        if (Form.Classify.Model.Length > 0)
+        {
+            rules.Classifier.Model = Form.Classify.Model;
+        }
+        if (await EditRulesAsync(rules) is not { } made)
+        {
+            return;
+        }
+        string folder = Form.DataList.Count > 0 ? Path.GetDirectoryName(Form.DataList[0]) ?? "" : TrainingTools.RunsFolder;
+        string stem = (made.Name is { Length: > 0 } name ? name : "rules");
+        if (AskRulesPath("Save the new rules", Path.Combine(folder, stem + ClassifyRules.Extension)) is { } path && SaveRules(made, path))
+        {
+            UseRulesFile(path);
+        }
+    }
+
+    private void OnClassifyOpenRules(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog { Title = "A rules file", Filter = RulesFilter };
+        if (dlg.ShowDialog(Window.GetWindow(this)) == true)
+        {
+            UseRulesFile(dlg.FileName);
+        }
+    }
+
+    private async void OnClassifyEditRules(object sender, RoutedEventArgs e)
+    {
+        string path = ClassifyRulesBox.Text.Trim();
+        if (path.Length == 0 || !File.Exists(path))
+        {
+            OnClassifyNewRules(sender, e);
+            return;
+        }
+        if (!LoadRules(path, out var rules, out string? error))
+        {
+            Tell(error + Environment.NewLine + Environment.NewLine + "Fix the file by hand, or make new rules with New.", MessageBoxImage.Warning);
+            return;
+        }
+        if (await EditRulesAsync(rules!) is { } edited && SaveRules(edited, path))
+        {
+            UpdateRulesSummary();
+        }
+    }
+
+    private void OnClassifySaveRulesAs(object sender, RoutedEventArgs e)
+    {
+        string path = ClassifyRulesBox.Text.Trim();
+        if (path.Length == 0)
+        {
+            Tell("There are no rules to save yet: New makes them.");
+            return;
+        }
+        if (!LoadRules(path, out var rules, out string? error))
+        {
+            Tell(error!);
+            return;
+        }
+        if (AskRulesPath("Save the rules as", path) is { } target && SaveRules(rules!, target))
+        {
+            UseRulesFile(target);
+        }
+    }
+
+    // ── history of configurations ───────────────────────────────────────────
+
+    private static TrainingHistory History => TrainingSession.History;
+
+    private void UpdateHistory()
+    {
+        var h = History.Entries;
+        HistoryText.Text = h.Describe();
+        HistoryText.ToolTip = h.Current is { } entry ? $"{entry.What}, {entry.Time:yyyy-MM-dd HH:mm:ss}" : null;
+        EarlierButton.IsEnabled = h.Count > 0;
+        LaterButton.IsEnabled = h.CanLater;
+    }
+
+    /// <summary>The form is being left: kept as a new newest entry when it was changed from the one it shows.</summary>
+    private void RecordEdited()
+    {
+        if (_loading)
+        {
+            return;
+        }
+        ReadForm();
+        try
+        {
+            History.RecordEdited(Form, Saved.AutoName);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or System.Text.Json.JsonException)
+        {
+            // the history is a convenience
+        }
+        UpdateHistory();
+    }
+
+    private void OnHistoryEarlier(object sender, RoutedEventArgs e) => StepHistory(later: false);
+
+    private void OnHistoryLater(object sender, RoutedEventArgs e) => StepHistory(later: true);
+
+    /// <summary>Loads the configuration before or after the one shown. A changed form is kept first, so nothing is lost.</summary>
+    private void StepHistory(bool later)
+    {
+        if (Session.IsActive)
+        {
+            return;
+        }
+        ReadForm();
+        var entry = History.Step(Form, Saved.AutoName, later);
+        if (entry is not null)
+        {
+            Apply(entry.Value);
+        }
+        UpdateHistory();
+    }
+
+    /// <summary>Puts a kept configuration into the form, with every change handler held off until it is all in.</summary>
+    private void Apply(TrainingSnapshot snapshot)
+    {
+        Saved.Form = snapshot.Settings;
+        Saved.AutoName = snapshot.AutoName;
+        _loading = true;
+        try
+        {
+            LoadForm();
+        }
+        finally
+        {
+            _loading = false;
+        }
+        ReadForm();
+        UpdateDerived();
+        AppSettings.Current.Save();
+        CheckResult.Visibility = Visibility.Collapsed;
+        DescribeSelectedData();
+        DescribeData(EvalBox, EvalInfo);
+        _ = DescribeTargetAsync();
+        RestoreRules(snapshot);
+        UpdateRulesSummary();
+        if (Form.Classifying)
+        {
+            _ = RefreshClassifyModelsAsync();
+        }
+    }
+
+    /// <summary>
+    /// A configuration kept with its rules: when the rules file now holds something else (or is gone), asks before
+    /// writing them back, offering a new file instead.
+    /// </summary>
+    private void RestoreRules(TrainingSnapshot snapshot)
+    {
+        string path = Form.Classify.RulesFile.Trim();
+        if (snapshot.RulesText is not { } text || !Form.Classifying || path.Length == 0 || TrainingHistory.ReadRules(path) == text)
+        {
+            return;
+        }
+        string now = File.Exists(path) ? $"{path} holds other rules now." : $"{path} is no longer there.";
+        var answer = MessageBox.Show(Window.GetWindow(this),
+            $"This configuration was kept with its rules, and {now}{Environment.NewLine}{Environment.NewLine}" +
+            $"Yes writes the rules as they were back to {Path.GetFileName(path)}.{Environment.NewLine}" +
+            $"No saves them under a new name and uses that file, leaving {Path.GetFileName(path)} as it is.{Environment.NewLine}" +
+            "Cancel leaves the file as it is: a run would use the rules it holds now.",
+            "Rules of this configuration", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.No);
+        string? target = answer switch
+        {
+            MessageBoxResult.Yes => path,
+            MessageBoxResult.No => AskRulesPath("Save the rules of this configuration as",
+                Path.Combine(Path.GetDirectoryName(path) ?? "", Path.GetFileName(path).Replace(ClassifyRules.Extension, "", StringComparison.OrdinalIgnoreCase) +
+                                                                 "-earlier" + ClassifyRules.Extension)),
+            _ => null,
+        };
+        if (target is null)
+        {
+            return;
+        }
+        try
+        {
+            string? folder = Path.GetDirectoryName(Path.GetFullPath(target));
+            if (!string.IsNullOrEmpty(folder))
+            {
+                Directory.CreateDirectory(folder);
+            }
+            File.WriteAllText(target + ".tmp", text);
+            File.Move(target + ".tmp", target, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Tell($"The rules could not be written to {target}: {e.Message}", MessageBoxImage.Warning);
+            return;
+        }
+        if (target != path)
+        {
+            UseRulesFile(target);
+        }
+    }
+
     // ── start, pause, resume, stop ──────────────────────────────────────────
 
     private void Tell(string message, MessageBoxImage image = MessageBoxImage.Information) =>
@@ -764,6 +1238,7 @@ public partial class TrainPage : UserControl
     {
         var problems = new List<string>();
         ReadForm(problems);
+        TrainingSession.ResolveClassifier(Form);       // a server Studio knows by its id, as its address
         problems.AddRange(TrainingArguments.Problems(Form));
         if (problems.Count > 0)
         {
@@ -879,6 +1354,7 @@ public partial class TrainPage : UserControl
         else if (!_wasActive && active)
         {
             _ = RefreshRunsAsync();
+            UpdateHistory();        // the run's start was kept
         }
         _wasActive = active;
     }
@@ -951,6 +1427,19 @@ public partial class TrainPage : UserControl
                       (p.RolloutStopped is { } stopped ? $", {stopped * 100:0}% ended on their own" : ""));
         }
         DetailText.Text = string.Join(" · ", facts);
+        ClassifyTiles.Visibility = p.Classifying ? Visibility.Visible : Visibility.Collapsed;
+        if (p.Classifying)
+        {
+            ClassifyReadValue.Text = p.ClassifyRowsRead.ToString("N0");
+            ClassifyReadSub.Text = p.ClassifyFinished ? "all of the data" : "";
+            ClassifyKeptValue.Text = p.ClassifyKept.ToString("N0");
+            ClassifyDroppedValue.Text = p.ClassifyDropped.ToString("N0");
+            ClassifyDroppedSub.Text = p.ClassifyDuplicates.Length > 0 ? "of them " + p.ClassifyDuplicates : "";
+            ClassifyFailedValue.Text = p.ClassifyFailed.ToString("N0");
+            ClassifyRateValue.Text = p.ClassifyFinished ? "done" : p.ClassifyRowsPerSecond is { } rate ? rate.ToString("N0") : "–";
+            ClassifyWaitedValue.Text = p.ClassifyWaitedSeconds is { } waited ? TrainingRuns.Duration(TimeSpan.FromSeconds(waited)) : "–";
+        }
+        HistoryPanel.IsEnabled = !active;
         NotesText.Text = string.Join(Environment.NewLine, p.Notes.TakeLast(3));
         NotesText.Visibility = p.Notes.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 

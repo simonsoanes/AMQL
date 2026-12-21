@@ -48,6 +48,24 @@
                     <TextBlock Text="Train a model" Style="{StaticResource PageTitle}"/>
                     <TextBlock Style="{StaticResource PageSubtitle}"
                                Text="Fine-tune a model on a file of your own examples. Choose the model and the file, press Start, and watch the loss fall. A run can be paused and resumed at any step, and when it is done it becomes a new model in the list."/>
+                    <!-- The configurations kept so far: each run's, and the form as it was left. -->
+                    <StackPanel x:Name="HistoryPanel" Orientation="Horizontal" Margin="0,8,0,0">
+                        <Button x:Name="EarlierButton" Click="OnHistoryEarlier" Padding="10,3"
+                                ToolTip="Load the configuration before this one: the settings a run was started with, or the form as it was left. Nothing is lost: a changed form is kept first.">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{StaticResource Icon}" Text="&#xE72B;" Margin="0,0,6,0"/>
+                                <TextBlock Text="Earlier"/>
+                            </StackPanel>
+                        </Button>
+                        <TextBlock x:Name="HistoryText" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="12,0"
+                                   Text="No history yet"/>
+                        <Button x:Name="LaterButton" Click="OnHistoryLater" Padding="10,3" ToolTip="Load the configuration after this one">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="Later"/>
+                                <TextBlock Style="{StaticResource Icon}" Text="&#xE72A;" Margin="6,0,0,0"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
                 </StackPanel>
             </DockPanel>
 
@@ -96,6 +114,37 @@
                                 <TextBlock Text="Time remaining" Style="{StaticResource TileLabel}"/>
                                 <TextBlock x:Name="EtaValue" Text="–" Style="{StaticResource TileValue}"/>
                                 <TextBlock x:Name="EtaSub" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                        </WrapPanel>
+
+                        <!-- A run that classifies its data: how the classifier is getting on, from the classify log lines. -->
+                        <WrapPanel x:Name="ClassifyTiles" Margin="0,0,0,6" Visibility="Collapsed">
+                            <StackPanel MinWidth="120" Margin="0,0,24,8">
+                                <TextBlock Text="Rows read" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="ClassifyReadValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock x:Name="ClassifyReadSub" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="120" Margin="0,0,24,8">
+                                <TextBlock Text="Kept for training" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="ClassifyKeptValue" Text="–" Style="{StaticResource TileValue}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="120" Margin="0,0,24,8">
+                                <TextBlock Text="Dropped" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="ClassifyDroppedValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock x:Name="ClassifyDroppedSub" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="120" Margin="0,0,24,8">
+                                <TextBlock Text="Failed" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="ClassifyFailedValue" Text="–" Style="{StaticResource TileValue}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="120" Margin="0,0,24,8">
+                                <TextBlock Text="Rows a second" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="ClassifyRateValue" Text="–" Style="{StaticResource TileValue}"/>
+                            </StackPanel>
+                            <StackPanel MinWidth="120" Margin="0,0,0,8">
+                                <TextBlock Text="Trainer waited" Style="{StaticResource TileLabel}"/>
+                                <TextBlock x:Name="ClassifyWaitedValue" Text="–" Style="{StaticResource TileValue}"/>
+                                <TextBlock Text="for classified data" Style="{StaticResource Caption}"/>
                             </StackPanel>
                         </WrapPanel>
 
@@ -242,6 +291,9 @@
                         </DockPanel>
                         <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                    Text="With a teacher, the model writes its own continuations of each prompt, the teacher grades every token of them, and the model learns from how far each token is from what the teacher would have said (the reverse KL). The data files are then prompts alone, and the teacher must use the same tokens as the model. Empty trains on your examples as usual."/>
+                        <TextBlock x:Name="TeacherClassifyNote" Style="{StaticResource HelpText}" Margin="200,0,0,8" Visibility="Collapsed"
+                                   Foreground="{DynamicResource WarnBrush}"
+                                   Text="Classification is on below. A teacher and classification cannot be combined in one run: clear the teacher, or switch classification off."/>
                         <StackPanel x:Name="TeacherPanel" Visibility="Collapsed">
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Continuations per prompt" Style="{StaticResource FieldLabel}" Width="188"/>
@@ -264,6 +316,71 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Classifying plain data during the run: off unless switched on -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Classify plain data during training with another model" Style="{StaticResource SectionTitle}"/>
+                        <CheckBox x:Name="ClassifyCheck" Margin="200,2,0,4" Checked="OnClassifyToggled" Unchecked="OnClassifyToggled"
+                                  Content="Sort the data files with a classifier as the run goes, and train on the rows the rules keep"/>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="The data files are then plain data (CSV, TSV, JSON lines or JSON, of any size). A model a server already serves, a classifier or a decision model, judges each row; a rules file turns its decision into where the row goes, such as refusal examples, good answers or nothing, and how it is written. The rows of outputs marked to train are what the model learns from, as they arrive; every output is also written to the run's folder, so the sorted data is kept. Off trains on your examples as usual."/>
+                        <StackPanel x:Name="ClassifyPanel" Visibility="Collapsed">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Server" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <ComboBox x:Name="ClassifyServerBox" SelectionChanged="OnClassifyServerChanged" MinWidth="320" HorizontalAlignment="Left"
+                                          ToolTip="The server whose model classifies the rows: this computer's, a remote server Studio knows, or an address"/>
+                            </DockPanel>
+                            <DockPanel x:Name="ClassifyUrlPanel" Margin="0,2" Visibility="Collapsed">
+                                <TextBlock Text="Server address" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="ClassifyUrlBox" TextChanged="OnClassifyUrlChanged" FontFamily="{StaticResource MonoFont}"
+                                         ToolTip="--classify-server: http://host:port of an AMQL server. Its API key, if it needs one, comes from a server added with Connect to remote server."/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Model" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <Button DockPanel.Dock="Right" Click="OnClassifyRefreshModels" Margin="6,0,0,0" ToolTip="Ask the server for its models again">
+                                    <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;"/>
+                                </Button>
+                                <ComboBox x:Name="ClassifyModelBox" IsEditable="True" SelectionChanged="OnClassifyModelChanged" LostFocus="OnSettingChanged"
+                                          ToolTip="--classify-model: a model on that server that classifies (/v1/classify) or decides (/v1/decisions). It can be typed when the server cannot be reached."/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClassifyModelInfo" Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                       Text="The models on the server that can classify or decide."/>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Rules file" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <Button DockPanel.Dock="Right" Click="OnClassifySaveRulesAs" Margin="6,0,0,0" Content="Save as…"
+                                        ToolTip="Save these rules under another name, and use that file"/>
+                                <Button DockPanel.Dock="Right" Click="OnClassifyEditRules" Margin="6,0,0,0" Content="Edit…"
+                                        ToolTip="Open the rules in the rules editor, with the columns of the data files; OK saves them to the file"/>
+                                <Button DockPanel.Dock="Right" Click="OnClassifyOpenRules" Margin="6,0,0,0" Content="Open…"/>
+                                <Button DockPanel.Dock="Right" Click="OnClassifyNewRules" Margin="6,0,0,0" Content="New"
+                                        ToolTip="Start new rules for the data files in the rules editor, and save them as a file"/>
+                                <TextBox x:Name="ClassifyRulesBox" TextChanged="OnClassifyRulesChanged"
+                                         ToolTip="--classify: the rules file (*.classify.json) that says what the classifier is shown, where each row goes and which outputs are trained on"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClassifyRulesSummary" Margin="200,2,0,8" FontSize="12" TextWrapping="Wrap"/>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Read ahead (rows)" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="ClassifyAheadBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                         ToolTip="--classify-ahead: the most rows the classifier may run ahead of training"/>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                       Text="How far classification may run ahead of the training, in rows. When it is that far ahead it waits for the training, so a slow trainer is never buried in rows; when the trainer is the faster, it waits for rows, and the run shows how long it waited."/>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Rows a request × at once" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBox x:Name="ClassifyBatchBox" Width="80" TextChanged="OnSettingChanged"
+                                             ToolTip="Rows sent to the classifier in one request (1 to 1024). Empty: the rules file's own."/>
+                                    <TextBlock Text="×" VerticalAlignment="Center" Margin="10,0"/>
+                                    <TextBox x:Name="ClassifyConcurrencyBox" Width="80" TextChanged="OnSettingChanged"
+                                             ToolTip="Requests in flight at once (1 to 64). Empty: the rules file's own."/>
+                                    <TextBlock x:Name="ClassifyOverridesText" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <TextBlock x:Name="ClassifyOverridesHelp" Style="{StaticResource HelpText}" Margin="200,0,0,0"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
                 <!-- How to train -->
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
@@ -281,6 +398,8 @@
                         </DockPanel>
                         <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                    Text="An epoch shows the model every example once. A few are usual for a small file; the held-out loss tells you when more stops helping. A step is one update of the weights."/>
+                        <TextBlock x:Name="LengthNote" Style="{StaticResource HelpText}" Margin="200,0,0,8" Visibility="Collapsed"
+                                   Text="A run that classifies its data is as long as a number of steps: how many rows the rules keep is not known until the classifier has seen them all, so a number of passes cannot be turned into steps."/>
 
                         <DockPanel Margin="0,2">
                             <TextBlock Text="Learning rate" Style="{StaticResource FieldLabel}" Width="188"/>

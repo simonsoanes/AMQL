@@ -109,6 +109,7 @@ public sealed partial class TrainingSession
     public void Start(TrainingSettings settings)
     {
         RequireIdle();
+        string? apiKey = ResolveClassifier(settings);
         var problems = TrainingArguments.Problems(settings);
         if (problems.Count > 0)
         {
@@ -116,7 +117,85 @@ public sealed partial class TrainingSession
         }
         string run = Path.GetFullPath(settings.RunDirectory.Trim());
         // A folder that held a run cut off before its first checkpoint keeps that log; this run's lines follow it.
-        Launch(TrainingArguments.Start(settings), run, settings.Container.Trim(), replay: false);
+        Launch(TrainingArguments.Start(settings), run, settings.Container.Trim(), replay: false, ClassifyEnvironment(apiKey));
+        RecordStart(settings);
+    }
+
+    // ── classification and history ──────────────────────────────────────────
+
+    /// <summary>The environment variable the classifier's API key reaches amql-cli in: never on the command line.</summary>
+    public const string ClassifyApiKeyVariable = "AMQL_CLASSIFY_API_KEY";
+
+    private static readonly Lazy<TrainingHistory> s_history =
+        new(() => new TrainingHistory(Path.Combine(AppSettings.Folder, TrainingHistory.FileName)));
+
+    /// <summary>The Train page's configurations as they were (training-history.json beside settings.json), for both front ends.</summary>
+    public static TrainingHistory History => s_history.Value;
+
+    /// <summary>
+    /// Fills in the address of the classifier's server when the settings name one Studio knows (by its id), and
+    /// returns its API key (null when it has none, or classification is off). A server id Studio no longer knows
+    /// leaves the address empty, which <see cref="TrainingArguments.Problems"/> reports.
+    /// </summary>
+    public static string? ResolveClassifier(TrainingSettings settings)
+    {
+        var c = settings.Classify;
+        c.ServerUrl = null;
+        if (!settings.Classifying || c.Server.Trim().Length == 0)
+        {
+            return null;
+        }
+        if (Amql.Gui.Classify.ClassifierServers.Resolve(c.Server.Trim()) is { } resolved)
+        {
+            c.ServerUrl = resolved.Url;
+            // An address typed in that is a server Studio knows takes that server's key.
+            string? key = resolved.ApiKey is { Length: > 0 } k ? k : Amql.Gui.Classify.ClassifierServers.KeyFor(resolved.Url);
+            return string.IsNullOrEmpty(key) ? null : key;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The key for a classified run's server on a resume: run.json's <c>classify</c> record names the server it was
+    /// started with (or none, for the rules file's own), and Studio's key for that address goes with it. Null for a run
+    /// that does not classify, or a server Studio holds no key for.
+    /// </summary>
+    private static string? ResumeClassifyKey(string runDirectory)
+    {
+        try
+        {
+            string path = Path.Combine(runDirectory, TrainingRuns.RunFile);
+            if (!File.Exists(path) || System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))?["classify"] is not System.Text.Json.Nodes.JsonObject record)
+            {
+                return null;
+            }
+            string? server = record["server"] is System.Text.Json.Nodes.JsonValue s && s.TryGetValue(out string? text) ? text : null;
+            if (string.IsNullOrWhiteSpace(server) && record["rules"] is System.Text.Json.Nodes.JsonValue r && r.TryGetValue(out string? rules) && File.Exists(rules))
+            {
+                server = Amql.Classify.ClassifyRules.Load(rules).Classifier.Server;
+            }
+            return string.IsNullOrWhiteSpace(server) ? null : Amql.Gui.Classify.ClassifierServers.KeyFor(server.Trim());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or
+                                       InvalidOperationException or Amql.Classify.ClassifyRulesException)
+        {
+            return null;
+        }
+    }
+
+    private static Dictionary<string, string>? ClassifyEnvironment(string? apiKey) =>
+        apiKey is { Length: > 0 } key ? new Dictionary<string, string> { [ClassifyApiKeyVariable] = key } : null;
+
+    /// <summary>Keeps the configuration a run started with in <see cref="History"/>; a history that cannot be written is no reason to stop a run.</summary>
+    private static void RecordStart(TrainingSettings settings)
+    {
+        try
+        {
+            History.RecordStart(settings, AppSettings.Current.Training.AutoName);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or System.Text.Json.JsonException)
+        {
+        }
     }
 
     /// <summary>Continues a paused or interrupted run from its latest checkpoint, with the options it was started with.</summary>
@@ -141,7 +220,10 @@ public sealed partial class TrainingSession
         {
             throw new InvalidOperationException($"{info.Name} does not say which model it trains (run.json is missing or damaged).");
         }
-        Launch(TrainingArguments.Resume(info.Container, info.Directory), info.Directory, info.Container, replay: true);
+        // A run that classifies its data asks its classifier again as it resumes: the key Studio holds for the server
+        // the run records (the key itself is never saved in the run).
+        string? apiKey = ResumeClassifyKey(info.Directory);
+        Launch(TrainingArguments.Resume(info.Container, info.Directory), info.Directory, info.Container, replay: true, ClassifyEnvironment(apiKey));
     }
 
     /// <summary>Follows a run another process is training (one left going when the app last closed, or started in a terminal).</summary>
@@ -217,7 +299,8 @@ public sealed partial class TrainingSession
         return generation;
     }
 
-    private void Launch(List<string> arguments, string runDirectory, string container, bool replay)
+    private void Launch(List<string> arguments, string runDirectory, string container, bool replay,
+        IReadOnlyDictionary<string, string>? environment = null)
     {
         int generation = Begin(runDirectory, container, owns: true);
         string logPath = Path.Combine(runDirectory, TrainLog.FileName);
@@ -234,7 +317,7 @@ public sealed partial class TrainingSession
         // The global settings of a project (memory limits, GPU weight format) are for inference commands and are
         // not passed: the command line shown is the whole of what runs.
         var process = Task.Run(() => CliRunner.RunAsync(new CliSettings(), TrainingArguments.Command, arguments,
-            line => UiThread.Run(() => OnLine(generation, line)), null, kill.Token, machineProgress: false));
+            line => UiThread.Run(() => OnLine(generation, line)), null, kill.Token, machineProgress: false, environment));
         Raise();
         _ = Task.Run(() => FollowAsync(generation, reader, process, kill));
     }

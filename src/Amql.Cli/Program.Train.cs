@@ -66,23 +66,10 @@ internal static partial class Program
     {
         var result = new List<TrainSequence>();
         int cut = 0, examples = 0;
-        void Windows(int[] tokens, bool[] learn)
-        {
-            if (tokens.Length <= seqLen + 1)
-            {
-                result.Add(new TrainSequence(tokens, learn));
-                return;
-            }
-            for (int start = 0; start < tokens.Length - 1; start += seqLen)
-            {
-                int end = Math.Min(tokens.Length, start + seqLen + 1);
-                result.Add(new TrainSequence(tokens[start..end], learn[start..end]));
-            }
-        }
         if (!path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) && !path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
             var tokens = tokenizer.EncodeToIds(File.ReadAllText(path)).ToArray();
-            Windows(tokens, Enumerable.Repeat(true, tokens.Length).ToArray());
+            TrainWindows(result, tokens, Enumerable.Repeat(true, tokens.Length).ToArray(), seqLen);
             summary = $"{tokens.Length:N0} tokens of text in {result.Count} windows";
             return result;
         }
@@ -104,37 +91,80 @@ internal static partial class Program
                 throw new CliException($"{path}:{line}: not JSON ({e.Message})");
             }
             examples++;
-            if (o["text"] is { } text)
+            switch (TrainExample(o, tokenizer.EncodeToIds, seqLen, eos, result, ref cut, out int completionTokens))
             {
-                var tokens = tokenizer.EncodeToIds((string)text!).ToList();
-                if (eos is { } e) tokens.Add(e);
-                Windows(tokens.ToArray(), Enumerable.Repeat(true, tokens.Count).ToArray());
-                continue;
+                case TrainExampleProblem.NoFields:
+                    throw new CliException($"{path}:{line}: each line needs \"text\", or \"prompt\" and \"completion\" (a prompt already rendered with its chat template)");
+                case TrainExampleProblem.EmptyCompletion:
+                    throw new CliException($"{path}:{line}: empty completion");
+                case TrainExampleProblem.LongCompletion:
+                    throw new CliException($"{path}:{line}: the completion alone is {completionTokens} tokens, longer than --seq-len {seqLen}");
             }
-            if (o["prompt"] is null || o["completion"] is null)
-            {
-                throw new CliException($"{path}:{line}: each line needs \"text\", or \"prompt\" and \"completion\" (a prompt already rendered with its chat template)");
-            }
-            var prompt = tokenizer.EncodeToIds((string)o["prompt"]!).ToArray();
-            var completion = tokenizer.EncodeToIds((string)o["completion"]!).ToList();
-            if (eos is { } stop) completion.Add(stop);
-            if (completion.Count == 0)
-            {
-                throw new CliException($"{path}:{line}: empty completion");
-            }
-            if (completion.Count > seqLen)
-            {
-                throw new CliException($"{path}:{line}: the completion alone is {completion.Count} tokens, longer than --seq-len {seqLen}");
-            }
-            int keep = Math.Min(prompt.Length, seqLen + 1 - completion.Count);
-            if (keep < prompt.Length) cut++;
-            var all = prompt[(prompt.Length - keep)..].Concat(completion).ToArray();
-            var learn = all.Select((_, i) => i >= keep).ToArray();
-            result.Add(new TrainSequence(all, learn));
         }
         summary = $"{examples} examples, {result.Count} sequences, {result.Sum(s => s.TargetCount):N0} learned tokens" +
                   (cut > 0 ? $" ({cut} prompts cut at the start to fit)" : "");
         return result;
+    }
+
+    /// <summary>Why an example gave no sequence (<see cref="TrainExample"/>).</summary>
+    private enum TrainExampleProblem { None, NoFields, EmptyCompletion, LongCompletion }
+
+    /// <summary>
+    /// One training example (a JSONL line's object) as sequences, added to <paramref name="into"/>: <c>{"text"}</c>
+    /// learned whole and cut into windows (<see cref="TrainWindows"/>), or <c>{"prompt", "completion"}</c> with only
+    /// the completion learned and a prompt that does not fit cut at its start (counted in <paramref name="cut"/>).
+    /// <paramref name="eos"/> ends the text or the completion. Adds nothing and says why when the example has neither
+    /// form, its completion is empty, or the completion alone is longer than a sequence (its length in
+    /// <paramref name="completionTokens"/>). <c>--data</c> files and <c>--classify</c> rows both go through here.
+    /// </summary>
+    private static TrainExampleProblem TrainExample(JsonObject o, Func<string, IReadOnlyList<int>> encode, int seqLen, int? eos,
+        List<TrainSequence> into, ref int cut, out int completionTokens)
+    {
+        completionTokens = 0;
+        if (o["text"] is { } text)
+        {
+            var tokens = encode((string)text!).ToList();
+            if (eos is { } e) tokens.Add(e);
+            TrainWindows(into, tokens.ToArray(), Enumerable.Repeat(true, tokens.Count).ToArray(), seqLen);
+            return TrainExampleProblem.None;
+        }
+        if (o["prompt"] is null || o["completion"] is null)
+        {
+            return TrainExampleProblem.NoFields;
+        }
+        var prompt = encode((string)o["prompt"]!).ToArray();
+        var completion = encode((string)o["completion"]!).ToList();
+        if (eos is { } stop) completion.Add(stop);
+        completionTokens = completion.Count;
+        if (completion.Count == 0)
+        {
+            return TrainExampleProblem.EmptyCompletion;
+        }
+        if (completion.Count > seqLen)
+        {
+            return TrainExampleProblem.LongCompletion;
+        }
+        int keep = Math.Min(prompt.Length, seqLen + 1 - completion.Count);
+        if (keep < prompt.Length) cut++;
+        var all = prompt[(prompt.Length - keep)..].Concat(completion).ToArray();
+        var learn = all.Select((_, i) => i >= keep).ToArray();
+        into.Add(new TrainSequence(all, learn));
+        return TrainExampleProblem.None;
+    }
+
+    /// <summary>Text longer than a sequence as windows that share one token, so every token is predicted once.</summary>
+    private static void TrainWindows(List<TrainSequence> into, int[] tokens, bool[] learn, int seqLen)
+    {
+        if (tokens.Length <= seqLen + 1)
+        {
+            into.Add(new TrainSequence(tokens, learn));
+            return;
+        }
+        for (int start = 0; start < tokens.Length - 1; start += seqLen)
+        {
+            int end = Math.Min(tokens.Length, start + seqLen + 1);
+            into.Add(new TrainSequence(tokens[start..end], learn[start..end]));
+        }
     }
 
     private static int? EosToken(string tokenizerDir)
@@ -193,6 +223,61 @@ internal static partial class Program
         o.MaxMinutes = s_maxMinutes ?? 0;
         if (HasOption(args, "--tf32")) o.Tf32 = true;
         if (HasOption(args, "--no-recompute")) o.Recompute = false;
+        if (saved is null && OptionValue(args, "--optimizer") is { } optimizer)
+        {
+            o.Optimizer = optimizer.ToLowerInvariant() switch
+            {
+                "adamw" => Optimizer.AdamW,
+                "sven" => Optimizer.Sven,
+                "soap-muon" => Optimizer.SoapMuon,
+                _ => throw new CliException($"--optimizer {optimizer}: adamw or sven or soap-muon"),
+            };
+            if (o.Optimizer == Optimizer.SoapMuon)
+            {
+                // The published SOAP-Muon betas (nanogpt_optimizer.py). The learning rate stays the trainer's.
+                if (OptionValue(args, "--beta1") is null) o.Beta1 = 0.95;
+                if (OptionValue(args, "--beta2") is null) o.Beta2 = 0.98;
+            }
+            if (o.Optimizer == Optimizer.Sven)
+            {
+                // AdamW's 1e-5 would barely move a Sven step, whose size is set by the residual: the paper's η for
+                // language models is 0.1.
+                if (OptionValue(args, "--lr") is null) o.LearningRate = 0.1;
+                // A tenth of the rate, so a given --lr below 0.01 still decays downwards.
+                if (OptionValue(args, "--min-lr") is null) o.MinLearningRate = o.LearningRate / 10;
+            }
+        }
+        else if (saved is not null && OptionValue(args, "--optimizer") is { } changed &&
+                 !string.Equals(changed.Replace("-", ""), saved.Optimizer.ToString(), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CliException($"--optimizer cannot change on a resumed run (it was started with {(saved.Optimizer == Optimizer.SoapMuon ? "soap-muon" : saved.Optimizer.ToString().ToLowerInvariant())}). Start a new run instead.");
+        }
+        o.SvenRank = I("--sven-rank", o.SvenRank);
+        o.SvenRtol = D("--sven-rtol", o.SvenRtol);
+        o.SvenKappa = D("--sven-kappa", o.SvenKappa);
+        if (o.Optimizer != Optimizer.Sven && (HasOption(args, "--sven-rank") || HasOption(args, "--sven-rtol") || HasOption(args, "--sven-kappa")))
+        {
+            throw new CliException("--sven-rank, --sven-rtol and --sven-kappa are for --optimizer sven");
+        }
+        o.SoapFrequency = I("--soap-frequency", o.SoapFrequency);
+        o.SoapNewtonSchulzSteps = I("--soap-ns-steps", o.SoapNewtonSchulzSteps);
+        // Fixed when a run starts: which weights SOAP-Muon steps, and what its update is.
+        bool noSqrt = HasOption(args, "--soap-no-sqrt");
+        int? maxDim = IntOptionOrNull(args, "--soap-max-dim");
+        if (saved is not null && ((noSqrt && saved.SoapSqrt) || (maxDim is { } d && d != saved.SoapMaxDim)))
+        {
+            throw new CliException($"{(noSqrt && saved.SoapSqrt ? "--soap-no-sqrt" : "--soap-max-dim")} cannot change on a resumed run: " +
+                                   "it would change what the saved optimiser state means. Start a new run instead.");
+        }
+        if (saved is null)
+        {
+            o.SoapSqrt = !noSqrt;
+            o.SoapMaxDim = maxDim ?? o.SoapMaxDim;
+        }
+        if (o.Optimizer != Optimizer.SoapMuon && (HasOption(args, "--soap-frequency") || HasOption(args, "--soap-ns-steps") || noSqrt || maxDim is not null))
+        {
+            throw new CliException("--soap-frequency, --soap-ns-steps, --soap-no-sqrt and --soap-max-dim are for --optimizer soap-muon");
+        }
         if (saved is null)
         {
             o.Nvfp4Aware = !HasOption(args, "--no-nvfp4-aware");
@@ -215,6 +300,28 @@ internal static partial class Program
         }
         // After the sequence length, which bounds the new tokens.
         OnPolicyOptionsFrom(args, o, resumed: saved is not null);
+        if (o.Optimizer == Optimizer.Sven)
+        {
+            try
+            {
+                Trainer.CheckSven(o, TensorParallelRequested(args));
+            }
+            catch (Exception e) when (e is NotSupportedException or ArgumentException)
+            {
+                throw new CliException(e.Message);
+            }
+        }
+        if (o.Optimizer == Optimizer.SoapMuon)
+        {
+            try
+            {
+                Trainer.CheckSoapMuon(o, TensorParallelRequested(args));
+            }
+            catch (Exception e) when (e is NotSupportedException or ArgumentException)
+            {
+                throw new CliException(e.Message);
+            }
+        }
         return o;
     }
 
@@ -308,6 +415,8 @@ internal static partial class Program
         {
             throw new CliException("on-policy distillation (--teacher) trains on one node; --tp is not supported with it");
         }
+        // --classify: the data files are plain data, classified into training sequences as the run goes (Program.TrainClassify.cs).
+        var classify = ClassifyTrainingFrom(args, outDir, resume, dataPaths, o);
         string tokenizerDir = ResolveTokenizerDir(containerDir, args);
         string? tokenizerHash = TrainTokenizerHash(tokenizerDir, outDir, resume);   // refused on a resume when it changed (Program.TrainTokenizerHash.cs)
         var tokenizer = Tokenizer(tokenizerDir);
@@ -318,7 +427,7 @@ internal static partial class Program
         var train = new List<TrainSequence>();
         var groups = new List<int>();
         var summaries = new List<string>();
-        foreach (string path in dataPaths)
+        foreach (string path in classify is null ? dataPaths : [])
         {
             var part = onPolicy ? ReadPromptSequences(path, tokenizer, o.SeqLen, o.OnPolicy!.MaxNewTokens, out string partSummary)
                 : ReadTrainSequences(path, tokenizer, o.SeqLen, eos, out partSummary);
@@ -328,6 +437,7 @@ internal static partial class Program
         }
         string trainSummary = string.Join("; ", summaries) +
                               (dataPaths.Count > 1 ? dataMix ? " (all files shuffled together)" : " (files in this order, each shuffled within itself)" : "");
+        if (classify is not null) trainSummary = classify.Summary;
         string? evalPath = OptionValue(args, "--eval");
         if (resume && evalPath is null)
         {
@@ -338,6 +448,7 @@ internal static partial class Program
             : ReadTrainSequences(evalPath, tokenizer, o.SeqLen, eos, out _);
         // One file hashes as it always did; several also record how they are ordered.
         string dataHash = HashOf([.. dataPaths]) + "-" + o.SeqLen + (dataPaths.Count > 1 && !dataMix ? "-seq" : "");
+        if (classify is not null) dataHash = classify.DataHash(o.SeqLen);
         if (resume && state.DataHash != dataHash && !HasOption(args, "--force"))
         {
             throw new CliException($"the training data changed since the run started ({state.DataHash} → {dataHash}); --force continues anyway (the data order will differ)");
@@ -390,6 +501,7 @@ internal static partial class Program
                 ["started"] = DateTime.UtcNow.ToString("o"),
             }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         }
+        if (!resume && classify is not null) RecordClassifyRun(outDir, classify);
         File.Delete(Path.Combine(outDir, "PAUSE"));
 
         var backend = TrainDevice(args);
@@ -397,9 +509,19 @@ internal static partial class Program
         Console.WriteLine($"container: {containerDir} ({container.Index.Model})");
         Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} {(onPolicy ? "prompts" : "sequences")}" : "")}");
         Console.WriteLine($"device:    {backend.Describe()}");
+        if (o.Optimizer == Optimizer.Sven)
+        {
+            Console.WriteLine($"optimiser: sven, one condition a micro-batch ({o.Accumulate} a step), rank {(o.SvenRank == 0 ? "all" : o.SvenRank)}, " +
+                              $"rtol {o.SvenRtol:G3}, kappa {o.SvenKappa:G3}, lr {o.LearningRate:G3}");
+            if (o.Accumulate == 1)
+            {
+                Console.WriteLine("note:      with --accumulate 1 each step has one condition (a step of R·g/|g|²); Sven is meant for " +
+                                  "several, as in --batch 1 --accumulate 8");
+            }
+        }
         var sw = Stopwatch.StartNew();
         // On-policy, a sequence is a prompt and the student's continuation, up to the whole sequence length.
-        int maxSeq = onPolicy ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
+        int maxSeq = onPolicy || classify is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware);
         using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware)
@@ -475,8 +597,27 @@ internal static partial class Program
                     break;
                 case "start":
                     break;
+                case "sven":
+                    Console.WriteLine($"  sven    {node["conditions"]} conditions, rank {node["rank"]}, sigma1 {(double)node["sigma1"]!:G3}, " +
+                                      $"smallest kept {(double)node["sigmaMinKept"]!:G3}, update norm {(double)node["updateNorm"]!:G3}");
+                    break;
+                case "optimiser":
+                    Console.WriteLine($"optimiser: soap-muon on {node["matrices"]} matrix weights (k {node["kMin"]}-{node["kMax"]}), AdamW on " +
+                                      $"{node["adamw"]} others; refresh every {o.SoapFrequency}, {o.SoapNewtonSchulzSteps} Newton-Schulz steps, " +
+                                      $"sqrt {(o.SoapSqrt ? "on" : "off")}, betas {o.Beta1:G3}/{o.Beta2:G3}, " +
+                                      $"{(long)node["extraBytes"]! / (1024.0 * 1024):F1} MiB beside AdamW's moments");
+                    break;
+                case "soap":
+                    Console.WriteLine($"  soap    bases refreshed: {node["matrices"]} matrix weights in {(double)node["seconds"]!:F2} s");
+                    break;
                 case "rollout":
                     PrintRollout((RolloutRecord)payload);
+                    break;
+                case "classify":
+                    PrintClassify((ClassifyTrainRecord)payload);
+                    break;
+                case "classify-note":
+                    Console.WriteLine($"classify  {node["message"]}");
                     break;
                 case "ratios":
                     PrintRatios(node);
@@ -490,8 +631,17 @@ internal static partial class Program
         try
         {
             using var distil = onPolicy ? OpenDistiller(o, tokenizer, tokenizerDir, model, plan, store, startPatch, train, Log, out teacherOwned) : null;
+            if (classify is not null && o.TrainRows is not null)
+            {
+                throw new CliException("--train-rows is not built for --classify runs");
+            }
             using var rowMask = TrainRowMask(o, model);   // --train-rows (Program.TrainRows.cs)
-            var trainer = new Trainer(model, state, train, eval, outDir, Log)
+            // --classify: the classifier's threads log too.
+            var classifyLog = classify is null ? Log : LockedLog(Log);
+            using var classified = classify is null ? null
+                : OpenClassified(classify, tokenizer.EncodeToIds, o.SeqLen, eos, classifyLog, pause, () => state.Step);
+            var trainer = classified is not null ? new Trainer(model, state, classified, eval, outDir, classifyLog)
+                : new Trainer(model, state, train, eval, outDir, Log)
             {
                 RowMask = rowMask,
                 DataGroups = dataMix ? null : groups,
@@ -512,6 +662,10 @@ internal static partial class Program
                     ? $"          the last checkpoint is {last} (step {Trainer.ReadState(last).Step}); resume it on the same nodes with --resume"
                     : "          no checkpoint was written yet");
                 return 1;
+            }
+            if (classified is not null && ClassifyTrainEnd(classified, final, containerDir, outDir) is { } classifyExit)
+            {
+                return classifyExit;
             }
             if (HasOption(args, "--profile"))
             {
