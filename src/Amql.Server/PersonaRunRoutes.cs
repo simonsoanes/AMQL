@@ -57,12 +57,12 @@ internal static class PersonaRunRoutes
 
     private static string Key(string name) => "persona-run:" + name;
 
-    private static readonly object StartGate = new();
-
     /// <summary>
     /// Refuses an uploaded spec that reaches outside the run's input (docs/persona-vectors.md, section 3's paths): every
-    /// path it names is relative, without "..", and under <c>input/</c>; its name and its traits' are plain names; it
-    /// names no judge server (the request chooses the judge, so the server's check of it holds).
+    /// path it names, and every file its guard suite names, is relative, without "..", and under <c>input/</c>; its name
+    /// and its traits' are plain names; <c>train</c> holds only known keys; it names no judge server (the request
+    /// chooses the judge, and the run reaches only the server's judge hosts: <see cref="CheckJudgeHost"/> here, and the
+    /// CLI's own check on every connection).
     /// </summary>
     internal static void CheckSpec(string specPath, string input)
     {
@@ -83,6 +83,7 @@ internal static class PersonaRunRoutes
 
     public static void Map(WebApplication app, ServerSettings settings, TrainingRoutes.RunSupervisor runs)
     {
+        var judgeHosts = Amql.Persona.JudgeHosts.Parse(settings.JudgeHosts);
         string Root(HttpContext ctx)
         {
             string root = Path.Combine(TrainingRoutes.RunsRoot(ctx, settings), Folder);
@@ -107,11 +108,12 @@ internal static class PersonaRunRoutes
         app.MapPut("/amql/persona-runs/{name}/input/{**path}", async (HttpContext ctx, string name, string path) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: false);
-            if (runs.IsGoing(Key(name)))
-            {
-                throw new ApiException(409, $"run '{name}' is going; its files cannot change", code: "training_busy");
-            }
             string final = TrainingRoutes.InputPath(Path.Combine(dir, InputFolder), path);
+            if (File.Exists(Path.Combine(dir, RequestFile)))
+            {
+                throw new ApiException(409, $"run '{name}' has run: its files are what it ran with (delete it to start again)", code: "run_exists");
+            }
+            using var upload = RunGates.Upload(Key(name), () => runs.IsGoing(Key(name)), name);
             Directory.CreateDirectory(dir);
             return Results.Json(await TrainingRoutes.ReceiveInto(ctx, final), Json);
         });
@@ -136,10 +138,6 @@ internal static class PersonaRunRoutes
             string input = Path.Combine(dir, InputFolder);
             string result = Path.Combine(dir, ResultFolder);
             string? spec = command == "profile" ? null : Spec(input);
-            if (spec is not null)
-            {
-                CheckSpec(spec, input);
-            }
             var args = new List<string> { "persona", command };
             switch (command)
             {
@@ -159,11 +157,13 @@ internal static class PersonaRunRoutes
             }
             if (judge is not null)
             {
+                await CheckJudgeHost(judge, judgeHosts, ctx.RequestAborted);
                 args.AddRange(["--judge", judge]);
             }
             args.AddRange(extra);
-            // The CLI keeps every file the spec names inside the run folder itself too, and repeats no server's error body.
-            args.AddRange(["--confine", dir]);
+            // The CLI keeps every file the spec names inside the run folder itself too, repeats no server's error body,
+            // and connects only to the judge hosts (checked again on every connection, on the address it connects to).
+            args.AddRange(["--confine", dir, "--judge-hosts", judgeHosts.Text]);
             // What was asked, for the run's info: never the key.
             var request = new JsonObject
             {
@@ -173,10 +173,14 @@ internal static class PersonaRunRoutes
                 ["arguments"] = new JsonArray(extra.Select(a => (JsonNode?)a).ToArray()),
                 ["started"] = DateTime.UtcNow.ToString("o"),
             };
-            // One start a name: the request file is created only if absent, under one lock, so two requests racing for
-            // the same run cannot both start it.
-            lock (StartGate)
+            // One start a name: under the run's gate (no upload in flight, none can begin) the spec is checked as it
+            // will be read, and the request file is created only if absent, so two requests racing cannot both start it.
+            RunGates.Start(Key(name), name, () =>
             {
+                if (spec is not null)
+                {
+                    CheckSpec(spec, input);
+                }
                 if (runs.IsGoing(Key(name)))
                 {
                     throw new ApiException(409, $"run '{name}' is going", code: "training_busy");
@@ -201,7 +205,8 @@ internal static class PersonaRunRoutes
                     File.Delete(Path.Combine(dir, RequestFile));
                     throw;
                 }
-            }
+                return true;
+            });
             ServerApp.Log($"persona-runs: '{name}' (persona {command}) started on {containerName}");
             return Results.Json(Info(runs, name, dir), Json, statusCode: 201);
         });
@@ -271,6 +276,25 @@ internal static class PersonaRunRoutes
         o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     /// <summary>The <c>judge</c>: an http(s) address with an optional <c>:model</c>, one line, no spaces.</summary>
+    /// <summary>Refuses (400 <c>judge_not_allowed</c>) a judge whose host is not one of <paramref name="hosts"/> or
+    /// resolves to an address they do not allow. An early answer only: the run's CLI checks each connection.</summary>
+    private static async Task CheckJudgeHost(string judge, Amql.Persona.JudgeHosts hosts, CancellationToken cancel)
+    {
+        string host;
+        try
+        {
+            host = new Uri(Amql.Cli.ServerChoice.Parse(judge).Server).Host;
+        }
+        catch (Exception e) when (e is FormatException or UriFormatException)
+        {
+            throw new ApiException(400, "'judge' is <server>[:model]: " + e.Message, code: "invalid_argument", param: "judge");
+        }
+        if (await hosts.CheckAsync(host, cancel) is { } why)
+        {
+            throw new ApiException(400, $"'judge': {why} (this server's --judge-hosts: {hosts.Text})", code: "judge_not_allowed", param: "judge");
+        }
+    }
+
     private static string? Judge(JsonElement body)
     {
         if (Text(body, "judge") is not { } judge)

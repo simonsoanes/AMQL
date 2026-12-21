@@ -71,15 +71,26 @@ Flag, in `<--train-runs>/.persona-runs/<name>/`, under the same supervisor (one 
 The server writes the paths: the store's container, `--spec input/<spec>`, the output in `result/`
 (`profile: <container>.persona-profile.json`, `measure: measure.json`, `bake: persona.safetensors`, `flag:
 flagged.jsonl`). `arguments` has an allow-list per command (equal to Studio's `PersonaCommands.RemoteOptions`,
-held together by a test); `judge` must be http(s) with no `user:password@` (the key goes in `judgeKey`);
+held together by a test); `judge` must be http(s) with no `user:password@` (the key goes in `judgeKey`), and its
+host one the server's **`--judge-hosts`** allows (400 `judge_not_allowed` otherwise): a comma-separated list of
+host names, addresses and CIDR ranges, by default the server itself only (`localhost,127.0.0.0/8,::1`).
+Link-local addresses (169.254.0.0/16, fe80::/10) are never allowed; a listed name that resolves to a loopback or
+private address (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) needs that range listed too. The server checks
+at start; the run's CLI gets `--judge-hosts` and checks again on every connection, on the address it connects to
+(no second lookup, so a name that re-resolves elsewhere is refused). Under `--confine` the output says only
+"unreachable or refused" for a judge that fails, never its error text, reason phrase or body;
 `judgeKey` reaches the child as `AMQL_JUDGE_API_KEY` only, and no inherited judge or generator key does. Exit
 code 1 from measure (a failing row) is *finished*; from any other command, *failed*. A failed run's `message` is
 the CLI's last `error:` line.
 
 The uploaded spec is checked before anything runs (`Amql.Persona.PersonaPaths`): every path it names
-(`neutral`, `prompts.*`, `vectors.file`, `guard.suite`, each trait source's `file`, `positive`, `negative`,
-`probe`, `vectors`) is relative, without `.`, `..`, a drive or a backslash, and inside `input/`; its name and its
-traits' are plain names (they become folders); and it names no `judge.server` (the request chooses the judge).
+(`neutral`, `prompts.*`, `vectors.file`, `guard.suite`, `train.data`, each trait source's `file`, `positive`,
+`negative`, `probe`, `vectors`), and every file the guard suite names (a check's `cases` or `prompts`), is relative,
+without `.`, `..`, a drive, a backslash, a Windows device name or a trailing `.` or space, and inside `input/`; its
+name and its traits' are plain names (they become folders); `train` holds only known keys; and it names no
+`judge.server` (the request chooses the judge). The check and the start happen under the run's gate, which every
+upload into the run takes too: an upload while the run starts or goes, or into a run that has run, is 409, and a
+start while an upload is in flight is 409 `upload_in_progress`.
 Otherwise 400 `invalid_spec`. The server also passes `--confine <run folder>`, so the CLI itself refuses a spec,
 a path it names, or a path option outside the run, follows no redirect from a judge or generator, and repeats
 no server's error body in its output. Studio uploads every file the spec names (those outside its folder as

@@ -181,11 +181,9 @@ internal static partial class TrainingRoutes
         app.MapPut("/amql/training/runs/{name}/persona/{**path}", async (HttpContext ctx, string name, string path) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: false);
-            if (trainer.IsGoing(name))
-            {
-                throw new ApiException(409, $"run '{name}' is going; its files cannot change", code: "training_busy");
-            }
             string final = InputPath(Path.Combine(dir, InputFolder, PersonaFolder), path);
+            // Under the run's gate, which its start takes too: no spec changes between the start's check and the run.
+            using var upload = RunGates.Upload(GateKey(name), () => trainer.IsGoing(name), name);
             return Results.Json(await ReceiveInto(ctx, final), Json);
         });
 
@@ -215,7 +213,6 @@ internal static partial class TrainingRoutes
             {
                 args.AddRange(["--data", file]);
             }
-            args.AddRange(PersonaArguments(input, extra, body));
             if (InputFile(input, "eval") is { } eval)
             {
                 args.AddRange(["--eval", eval]);
@@ -224,7 +221,19 @@ internal static partial class TrainingRoutes
             args.AddRange(["--out", dir, "--patch-only"]);
             args.AddRange(extra);
             args.AddRange(tp);
-            trainer.Start(name, dir, containerName, args, key, nodes);
+            // The persona spec is checked and the run started under the gate its uploads take: what was checked is
+            // what the trainer reads.
+            RunGates.Start(GateKey(name), name, () =>
+            {
+                var persona = PersonaArguments(input, extra, body);
+                if (persona.Count > 0)
+                {
+                    // The trainer reads the spec's files: held inside the run, as persona runs are.
+                    args.InsertRange(2 + 2 * data.Count, [.. persona, "--confine", dir]);
+                }
+                trainer.Start(name, dir, containerName, args, key, nodes);
+                return true;
+            });
             return Results.Json(trainer.Info(name, dir), Json);
         });
 
@@ -436,6 +445,9 @@ internal static partial class TrainingRoutes
     /// started with persona options would train without a persona and say nothing: until then they are refused.</summary>
     internal static bool TrainerTakesPersona { get; set; }
 
+    /// <summary>The gate a training run's persona uploads and its start share (<see cref="RunGates"/>).</summary>
+    private static string GateKey(string name) => "training:" + name;
+
     /// <summary>
     /// <c>--persona &lt;spec&gt;</c> when the request asks for one (<c>"persona": true</c>) and sent the spec (the one
     /// <c>*.persona.json</c> at the top of the run's <c>input/persona/</c>); nothing otherwise, whatever an earlier attempt
@@ -497,9 +509,10 @@ internal static partial class TrainingRoutes
     {
         var parts = relative.Split('/');
         if (parts.Length is 0 or > 6 || parts.Any(p => p.Length is 0 or > 128 || p == "." || p.Contains("..", StringComparison.Ordinal) ||
-                !p.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-')))
+                !p.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') || Amql.Persona.PersonaPaths.IsReservedName(p)))
         {
-            throw new ApiException(400, "a file's path is up to six '/'-separated names of letters, digits, '.', '_' and '-', without '..'",
+            throw new ApiException(400, "a file's path is up to six '/'-separated names of letters, digits, '.', '_' and '-', without '..', " +
+                "a trailing '.' or a Windows device name",
                 code: "invalid_argument", param: "path");
         }
         string full = Path.GetFullPath(Path.Combine(root, Path.Combine(parts)));
@@ -528,7 +541,7 @@ internal static partial class TrainingRoutes
 
     internal static bool ValidName(string name) =>
         name.Length is > 0 and <= 64 && !name.Contains("..") && name is not "." &&
-        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') && !Amql.Persona.PersonaPaths.IsReservedName(name);
 
     private static string RunDir(string root, string name, bool mustExist)
     {

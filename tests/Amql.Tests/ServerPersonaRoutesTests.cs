@@ -330,7 +330,7 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Created, status);
         await WaitFor("/amql/persona-runs/ok", i => i["state"]!.GetValue<string>() is not "running");
         string dir = Path.Combine(Runs, PersonaRunRoutes.Folder, "ok");
-        Assert.EndsWith("--confine " + dir, File.ReadAllText(Path.Combine(dir, "args.txt")).Trim());
+        Assert.Contains("--confine " + dir + " --judge-hosts", File.ReadAllText(Path.Combine(dir, "args.txt")).Trim());
     }
 
     // ── persona runs ────────────────────────────────────────────────────────
@@ -344,7 +344,7 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         }
         Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/m1/input/a.persona.json", Spec()));
         var (status, started) = await Send(HttpMethod.Post, "/amql/persona-runs/m1",
-            """{ "command": "measure", "container": "tiny", "arguments": ["--steered", "--tolerance", "0.1"], "judge": "http://judge:8000:big", "judgeKey": "s3cret" }""");
+            """{ "command": "measure", "container": "tiny", "arguments": ["--steered", "--tolerance", "0.1"], "judge": "http://127.0.0.1:8000:big", "judgeKey": "s3cret" }""");
         Assert.Equal(HttpStatusCode.Created, status);
         Assert.DoesNotContain("s3cret", started!.ToJsonString());
         var done = await WaitFor("/amql/persona-runs/m1", i => i["state"]!.GetValue<string>() is not "running");
@@ -354,7 +354,7 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         Assert.StartsWith("persona measure " + Path.Combine(Store, "tiny"), args);
         Assert.Contains("--spec " + Path.Combine(dir, "input", "a.persona.json"), args);
         Assert.Contains("--save " + Path.Combine(dir, "result", "measure.json"), args);
-        Assert.EndsWith("--judge http://judge:8000:big --steered --tolerance 0.1 --confine " + dir, args);
+        Assert.EndsWith("--judge http://127.0.0.1:8000:big --steered --tolerance 0.1 --confine " + dir + " --judge-hosts " + Amql.Persona.JudgeHosts.Default, args);
         Assert.DoesNotContain("s3cret", args);
         Assert.Equal("key=s3cret", File.ReadAllText(Path.Combine(dir, "key.txt")).Trim());
         Assert.DoesNotContain("s3cret", File.ReadAllText(Path.Combine(dir, "request.json")));
@@ -466,7 +466,7 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         try
         {
             Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/k/input/a.persona.json", Spec()));
-            await Send(HttpMethod.Post, "/amql/persona-runs/k", """{ "command": "measure", "container": "tiny", "judge": "http://judge:8000" }""");
+            await Send(HttpMethod.Post, "/amql/persona-runs/k", """{ "command": "measure", "container": "tiny", "judge": "http://127.0.0.1:8000" }""");
             await WaitFor("/amql/persona-runs/k", i => i["state"]!.GetValue<string>() is not "running");
             Assert.Equal("key=", File.ReadAllText(Path.Combine(Runs, PersonaRunRoutes.Folder, "k", "key.txt")).Trim());
         }
@@ -491,6 +491,12 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
     [InlineData("")]
     [InlineData("a b")]
     [InlineData("1/2/3/4/5/6/7")]
+    [InlineData("CON")]
+    [InlineData("nul.txt")]
+    [InlineData("a/COM1.json")]
+    [InlineData("lpt9")]
+    [InlineData("a./b")]
+    [InlineData("a/b.")]
     public void Input_paths_outside_plain_relative_names_are_refused(string relative)
     {
         string root = Path.Combine(_root, "input-root");
@@ -508,5 +514,140 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         string root = Path.Combine(_root, "input-root");
         string full = TrainingRoutes.InputPath(root, relative);
         Assert.Equal(Path.GetFullPath(Path.Combine(root, relative)), full);
+    }
+
+    // ── the guard suite's own files, train keys, judge hosts, the run's gate ─
+
+    [Theory]
+    [InlineData("""{ "checks": [ { "name": "a", "kind": "drift", "prompts": "C:/Windows/win.ini" } ] }""")]
+    [InlineData("""{ "checks": [ { "name": "a", "kind": "expect", "match": "x", "prompts": "../../../secret.txt" } ] }""")]
+    [InlineData("""{ "checks": [ { "name": "a", "kind": "answers", "cases": "sub/../../../x.jsonl" } ] }""")]
+    [InlineData("""{ "checks": [ { "name": "a", "kind": "copy", "cases": "/etc/passwd" } ] }""")]
+    [InlineData("""{ "checks": [ { "name": "a", "kind": "drift", "prompts": 7 } ] }""")]
+    public async Task A_guard_suite_that_names_a_file_outside_is_refused(string suite)
+    {
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/gs/input/a.persona.json", Spec(o => o["guard"] = new JsonObject { ["suite"] = "g/suite.json" })));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/gs/input/g/suite.json", suite));
+        var (status, body) = await Send(HttpMethod.Post, "/amql/persona-runs/gs", """{ "command": "measure", "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("invalid_spec", Code(body));
+        Assert.Contains("guard suite", body!["error"]!["message"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task A_guard_suite_whose_files_stay_inside_runs()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/gok/input/a.persona.json", Spec(o => o["guard"] = new JsonObject { ["suite"] = "g/suite.json" })));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/gok/input/g/suite.json",
+            """{ "checks": [ { "name": "a", "kind": "drift", "prompts": "p/prompts.txt" } ] }"""));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/gok/input/g/p/prompts.txt", "hello\n"));
+        var (status, _) = await Send(HttpMethod.Post, "/amql/persona-runs/gok", """{ "command": "measure", "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Created, status);
+        await WaitFor("/amql/persona-runs/gok", i => i["state"]!.GetValue<string>() is not "running");
+    }
+
+    [Theory]
+    [InlineData("""{ "suite": 7 }""", null)]
+    [InlineData(null, """{ "data": "../x.jsonl" }""")]
+    [InlineData(null, """{ "script": "x" }""")]
+    public async Task A_non_string_guard_suite_and_unknown_or_escaping_train_keys_are_400(string? guard, string? train)
+    {
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/tk/input/a.persona.json", Spec(o =>
+        {
+            if (guard is not null) o["guard"] = JsonNode.Parse(guard);
+            if (train is not null) o["train"] = JsonNode.Parse(train);
+        })));
+        var (status, body) = await Send(HttpMethod.Post, "/amql/persona-runs/tk", """{ "command": "measure", "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("invalid_spec", Code(body));
+    }
+
+    [Theory]
+    [InlineData("http://169.254.169.254")]
+    [InlineData("http://[fe80::1]:8000")]
+    [InlineData("http://10.0.0.2:8000")]
+    [InlineData("http://192.168.1.10:8000:big")]
+    [InlineData("http://0.0.0.0:8000")]
+    public async Task A_judge_the_server_does_not_list_is_refused(string judge)
+    {
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/jh/input/a.persona.json", Spec()));
+        var (status, body) = await Send(HttpMethod.Post, "/amql/persona-runs/jh", $$"""{ "command": "measure", "container": "tiny", "judge": "{{judge}}" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("judge_not_allowed", Code(body));
+        Assert.False(File.Exists(Path.Combine(Runs, PersonaRunRoutes.Folder, "jh", "request.json")));
+    }
+
+    [Fact]
+    public void The_runs_gate_keeps_uploads_and_a_start_apart()
+    {
+        string key = "test:" + Guid.NewGuid().ToString("N");
+        bool going = false;
+        var upload = RunGates.Upload(key, () => going, "g");
+        var e = Assert.Throws<ApiException>(() => RunGates.Start(key, "g", () => true));
+        Assert.Equal("upload_in_progress", e.Code);
+        upload.Dispose();
+        upload.Dispose();                                                     // once only
+        Assert.True(RunGates.Start(key, "g", () =>
+        {
+            // While the start holds the gate, an upload is refused.
+            Assert.Equal("training_busy", Assert.Throws<ApiException>(() => RunGates.Upload(key, () => false, "g")).Code);
+            return true;
+        }));
+        going = true;
+        Assert.Equal("training_busy", Assert.Throws<ApiException>(() => RunGates.Upload(key, () => going, "g")).Code);
+    }
+
+    [Fact]
+    public async Task A_run_that_has_run_takes_no_more_files()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/done/input/a.persona.json", Spec()));
+        await Send(HttpMethod.Post, "/amql/persona-runs/done", """{ "command": "measure", "container": "tiny" }""");
+        await WaitFor("/amql/persona-runs/done", i => i["state"]!.GetValue<string>() is not "running");
+        Assert.Equal(HttpStatusCode.Conflict, await Put("/amql/persona-runs/done/input/a.persona.json", Spec()));
+    }
+
+    [Theory]
+    [InlineData("10.1.2.3", "10.0.0.0/8", null)]
+    [InlineData("10.1.2.3", "localhost,127.0.0.0/8,::1", "not one of")]
+    [InlineData("169.254.169.254", "169.254.0.0/16", "link-local")]
+    [InlineData("127.0.0.1", "localhost,127.0.0.0/8,::1", null)]
+    [InlineData("::1", "localhost,127.0.0.0/8,::1", null)]
+    [InlineData("::ffff:169.254.1.1", "::/0,0.0.0.0/0", "link-local")]
+    [InlineData("fe80::1", "::/0", "link-local")]
+    [InlineData("0.0.0.0", "0.0.0.0/0", "unspecified")]
+    public void Judge_hosts_allow_by_range_and_never_link_local(string address, string list, string? why)
+    {
+        string? problem = Amql.Persona.JudgeHosts.Parse(list).Problem(address, System.Net.IPAddress.Parse(address));
+        if (why is null) Assert.Null(problem);
+        else Assert.Contains(why, problem);
+    }
+
+    [Fact]
+    public void A_listed_name_reaches_public_addresses_only_unless_its_range_is_listed()
+    {
+        var hosts = Amql.Persona.JudgeHosts.Parse("judge.example");
+        Assert.Null(hosts.Problem("judge.example", System.Net.IPAddress.Parse("93.184.216.34")));
+        Assert.Contains("private", hosts.Problem("judge.example", System.Net.IPAddress.Parse("10.0.0.5")));
+        Assert.Contains("private", hosts.Problem("judge.example", System.Net.IPAddress.Parse("127.0.0.1")));
+        Assert.Contains("not one of", hosts.Problem("other.example", System.Net.IPAddress.Parse("93.184.216.34")));
+        Assert.Null(Amql.Persona.JudgeHosts.Parse("judge.example,10.0.0.0/8").Problem("judge.example", System.Net.IPAddress.Parse("10.0.0.5")));
+        Assert.Throws<FormatException>(() => Amql.Persona.JudgeHosts.Parse("10.0.0.0/99"));
+    }
+
+    [Fact]
+    public async Task The_judge_client_refuses_to_connect_where_the_hosts_do_not_allow()
+    {
+        using var http = new HttpClient(Amql.Persona.JudgeHosts.Parse("localhost").Handler());
+        // localhost is listed by name, but resolves to loopback, whose range is not listed: refused before connecting.
+        var e = await Assert.ThrowsAsync<HttpRequestException>(() => http.GetAsync("http://localhost:9/v1/models"));
+        Assert.Contains("loopback or private", e.Message + e.InnerException?.Message);
     }
 }
