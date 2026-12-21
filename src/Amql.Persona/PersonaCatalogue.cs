@@ -198,7 +198,7 @@ public static class PersonaCatalogue
     public static TraitArtefact Get(string id) =>
         All.Value.TryGetValue(id, out var a) ? a : throw new PersonaSpecException($"there is no built-in trait \"{id}\" (the catalogue has {string.Join(", ", Ids)})");
 
-    /// <summary>The SHA-256 of the set (every file's name and bytes, in name order): which catalogue version a profile used.</summary>
+    /// <summary>The SHA-256 of the set (every file's name and text with LF line endings, in name order): which catalogue version a profile used.</summary>
     public static string SetHash => Hash.Value;
 
     /// <summary>The raw text of one shipped file, as a person reads it.</summary>
@@ -233,7 +233,8 @@ public static class PersonaCatalogue
         foreach (string id in Ids)
         {
             sha.AppendData(Encoding.UTF8.GetBytes(id + "\n"));
-            sha.AppendData(Encoding.UTF8.GetBytes(RawText(id)));
+            // Line endings normalised: a Windows checkout and a Linux one hash the same set.
+            sha.AppendData(Encoding.UTF8.GetBytes(RawText(id).Replace("\r\n", "\n", StringComparison.Ordinal)));
         }
         return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
