@@ -3691,6 +3691,7 @@ __global__ void gdn_conv_rows_kernel(const float* proj, int ldp, int rows, int c
 
 __global__ void gdn_conv_advance_kernel(const float* proj, int ldp, int rows, int channels, int kernel, float* history)
 {
+    pdl_enter();   // the conv before it still reads the history this overwrites
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     int hl = kernel - 1;

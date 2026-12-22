@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **gpu:** a prompt piece of a few rows past 8 could read a gated DeltaNet's convolution history while the next kernel overwrote it, so the same continued conversation could answer differently from run to run (seen on DGX Sparks with Qwen4-35B-A3B at 9 rows; not on an RTX 5090). The n-gram table's quantiser lacked the same wait. A test now checks that every kernel launched early waits.
 - **server:** prompt state on disk (`--kv-disk`, frequent prefixes) names the LoRAs merged into the weights at load, so a model started again with another LoRA no longer restores state made under the first.
 - **server:** a model with an output head of its own (not the embedding table) can be split across servers again. The head has gone to the device as int8 rows by default, and a node's share of it was refused as "quantising weights at load", so the cluster never formed. A node now quantises its own rows, whose codes and scales are those of the whole head ([docs](docs/tensor-parallel.md)).
 - **gpu:** decode steps of a mixture of experts took the slow one-block router since the prompt router became a GEMM (b049b22): prompts returned before the split router's scores were allocated, and a captured step cannot allocate them. Plain decode of Qwen4-35B-A3B lost about 10%; it is back ([docs](docs/qwen4-speed-plan.md#decode)).

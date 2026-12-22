@@ -1052,6 +1052,7 @@ AMQE_EXPORT int amqe_ngram_gather(Engine* e, const long long* ids, const void* c
 template <int TYPE>
 __global__ void ngram_quantise_kernel(const __nv_bfloat16* src, unsigned char* dst, long long rows, int w)
 {
+    pdl_enter();
     extern __shared__ float rowBuf[];   // a warp's row each
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     long long r = blockIdx.x * (long long)(blockDim.x >> 5) + warp;
