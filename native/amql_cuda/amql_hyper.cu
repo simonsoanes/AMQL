@@ -450,6 +450,236 @@ AMQE_EXPORT int amqe_hyper_read(Engine* e, const float* x, long long ldx, int ro
     return ok(cudaGetLastError());
 }
 
+// ── the whole gated read for a prompt's rows ───────────────────────────────
+//
+// (write →) norm → down and inject → silu → up → gated mean, bound by the bytes they
+// move: apart, a site of 1,024 rows by 4 x 2,048 moves ~320 MiB for 8 MiB of weights.
+// Here it is three passes over the residual instead of eight:
+//
+//  1. a block a (row, stream) reads its slice of x once, adds the gated write that came
+//     before (branch · inject, stored back), normalises it and writes it as BF16;
+//  2. one cuBLAS GEMM over the down and inject rows, stacked [lowrank + S, S·h]; its few
+//     outputs through their activations, the mix to BF16;
+//  3. up on the tensor cores, a block 128 rows by 32 hidden columns of all S streams: the
+//     gates never leave the registers, and the epilogue reads x again (f32, times step 1's
+//     1/rms and the norm's weight) for the mean.
+//
+// The products are the separate launches' in another order; nothing is rounded that they do
+// not round. BF16 weights and four streams; anything else declines (-100).
+
+#if !defined(AMQL_HIP)
+
+constexpr int HU_M = 128;      // rows a block
+constexpr int HU_S = 4;        // streams
+constexpr int HU_COLS = 32;    // hidden columns a block
+constexpr int HU_N = HU_S * HU_COLS;
+constexpr int HU_KT = 64;      // of the mix's width a stage
+constexpr int HU_LD = HU_KT + 8;
+constexpr int HN_PAIRS = 4;    // pairs of a slice a thread may hold
+
+__global__ void __launch_bounds__(1024) hyper_norm_rows_kernel(float* x, long long ldx, int streams, int hidden,
+    const float* normW, float off, float eps, const float* branch, const float* injectIn,
+    __nv_bfloat16* normed, float* inv)
+{
+    pdl_enter();
+    __shared__ float red[32];
+    const int r = blockIdx.x, s = blockIdx.y, pairs = hidden / 2, T = blockDim.x;
+    float2* xr = reinterpret_cast<float2*>(x + (long long)r * ldx + (long long)s * hidden);
+    const float2* wr = reinterpret_cast<const float2*>(normW + (long long)s * hidden);
+    float2 v[HN_PAIRS];
+    float ss = 0.f;
+    const float2* br = branch ? reinterpret_cast<const float2*>(branch + (long long)r * hidden) : nullptr;
+    const float gi = branch ? injectIn[(long long)r * streams + s] : 0.f;
+    for (int k = 0, p = threadIdx.x; k < HN_PAIRS && p < pairs; k++, p += T)
+    {
+        float2 t = xr[p];
+        if (br)
+        {
+            const float2 b = br[p];
+            t.x += b.x * gi;
+            t.y += b.y * gi;
+            xr[p] = t;
+        }
+        ss += t.x * t.x + t.y * t.y;
+        v[k] = t;
+    }
+    const float iv = rsqrtf(block_sum(ss, red) / hidden + eps);
+    if (threadIdx.x == 0) inv[(long long)r * streams + s] = iv;
+    __nv_bfloat162* nr = reinterpret_cast<__nv_bfloat162*>(normed + ((long long)r * streams + s) * hidden);
+    for (int k = 0, p = threadIdx.x; k < HN_PAIRS && p < pairs; k++, p += T)
+    {
+        const float2 w = wr[p];
+        nr[p] = __floats2bfloat162_rn(v[k].x * iv * (w.x + off), v[k].y * iv * (w.y + off));
+    }
+}
+
+// The GEMM's outputs [rows, lowrank + S]: the mix to BF16 through silu(·/S), the write gates 2·sigmoid(·/S).
+__global__ void hyper_act_rows_kernel(const float* raw, long long count, int outs, int lowrank, int streams,
+    __nv_bfloat16* mix, float* injectOut)
+{
+    pdl_enter();
+    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const long long r = i / outs;
+    const int l = (int)(i % outs);
+    const float v = raw[i] * (1.f / streams);
+    if (l < lowrank) mix[r * lowrank + l] = __float2bfloat16_rn(silu(v));
+    else injectOut[r * streams + (l - lowrank)] = 2.f * sigmoidf_(v);
+}
+
+__device__ __forceinline__ void hu_mma(float* c, const unsigned int* a, unsigned int b0, unsigned int b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ unsigned int hu_pair(const __nv_bfloat16* p) { return *reinterpret_cast<const unsigned int*>(p); }
+
+// Output n of a block is hidden column n / S of stream n % S, so a tile of eight outputs holds two
+// columns' every stream and one exchange between neighbouring lanes sums a column.
+__global__ void __launch_bounds__(256) hyper_up_rows_kernel(const float* x, long long ldx, int rows, int hidden, int lowrank,
+    const float* normW, float off, const float* inv, const __nv_bfloat16* mix, const __nv_bfloat16* up, float* read)
+{
+    pdl_enter();
+    extern __shared__ __align__(16) unsigned char hu_smem[];
+    __nv_bfloat16* sA = reinterpret_cast<__nv_bfloat16*>(hu_smem);
+    __nv_bfloat16* sB = sA + HU_M * HU_LD;
+    const int c0 = blockIdx.x * HU_COLS, r0 = blockIdx.y * HU_M;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = (warp & 1) * 64, wn = (warp >> 1) * 32;
+    float acc[4][4][4];
+    #pragma unroll
+    for (int m = 0; m < 4; m++)
+        #pragma unroll
+        for (int n = 0; n < 4; n++) acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.f;
+    for (int k0 = 0; k0 < lowrank; k0 += HU_KT)
+    {
+        for (int i = threadIdx.x; i < (HU_M + HU_N) * (HU_KT / 8); i += blockDim.x)
+        {
+            const int row = i / (HU_KT / 8), c = (i % (HU_KT / 8)) * 8;
+            const __nv_bfloat16* src = nullptr;
+            if (k0 + c < lowrank)
+            {
+                if (row < HU_M)
+                {
+                    if (r0 + row < rows) src = mix + (long long)(r0 + row) * lowrank + k0 + c;
+                }
+                else
+                {
+                    const int n = row - HU_M, col = c0 + n / HU_S;
+                    if (col < hidden) src = up + ((long long)(n % HU_S) * hidden + col) * lowrank + k0 + c;
+                }
+            }
+            __nv_bfloat16* dst = sA + row * HU_LD + c;
+            if (src) amql_cp_async16(dst, src);
+            else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        }
+        AMQL_CP_ASYNC_COMMIT();
+        AMQL_CP_ASYNC_WAIT(0);
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < HU_KT; k += 16)
+        {
+            unsigned int a[4][4];
+            #pragma unroll
+            for (int m = 0; m < 4; m++)
+            {
+                const __nv_bfloat16* p = sA + (wm + m * 16 + g) * HU_LD + k + 2 * t;
+                a[m][0] = hu_pair(p);
+                a[m][1] = hu_pair(p + 8 * HU_LD);
+                a[m][2] = hu_pair(p + 8);
+                a[m][3] = hu_pair(p + 8 * HU_LD + 8);
+            }
+            #pragma unroll
+            for (int n = 0; n < 4; n++)
+            {
+                const __nv_bfloat16* p = sB + (wn + n * 8 + g) * HU_LD + k + 2 * t;
+                const unsigned int b0 = hu_pair(p), b1 = hu_pair(p + 8);
+                #pragma unroll
+                for (int m = 0; m < 4; m++) hu_mma(acc[m][n], a[m], b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+    // Lanes t = 0, 1 hold column n0's streams {0,1} and {2,3}; t = 2, 3 the next column's.
+    const int s0 = (t & 1) * 2;
+    #pragma unroll
+    for (int n = 0; n < 4; n++)
+    {
+        const int col = c0 + (wn + n * 8) / HU_S + (t >> 1);
+        const bool in = col < hidden;
+        const long long at0 = (long long)s0 * hidden + col, at1 = at0 + hidden;
+        const float w0 = in ? normW[at0] + off : 0.f, w1 = in ? normW[at1] + off : 0.f;
+        #pragma unroll
+        for (int m = 0; m < 4; m++)
+        {
+            #pragma unroll
+            for (int half = 0; half < 2; half++)
+            {
+                const int r = r0 + wm + m * 16 + g + half * 8;
+                float v = 0.f;
+                const bool live = in && r < rows;
+                if (live)
+                {
+                    const float* xr = x + (long long)r * ldx;
+                    const float* iv = inv + (long long)r * HU_S + s0;
+                    v = sigmoidf_(acc[m][n][2 * half]) * (xr[at0] * iv[0] * w0)
+                      + sigmoidf_(acc[m][n][2 * half + 1]) * (xr[at1] * iv[1] * w1);
+                }
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                if (live && (t & 1) == 0) read[(long long)r * hidden + col] = v * (1.f / HU_S);
+            }
+        }
+    }
+}
+#endif
+
+/// The gated read of a prompt's rows in the three passes above; with `branch`, the gated write
+/// before it (x_s += branch · inject_s, the gates in injectOut on entry). `stacked` is the down
+/// projection's rows then the inject's, BF16. `mix` holds rows·(lowrank + streams) floats and
+/// `scratch` rows·streams·hidden. -100: not a shape or form it takes; nothing has run.
+AMQE_EXPORT int amqe_hyper_read_rows(Engine* e, float* x, long long ldx, int rows, int streams, int hidden, int lowrank,
+    const float* normW, float normOff, float normEps, const void* stacked, int stackedType, const void* up, int upType,
+    float* read, float* injectOut, const float* branch, float* mix, float* scratch)
+{ AMQL_BIND_DEVICE();
+#if defined(AMQL_HIP)
+    return -100;
+#else
+    if (rows < 9 || streams != HU_S || stackedType != 0 || upType != 0 || e->prefillF32) return -100;
+    if (hidden < 32 || hidden % 32 != 0 || lowrank < 8 || lowrank % 8 != 0 || ldx % 2 != 0 || !injectOut) return -100;
+    // Threads: a pair each where the slice is short, whole warps.
+    int threads = hidden / 2 >= 1024 ? 1024 : ((hidden / 2 + 31) & ~31);
+    if ((hidden / 2 + threads - 1) / threads > HN_PAIRS) return -100;
+    if ((((uintptr_t)up) & 15) != 0) return -100;
+    const int outs = lowrank + streams, width = streams * hidden;
+    const size_t need = (size_t)rows * width;
+    if (need > e->xbElems)
+    {
+        if (e->xb) { cudaStreamSynchronize(e->stream); cudaFree(e->xb); }
+        e->xb = nullptr;
+        e->xbElems = 0;
+        amql_cache_yield(need * sizeof(__nv_bfloat16));
+        if (cudaMalloc(&e->xb, need * sizeof(__nv_bfloat16)) != cudaSuccess) return -2;
+        e->xbElems = need;
+    }
+    __nv_bfloat16* mixB = reinterpret_cast<__nv_bfloat16*>(scratch);                  // [rows, lowrank]
+    float* inv = scratch + (((size_t)rows * lowrank / 2 + 3) & ~(size_t)3);            // [rows, streams]
+    launch(hyper_norm_rows_kernel, dim3(rows, streams), threads, 0, e->stream, x, ldx, streams, hidden, normW, normOff, normEps,
+        branch, (const float*)injectOut, e->xb, inv);
+    const float one = 1.f, zero = 0.f;
+    auto st = cublasGemmEx(e->blas, CUBLAS_OP_T, CUBLAS_OP_N, outs, rows, width, &one, stacked, CUDA_R_16BF, width,
+        e->xb, CUDA_R_16BF, width, &zero, mix, CUDA_R_32F, outs, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
+    const long long count = (long long)rows * outs;
+    launch(hyper_act_rows_kernel, (unsigned)((count + 255) / 256), 256, 0, e->stream, (const float*)mix, count, outs, lowrank, streams, mixB, injectOut);
+    launch(hyper_up_rows_kernel, dim3((hidden + HU_COLS - 1) / HU_COLS, (rows + HU_M - 1) / HU_M), 256,
+        (size_t)(HU_M + HU_N) * HU_LD * sizeof(__nv_bfloat16), e->stream, (const float*)x, ldx, rows, hidden, lowrank, normW, normOff,
+        (const float*)inv, (const __nv_bfloat16*)mixB, (const __nv_bfloat16*)up, read);
+    return ok(cudaGetLastError());
+#endif
+}
+
 // ── the write gates alone, for a prompt's many rows ────────────────────────
 // inject[r,s] = 2·sigmoid(dot(normed_r, Inject_s) · rowScale_s / S). A block a
 // (row, stream): the dot on 8-element weight reads, one reduction. The cuBLAS

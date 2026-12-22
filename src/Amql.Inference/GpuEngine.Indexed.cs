@@ -611,6 +611,11 @@ public sealed partial class GpuEngine
             IntPtr sel, int topK, int ratio, int tile, IntPtr scratch, long scratchFloats);
 
         [DllImport(Lib)]
+        public static extern int amqe_block_rows_tiled(IntPtr e, IntPtr q, IntPtr kCache, IntPtr vCache,
+            IntPtr gate, IntPtr output, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int exact,
+            IntPtr sel, int topK, int ratio);
+
+        [DllImport(Lib)]
         public static extern int amqe_block_rows_listed(IntPtr e, IntPtr q, IntPtr kCache, IntPtr vCache,
             IntPtr gate, IntPtr output, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int exact,
             IntPtr sel, int topK, int ratio);

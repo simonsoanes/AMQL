@@ -3106,6 +3106,7 @@ public sealed partial class GpuEngine : IDisposable
     private void Forward(GpuSequence[] seqs, int rows, bool head, bool allRows = false, bool hidden = false, bool snap = false, bool images = false, bool unread = false)
     {
         int stateOnly = unread && !head && !hidden ? StateOnlyLayer() : -1;   // GpuEngine.Unread.cs
+        (_hyDefer, _hyPending) = (false, IntPtr.Zero);   // a pass that threw may have left one
         // A batch: one row per sequence. Segmented: several rows of each (GpuEngine.Many.cs).
         bool segmented = Segmented;
         bool batch = seqs.Length > 1 && !segmented;
@@ -3190,7 +3191,9 @@ public sealed partial class GpuEngine : IDisposable
                 ShardLayer(_layers[i], i, seqs, rows, snap);   // a distributed model (GpuEngine.Shard.cs)
                 continue;
             }
+            _hyDefer = _streams > 1 && HyperMayDefer(i, rows);   // GpuEngine.Hyper.cs
             Layer(_layers[i], i, seqs, rows, null, snap, stateOnly: i == stateOnly);
+            _hyDefer = false;
             if (i == stateOnly)
             {
                 break;   // the last layer, its caches and states written: the residual was not finished
@@ -3723,7 +3726,9 @@ public sealed partial class GpuEngine : IDisposable
                 NgramEmbed(l, i, seqs, rows, snap);
             }
             // The gated residual's read: the mixer reads its hidden-wide output.
-            HyperRead(l.MixerHc, _x, rows, _hn, _hyInj);
+            IntPtr waiting = _hyPending;   // the layer before's last write, left to this read
+            _hyPending = IntPtr.Zero;
+            HyperRead(l.MixerHc, _x, rows, _hn, _hyInj, branch: waiting);
             hIn = _hn;
         }
         else if (l.PreAttn is { } pre)
@@ -3946,7 +3951,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 RoutedFfn(l, moe, rows, residualScale, gram, partial: true, hyperIn: _hn);
                 CaptureWriteGates(_hyInj, rows);
-                HyperWrite(_x, _branch, _hyInj, rows);
+                HyperWriteLast(_branch, rows);
             }
             else
             {
@@ -4008,7 +4013,7 @@ public sealed partial class GpuEngine : IDisposable
             if (l.MixerHc is not null)
             {
                 CaptureWriteGates(_hyInj, rows);
-                HyperWrite(_x, _branch2, _hyInj, rows);
+                HyperWriteLast(_branch2, rows);
                 return;
             }
             if (!parallel && l.PostFfn is { } joined && Plain(joined))
@@ -5501,6 +5506,11 @@ public sealed partial class GpuEngine : IDisposable
         [DllImport(Lib)]
         public static extern int amqe_hyper_inject(IntPtr e, IntPtr normed, long ldn, int rows, int streams, int hidden,
             IntPtr w, int wType, IntPtr scales, IntPtr rowScale, IntPtr output);
+        [DllImport(Lib)]
+        public static extern int amqe_hyper_read_rows(IntPtr e, IntPtr x, long ldx, int rows, int streams, int hidden, int lowrank,
+            IntPtr normW, float normOff, float normEps, IntPtr stacked, int stackedType, IntPtr up, int upType,
+            IntPtr read, IntPtr injectOut, IntPtr branch, IntPtr mix, IntPtr scratch);
+
         [DllImport(Lib)]
         public static extern int amqe_hyper_write(IntPtr e, IntPtr x, long ldx, IntPtr output, IntPtr inject, int rows, int streams, int hidden);
         [DllImport(Lib)]

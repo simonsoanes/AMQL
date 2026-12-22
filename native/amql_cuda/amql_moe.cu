@@ -533,6 +533,73 @@ AMQE_EXPORT int amqe_route_tile_from(int from)
     return was;
 }
 
+// The prompt rows' router as one f32 GEMM: the BF16 router widened once a call (2 MB for 256
+// experts of 2,048), every row's scores, then the same picks. The one-block kernel streams the
+// router from L2 for every row; this reads it a few times. The scores are f32 sums in another
+// order: a pick differs only where two experts' scores agree to f32 rounding.
+static int gRouteGemm = -1;   // -1: AMQE_MOE_ROUTE_GEMM decides (on unless 0)
+
+static bool route_gemm()
+{
+    if (gRouteGemm < 0) { const char* v = getenv("AMQE_MOE_ROUTE_GEMM"); gRouteGemm = v && v[0] == '0' ? 0 : 1; }
+    return gRouteGemm == 1;
+}
+
+/// Turns the prompt rows' router GEMM on (1), off (0) or leaves it (-1); returns what it was.
+AMQE_EXPORT int amqe_route_gemm(int on)
+{
+    const int was = route_gemm() ? 1 : 0;
+    if (on >= 0) gRouteGemm = on ? 1 : 0;
+    return was;
+}
+
+__global__ void moe_route_widen_kernel(const __nv_bfloat16* w, float* out, long long count)
+{
+    pdl_enter();
+    const long long i = 2 * (blockIdx.x * (long long)blockDim.x + threadIdx.x);
+    if (i >= count) return;
+    if (i + 1 < count) *reinterpret_cast<float2*>(out + i) = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(w + i));
+    else out[i] = __bfloat162float(w[i]);
+}
+
+__global__ void moe_route_pick_kernel(MoeRouteArgs a, const float* scores)
+{
+    pdl_enter();
+    extern __shared__ float p[];
+    const float* row = scores + (long long)blockIdx.x * a.experts;
+    for (int e = threadIdx.x; e < a.experts; e += blockDim.x) p[e] = row[e];
+    __syncthreads();
+    moe_route_pick(a, blockIdx.x, p, threadIdx.x);
+}
+
+static int route_rows_gemm(Engine* e, const MoeRouteArgs& a, int wType, int rows)
+{
+    const long long wn = (long long)a.experts * a.hidden;
+    const size_t need = (size_t)rows * a.experts + (wType == 0 ? wn : 0);
+    if (need > e->scoresElems)
+    {
+        if (e->scores) { cudaStreamSynchronize(e->stream); cudaFree(e->scores); }
+        e->scores = nullptr;
+        e->scoresElems = 0;
+        amql_cache_yield(need * sizeof(float));
+        if (cudaMalloc(&e->scores, need * sizeof(float)) != cudaSuccess) return -200;
+        e->scoresElems = need;
+    }
+    const float* w = static_cast<const float*>(a.w);
+    if (wType == 0)
+    {
+        float* wide = e->scores + (size_t)rows * a.experts;
+        launch(moe_route_widen_kernel, (unsigned)((wn / 2 + 256) / 256), 256, 0, e->stream, static_cast<const __nv_bfloat16*>(a.w), wide, wn);
+        w = wide;
+    }
+    const float one = 1.f, zero = 0.f;
+    auto st = cublasGemmEx(e->blas, CUBLAS_OP_T, CUBLAS_OP_N, a.experts, rows, a.hidden, &one, w, CUDA_R_32F, a.hidden,
+        a.x, CUDA_R_32F, a.ldx, &zero, e->scores, CUDA_R_32F, a.experts, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
+    launch(moe_route_pick_kernel, rows, 32, (size_t)a.experts * sizeof(float), e->stream, a, (const float*)e->scores);
+    return ok(cudaGetLastError());
+}
+
 /// Each row's topK experts and their weights. With inNormW, normed[r] = x[r]
 /// normalised by it (what the experts read, when the router reads x itself).
 AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
@@ -546,6 +613,12 @@ AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts,
     if (smem > 44 * 1024) return -101;
     const int threads = experts > 64 ? 1024 : experts > 32 ? 512 : 256;
     const int per = route_split();
+    const bool plain = (wType == 0 || wType == 1) && a.normEps == 0.f && !a.inScale && !a.inNormW;   // x as it lies
+    if (rows >= 9 && plain && !e->prefillF32 && route_tile_from() == 0 && route_gemm())   // the exact prompt path keeps its sums
+    {
+        const int rc = route_rows_gemm(e, a, wType, rows);
+        if (rc != -200) return rc;
+    }
     // The prompt rows' tiled kernel: the router reads x as it lies (no input norm, scale
     // or expert input norm to fold in), and there are rows enough for a block to tile.
     if (const int tileFrom = route_tile_from(); tileFrom > 0 && rows >= tileFrom && (wType == 0 || wType == 1) &&

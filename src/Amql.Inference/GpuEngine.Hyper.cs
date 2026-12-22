@@ -42,6 +42,24 @@ public sealed partial class GpuEngine
     /// <summary>Reads that ran the stacked GEMM (for tests).</summary>
     internal long HyperStackedReads { get; private set; }
 
+    /// <summary>A prompt pass's gated read in three passes over the residual, with the gated write before
+    /// it fused in (<c>amqe_hyper_read_rows</c>; <c>AMQL_HYPER_ROWS=0</c> runs the separate launches).
+    /// Settable for the parity tests.</summary>
+    internal static bool HyperRowsRead { get; set; } = Environment.GetEnvironmentVariable("AMQL_HYPER_ROWS") != "0";
+
+    /// <summary>Reads that ran the three passes (for tests).</summary>
+    internal long HyperRowsReads { get; private set; }
+
+    /// <summary>A prompt pass's gated write at a layer's end waits for the next layer's read, which takes it
+    /// in the same pass over the residual (<c>AMQL_HYPER_DEFER=0</c> writes at once). Settable for the parity tests.</summary>
+    internal static bool HyperDeferredWrite { get; set; } = Environment.GetEnvironmentVariable("AMQL_HYPER_DEFER") != "0";
+
+    /// <summary>Writes that waited for the next layer's read (for tests).</summary>
+    internal long HyperDeferredWrites { get; private set; }
+
+    private bool _hyDefer;       // the running layer's last write may wait for the next layer's read
+    private IntPtr _hyPending;   // the branch whose write waits (its gates are in _hyInj), or zero
+
     // The hyper read's scratch: the grouped-normed streams, the up-projection's
     // gates, the low-rank mix and the per-stream write gates.
     private IntPtr _hyNormed, _hyGates, _hyMix, _hyInj;
@@ -109,6 +127,18 @@ public sealed partial class GpuEngine
     private void HyperRead(HyperDevice h, IntPtr x, int rows, IntPtr read, IntPtr inject, IntPtr branch = default)
     {
         int streams = h.Streams, hidden = _hidden, width = streams * hidden;
+        if (rows >= GemmFrom && HyperRowsRead && h.Stacked is { } rowsBoth)
+        {
+            int rc = Native.amqe_hyper_read_rows(_engine, x, width, rows, streams, hidden, h.Lowrank,
+                h.NormW, h.NormOff, h.NormEps, rowsBoth.Ptr, rowsBoth.Type, h.Up.Ptr, h.Up.Type,
+                read, inject, branch, _hyMix, _hyGates);
+            if (rc != -100)
+            {
+                Check(rc, "hyper read");
+                HyperRowsReads++;
+                return;
+            }
+        }
         // A step's few rows: the whole read in two launches (amql_hyper.cu), the
         // seven below as two GEMVs. A shape they do not take falls through.
         if (branch != IntPtr.Zero && !HyperFusedWrite)
@@ -182,6 +212,28 @@ public sealed partial class GpuEngine
     {
         Check(Native.amqe_hyper_write(_engine, x, _resWidth, branch, inject, rows, _streams, _hidden), "hyper write");
     }
+
+    /// <summary>A layer's last gated write: done here, or left to the next layer's read.</summary>
+    private void HyperWriteLast(IntPtr branch, int rows)
+    {
+        if (_hyDefer)
+        {
+            _hyPending = branch;
+            HyperDeferredWrites++;
+            return;
+        }
+        HyperWrite(_x, branch, _hyInj, rows);
+    }
+
+    /// <summary>Whether layer <paramref name="i"/>'s last write may wait: the next thing to touch the residual
+    /// or the write's buffers is the next layer's gated read. Not before an n-gram embedding, which joins the
+    /// residual first, nor with anything that looks at the residual between the two.</summary>
+    private bool HyperMayDefer(int i, int rows) =>
+        HyperDeferredWrite && HyperRowsRead && rows >= GemmFrom &&
+        i + 1 < _layers.Length && _layers[i].FfnHc?.Stacked is not null &&
+        _layers[i + 1] is { Ngram: null, MixerHc.Stacked: not null } &&
+        _steering is null && ResidualTap is null && PrefillResidualSink is null && _capture is null &&
+        _gramLayer < 0 && _lowerLayer < 0;
 
     /// <summary>Why a multi-stream plan cannot run on the engine, or null. The
     /// gated residual replaces every norm site: a layer that keeps norms, a

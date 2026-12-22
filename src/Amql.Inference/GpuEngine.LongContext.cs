@@ -36,6 +36,16 @@ public sealed partial class GpuEngine
     public static int BlockListedFrom { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("AMQE_BLOCK_LISTED_FROM"), out int listedFrom) ? listedFrom : 8192;
 
+    /// <summary>A prompt chunk of a block-sparse layer reaching past this many positions attends in tiles of
+    /// 16 rows over their blocks on the tensor cores (<c>AMQE_BLOCK_TILED_FROM</c>; negative, never). Tried
+    /// before the others, and only for an NVFP4 cache, which it was measured on: it decodes each row once for
+    /// the KV head's query heads.</summary>
+    internal static int BlockTiledFrom { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("AMQE_BLOCK_TILED_FROM"), out int tiledFrom) ? tiledFrom : 0;
+
+    /// <summary>Chunks that attended in those tiles (for tests).</summary>
+    internal long BlockTiledChunks { get; private set; }
+
     /// <summary>Rows a tile of the union attention takes (<c>AMQE_BLOCK_UNION_TILE</c>).</summary>
     internal static int BlockUnionTile { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("AMQE_BLOCK_UNION_TILE"), out int tile) && tile > 0 ? tile : 64;
@@ -53,6 +63,24 @@ public sealed partial class GpuEngine
     {
         var attn = l.Plan.Attention!;
         var ix = attn.Indexer!;
+        if (BlockTiledFrom >= 0 && pos0 + rows > BlockTiledFrom && KvFormat == "nvfp4")
+        {
+            nint tiledAt = (nint)(first * attn.NumQHeads * attn.HeadDim * 4);
+            int tiled = IndexNative.amqe_block_rows_tiled(_engine, _q + tiledAt, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i],
+                attn.OutputGate ? _gate + tiledAt : IntPtr.Zero, ctx + tiledAt, pos0, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
+                (float)attn.ScoreScale, attn.LogitSoftcapping ?? 0f, LayerExact(seq, i),
+                sel + (nint)(first * ix.BlockTopK * 4), ix.BlockTopK, ix.CompressRatio);
+            if (tiled != -200)
+            {
+                Check(tiled, "block attention");
+                BlockTiledChunks++;
+                if (ListedCheck)
+                {
+                    CheckListed(attn, i, seq, first, rows, pos0, sel, ctx, kv);
+                }
+                return true;
+            }
+        }
         if (BlockListedFrom >= 0 && pos0 + rows > BlockListedFrom)
         {
             long qBytes = (long)attn.NumQHeads * attn.HeadDim * 4;

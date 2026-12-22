@@ -1,11 +1,11 @@
 # Qwen4-35B-A3B: a plan for faster prompts, then faster decode
 
-Status, 2026-12-22: change 1 and stage 1 of change 2 are built and measured ([below](#built-so-far)); the rest
-is design. Savings are estimates unless a line says measured.
+Status, 2026-12-22: changes 1-5 and the router are built, on by default and measured ([below](#built)).
+6, 7 and the decode ideas are design; their savings are estimates.
 Companion to [nvfp4-moe-perf.md](nvfp4-moe-perf.md) (what has been tried) and
 [gpu-performance.md](gpu-performance.md) (how the engine works).
 
-## Summary
+## The plan in short
 
 On the RTX 5090 a 1,024-row prompt chunk takes 114 ms early in a prompt (9,000 tok/s) and 137 ms at 32K
 (7,500 tok/s), measured with the router GEMM on. Changes 1-5 should bring those to about 91 ms
@@ -25,25 +25,54 @@ activation to fewer bits.
 Order: 1 and stage 1 of 2 first (C# only). Then the kernels of 2-5 written together, so that one native
 build covers them. Then a new profile to decide on 6 and 7.
 
-## Built so far
+## Built
 
-Change 1 (`AMQL_SKIP_UNREAD=0` turns it off) and stage 1 of change 2 (`AMQL_HYPER_STACK=0`). An 8,192-token
-prompt on the RTX 5090, the arms alternated inside one process, 12 rounds, nothing else on the GPU:
+A whole prompt on the RTX 5090, every arm alternated inside one process, nothing else on the GPU:
 
-| Arm | ms | tok/s | Faster |
+| Prompt | Before | After | Faster | Rounds won |
+|---|---|---|---|---|
+| 8,192 tokens | 862.5 ms, 9,498 tok/s | 721.3 ms, **11,358 tok/s** | **19.6%** | 8 of 8 |
+| 32,768 tokens | 4,010 ms, 8,171 tok/s | 3,040 ms, **10,780 tok/s** | **31.9%** | 4 of 4 |
+
+What each adds, in the order they were built (each against the arm before it, medians, so they do not sum exactly):
+
+| Path | Turn off | Saves of 8K | Saves of 32K |
 |---|---|---|---|
-| neither | 872.2 | 9,393 | |
-| skip the last layer's unread work | 853.9 | 9,594 | 2.1% |
-| down and inject stacked | 858.4 | 9,543 | 1.7% |
-| both | 839.9 | 9,753 | 3.8% |
+| Skip the last layer's unread work (change 1); down and inject stacked (stage 1 of 2) | `AMQL_SKIP_UNREAD=0`, `AMQL_HYPER_STACK=0` | 32 ms | |
+| Gated read in three passes, the write before it fused in (`amqe_hyper_read_rows`) | `AMQL_HYPER_ROWS=0` | 15 ms | |
+| A layer's last write left to the next layer's read (stage 3 of 2) | `AMQL_HYPER_DEFER=0` | 7 ms | |
+| Block attention in 16-row tiles (`amqe_block_rows_tiled`; changes 3 and 4 in one kernel) | `AMQE_BLOCK_TILED_FROM=-1` | 42 ms | 488 ms |
+| The router's scores as one f32 GEMM | `AMQE_MOE_ROUTE_GEMM=0` | 43 ms | |
+| Block scores summed in registers (change 5) | `AMQE_INDEX_TILES=0` | 2 ms | 28 ms |
 
-Each arm beat the baseline in all 12 rounds. The skip leaves every bit the same. The stacked read changes
-the order of sums: over 3,840 scored positions of three texts its KL from the f32 products is 0.0339,
-against 0.0346 for the separate GEMMs, and its mean loss is 0.0026 lower, so it is no further from exact.
-Not measured on the GB10.
+- **The gated residual gave less than planned:** 2.8 ms a chunk for the three passes, where the plan said to
+  stop under 8. Kept because it won every round and costs nothing. The plan's estimate assumed time falls
+  with the bytes moved; it did not.
+- **Attention gave more.** One kernel serves every length: a block takes 16 rows by one KV head, so a cache row
+  is read and decoded once for the 128 (row, query head) pairs that use it. It runs for NVFP4 caches only;
+  the other formats were not timed.
+- **The router's GEMM** had been measured before and dropped for +2.1% perplexity on one text
+  ([nvfp4-moe-perf.md](nvfp4-moe-perf.md)). Over three texts it is no further from the f32 products than the
+  one-block kernel. The bit-exact tiled router (`AMQE_MOE_ROUTE_TILE=1`) was 7 ms slower on 8K, and stays off.
 
-Launches of the same build differ by more than these effects (8,200 to 9,380 tok/s), so only arms
-alternated inside one process can show them: `Prefill_Switches_Alternated_On_A_Real_Container`.
+### Quality
+
+Contexts of 3,072 tokens read by each set of paths, then 128 tokens scored; 3,840 positions of prose, notes
+and code. KL is from the same model with f32 products (`Prompt_Paths_Are_As_Close_To_F32_On_A_Real_Container`):
+
+| Paths | KL from f32 | Mean loss over f32 |
+|---|---|---|
+| before | 0.0346 | -0.0006 |
+| gated residual | 0.0341 | +0.0047 |
+| router | 0.0336 | +0.0048 |
+| block scores | 0.0356 | +0.0046 |
+| attention | 0.0374 | +0.0033 |
+| **everything on** | **0.0331** | **-0.0024** |
+
+The skip changes no bits. The others round differently, not more.
+
+Launches of the same build differ by up to 14% (8,200 to 9,380 tok/s), so only arms alternated inside one
+process can show effects of this size: `Prefill_Switches_Alternated_On_A_Real_Container`.
 
 ## Where a chunk's time goes
 
@@ -248,7 +277,7 @@ lossless, and it is where the tensor-core experts (`AMQE_MOE_TC`) failed.
    these changes save. Each change has an environment switch that restores the old path.
 2. **Bits.** Change 1 must keep every checksum. The others change the order of sums, so they need the
    parity suites and a gate over whole prompt chunks: KL from the f32 products no larger than the old
-   path's (`Stacked_Read_Is_As_Close_To_F32_On_A_Real_Container`). `quantise compare` cannot serve: it
+   path's (`Prompt_Paths_Are_As_Close_To_F32_On_A_Real_Container`). `quantise compare` cannot serve: it
    reads 8 rows at a time, so it never runs the prompt kernels.
 3. **Quality.** Change 7 also takes the three-domain perplexity gate in nvfp4-moe-perf.md.
 4. **Memory.** At least 3 GB free on the 5090 after pp32000.

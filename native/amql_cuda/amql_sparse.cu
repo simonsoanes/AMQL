@@ -640,6 +640,161 @@ __global__ void index_relu_sum_kernel(const float* tmp, long long ldTmp, float* 
     scores[(long long)r * ldScores + j] = total * scale;
 }
 
+// ── prompt chunks: the indexer's scores without a score a head ─────────────
+//
+// The GEMM above writes every head's score of every block, heads times the bytes of the sum, and
+// the relu sum reads them all back. Here the queries and block keys go to FP16 once (they are
+// normed, so their values lie well inside its range) and a block of the grid takes 128 block keys
+// by 128 query heads on the tensor cores, a row's heads side by side: the relu sum is formed in
+// registers and only the sums are written.
+
+#if !defined(AMQL_HIP)
+
+constexpr int IS_M = 128;     // block keys a block of the grid
+constexpr int IS_N = 128;     // query heads
+constexpr int IS_KT = 64;     // of the width a stage
+constexpr int IS_LD = IS_KT + 8;
+
+// f32 to FP16, count values (even).
+__global__ void index_half_kernel(const float* in, __half* out, long long count)
+{
+    pdl_enter();
+    const long long i = 4 * (blockIdx.x * (long long)blockDim.x + threadIdx.x);
+    if (i >= count) return;
+    const float4 v = *reinterpret_cast<const float4*>(in + i);
+    const uint2 h = make_uint2(half2_bits(v.x, v.y), half2_bits(v.z, v.w));
+    *reinterpret_cast<uint2*>(out + i) = h;
+}
+
+struct IndexTileArgs
+{
+    const __half* q; const __half* keys;      // [rows, heads, d], [blocks, d]
+    float* scores; long long ldScores;
+    int d, heads, rows, pos0, ratio, blocks; float scale;
+};
+
+__global__ void __launch_bounds__(256) index_score_tiled_kernel(IndexTileArgs a)
+{
+    pdl_enter();
+    extern __shared__ __align__(16) unsigned char is_smem[];
+    __half* sA = reinterpret_cast<__half*>(is_smem);
+    __half* sB = sA + IS_M * IS_LD;
+    const int j0 = blockIdx.x * IS_M, perBlock = IS_N / a.heads, r0 = blockIdx.y * perBlock;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int wm = (warp & 3) * 32, wn = (warp >> 2) * 64;
+    // Nothing here for rows that see no block this far.
+    if (j0 >= (a.pos0 + min(a.rows, r0 + perBlock)) / a.ratio) return;
+    float acc[2][8][4];
+    #pragma unroll
+    for (int m = 0; m < 2; m++)
+        #pragma unroll
+        for (int n = 0; n < 8; n++) acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.f;
+    for (int k0 = 0; k0 < a.d; k0 += IS_KT)
+    {
+        for (int i = threadIdx.x; i < (IS_M + IS_N) * (IS_KT / 8); i += blockDim.x)
+        {
+            const int row = i / (IS_KT / 8), c = (i % (IS_KT / 8)) * 8;
+            const __half* src = nullptr;
+            if (k0 + c < a.d)
+            {
+                if (row < IS_M) { if (j0 + row < a.blocks) src = a.keys + (long long)(j0 + row) * a.d + k0 + c; }
+                else if (r0 + (row - IS_M) / a.heads < a.rows) src = a.q + ((long long)r0 * a.heads + row - IS_M) * a.d + k0 + c;
+            }
+            __half* dst = sA + row * IS_LD + c;
+            if (src) amql_cp_async16(dst, src);
+            else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        }
+        AMQL_CP_ASYNC_COMMIT();
+        AMQL_CP_ASYNC_WAIT(0);
+        __syncthreads();
+        auto pair = [](const __half* p) { return *reinterpret_cast<const unsigned int*>(p); };
+        #pragma unroll
+        for (int k = 0; k < IS_KT; k += 16)
+        {
+            unsigned int f[2][4];
+            #pragma unroll
+            for (int m = 0; m < 2; m++)
+            {
+                const __half* p = sA + (wm + m * 16 + g) * IS_LD + k + 2 * t;
+                f[m][0] = pair(p);
+                f[m][1] = pair(p + 8 * IS_LD);
+                f[m][2] = pair(p + 8);
+                f[m][3] = pair(p + 8 * IS_LD + 8);
+            }
+            #pragma unroll
+            for (int n = 0; n < 8; n++)
+            {
+                const __half* p = sB + (wn + n * 8 + g) * IS_LD + k + 2 * t;
+                const unsigned int b0 = pair(p), b1 = pair(p + 8);
+                #pragma unroll
+                for (int m = 0; m < 2; m++) mma16816(acc[m][n], f[m], b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+    // A lane holds query heads 2t and 2t + 1 of each run of eight; a row's heads are 2, 4 or 8 of them.
+    #pragma unroll
+    for (int n = 0; n < 8; n++)
+    {
+        const int r = r0 + (wn + n * 8 + 2 * t) / a.heads;
+        const bool writes = ((2 * t) & (a.heads - 1)) == 0;
+        const int nb = (a.pos0 + r + 1) / a.ratio;
+        #pragma unroll
+        for (int m = 0; m < 2; m++)
+        {
+            #pragma unroll
+            for (int half = 0; half < 2; half++)
+            {
+                const int j = j0 + wm + m * 16 + g + 8 * half;
+                float v = fmaxf(acc[m][n][2 * half], 0.f) + fmaxf(acc[m][n][2 * half + 1], 0.f);
+                if (a.heads >= 4) v += __shfl_xor_sync(0xffffffffu, v, 1);
+                if (a.heads >= 8) v += __shfl_xor_sync(0xffffffffu, v, 2);
+                if (writes && r < a.rows && j < nb && j < a.blocks) a.scores[(long long)r * a.ldScores + j] = v * a.scale;
+            }
+        }
+    }
+}
+
+static int gIndexTiles = -1;   // -1: AMQE_INDEX_TILES decides (on unless 0)
+
+static bool index_tiles()
+{
+    if (gIndexTiles < 0) { const char* v = getenv("AMQE_INDEX_TILES"); gIndexTiles = v && v[0] == '0' ? 0 : 1; }
+    return gIndexTiles == 1;
+}
+
+// Every row's scores into `scores`, or false when the shape or the scratch does not suit (nothing has run).
+static bool index_scores_tiled(Engine* e, const float* q, int heads, int d, const float* blocks, int first, int rows, int ratio,
+    float scale, float* scores, long long ldScores, float* tmp, long long tmpFloats)
+{
+    if (!index_tiles() || e->prefillF32 || (heads != 2 && heads != 4 && heads != 8) || d < 8 || d % 8 != 0) return false;
+    const int nb = (first + rows) / ratio;
+    const long long nq = (long long)rows * heads * d, nk = (long long)nb * d;
+    if ((nq + nk) / 2 + 8 > tmpFloats || (((uintptr_t)tmp | (uintptr_t)q | (uintptr_t)blocks) & 15) != 0) return false;
+    __half* hq = reinterpret_cast<__half*>(tmp);
+    __half* hk = hq + nq;
+    launch(index_half_kernel, (unsigned)((nq / 4 + 255) / 256), 256, 0, e->stream, q, hq, nq);
+    launch(index_half_kernel, (unsigned)((nk / 4 + 255) / 256), 256, 0, e->stream, blocks, hk, nk);
+    IndexTileArgs a{ hq, hk, scores, ldScores, d, heads, rows, first, ratio, nb, scale };
+    const int per = IS_N / heads;
+    launch(index_score_tiled_kernel, dim3((nb + IS_M - 1) / IS_M, (rows + per - 1) / per), 256,
+        (size_t)(IS_M + IS_N) * IS_LD * sizeof(__half), e->stream, a);
+    return true;
+}
+#else
+static int gIndexTiles = 0;
+static bool index_tiles() { return false; }
+static bool index_scores_tiled(Engine*, const float*, int, int, const float*, int, int, int, float, float*, long long, float*, long long) { return false; }
+#endif
+
+/// Turns the prompt chunks' tiled block scores on (1), off (0) or leaves them (-1); returns what it was.
+AMQE_EXPORT int amqe_index_tiles(int on)
+{
+    const int was = index_tiles() ? 1 : 0;
+    if (on >= 0) gIndexTiles = on ? 1 : 0;
+    return was;
+}
+
 /// amqe_index_select for one sequence's prompt rows whose first position the host knows
 /// (pos0, of row 0; the device counter pos still marks where the sequence stands): the
 /// scores through cuBLAS in groups of rows that fit tmp (tmpFloats floats), then the
@@ -652,7 +807,7 @@ AMQE_EXPORT int amqe_index_select_rows(Engine* e, const float* q, int heads, int
     int first = pos0 + row0;                    // row 0's position
     int nbMost = (first + rows) / ratio;        // the complete blocks the last row sees
     if (nbMost > ldScores) return -100;
-    if (nbMost > topK)
+    if (nbMost > topK && !index_scores_tiled(e, q, heads, d, blocks, first, rows, ratio, scale, scores, ldScores, tmp, tmpFloats))
     {
         long long ld = nbMost;
         long long per = tmpFloats / (ld * heads);
@@ -1293,4 +1448,335 @@ AMQE_EXPORT int amqe_block_rows_attention(Engine* e, const float* q, const float
         launch(rows_scatter_kernel, dim3(tile * hq, nt), qThreads, 0, e->stream, (const float*)qc, gate, out, g, t0, hq, hkv, d);
     }
     return ok(cudaGetLastError());
+}
+
+// ── prompt chunks: 16-row tiles over their blocks, on the tensor cores ─────
+//
+// Neighbouring rows list mostly the same blocks, and the KV head's query heads share its keys,
+// so a block takes 16 rows by one KV head: each warp one query head (the mma's own 16 rows),
+// all of them over the same staged keys. The tile's keys are the union of its rows' blocks
+// (rows_union_kernel), TA_KT at a time, each read and decoded once for the 16 rows of up to
+// eight heads: K and V as FP16 in shared memory, S = Q·Kᵀ in registers, the rows' own blocks
+// and positions masked (rows_visible_kernel's bits), an online softmax, then O += P·V from the
+// same registers. The next stage's cache rows load into registers while a stage is computed.
+// 16 rows' union is about three times one row's list, so the reads fall some five times against
+// rows_listed_kernel's, and three times the products run on far faster units.
+
+#if !defined(AMQL_HIP)
+
+constexpr int TA_ROWS = 16;
+constexpr int TA_KT = 32;          // keys a stage
+constexpr int TA_THREADS = 256;    // a warp a query head
+
+struct TiledArgs
+{
+    const float* q; const float* k; const float* v; const float* gate; float* out;
+    int hq, hkv, exact;
+    float scale, softcap;
+    RowsGeo g; const int* ub; const int* counts; const unsigned* vis;
+};
+
+// 32 values of a cache row, as stored: an NVFP4 row's codes and its two block scales.
+struct TaRaw { uint4 code; unsigned int sc; float hs; long long key; };
+
+template <int D, bool FP4>
+__device__ __forceinline__ void ta_fetch(TaRaw& w, const float* cache, long long key, int kvh, int c, int hkv, int exact)
+{
+    w.key = key;
+    if constexpr (FP4)
+    {
+        const int kvDim = hkv * D;
+        if (key >= sx_ex_rows(exact))
+        {
+            const unsigned char* row = reinterpret_cast<const unsigned char*>(cache) + sx_row_at(key, exact, kvDim, hkv);
+            const int col = kvh * D + c;
+            w.code = *reinterpret_cast<const uint4*>(row + (col >> 1));
+            w.sc = *reinterpret_cast<const unsigned short*>(row + kvDim / 2 + (col >> 4));
+            w.hs = reinterpret_cast<const float*>(row + sx_head_off(kvDim))[kvh];
+        }
+    }
+}
+
+// Those values to FP16 at dst (zeros where the key is none).
+template <int D, bool FP4>
+__device__ __forceinline__ void ta_store(const TaRaw& w, __half* dst, const __half* e2m1, const float* cache, int kvh, int c, int hkv, int exact)
+{
+    unsigned int* o = reinterpret_cast<unsigned int*>(dst);
+    if (w.key < 0)
+    {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(dst + 16) = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(dst + 24) = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    if (FP4 && w.key >= sx_ex_rows(exact))
+    {
+        const float s0 = e4m3_value((unsigned char)(w.sc & 255u)) * w.hs, s1 = e4m3_value((unsigned char)(w.sc >> 8)) * w.hs;
+        auto value = [&](unsigned int c4) { return *reinterpret_cast<const float*>(e2m1 + c4 * (D + 8)); };
+        const unsigned int code[4] = { w.code.x, w.code.y, w.code.z, w.code.w };
+        #pragma unroll
+        for (int p = 0; p < 4; p++)
+        {
+            const float s = p < 2 ? s0 : s1;
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                o[p * 4 + i] = half2_bits(value((code[p] >> (8 * i)) & 15u) * s, value((code[p] >> (8 * i + 4)) & 15u) * s);
+        }
+        return;
+    }
+    for (int i = 0; i < 32; i += 8)
+    {
+        float x[8];
+        lr_load8<FP4>(cache, w.key, kvh * D + c + i, hkv * D, D, exact, x);
+        #pragma unroll
+        for (int j = 0; j < 4; j++) o[i / 2 + j] = half2_bits(x[2 * j], x[2 * j + 1]);
+    }
+}
+
+template <int D, bool FP4>
+__global__ void __launch_bounds__(TA_THREADS) rows_tiled_kernel(TiledArgs a)
+{
+    pdl_enter();
+    constexpr int LD = D + 8;
+    constexpr int NT = D / 8, ST = TA_KT / 8;
+    constexpr int CK = D / 32;                                          // 32-value pieces of a head's row
+    constexpr int ITEMS = (2 * TA_KT * CK + TA_THREADS - 1) / TA_THREADS;   // a thread's pieces a stage
+    constexpr float LOG2E = 1.4426950408889634f;
+    extern __shared__ __align__(16) unsigned char ta_smem[];
+    __half* sK = reinterpret_cast<__half*>(ta_smem);
+    __half* sV = sK + TA_KT * LD;
+    __half* sQ = sV + TA_KT * LD;                                       // [head][16][LD]
+    // The two small tables sit in the rows' padding: with 256-wide heads the operands take all a block may have.
+    auto key_at = [&](int slot) -> int& { return *reinterpret_cast<int*>(sK + slot * LD + D); };
+    const __half* e2m1 = sQ + D;                                        // value c at row c's padding
+    const int kvh = blockIdx.x, tl = blockIdx.y, grp = a.hq / a.hkv, ratio = a.g.ratio;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int r0 = tl * TA_ROWS, h = kvh * grp + warp;
+    const long long pLast = (long long)a.g.pos0 + min(a.g.rows, r0 + TA_ROWS) - 1;
+    const int nu = a.counts[tl], nk = nu * ratio;
+    const int* u = a.ub + (long long)tl * a.g.ubLd;
+    if (threadIdx.x < 16) *reinterpret_cast<float*>(sQ + threadIdx.x * LD + D) = sx_e2m1(threadIdx.x);
+    for (int i = threadIdx.x; i < grp * TA_ROWS * D / 2; i += blockDim.x)
+    {
+        const int c = (i % (D / 2)) * 2, at = i / (D / 2), r = at % TA_ROWS, hh = at / TA_ROWS;
+        float2 v = make_float2(0.f, 0.f);
+        if (r0 + r < a.g.rows) v = *reinterpret_cast<const float2*>(a.q + ((long long)(r0 + r) * a.hq + kvh * grp + hh) * D + c);
+        *reinterpret_cast<unsigned int*>(sQ + at * LD + c) = half2_bits(v.x * a.scale, v.y * a.scale);
+    }
+    __syncthreads();   // the first stage decodes through the table
+    auto block_at = [&](int slot) { return slot < nk ? __ldg(u + slot / ratio) : -1; };
+    auto key_of = [&](int block, int slot) {
+        const long long key = block < 0 ? -1 : (long long)block * ratio + slot % ratio;
+        return key <= pLast ? key : -1;
+    };
+    // Piece m of this thread: index i of [K then V][key][piece].
+    TaRaw next[ITEMS];
+    int ahead[ITEMS];                                                   // the blocks of the stage after next
+    #pragma unroll
+    for (int m = 0; m < ITEMS; m++)
+    {
+        const int i = threadIdx.x + m * TA_THREADS, slot = (i / CK) % TA_KT;
+        next[m].key = -1;
+        ahead[m] = -1;
+        if (i >= 2 * TA_KT * CK) continue;
+        const long long key = key_of(block_at(slot), slot);
+        if (key >= 0) ta_fetch<D, FP4>(next[m], i < TA_KT * CK ? a.k : a.v, key, kvh, (i % CK) * 32, a.hkv, a.exact);
+        ahead[m] = block_at(slot + TA_KT);
+    }
+    float o[NT][4];
+    #pragma unroll
+    for (int n = 0; n < NT; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    float mLo = -INFINITY, mHi = -INFINITY, lLo = 0.f, lHi = 0.f;
+    const long long qLo = (long long)a.g.pos0 + r0 + g, qHi = qLo + 8;
+    const unsigned* visLo = a.vis + ((long long)tl * TA_ROWS + g) * a.g.visLd;
+    const unsigned* visHi = visLo + 8LL * a.g.visLd;
+
+    for (int k0 = 0; k0 < nk; k0 += TA_KT)
+    {
+        // This stage's rows are here (or on their way); start the next stage's.
+        #pragma unroll
+        for (int m = 0; m < ITEMS; m++)
+        {
+            const int i = threadIdx.x + m * TA_THREADS, slot = (i / CK) % TA_KT, c = (i % CK) * 32;
+            if (i >= 2 * TA_KT * CK) continue;
+            const bool isK = i < TA_KT * CK;
+            const TaRaw now = next[m];
+            next[m].key = -1;
+            const long long key = key_of(ahead[m], slot);
+            if (key >= 0) ta_fetch<D, FP4>(next[m], isK ? a.k : a.v, key, kvh, c, a.hkv, a.exact);
+            ahead[m] = block_at(k0 + 2 * TA_KT + slot);
+            ta_store<D, FP4>(now, (isK ? sK : sV) + slot * LD + c, e2m1, isK ? a.k : a.v, kvh, c, a.hkv, a.exact);
+            if (isK && c == 0) key_at(slot) = (int)now.key;
+        }
+        __syncthreads();
+        if (warp < grp)
+        {
+            float s[ST][4];
+            #pragma unroll
+            for (int n = 0; n < ST; n++) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
+            const __half* qa = sQ + (warp * TA_ROWS + g) * LD + 2 * t;
+            auto pair = [](const __half* p) { return *reinterpret_cast<const unsigned int*>(p); };
+            #pragma unroll
+            for (int c = 0; c < D; c += 16)
+            {
+                unsigned int f[4] = { pair(qa + c), pair(qa + 8 * LD + c), pair(qa + c + 8), pair(qa + 8 * LD + c + 8) };
+                #pragma unroll
+                for (int n = 0; n < ST; n++)
+                {
+                    const __half* kb = sK + (n * 8 + g) * LD + c + 2 * t;
+                    mma16816(s[n], f, pair(kb), pair(kb + 8));
+                }
+            }
+            // The stage's blocks lie in one word of a row's bits: ratio divides the stage.
+            const int u0 = k0 / ratio;
+            const unsigned bLo = visLo[u0 >> 5] >> (u0 & 31), bHi = visHi[u0 >> 5] >> (u0 & 31);
+            float tLo = -INFINITY, tHi = -INFINITY;
+            #pragma unroll
+            for (int n = 0; n < ST; n++)
+            {
+                #pragma unroll
+                for (int e = 0; e < 4; e++)
+                {
+                    const int slot = n * 8 + 2 * t + (e & 1), key = key_at(slot);
+                    const bool seen = key >= 0 && key <= (e < 2 ? qLo : qHi) && (((e < 2 ? bLo : bHi) >> (slot / ratio)) & 1u);
+                    const float v = seen ? sx_softcapped(s[n][e], a.softcap) * LOG2E : -INFINITY;
+                    s[n][e] = v;
+                    if (e < 2) tLo = fmaxf(tLo, v); else tHi = fmaxf(tHi, v);
+                }
+            }
+            tLo = fmaxf(tLo, __shfl_xor_sync(0xffffffffu, tLo, 1));
+            tLo = fmaxf(tLo, __shfl_xor_sync(0xffffffffu, tLo, 2));
+            tHi = fmaxf(tHi, __shfl_xor_sync(0xffffffffu, tHi, 1));
+            tHi = fmaxf(tHi, __shfl_xor_sync(0xffffffffu, tHi, 2));
+            const float nLo = fmaxf(mLo, tLo), nHi = fmaxf(mHi, tHi);
+            const float uLo = nLo == -INFINITY ? 0.f : nLo, uHi = nHi == -INFINITY ? 0.f : nHi;
+            const float cLo = exp2f(mLo - uLo), cHi = exp2f(mHi - uHi);
+            mLo = nLo; mHi = nHi;
+            float sumLo = 0.f, sumHi = 0.f;
+            #pragma unroll
+            for (int n = 0; n < ST; n++)
+            {
+                s[n][0] = exp2f(s[n][0] - uLo); s[n][1] = exp2f(s[n][1] - uLo);
+                s[n][2] = exp2f(s[n][2] - uHi); s[n][3] = exp2f(s[n][3] - uHi);
+                sumLo += s[n][0] + s[n][1];
+                sumHi += s[n][2] + s[n][3];
+            }
+            lLo = lLo * cLo + sumLo;
+            lHi = lHi * cHi + sumHi;
+            #pragma unroll
+            for (int n = 0; n < NT; n++) { o[n][0] *= cLo; o[n][1] *= cLo; o[n][2] *= cHi; o[n][3] *= cHi; }
+            // O += P·V: P's accumulator layout is the A fragment's, 16 keys at a time.
+            #pragma unroll
+            for (int kk = 0; kk < TA_KT / 16; kk++)
+            {
+                unsigned int f[4] = { half2_bits(s[2 * kk][0], s[2 * kk][1]), half2_bits(s[2 * kk][2], s[2 * kk][3]),
+                                      half2_bits(s[2 * kk + 1][0], s[2 * kk + 1][1]), half2_bits(s[2 * kk + 1][2], s[2 * kk + 1][3]) };
+                #pragma unroll
+                for (int np = 0; np < NT / 2; np++)
+                {
+                    unsigned int b[4];
+                    const __half* p = sV + (kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LD + np * 16 + (lane >> 4) * 8;
+                    const unsigned at = (unsigned)__cvta_generic_to_shared(p);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(at));
+                    mma16816(o[2 * np], f, b[0], b[1]);
+                    mma16816(o[2 * np + 1], f, b[2], b[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (warp >= grp) return;
+    lLo += __shfl_xor_sync(0xffffffffu, lLo, 1);
+    lLo += __shfl_xor_sync(0xffffffffu, lLo, 2);
+    lHi += __shfl_xor_sync(0xffffffffu, lHi, 1);
+    lHi += __shfl_xor_sync(0xffffffffu, lHi, 2);
+    const float iLo = lLo > 0.f ? 1.f / lLo : 0.f, iHi = lHi > 0.f ? 1.f / lHi : 0.f;
+    #pragma unroll
+    for (int n = 0; n < NT; n++)
+    {
+        const int c = n * 8 + 2 * t;
+        #pragma unroll
+        for (int half = 0; half < 2; half++)
+        {
+            const int r = r0 + g + 8 * half;
+            if (r >= a.g.rows) continue;
+            const long long at = ((long long)r * a.hq + h) * D + c;
+            const float inv = half ? iHi : iLo;
+            float2 v = make_float2(o[n][2 * half] * inv, o[n][2 * half + 1] * inv);
+            if (a.gate) { v.x *= sigmoidf_(a.gate[at]); v.y *= sigmoidf_(a.gate[at + 1]); }
+            *reinterpret_cast<float2*>(a.out + at) = v;
+        }
+    }
+}
+
+template <int D>
+static int launch_rows_tiled(Engine* e, const TiledArgs& a, int tiles)
+{
+    const size_t smem = (size_t)(2 * TA_KT + a.hq / a.hkv * TA_ROWS) * (D + 8) * sizeof(__half);
+    static int fits[2] = { -1, -1 };
+    int& ok2 = fits[e->kvFp4 ? 1 : 0];
+    if (ok2 < 0)
+    {
+        const int most = (int)((size_t)(2 * TA_KT + LR_GMAX * TA_ROWS) * (D + 8) * sizeof(__half));
+        auto st = e->kvFp4 ? cudaFuncSetAttribute(rows_tiled_kernel<D, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, most)
+                           : cudaFuncSetAttribute(rows_tiled_kernel<D, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, most);
+        ok2 = st == cudaSuccess ? 1 : 0;
+        cudaGetLastError();
+    }
+    if (!ok2) return -200;
+    if (e->kvFp4) launch(rows_tiled_kernel<D, true>, dim3(a.hkv, tiles), TA_THREADS, smem, e->stream, a);
+    else launch(rows_tiled_kernel<D, false>, dim3(a.hkv, tiles), TA_THREADS, smem, e->stream, a);
+    return ok(cudaGetLastError());
+}
+#endif
+
+/// Prompt attention of one sequence's chunk under block lists (as amqe_block_rows_listed), 16
+/// rows a tile over the union of their blocks, on the tensor cores (see above). FP16 operands,
+/// f32 sums. No wait on the device. -200: a geometry it does not take, or the exact prompt path
+/// (amqe_set_prefill_f32) is on; the caller then takes another.
+AMQE_EXPORT int amqe_block_rows_tiled(Engine* e, const float* q, const float* kCache, const float* vCache,
+    const float* gate, float* out, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int exact,
+    const int* sel, int topK, int ratio)
+{ AMQL_BIND_DEVICE();
+    if (rows < 1 || hkv < 1 || hq % hkv != 0 || d < 1 || topK < 1 || ratio < 1) return -100;
+#if defined(AMQL_HIP)
+    return -200;
+#else
+    if (e->reach || e->prefillF32 || hq / hkv > LR_GMAX || ratio > TA_KT || (ratio & (ratio - 1)) != 0) return -200;
+    if ((d != 64 && d != 128 && d != 256) || (((uintptr_t)kCache | (uintptr_t)vCache) & 15) != 0) return -200;
+    const int blocks = (pos0 + rows - 1) / ratio + 1;
+    const size_t unionSmem = (size_t)((blocks + 31) >> 5) * 4;
+    if (unionSmem > 46 * 1024) return -200;
+    const int tiles = (rows + TA_ROWS - 1) / TA_ROWS;
+    // A tile's union: every row's list, and the blocks from the first row's tail to the last row.
+    const long long cap = (long long)TA_ROWS * topK + TA_ROWS / ratio + 2;
+    RowsGeo g{ pos0, rows, TA_ROWS, ratio, topK, 0, 0 };
+    g.ubLd = (int)(blocks < cap ? blocks : cap);
+    g.visLd = (g.ubLd + 31) >> 5;
+    const long long countsAt = 0, ubAt = gr_align(tiles), visAt = ubAt + gr_align((long long)tiles * g.ubLd);
+    const size_t need = (size_t)(visAt + (long long)tiles * TA_ROWS * g.visLd);
+    if (need > e->scoresElems)
+    {
+        if (e->scores) { cudaStreamSynchronize(e->stream); cudaFree(e->scores); }
+        e->scores = nullptr;
+        e->scoresElems = 0;
+        amql_cache_yield(need * sizeof(float));
+        if (cudaMalloc(&e->scores, need * sizeof(float)) != cudaSuccess) return -200;
+        e->scoresElems = need;
+    }
+    int* counts = reinterpret_cast<int*>(e->scores) + countsAt;
+    int* ub = reinterpret_cast<int*>(e->scores) + ubAt;
+    unsigned* vis = reinterpret_cast<unsigned*>(e->scores) + visAt;
+    launch(rows_union_kernel, dim3(tiles), GR_UNION_THREADS, unionSmem, e->stream, sel, g, ub, counts);
+    launch(rows_visible_kernel, dim3(TA_ROWS, tiles), 256, 0, e->stream, sel, g, (const int*)ub, (const int*)counts, vis);
+    TiledArgs a{ q, kCache, vCache, gate, out, hq, hkv, exact, scale, softcap, g, ub, counts, vis };
+    switch (d)
+    {
+        case 64: return launch_rows_tiled<64>(e, a, tiles);
+        case 128: return launch_rows_tiled<128>(e, a, tiles);
+        default: return launch_rows_tiled<256>(e, a, tiles);
+    }
+#endif
 }

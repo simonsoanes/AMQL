@@ -27,6 +27,7 @@ public class RouteTileTests(ITestOutputHelper output)
     [DllImport(Lib)] private static extern int amqe_download(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
     [DllImport(Lib)] private static extern int amqe_route_tile(int on);
     [DllImport(Lib)] private static extern int amqe_route_tile_from(int from);
+    [DllImport(Lib)] private static extern int amqe_route_gemm(int on);
     [DllImport(Lib)]
     private static extern int amqe_moe_route(IntPtr e, IntPtr w, int wType, int experts, int hidden, int topK,
         IntPtr x, int ldx, int rows, float normEps, IntPtr inScale, IntPtr expertScale, int normaliseSelected,
@@ -78,6 +79,7 @@ public class RouteTileTests(ITestOutputHelper output)
         }
         int wasOn = amqe_route_tile(-1);
         int wasFrom = amqe_route_tile_from(-1);
+        int wasGemm = amqe_route_gemm(0);   // the one-block kernel is what the tiles are held to
         amqe_route_tile_from(1);       // every row count engages the tiled kernel in this test
         try
         {
@@ -107,6 +109,8 @@ public class RouteTileTests(ITestOutputHelper output)
             var (blockIdx, blockWt) = Run(0);
             var (tileIdx, tileWt) = Run(1);
             var (againIdx, againWt) = Run(1);
+            amqe_route_gemm(1);
+            var (gemmIdx, gemmWt) = Run(0);
 
             // The tiled kernel is the one-block kernel's arithmetic: the same bits, both runs.
             int picksOff = 0, weightsOff = 0;
@@ -162,10 +166,14 @@ public class RouteTileTests(ITestOutputHelper output)
             int blockOff = HostCheck(blockIdx, blockWt, "one block a row");
             int tileOff = HostCheck(tileIdx, tileWt, "route tile");
             Assert.Equal(blockOff, tileOff);
+            // The f32 GEMM sums in another order: held to the host as they are, not to their bits.
+            int gemmOff = HostCheck(gemmIdx, gemmWt, "route GEMM");
+            Assert.True(gemmOff <= Math.Max(2, rows / 50), $"{gemmOff} rows of {rows} off under the GEMM");
             Assert.True(blockOff <= Math.Max(2, rows / 50), $"{blockOff} rows of {rows} off under the one-block kernel");
         }
         finally
         {
+            amqe_route_gemm(wasGemm);
             amqe_route_tile_from(wasFrom < 1 ? -1 : wasFrom);
             amqe_route_tile(wasOn);
             foreach (var p in owned)

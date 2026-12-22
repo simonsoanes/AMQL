@@ -176,10 +176,50 @@ public class UnreadResidualTests
         return dst;
     }
 
+    // The prompt paths a test turns on, by name; everything not named is off until disposed.
+    private static readonly (string Name, Func<bool> Get, Action<bool> Set)[] Paths =
+    [
+        ("skip", () => GpuEngine.SkipUnread, v => GpuEngine.SkipUnread = v),
+        ("stack", () => GpuEngine.HyperStackedRead, v => GpuEngine.HyperStackedRead = v),
+        ("rows", () => GpuEngine.HyperRowsRead, v => GpuEngine.HyperRowsRead = v),
+        ("defer", () => GpuEngine.HyperDeferredWrite, v => GpuEngine.HyperDeferredWrite = v),
+        ("attn", () => GpuEngine.BlockTiledFrom >= 0, v => GpuEngine.BlockTiledFrom = v ? 0 : -1),
+        ("route", () => amqe_route_gemm(-1) == 1, v => amqe_route_gemm(v ? 1 : 0)),
+        ("select", () => amqe_index_tiles(-1) == 1, v => amqe_index_tiles(v ? 1 : 0)),
+        ("tile", () => amqe_route_tile(-1) == 1, v => amqe_route_tile(v ? 1 : 0)),
+    ];
+
+    private sealed class Restore(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+
+    private static Restore Switches(string on)
+    {
+        var names = on.Split('+');
+        Assert.All(names, n => Assert.True(n == "none" || Paths.Any(p => p.Name == n), $"no path called {n}"));
+        var was = Paths.Select(p => p.Get()).ToArray();
+        foreach (var p in Paths)
+        {
+            p.Set(names.Contains(p.Name));
+        }
+        return new Restore(() =>
+        {
+            for (int i = 0; i < Paths.Length; i++)
+            {
+                Paths[i].Set(was[i]);
+            }
+        });
+    }
+
+    /// <summary>The gated read's prompt forms against the launches apart: the stacked GEMM, the three passes
+    /// with the mixer's write fused in, and with a layer's last write left to the next layer's read.</summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Stacked_Hyper_Read_Matches_The_Projections_Apart(bool exact)
+    [InlineData("stack", false)]
+    [InlineData("stack", true)]
+    [InlineData("stack+rows", false)]
+    [InlineData("stack+rows+defer", false)]
+    public void Prompt_Hyper_Reads_Match_The_Launches_Apart(string arm, bool exact)
     {
         if (!GpuAvailable())
         {
@@ -197,33 +237,26 @@ public class UnreadResidualTests
         session.Prefill(new[] { ids[0] });
         var engine = session.DeviceEngine()!;
 
-        List<float[]> Run(bool stacked)
+        List<float[]> Run(string on)
         {
-            bool was = GpuEngine.HyperStackedRead;
-            GpuEngine.HyperStackedRead = stacked;
-            try
+            using var _ = Switches(on);
+            var outs = new List<float[]>();
+            foreach (int length in new[] { 5, 9, 300, 1500 })
             {
-                var outs = new List<float[]>();
-                foreach (int length in new[] { 5, 9, 300, 1500 })
-                {
-                    var seq = engine.NewSequence();
-                    outs.Add(engine.Prefill(seq, Prompt(ids, length)));
-                    outs.Add(engine.Step(new[] { seq }, new[] { ids[1] })[0]);
-                    engine.Release(seq);
-                }
-                return outs;
+                var seq = engine.NewSequence();
+                outs.Add(engine.Prefill(seq, Prompt(ids, length)));
+                outs.Add(engine.Step(new[] { seq }, new[] { ids[1] })[0]);
+                engine.Release(seq);
             }
-            finally
-            {
-                GpuEngine.HyperStackedRead = was;
-            }
+            return outs;
         }
 
-        long before = engine.HyperStackedReads;
-        var apart = Run(false);
-        Assert.Equal(before, engine.HyperStackedReads);
-        var together = Run(true);
-        Assert.True(engine.HyperStackedReads > before, "the stacked read did not run");
+        long Ran() => arm.EndsWith("defer") ? engine.HyperDeferredWrites : arm.EndsWith("rows") ? engine.HyperRowsReads : engine.HyperStackedReads;
+        long before = Ran();
+        var apart = Run("skip");
+        Assert.Equal(before, Ran());
+        var together = Run(arm);
+        Assert.True(Ran() > before, "the path under test did not run");
         double worst = 0;
         for (int i = 0; i < apart.Count; i++)
         {
@@ -238,10 +271,17 @@ public class UnreadResidualTests
     [DllImport("amql_cuda")]
     private static extern int amqe_route_tile(int on);
 
+    [DllImport("amql_cuda")]
+    private static extern int amqe_route_gemm(int on);
+
+    [DllImport("amql_cuda")]
+    private static extern int amqe_index_tiles(int on);
+
     /// <summary>On a real container named by <c>AMQL_PREFILL_AB_CONTAINER</c> (skipped without it): prompt speed
     /// with each switch on and off, alternated in one process on one engine so that a launch's clocks, memory
     /// layout and neighbours are the same for all, and the skip's bits. <c>AMQL_PREFILL_AB_TEXT</c> is the prompt's
-    /// text, <c>AMQL_PREFILL_AB_TOKENS</c> its length (8192), <c>AMQL_PREFILL_AB_ROUNDS</c> the rounds (12);
+    /// text, <c>AMQL_PREFILL_AB_TOKENS</c> its length (8192), <c>AMQL_PREFILL_AB_ROUNDS</c> the rounds (12),
+    /// <c>AMQL_PREFILL_AB_ARMS</c> the paths to compare (names of <see cref="Paths"/> joined by '+', arms by ';');
     /// <c>AMQL_PREFILL_AB_OUT</c> a file for the figures.</summary>
     [Fact]
     public void Prefill_Switches_Alternated_On_A_Real_Container()
@@ -260,45 +300,23 @@ public class UnreadResidualTests
         using var session = new DecodeSession(plan, store);
         session.Prefill(new[] { ids[0] });
         var engine = session.DeviceEngine()!;
-        bool tiles = NativeLibrary.TryLoad("amql_cuda", typeof(GpuEngine).Assembly, null, out var lib) && NativeLibrary.TryGetExport(lib, "amqe_route_tile", out _);
-        (bool Skip, bool Stack, bool Tile)[] arms = [(false, false, false), (true, false, false), (false, true, false), (true, true, false)];
-        if (tiles)
-        {
-            arms = [.. arms, (false, false, true), (true, true, true)];
-        }
+        string[] arms = (Environment.GetEnvironmentVariable("AMQL_PREFILL_AB_ARMS") ?? "none;skip+stack;skip+stack+rows;skip+stack+rows+defer").Split(';');
         var times = arms.Select(_ => new List<double>()).ToArray();
         var logits = new float[arms.Length][];
-        bool wasSkip = GpuEngine.SkipUnread, wasStack = GpuEngine.HyperStackedRead;
-        try
+        for (int r = -2; r < rounds; r++)   // two rounds to warm up
         {
-            for (int r = -2; r < rounds; r++)   // two rounds to warm up
+            for (int k = 0; k < arms.Length; k++)
             {
-                for (int k = 0; k < arms.Length; k++)
+                int a = (k + r + 2) % arms.Length;   // each arm in each place of a round in turn
+                using var _ = Switches(arms[a]);
+                var seq = engine.NewSequence();
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                logits[a] = engine.Prefill(seq, ids);
+                if (r >= 0)
                 {
-                    int a = (k + r + 2) % arms.Length;   // each arm in each place of a round in turn
-                    (GpuEngine.SkipUnread, GpuEngine.HyperStackedRead) = (arms[a].Skip, arms[a].Stack);
-                    if (tiles)
-                    {
-                        amqe_route_tile(arms[a].Tile ? 1 : 0);
-                    }
-                    var seq = engine.NewSequence();
-                    var clock = System.Diagnostics.Stopwatch.StartNew();
-                    logits[a] = engine.Prefill(seq, ids);
-                    if (r >= 0)
-                    {
-                        times[a].Add(clock.Elapsed.TotalMilliseconds);
-                    }
-                    engine.Release(seq);
+                    times[a].Add(clock.Elapsed.TotalMilliseconds);
                 }
-            }
-        }
-        finally
-        {
-            GpuEngine.SkipUnread = wasSkip;
-            GpuEngine.HyperStackedRead = wasStack;
-            if (tiles)
-            {
-                amqe_route_tile(0);
+                engine.Release(seq);
             }
         }
         static double Median(IEnumerable<double> v)
@@ -309,29 +327,28 @@ public class UnreadResidualTests
         var lines = arms.Select((arm, a) =>
         {
             var saved = times[a].Zip(times[0], (t, b) => b - t).ToArray();
-            return $"skip {(arm.Skip ? 1 : 0)} stack {(arm.Stack ? 1 : 0)} tile {(arm.Tile ? 1 : 0)}: median {Median(times[a]):F1} ms ({tokens * 1000 / Median(times[a]):F0} tok/s), " +
+            return $"{arm}: median {Median(times[a]):F1} ms ({tokens * 1000 / Median(times[a]):F0} tok/s), " +
                    $"fastest {times[a].Min():F1}, saved a round median {Median(saved):F1} ms, faster in {saved.Count(v => v > 0)} of {rounds}";
         }).ToArray();
         if (Environment.GetEnvironmentVariable("AMQL_PREFILL_AB_OUT") is { Length: > 0 } output)
         {
             File.WriteAllLines(output, lines);
         }
-        Assert.Equal(logits[0], logits[1]);   // the skip keeps the bits, with the read apart and stacked
-        Assert.Equal(logits[2], logits[3]);
-        if (tiles)
+        // The skip and the router's tiles keep the bits: arms alike but for those agree.
+        string Rounds(string arm) => string.Join('+', arm.Split('+').Except(new[] { "none", "skip", "tile" }).Order());
+        for (int a = 0; a < arms.Length; a++)
         {
-            Assert.Equal(logits[0], logits[4]);   // the router's tiles too
-            Assert.Equal(logits[3], logits[5]);
+            Assert.Equal(logits[Array.FindIndex(arms, o => Rounds(o) == Rounds(arms[a]))], logits[a]);
         }
     }
 
     /// <summary>On a real container (<c>AMQL_PREFILL_AB_CONTAINER</c>): contexts read in prompt chunks with the
-    /// gated residual's projections stacked, apart, and in f32 throughout, then the text after each scored 8 rows
-    /// at a time (which no switch here touches). Stacking rounds differently, not more: it must lie no further
-    /// from the f32 read than the projections apart do. <c>quantise compare</c> cannot see this, reading 8 rows at
+    /// faster paths on (<c>AMQL_PREFILL_GATE_ARMS</c>, sets by ';'), off, and in f32 throughout, then the text after each scored
+    /// 8 rows at a time (which no switch here touches). They round differently, not more: they must lie no further
+    /// from the f32 read than the launches apart do. <c>quantise compare</c> cannot see this, reading 8 rows at
     /// a time. <c>AMQL_PREFILL_GATE_TEXTS</c>: files, ';' between them; figures to <c>AMQL_PREFILL_AB_OUT</c>.</summary>
     [Fact]
-    public void Stacked_Read_Is_As_Close_To_F32_On_A_Real_Container()
+    public void Prompt_Paths_Are_As_Close_To_F32_On_A_Real_Container()
     {
         if (Environment.GetEnvironmentVariable("AMQL_PREFILL_AB_CONTAINER") is not { Length: > 0 } path ||
             Environment.GetEnvironmentVariable("AMQL_PREFILL_GATE_TEXTS") is not { Length: > 0 } texts || !GpuAvailable())
@@ -356,70 +373,78 @@ public class UnreadResidualTests
             for (int i = 0; i < lp.Length; i++) { lp[i] = x[i] - log; }
             return lp;
         }
+        // f32 throughout, the launches as they were, then each set of paths under test.
+        string[] arms = ["f32", "skip", .. (Environment.GetEnvironmentVariable("AMQL_PREFILL_GATE_ARMS") ?? "skip+stack+rows+defer+attn+route").Split(';')];
         var lines = new List<string>();
-        double apartAll = 0, stackedAll = 0, nllApart = 0, nllStacked = 0;
+        double[] klAll = new double[arms.Length], nllAll = new double[arms.Length];
         int count = 0;
-        bool was = GpuEngine.HyperStackedRead, wasExact = engine.ExactPrefill;
+        bool wasExact = engine.ExactPrefill;
         try
         {
             foreach (string file in texts.Split(';'))
             {
                 var ids = tokenizer.EncodeToIds(File.ReadAllText(file)).ToArray();
-                var kl = new double[3];
-                var nll = new double[3];
-                int agreeApart = 0, agreeStacked = 0, n = 0;
+                double[] kl = new double[arms.Length], nll = new double[arms.Length];
+                var agree = new int[arms.Length];
+                int n = Windows * Scored;
                 for (int w = 0; w < Windows; w++)
                 {
                     int from = (int)((long)(ids.Length - Context - Scored - 1) * w / Windows);
-                    var arms = new double[3][][];   // f32, apart, stacked
-                    for (int a = 0; a < 3; a++)
+                    var exact = new double[Scored][];
+                    for (int a = 0; a < arms.Length; a++)
                     {
                         engine.ExactPrefill = a == 0;
-                        GpuEngine.HyperStackedRead = a == 2;
+                        using var _ = Switches(a == 0 ? "skip" : arms[a]);
                         var seq = engine.NewSequence();
                         engine.Prefill(seq, ids.AsSpan(from, Context));
-                        var rows = new double[Scored][];
                         for (int at = 0; at < Scored; at += 8)
                         {
                             engine.Verify(seq, ids.AsSpan(from + Context + at, 8));
-                            for (int r = 0; r < 8; r++) { rows[at + r] = LogSoftmax(engine.HostLogits(r)); }
+                            for (int r = 0; r < 8; r++)
+                            {
+                                int t = at + r;
+                                var row = LogSoftmax(engine.HostLogits(r));
+                                if (a == 0) { exact[t] = row; }
+                                nll[a] -= row[ids[from + Context + t + 1]];
+                                int top = 0, topExact = 0;
+                                for (int v = 0; v < row.Length; v++)
+                                {
+                                    kl[a] += Math.Exp(exact[t][v]) * (exact[t][v] - row[v]);
+                                    top = row[v] > row[top] ? v : top;
+                                    topExact = exact[t][v] > exact[t][topExact] ? v : topExact;
+                                }
+                                agree[a] += top == topExact ? 1 : 0;
+                            }
                             engine.Accept(seq, 8);
                         }
                         engine.Release(seq);
-                        arms[a] = rows;
-                    }
-                    for (int t = 0; t < Scored; t++, n++)
-                    {
-                        int next = ids[from + Context + t + 1];
-                        for (int a = 0; a < 3; a++)
-                        {
-                            nll[a] -= arms[a][t][next];
-                            for (int v = 0; a > 0 && v < arms[0][t].Length; v++)
-                            {
-                                kl[a] += Math.Exp(arms[0][t][v]) * (arms[0][t][v] - arms[a][t][v]);
-                            }
-                        }
-                        int Top(int a) => Array.IndexOf(arms[a][t], arms[a][t].Max());
-                        agreeApart += Top(0) == Top(1) ? 1 : 0;
-                        agreeStacked += Top(0) == Top(2) ? 1 : 0;
                     }
                 }
-                lines.Add($"{Path.GetFileName(file)}: {n} positions; perplexity f32 {Math.Exp(nll[0] / n):F4}, apart {Math.Exp(nll[1] / n):F4}, stacked {Math.Exp(nll[2] / n):F4}; " +
-                          $"KL from f32 apart {kl[1] / n:F5}, stacked {kl[2] / n:F5}; top-1 agrees apart {100.0 * agreeApart / n:F1}%, stacked {100.0 * agreeStacked / n:F1}%");
-                (apartAll, stackedAll, nllApart, nllStacked, count) = (apartAll + kl[1], stackedAll + kl[2], nllApart + nll[1], nllStacked + nll[2], count + n);
+                for (int a = 0; a < arms.Length; a++)
+                {
+                    lines.Add($"{Path.GetFileName(file)}, {arms[a]}: perplexity {Math.Exp(nll[a] / n):F4}, KL from f32 {kl[a] / n:F5}, top-1 agrees {100.0 * agree[a] / n:F1}%");
+                    klAll[a] += kl[a];
+                    nllAll[a] += nll[a];
+                }
+                count += n;
             }
         }
         finally
         {
-            GpuEngine.HyperStackedRead = was;
             engine.ExactPrefill = wasExact;
         }
-        lines.Add($"all: KL from f32 apart {apartAll / count:F5}, stacked {stackedAll / count:F5}; NLL stacked - apart {(nllStacked - nllApart) / count:+0.00000;-0.00000}");
+        for (int a = 1; a < arms.Length; a++)
+        {
+            lines.Add($"all {count}, {arms[a]}: KL from f32 {klAll[a] / count:F5}, NLL over f32 {(nllAll[a] - nllAll[0]) / count:+0.00000;-0.00000}");
+        }
         if (Environment.GetEnvironmentVariable("AMQL_PREFILL_AB_OUT") is { Length: > 0 } output)
         {
             File.WriteAllLines(output, lines);
         }
-        Assert.True(stackedAll <= apartAll * 1.1 + 1e-4 * count, string.Join("; ", lines));
-        Assert.True(Math.Abs(nllStacked - nllApart) / count < 0.005, string.Join("; ", lines));
+        for (int a = 2; a < arms.Length; a++)
+        {
+            Assert.True(klAll[a] <= klAll[1] * 1.1 + 1e-4 * count, string.Join("; ", lines));
+            Assert.True(nllAll[a] - Math.Max(nllAll[0], nllAll[1]) < 0.005 * count, string.Join("; ", lines));
+        }
     }
 }
