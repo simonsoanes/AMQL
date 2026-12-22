@@ -201,8 +201,17 @@ raw bytes already, so nothing changes there beyond the gate.
   `--classify` streams are allowed: their gradients are ordinary ones.
 - CLI `--optimizer rowan`, `--rowan-trust`, `--rowan-unit-gain` (the look-ahead's bias correction:
   ÷1−β₁^(t+1) for unit constant-gradient gain instead of the standard early overweight; fixed when a
-  run starts). The remote-training whitelists (server `TrainingRoutes`, Studio `RemoteOptions`) accept
-  `--rowan-trust` and `--rowan-unit-gain`.
+  run starts), `--rowan-diag` and `--rowan-diag-every n` (the gradient-concentration diagnostic below;
+  fixed when a run starts, since it changes what a run logs). The remote-training whitelists (server
+  `TrainingRoutes`, Studio `RemoteOptions`) accept `--rowan-trust`, `--rowan-unit-gain`, `--rowan-diag`
+  and `--rowan-diag-every`.
+- **The diagnostic** (`--rowan-diag`, every `--rowan-diag-every` steps, default 100): after the step,
+  read-only, `rowan.Diagnose()` reports per matrix weight how concentrated the step's gradient is within
+  each row — the rows whose top element carries the largest share of the row's squared gradient, the
+  share of the gradient that sits on a single element, and the share that survives after the row's
+  largest element is removed. A row whose gradient is one element is the case the shared row scale
+  handles worst ("Within-row outliers" below); a high share spread over many rows is the evidence for
+  or against building the factored column moment.
 
 ## Phases
 
@@ -211,7 +220,9 @@ raw bytes already, so nothing changes there beyond the gate.
 | 1 | design doc; CPU kernel; `Rowan`; trainer/CLI/checkpoints; tests against independent host references | built, passing |
 | 2 | CUDA kernel; CPU/device parity (incl. the wide-row fallback) | built |
 | 3 | measurements: kernel microbenchmark, quadratics A/B, the real-model protocol below | done — numbers below and in `docs/training.md` |
-| 4 | iterate on what phase 3 shows (candidates: a factored column moment if within-row outliers hurt; BF16 M; τ/ω defaults; the unit-gain look-ahead — now `--rowan-unit-gain`, motivated by the raised-rate screen) | in progress |
+| 4 | iterate on what phase 3 shows (candidates: a factored column moment if within-row outliers hurt — the
+  `--rowan-diag` gradient-concentration diagnostic is now the evidence for or against it; BF16 M;
+  τ/ω defaults; the unit-gain look-ahead — now `--rowan-unit-gain`, motivated by the raised-rate screen) | in progress |
 | 5 | compact moments: BF16 M through `--optimizer-state` (the ladder's first rung; 8-bit blockwise and FP4 M later, gated on the screen) | built |
 
 ## Measurements so far (synthetic, CPU, `TrainRowanTests`)
@@ -278,6 +289,13 @@ traffic when the gradient stays in L2 between AdamW's single pass — and 0.87×
 1.23× / 0.65× on the same shapes. Whole-step time is unchanged either way: the forward/backward
 dominates. A multi-row-per-block or warp-per-row device kernel for short rows is the phase-4 candidate
 if optimizer latency ever matters.
+
+The square case is covered by the device-parity tests (`The_Device_Kernel_Matches_The_Cpu` runs
+6×9, 300×17, 2×13000 — the wide-row recompute path — and 64×64): the kernel launches one block a
+row with 256 threads whatever the shape, there is no rows == cols special case in the kernel or its
+launch, and a square weight steps exactly as a same-width rectangular one (checked against the CPU
+reference on the device). The 0.87× at 64×64 above is the short-row cost the phase-4 kernel would
+recover, not a square-shape regression.
 
 ## Risks and limitations (what is not verified)
 

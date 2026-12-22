@@ -34,7 +34,8 @@ internal static partial class TrainingRoutes
         "--seed", "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
-        "--rowan-trust", "--rowan-unit-gain",
+        // The gradient-concentration diagnostic: no saved state, but it changes what a run logs, so the CLI fixes it.
+        "--rowan-trust", "--rowan-unit-gain", "--rowan-diag", "--rowan-diag-every",
         // A persona the run creates and holds (docs/persona-vectors.md, section 5): every option but the two paths and
         // mode teacher's two. The spec goes up with the data (PUT …/persona/{path}) and the server passes --persona and
         // --confine itself; --persona-data names a file and is not taken; mode teacher stays local, as --teacher does.

@@ -1772,6 +1772,10 @@ AMQT_EXPORT int amqt_row_squares(int rows, int cols, const float* x, float* row)
 // recompute it in the apply pass from the updated m and the untouched g, the
 // same f32 arithmetic), the row second moment, the trust-capped scale, and the
 // apply that also accumulates the next step's weight-row norms. g is read only.
+// The launch is 256 threads (one block a row) whatever the width: every kernel that launches a block
+// per row here does, and the reduction is a block_sum of doubles either way. A square m == n matrix
+// (rows == cols) gets the same treatment — no rows == cols special case anywhere in the kernel or its
+// launch — so a square weight is stepped exactly as a same-width rectangular one is.
 __global__ void k_rowan_step(int cols, float* p, const float* g, float* m, float* rowV, float* rowW2,
         float lr, float b1, float b2, float bc1, float bc2, float eps, float trust, float floor, float decay) {
     extern __shared__ float su[];

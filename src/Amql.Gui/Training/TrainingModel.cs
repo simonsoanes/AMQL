@@ -595,7 +595,7 @@ public static class TrainingArguments
         "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
-        "--rowan-trust", "--rowan-unit-gain",
+        "--rowan-trust", "--rowan-unit-gain", "--rowan-diag", "--rowan-diag-every", // gradient-concentration diagnostic (docs/rowan.md)
         PersonaTrainOptions.Mode, PersonaTrainOptions.Share, PersonaTrainOptions.Gate, PersonaTrainOptions.Lambda, PersonaTrainOptions.Mu,
         PersonaTrainOptions.Taps, PersonaTrainOptions.Hold, PersonaTrainOptions.HoldGain, PersonaTrainOptions.HoldMax,
         PersonaTrainOptions.MeasureEvery, PersonaTrainOptions.MaxTokens,

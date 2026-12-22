@@ -154,6 +154,77 @@ public sealed class Rowan : IDisposable
         }
     }
 
+    /// <summary>How concentrated a step's gradients are within each row, over every matrix weight: one entry a
+    /// weight (in the split's order). <paramref name="top"/> is how many of the weight's rows to report, the most
+    /// concentrated first; a row is never counted when its gradient is all zeros. Read-only: the step has already
+    /// happened by the time the trainer asks (docs/rowan.md, "Within-row outliers": the shared row scale is only
+    /// suppressed when one channel dominates its row, and this is what says whether it does).</summary>
+    public IReadOnlyList<DiagWeight> Diagnose(int top = 3)
+    {
+        var result = new List<DiagWeight>(_matrices.Count);
+        foreach (var w in _matrices)
+        {
+            result.Add(Diagnose(w, top));
+        }
+        return result;
+    }
+
+    /// <summary>One weight's share of <see cref="Diagnose"/>, in double, from the gradient as it was read.
+    /// share is max|G_jc| / (√(Σ_c G_jc² / n)) — the row's largest element over its RMS; √n is uniform (every
+    /// element equally large), n is one element carrying the whole row. A zero-gradient row is skipped.</summary>
+    private static DiagWeight Diagnose(Matrix w, int top)
+    {
+        var g = w.G.ToArray();
+        int m = w.M, n = w.N;
+        int counted = 0, zeroed = 0;
+        double shareSum = 0, shareMax = 0;
+        // Every row's share, so the worst `top` can be reported without holding all of them twice over.
+        var worst = new List<(double Share, int Row)>();
+        for (int j = 0; j < m; j++)
+        {
+            long start = (long)j * n;
+            double sumSq = 0, max = 0;
+            for (int c = 0; c < n; c++)
+            {
+                double v = Math.Abs(g[start + c]);
+                sumSq += v * v;
+                max = Math.Max(max, v);
+            }
+            if (sumSq <= 0)
+            {
+                zeroed++;
+                continue;
+            }
+            double share = max / Math.Sqrt(sumSq / n);
+            counted++;
+            shareSum += share;
+            shareMax = Math.Max(shareMax, share);
+            worst.Add((share, j));
+        }
+        worst.Sort((a, b) => b.Item1.CompareTo(a.Item1));
+        int show = Math.Min(top, worst.Count);
+        var rows = new List<DiagRow>(show);
+        for (int i = 0; i < show; i++)
+        {
+            rows.Add(new DiagRow(worst[i].Item2, worst[i].Item1));
+        }
+        return new DiagWeight(w.P.Key, m, n, counted, zeroed, counted > 0 ? shareSum / counted : 0, shareMax, rows);
+    }
+
+    /// <summary>One matrix weight's gradient concentration, from <see cref="Diagnose"/>.</summary>
+    /// <param name="Key">the weight's key.</param>
+    /// <param name="Rows">the weight's row count (m).</param>
+    /// <param name="Cols">the weight's column count (n).</param>
+    /// <param name="Counted">rows with a non-zero gradient.</param>
+    /// <param name="Zeroed">rows whose gradient was all zeros (never counted).</param>
+    /// <param name="MeanShare">the mean share over the counted rows.</param>
+    /// <param name="MaxShare">the largest share over the counted rows.</param>
+    /// <param name="Worst">the most concentrated rows, each its index and share.</param>
+    public sealed record DiagRow(int Index, double Share);
+
+    public sealed record DiagWeight(string Key, int Rows, int Cols, int Counted, int Zeroed, double MeanShare, double MaxShare,
+        IReadOnlyList<DiagRow> Worst);
+
     public void Dispose()
     {
     }

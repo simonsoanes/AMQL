@@ -316,9 +316,22 @@ internal static partial class Program
         {
             o.RowanUnitGain = unitGain;
         }
-        if (o.Optimizer != Optimizer.Rowan && (HasOption(args, "--rowan-trust") || unitGain))
+        // The gradient-concentration diagnostic changes no saved state, but it changes what a run logs, so it is
+        // fixed when a run starts too (docs/rowan.md, "Trainer integration").
+        bool diag = HasOption(args, "--rowan-diag");
+        int diagEvery = I("--rowan-diag-every", o.RowanDiagEvery);
+        if (saved is not null && (diag || HasOption(args, "--rowan-diag-every")) && (!saved.RowanDiag || diagEvery != saved.RowanDiagEvery))
         {
-            throw new CliException("--rowan-trust and --rowan-unit-gain are for --optimizer rowan");
+            throw new CliException("--rowan-diag and --rowan-diag-every cannot change on a resumed run: they change what the run logs. Start a new run instead.");
+        }
+        if (saved is null)
+        {
+            o.RowanDiag = diag || o.RowanDiag;
+            o.RowanDiagEvery = diagEvery;
+        }
+        if (o.Optimizer != Optimizer.Rowan && (HasOption(args, "--rowan-trust") || unitGain || HasOption(args, "--rowan-diag") || HasOption(args, "--rowan-diag-every")))
+        {
+            throw new CliException("--rowan-trust, --rowan-unit-gain, --rowan-diag and --rowan-diag-every are for --optimizer rowan");
         }
         Nvfp4OptionsFrom(args, o, saved);
         if (saved is null)

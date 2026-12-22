@@ -272,6 +272,7 @@ public class TrainRowanTests
     [InlineData(6, 9)]
     [InlineData(300, 17)]       // a tall embedding's shape
     [InlineData(2, 13000)]      // wider than the shared-memory keep: the recompute path
+    [InlineData(64, 64)]        // square (rows == cols): the same-width shape, no special case in the kernel
     public void The_Device_Kernel_Matches_The_Cpu(int rows, int cols)
     {
         using var gpu = CudaBackend.TryCreate(out _);
@@ -708,6 +709,96 @@ public class TrainRowanTests
         }
     }
 
+    // ── 6b. the gradient-concentration diagnostic ─────────────────────
+
+    /// <summary>
+    /// A synthetic matrix weight whose gradient is constructed to have a known concentration: one row where a
+    /// single element carries almost the whole row (a high share), one perfectly uniform row (share exactly 1),
+    /// and one zero-gradient row (skipped, counted as zeroed). The diagnostic must reproduce the independently
+    /// computed shares to the last bit (it is pure double arithmetic over the same array the test uploaded).
+    /// </summary>
+    [Fact]
+    public void The_Diagnostic_Measures_Gradient_Concentration()
+    {
+        using var b = new CpuBackend(2);
+        const int rows = 4, cols = 64;
+        var rng = new Random(77);
+        var g = new double[rows * cols];
+        // Row 0: one element dominates — share ≈ √cols (the concentrated case the factored moment is for).
+        g[0 * cols + 3] = 1.0;
+        for (int c = 0; c < cols; c++)
+        {
+            g[0 * cols + c] += (rng.NextDouble() * 2 - 1) * 0.001;
+        }
+        // Row 1: perfectly uniform — share exactly 1 (the "no outlier" reference).
+        for (int c = 0; c < cols; c++)
+        {
+            g[1 * cols + c] = 0.5;
+        }
+        // Row 2: all zeros — skipped, counted as zeroed.
+        // Row 3: mixed — a few large elements over a noise floor.
+        for (int c = 0; c < cols; c++)
+        {
+            g[3 * cols + c] = (rng.NextDouble() * 2 - 1) * 0.01;
+        }
+        g[3 * cols + 5] = 2.0;
+        g[3 * cols + 9] = -1.5;
+
+        var w = SyntheticParameter(b, "diag/w", rows, cols, g);
+        var rowan = new Rowan(b, [w], RowanOptions(steps: 2, lr: 1e-3));
+        using (rowan)
+        {
+            var diag = rowan.Diagnose();
+            Assert.Single(diag);
+            var d = diag[0];
+            Assert.Equal("synthetic/diag/w", d.Key);
+            Assert.Equal((rows, cols), (d.Rows, d.Cols));
+            // Three rows counted, one zeroed.
+            Assert.Equal((3, 1), (d.Counted, d.Zeroed));
+
+            // Independent reference: the same shares, computed here in double from the same gradient.
+            double share(int row) =>
+                Enumerable.Range(0, cols).Max(c => Math.Abs(g[row * cols + c])) /
+                Math.Sqrt(Enumerable.Range(0, cols).Sum(c => g[row * cols + c] * g[row * cols + c]) / cols);
+            double expected0 = share(0), expected1 = share(1), expected3 = share(3);
+            double expectedMean = (expected0 + expected1 + expected3) / 3;
+            Assert.Equal(expectedMean, d.MeanShare, 10);
+            Assert.Equal(Math.Max(expected0, Math.Max(expected1, expected3)), d.MaxShare, 10);
+
+            // The worst rows are reported in descending share order, with the right indices.
+            Assert.Equal(3, d.Worst.Count);
+            var worstByShare = d.Worst.OrderByDescending(x => x.Share).ToList();
+            Assert.Equal(expected0, worstByShare[0].Share, 10);
+            Assert.Equal(0, worstByShare[0].Index);
+            Assert.Equal(expected3, worstByShare[1].Share, 10);
+            Assert.Equal(3, worstByShare[1].Index);
+            Assert.Equal(1, worstByShare[2].Index);
+
+            // top=1 reports only the worst row.
+            var top1 = rowan.Diagnose(top: 1);
+            Assert.Single(top1[0].Worst);
+            Assert.Equal(0, top1[0].Worst[0].Index);
+        }
+    }
+
+    /// <summary>A matrix weight with the given gradient, built the way ParameterSet builds one (the Var constructor
+    /// is internal, visible here through InternalsVisibleTo).</summary>
+    private static Parameter SyntheticParameter(IBackend b, string key, int rows, int cols, double[] grad)
+    {
+        var value = b.Alloc(rows, cols);
+        b.Upload(value, Enumerable.Repeat(0.1f, rows * cols).ToArray());
+        var gradTensor = b.Alloc(rows, cols);
+        b.Upload(gradTensor, F(grad));
+        return new Parameter
+        {
+            Ref = new OperandRef("synthetic", key),
+            Shape = [rows, cols],
+            Var = new Var(value, true, gradTensor),
+            Trainable = true,
+            Grad = gradTensor,
+        };
+    }
+
     // ── 7. state: no dense second moment for a matrix weight ─────────────
 
     [Fact]
@@ -905,6 +996,25 @@ public class TrainRowanTests
         var old = JsonSerializer.Deserialize<TrainOptions>("{}", new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!;
         Assert.Equal(0.01, old.RowanTrust);
         Assert.False(old.RowanUnitGain);
+
+        // The diagnostic flags: off by default, fixed when a run starts (they change what it logs).
+        Assert.False(rowan.RowanDiag);
+        Assert.Equal(100, rowan.RowanDiagEvery);
+        var diagOn = FromCli(null, "--optimizer", "rowan", "--rowan-diag");
+        Assert.True(diagOn.RowanDiag);
+        Assert.Equal(100, diagOn.RowanDiagEvery);
+        Assert.Equal(25, FromCli(null, "--optimizer", "rowan", "--rowan-diag", "--rowan-diag-every", "25").RowanDiagEvery);
+        Assert.Contains("--optimizer rowan", Refused(null, "--optimizer", "adamw", "--rowan-diag"));
+        Assert.Contains("--optimizer rowan", Refused(null, "--optimizer", "adamw", "--rowan-diag-every", "10"));
+        var diagStarted = FromCli(null, "--optimizer", "rowan", "--rowan-diag", "--rowan-diag-every", "50");
+        Assert.Contains("cannot change", Refused(diagStarted, "--rowan-diag-every", "25"));
+        // A run that started without the flag may not gain it on resume ("--rowan-diag" repeats it verbatim,
+        // so what is refused is turning the every-n on a run that never set it); one that started with it keeps
+        // its flag whatever the command line says — only a different every-n is refused.
+        var plainStarted = FromCli(null, "--optimizer", "rowan");
+        Assert.Contains("cannot change", Refused(plainStarted, "--rowan-diag-every", "7"));
+        Assert.True(FromCli(diagStarted, "--steps", "9").RowanDiag);
+        Assert.Equal(50, FromCli(diagStarted, "--steps", "9").RowanDiagEvery);
     }
 
     // ── 10. a short run learns ───────────────────────────────────────────

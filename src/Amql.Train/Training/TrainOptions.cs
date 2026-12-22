@@ -87,6 +87,16 @@ public sealed class TrainOptions
     /// starts (docs/rowan.md).</summary>
     public bool RowanUnitGain { get; set; }
 
+    /// <summary>Rowan: log how concentrated each matrix weight's gradients are within rows (the largest |G| in a
+    /// row over the row's RMS), every <see cref="RowanDiagEvery"/> steps — the evidence for or against a factored
+    /// column moment (docs/rowan.md, "Within-row outliers"). Off by default; changes no saved state, so it may
+    /// change on resume (docs/rowan.md, "Trainer integration").</summary>
+    public bool RowanDiag { get; set; }
+
+    /// <summary>Rowan: how often <see cref="RowanDiag"/> logs (steps; 0 or 1 is every step). Fixed when a run
+    /// starts (docs/rowan.md).</summary>
+    public int RowanDiagEvery { get; set; } = 100;
+
     /// <summary>Sequences in one forward pass.</summary>
     public int Batch { get; set; } = 1;
 

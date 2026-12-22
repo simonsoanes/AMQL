@@ -3618,10 +3618,12 @@ internal static partial class Program
                               [--soap-frequency 10] [--soap-ns-steps 5] [--soap-no-sqrt] [--soap-max-dim 10000]
                               (soap-muon: one-sided SOAP then Newton-Schulz on 2-D weights up to --soap-max-dim a side,
                               AdamW on the rest; betas default to 0.95/0.98; --clip applies; one node only)
-                              [--rowan-trust 0.01] [--rowan-unit-gain]
+                              [--rowan-trust 0.01] [--rowan-unit-gain] [--rowan-diag] [--rowan-diag-every 100]
                               (rowan: row-wise second moments and Nesterov look-ahead on 2-D weights, AdamW on the rest;
                               one moment a matrix weight instead of two, a per-row trust cap --rowan-trust (0 lifts it);
                               --rowan-unit-gain: unit constant-gradient gain instead of the standard early overweight;
+                              --rowan-diag: log how concentrated each matrix weight's gradients are within rows every
+                              --rowan-diag-every steps, the evidence for or against a factored column moment;
                               AdamW's betas and lr; --clip applies; one node only; docs/rowan.md)
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--train-rows new|<ids file>: only these rows of the embedding and untied head learn, every
