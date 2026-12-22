@@ -347,6 +347,8 @@ internal static partial class Program
                 : o.OptimizerState != StateFormat.F32 ? "--optimizer-state bf16/8bit"
                 : o.Optimizer != Optimizer.AdamW ? "--optimizer (only adamw is supported)"
                 : o.Teacher is not null ? "--teacher"
+                : o.Dpo is not null ? "--dpo"
+                : o.Grpo is not null ? "--reward"
                 : o.Persona is not null ? "--persona"
                 : HasOption(args, "--classify") ? "--classify"
                 : HasOption(args, "--train-rows") || o.TrainRows is not null ? "--train-rows"

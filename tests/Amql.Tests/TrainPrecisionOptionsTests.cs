@@ -37,6 +37,8 @@ public class TrainPrecisionOptionsTests
     [InlineData("--precision", "--precision")]
     [InlineData("--precision bf16 --device cpu", "--device cpu")]
     [InlineData("--precision bf16 --tf32", "--tf32")]
+    [InlineData("--precision bf16 --dpo", "--dpo")]
+    [InlineData("--precision bf16 --reward expect", "--reward")]
     [InlineData("--precision bf16 --nvfp4 native", "--nvfp4 native")]
     [InlineData("--precision bf16 --stream", "--stream")]
     [InlineData("--precision bf16 --tp-local 0,cpu", "--tp")]
