@@ -2093,10 +2093,10 @@ AMQT_EXPORT int amqt_state_code(i64 n, float* x, void* packed, int format, const
     if (format == 1) {
         k_state_bf16<<<Blocks(n), 256>>>(n, x, (unsigned short*)packed, x, encode);
     } else if (format == 2) {
+        const float* map = maps + (isSigned ? 0 : 256);
         i64 at = (n + 3) / 4;
         if (encode) k_state_encode_8bit<<<(unsigned int)((n + 255) / 256), 256>>>(n, x, (uint8_t*)packed, (float*)packed + at, map);
         else k_state_decode_8bit<<<Blocks(n), 256>>>(n, (const uint8_t*)packed, (const float*)packed + at, map, x);
     } else return -1001;
     return Status();
 }
-        const float* map = maps + (isSigned ? 0 : 256);
