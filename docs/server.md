@@ -1037,6 +1037,8 @@ or when a self-update hands over, and a prompt that goes on from one loads it in
 written while the server runs, and a conversation released for being idle or for its memory is dropped, as without the
 option.
 
+- **With a peer up**, an update leaves them there instead ([conversations on every peer](#conversations-on-every-peer))
+  and only what no peer takes is written.
 - **An update** saves them once the server has drained and before the successor starts, which finds them as it loads
   (the update's log says how many and how long it took). It adds that time to the outage.
 - **Limits:** `--kv-disk-budget` per model (default 16 GiB with this option alone), the most recent kept;
@@ -1047,6 +1049,35 @@ option.
   container files, engine geometry and LoRAs merged at load.
 - With `--kv-disk` or `--kv-dir` on, the option adds nothing: that tier saves on closing and on an update too. The
   privacy note above applies to both.
+
+<a id="conversations-on-every-peer"></a>
+**Conversations on every peer** (on by default for a server with [peers](#peers); `--no-kv-peers` turns it off). A
+conversation can go on at any server of the cluster: a prompt whose state a peer keeps in memory gets it over the
+network instead of being read again, so requests can be spread round robin, or overflow from a busy preferred server.
+
+- **How:** when a prompt has more than 1,024 tokens this server would have to read, it asks its peers how much of it
+  they keep, and fetches the longest that saves at least that many. The sender copies the state off its device
+  between two steps, or two slices of a prompt it is reading, and keeps its own. The fetch runs on the request's own
+  thread; other replies go on meanwhile.
+- **Only when it is quicker:** nothing is configured. A fetch may take half the time the tokens would take to read, at
+  the speed this server last read at, and is given up after that. The transfer's speed is remembered for ten minutes, and a
+  state that would take too long at that speed is not fetched.
+- **A peer that fails** or does not answer in time (a tenth of the reading time, 0.3 to 1 s) is left alone for 30
+  seconds, doubling each time in a row up to 10 minutes. The prompt is then read as usual. So is an older build without
+  the feature, or one that refuses the API key.
+- **Updates:** a server that updates itself, once drained, leaves its conversations with a peer that has room beside
+  its own (at most 15 s, the most recent first), which keeps them as its own. The peer can go on from them at once,
+  and the successor fetches them back when they are next used. What a peer has is not written to disk; with
+  `--kv-restart` or `--kv-disk` what no peer took is. While it drains, peers can still fetch from it. A plain stop hands nothing over.
+- **The same model only:** a state is used only under the same container, adapters, KV format and engine geometry. A
+  distributed model's conversations, and those running a LoRA beside the weights, stay where they are.
+- **The network:** the state goes over plain HTTP to the address in the peer list, under the API key. It is the
+  conversation in recoverable form, so give peers each other's addresses on a private link, which is also the fast one.
+- `GET /amql/status` has the counts, and each peer's speed, last error and remaining rest, in `kv_peers`.
+
+Measured: two DGX Sparks over their 100 Gbit/s link moved 900 MiB of random bytes with this code in 0.4-0.5 s (1.8-2.3
+GB/s, one stream). Two servers of Qwen3.5-4B on one RTX 5090: 52,394 tokens (992 MiB) took 7.7 s to read and 1.8 s to
+fetch and restore; the copy off the sending device, for which its replies wait, took 0.2 s.
 
 **Frequent prefixes on disk** (on by default). The cache above forgets everything at a restart or a model
 reload, and a new conversation reuses a kept sequence only when it agrees with that sequence up to its mark, so
@@ -1825,6 +1856,7 @@ The peer list is also the default `nodes` of `POST /amql/update` ([Updating a ru
 ### Peers
 
 The peers are one list that every feature above reads (adapter repeat and sync, dynamic adapters,
+[conversations on every peer](#conversations-on-every-peer),
 [micromodels on every peer](micromodels.md#on-every-peer), the default
 `nodes` of `POST /amql/update`). It comes from the start settings — `--peers`, else `AMQL_PEERS`, else `"peers"` at
 the top of `--config` — or from a list set at run time and saved in the state file, which wins whenever there is one

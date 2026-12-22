@@ -1,0 +1,519 @@
+using System.Net;
+using System.Text;
+using System.Text.Json.Nodes;
+using Amql.Hf;
+using Amql.Cli;
+using Amql.Inference;
+using Amql.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace Amql.Tests;
+
+/// <summary>When a peer is asked for a conversation, and when it is left alone: scripted peers and a clock of the test's.</summary>
+public class KvPeersTests
+{
+    private sealed class Clock : TimeProvider
+    {
+        public DateTimeOffset Now = DateTimeOffset.UnixEpoch.AddYears(50);
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private sealed class Script(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> reply) : HttpMessageHandler
+    {
+        public readonly List<string> Calls = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+        {
+            lock (Calls)
+            {
+                Calls.Add(request.RequestUri!.Host + " " + request.RequestUri.AbsolutePath.Split('/')[^1]);
+            }
+            return reply(request, cancel);
+        }
+    }
+
+    /// <summary>A body that comes at so many bytes a second.</summary>
+    private sealed class Trickle(long length, double perSecond) : Stream
+    {
+        private long _at;
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancel = default)
+        {
+            int n = (int)Math.Min(Math.Min(buffer.Length, 1 << 20), length - _at);
+            await Task.Delay(TimeSpan.FromSeconds(n / perSecond), cancel);
+            _at += n;
+            return n;
+        }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _at; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long o, SeekOrigin s) => throw new NotSupportedException();
+        public override void SetLength(long v) => throw new NotSupportedException();
+        public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
+    }
+
+    private static HttpResponseMessage Found(int mark, long bytes) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(new JsonObject { ["mark"] = mark, ["bytes"] = bytes }.ToJsonString(), Encoding.UTF8, "application/json"),
+    };
+
+    private static HttpResponseMessage State(long bytes, double perSecond = 1e12)
+    {
+        var content = new StreamContent(new Trickle(bytes, perSecond));
+        content.Headers.ContentLength = bytes;
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+    }
+
+    private static bool IsFind(HttpRequestMessage r) => r.RequestUri!.AbsolutePath.EndsWith("/find", StringComparison.Ordinal);
+
+    private static KvPeers Peers(Script script, Clock clock, params string[] urls) => new(() => urls, "k", () => script, clock);
+
+    private static Task<(int Mark, ChunkedBuffer State, string Peer)?> Ask(KvPeers peers, int prompt = 4000, int have = 0, double speed = 1000,
+        CancellationToken cancel = default) => peers.FetchAsync("key", new int[prompt], have, false, speed, null, cancel);
+
+    [Fact]
+    public async Task The_Peer_That_Keeps_Most_Sends_It()
+    {
+        var script = new Script((r, _) => Task.FromResult(IsFind(r) ? Found(r.RequestUri!.Host == "a" ? 1500 : 3000, 5000) : State(5000)));
+        using var peers = Peers(script, new Clock(), "http://a:1", "http://b:1");
+        var got = await Ask(peers);
+        Assert.Equal((3000, 5000L, "http://b:1"), (got!.Value.Mark, got.Value.State.Length, got.Value.Peer));
+        Assert.Contains("b state", script.Calls);
+        Assert.DoesNotContain("a state", script.Calls);
+    }
+
+    [Fact]
+    public async Task A_Small_Gain_Is_Not_Fetched()
+    {
+        var script = new Script((r, _) => Task.FromResult(IsFind(r) ? Found(3000, 5000) : State(5000)));
+        using var peers = Peers(script, new Clock(), "http://a:1");
+        Assert.Null(await Ask(peers, have: 2500));       // 500 tokens more
+        Assert.Equal(["a find"], script.Calls);
+        Assert.Null(await Ask(peers, have: 3500));       // 500 tokens left to read: not worth a question
+        Assert.Single(script.Calls);
+    }
+
+    [Fact]
+    public async Task A_Peer_That_Does_Not_Answer_Rests_Longer_Each_Time()
+    {
+        bool answers = false;
+        var script = new Script(async (r, cancel) =>
+        {
+            if (!answers)
+            {
+                await Task.Delay(Timeout.Infinite, cancel);
+            }
+            return IsFind(r) ? Found(3000, 5000) : State(5000);
+        });
+        var clock = new Clock();
+        using var peers = Peers(script, clock, "http://a:1");
+        var took = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Null(await Ask(peers));
+        Assert.InRange(took.Elapsed.TotalSeconds, 0.1, 3);   // a tenth of the four seconds the prompt takes to read
+        Assert.False(peers.Any);
+        Assert.Null(await Ask(peers));
+        Assert.Single(script.Calls);                          // not asked again
+
+        clock.Now += TimeSpan.FromSeconds(31);
+        Assert.Null(await Ask(peers));
+        Assert.Equal(2, script.Calls.Count);
+        clock.Now += TimeSpan.FromSeconds(31);                // the second rest is 60 s
+        Assert.False(peers.Any);
+        clock.Now += TimeSpan.FromSeconds(30);
+        answers = true;
+        Assert.NotNull(await Ask(peers));
+        answers = false;                                      // it answered: the count starts again
+        Assert.Null(await Ask(peers));
+        clock.Now += TimeSpan.FromSeconds(31);
+        Assert.True(peers.Any);
+    }
+
+    [Fact]
+    public async Task One_Dead_Peer_Does_Not_Keep_The_Other_From_Sending()
+    {
+        var script = new Script(async (r, cancel) =>
+        {
+            if (r.RequestUri!.Host == "dead")
+            {
+                throw new HttpRequestException("refused");
+            }
+            await Task.Yield();
+            return IsFind(r) ? Found(3000, 5000) : State(5000);
+        });
+        using var peers = Peers(script, new Clock(), "http://dead:1", "http://b:1");
+        Assert.Equal("http://b:1", (await Ask(peers))!.Value.Peer);
+        Assert.Equal("http://b:1", (await Ask(peers))!.Value.Peer);
+        Assert.Single(script.Calls, c => c.StartsWith("dead", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_Slow_Transfer_Is_Given_Up_And_Its_Speed_Remembered()
+    {
+        const long Size = 40 << 20;
+        double speed = 10e6;
+        var script = new Script((r, _) => Task.FromResult(IsFind(r) ? Found(3000, Size) : State(Size, speed)));
+        var clock = new Clock();
+        using var peers = Peers(script, clock, "http://a:1");
+        // 3,000 tokens at 3,000 a second: half a second allowed, and 40 MiB at 10 MB/s takes four.
+        Assert.Null(await Ask(peers, speed: 3000));
+        Assert.Equal(["a find", "a state"], script.Calls);
+        Assert.False(peers.Any);
+        clock.Now += TimeSpan.FromSeconds(31);
+        Assert.Null(await Ask(peers, speed: 3000));
+        Assert.Equal(["a find", "a state", "a find"], script.Calls);   // asked, and what it has takes too long
+        Assert.True(peers.Any);                                        // which is no failure
+        // Read far slower, the same transfer is worth its time.
+        Assert.NotNull(await Ask(peers, speed: 100));
+        // The speed is measured again in the end.
+        speed = 1e12;
+        clock.Now += TimeSpan.FromMinutes(11);
+        Assert.NotNull(await Ask(peers, speed: 3000));
+    }
+
+    [Fact]
+    public async Task A_Client_That_Leaves_Is_Not_The_Peers_Failure()
+    {
+        var script = new Script(async (r, cancel) =>
+        {
+            await Task.Delay(Timeout.Infinite, cancel);
+            return Found(0, 0);
+        });
+        using var peers = Peers(script, new Clock(), "http://a:1");
+        using var gone = new CancellationTokenSource(50);
+        Assert.Null(await Ask(peers, prompt: 100000, cancel: gone.Token));
+        Assert.True(peers.Any);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, false)]
+    [InlineData(HttpStatusCode.Unauthorized, false)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, true)]   // of a state: it has no memory to send it now
+    [InlineData(HttpStatusCode.NoContent, true)]            // it has gone since
+    public async Task What_A_Refusal_Means(HttpStatusCode status, bool askedAgain)
+    {
+        var script = new Script((r, _) => Task.FromResult(askedAgain && IsFind(r) ? Found(3000, 5000) : new HttpResponseMessage(status)));
+        using var peers = Peers(script, new Clock(), "http://a:1");
+        Assert.Null(await Ask(peers));
+        Assert.Equal(askedAgain, peers.Any);
+    }
+
+    [Fact]
+    public async Task A_State_Cut_Short_Is_Not_Used()
+    {
+        var script = new Script((r, _) =>
+        {
+            if (IsFind(r))
+            {
+                return Task.FromResult(Found(3000, 5000));
+            }
+            var content = new StreamContent(new MemoryStream(new byte[1000]));
+            content.Headers.ContentLength = 5000;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        });
+        using var peers = Peers(script, new Clock(), "http://a:1");
+        Assert.Null(await Ask(peers));
+        Assert.False(peers.Any);
+    }
+}
+
+/// <summary>Two or three servers side by side over one model: a conversation begun on one goes on at another without being
+/// read again, with the reply it would have had, and survives the server that had it being replaced.</summary>
+[Collection("gpu")]
+public sealed class KvPeersServerTests : IDisposable
+{
+    private readonly ITestOutputHelper _output;
+    private readonly ServerClusterTests.ChatModel _model = new();
+    private readonly string _kvFormat = GpuEngine.RequestedKvFormat;
+    private readonly PrefixDisk _disk = PrefixDisk.Defaults;
+    private readonly (string?, bool, bool, KvPaging) _paging = (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled, KvPaging.Defaults);
+    private readonly bool _run;
+
+    public KvPeersServerTests(ITestOutputHelper output)
+    {
+        _output = output;
+        CudaShim.Reset();
+        _run = CudaShim.Enabled && TextGenerator.BatchingEnabled;
+        GpuEngine.RequestedKvFormat = "f32";
+        PrefixDisk.Defaults = new PrefixDisk { Enabled = false };
+        (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled, KvPaging.Defaults) = (null, false, false, new KvPaging());
+        if (!_run)
+        {
+            output.WriteLine("skipped: no CUDA device or batching off");
+        }
+    }
+
+    public void Dispose()
+    {
+        _model.Dispose();
+        GpuEngine.RequestedKvFormat = _kvFormat;
+        PrefixDisk.Defaults = _disk;
+        (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled, KvPaging.Defaults) = _paging;
+    }
+
+    private sealed class Node : IAsyncDisposable
+    {
+        public required WebApplication App;
+        public required ModelRegistry Registry;
+        public required ServerSettings Settings;
+        public required string Url;
+        public BatchScheduler Batch => Host.Generator!.Batch!;
+        public ModelHost Host => Registry.Find("lm")!.Host!;
+        public JsonObject Status => Registry.KvPeers!.Describe();
+
+        public async ValueTask DisposeAsync()
+        {
+            await App.DisposeAsync();
+            await Registry.DisposeAsync();
+        }
+    }
+
+    private async Task<Node> Start(string? key = "secret", params string[] peers)
+    {
+        var registry = new ModelRegistry(new LocalModelLoader(warm: false));
+        var host = ModelHost.Load("lm", _model.Lm);
+        registry.Add(ModelRegistry.SpecOf(host), host);
+        var settings = new ServerSettings(DefaultMaxTokens: 8) { ApiKey = key, PeerList = new PeerList(peers) };
+        var app = ServerApp.Build(registry, settings);
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        return new Node
+        {
+            App = app, Registry = registry, Settings = settings,
+            Url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First(),
+        };
+    }
+
+    private static string Words(int n, int salt) => string.Join(" ", Enumerable.Range(0, n).Select(i => $"item {i * 7 + salt} is here."));
+
+    private static readonly GenerationParams Greedy = new(8, 0f, 1f, 0, Array.Empty<string>());
+
+    private static GenerationResult Say(Node node, List<ChatMessage> talk) =>
+        node.Host.Generator!.Generate(node.Host.Generator.EncodePrompt(talk, false), Greedy, null, CancellationToken.None);
+
+    private static int[] ReadWhole(Node node, List<ChatMessage> talk)
+    {
+        BatchScheduler.PrefixReuse = false;
+        try
+        {
+            return Say(node, talk).Tokens.ToArray();
+        }
+        finally
+        {
+            BatchScheduler.PrefixReuse = true;
+        }
+    }
+
+    private static List<ChatMessage> Talk(int salt, int system = 1) => [new("system", Words(150, system)), new("user", Words(70, salt))];
+
+    private static void Next(List<ChatMessage> talk, int salt)
+    {
+        talk.Add(new("assistant", "It is noted."));
+        talk.Add(new("user", Words(30, salt)));
+    }
+
+    [Theory]
+    [InlineData("f32")]
+    [InlineData("nvfp4")]
+    public async Task A_Conversation_Goes_On_At_Any_Server(string kv)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        GpuEngine.RequestedKvFormat = kv;
+        await using var a = await Start();
+        await using var b = await Start("secret", a.Url);
+        a.Settings.PeerList.Set([b.Url]);
+        Assert.Equal(a.Batch.PeerKey, b.Batch.PeerKey);
+        var nodes = new[] { a, b };
+        var talk = Talk(2);
+        int before = Say(a, talk).CachedTokens;
+        Assert.Equal(0, before);
+        // Round robin: each turn at the other server, whose own copy is a turn behind.
+        for (int turn = 1; turn <= 3; turn++)
+        {
+            int last = nodes[0].Host.Generator!.EncodePrompt(talk, false).Length;
+            Next(talk, 10 * turn);
+            var node = nodes[turn % 2];
+            var r = Say(node, talk);
+            _output.WriteLine($"{kv} turn {turn}: {r.CachedTokens} of {r.PromptTokens} tokens; {node.Status.ToJsonString()}");
+            if (turn == 1)
+            {
+                Assert.True(r.CachedTokens >= KvPeers.LeastGain && r.CachedTokens > last - 64, $"{r.CachedTokens} of {last}");
+                Assert.Equal(1, (long)b.Status["fetched"]!);
+                Assert.Equal(1, (long)a.Status["sent"]!);
+                // It stays where it was, too.
+                Assert.Equal(r.CachedTokens, a.Batch.Offer(node.Host.Generator!.EncodePrompt(talk, false), false).Mark);
+            }
+            Assert.Equal(ReadWhole(node, talk), r.Tokens);
+        }
+        // Another conversation under the same system prompt starts from the earlier mark.
+        Say(a, Talk(5));
+        await using var c = await Start("secret", a.Url);
+        var other = Say(c, Talk(77));
+        _output.WriteLine($"another conversation: {other.CachedTokens} tokens");
+        Assert.True(other.CachedTokens >= KvPeers.LeastGain);
+        Assert.Equal(ReadWhole(c, Talk(77)), other.Tokens);
+    }
+
+    [Fact]
+    public async Task State_Made_Otherwise_Is_Not_Offered()
+    {
+        if (!_run)
+        {
+            return;
+        }
+        await using var a = await Start();
+        Say(a, Talk(2));
+        GpuEngine.RequestedKvFormat = "fp16";
+        await using var b = await Start("secret", a.Url);
+        Assert.NotEqual(a.Batch.PeerKey, b.Batch.PeerKey);
+        Assert.Equal(0, Say(b, Talk(2)).CachedTokens);
+        Assert.Equal(0, (long)b.Status["fetched"]!);
+    }
+
+    [Fact]
+    public async Task Another_Key_Gets_Nothing_And_The_Reply_Still_Comes()
+    {
+        if (!_run)
+        {
+            return;
+        }
+        await using var a = await Start();
+        Say(a, Talk(2));
+        await using var b = await Start("another", a.Url);
+        Assert.Equal(0, Say(b, Talk(2)).CachedTokens);
+        Assert.False(b.Registry.KvPeers!.Any);
+        using var http = new HttpClient();
+        foreach (string what in new[] { "find", "state", "hold" })
+        {
+            using var resp = await http.PostAsync($"{a.Url}/amql/kv/{what}?key={a.Batch.PeerKey}", new ByteArrayContent(new byte[8]));
+            Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
+        }
+    }
+
+    /// <summary>The preferred server is busy: its running replies go on, and are the same, while states are copied off it.</summary>
+    [Fact]
+    public async Task A_Busy_Server_Sends_What_It_Keeps()
+    {
+        if (!_run)
+        {
+            return;
+        }
+        await using var a = await Start();
+        await using var b = await Start("secret", a.Url);
+        var talks = Enumerable.Range(0, 4).Select(i => Talk(100 + i)).ToArray();
+        foreach (var t in talks)
+        {
+            Say(a, t);
+        }
+        var g = a.Host.Generator!;
+        var busy = g.EncodePrompt([new("system", Words(20, 5)), new("user", Words(200, 6))], false);
+        var p = new GenerationParams(200, 0f, 1f, 0, Array.Empty<string>());
+        var alone = g.Generate(busy, p, null, CancellationToken.None).Tokens.ToArray();
+        using var stop = new CancellationTokenSource();
+        int replies = 0;
+        var load = Enumerable.Range(0, 3).Select(_ => Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                Assert.Equal(alone, g.Generate(busy, p, null, CancellationToken.None).Tokens);
+                Interlocked.Increment(ref replies);
+            }
+        })).ToArray();
+        try
+        {
+            foreach (var t in talks)
+            {
+                Next(t, 7);
+            }
+            var got = await Task.WhenAll(talks.Select(t => Task.Run(() => Say(b, t))));
+            _output.WriteLine($"cached {string.Join(", ", got.Select(r => r.CachedTokens))}; {replies} replies meanwhile; {b.Status.ToJsonString()}");
+            // Each whole conversation, or at the least another's system prompt already here.
+            Assert.All(got, r => Assert.True(r.CachedTokens > 0));
+            Assert.True((long)b.Status["fetched"]! >= 1);
+        }
+        finally
+        {
+            stop.Cancel();
+        }
+        await Task.WhenAll(load);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_Update_Leaves_Conversations_With_A_Peer_And_Else_On_Disk(bool peerUp)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        KvPaging.RestartEnabled = true;
+        string folder = Path.Combine(_model.Lm, "kv-cache");
+        int Files() => Directory.Exists(folder) ? Directory.GetFiles(folder, "*.kvpage").Length : 0;
+        var b = await Start();
+        await using var _b = b;
+        if (!peerUp)
+        {
+            await b.App.StopAsync();
+        }
+        var talks = new[] { Talk(2), Talk(3, system: 4) };
+        await using (var old = await Start("secret", b.Url))
+        {
+            foreach (var t in talks)
+            {
+                Say(old, t);
+            }
+            // As SelfUpdate does once drained.
+            int handed = await old.Registry.HandConversationsToPeersAsync(TimeSpan.FromSeconds(10));
+            int saved = old.Registry.SaveConversationsForHandover();
+            _output.WriteLine($"peer up {peerUp}: {handed} with the peer, {saved} on disk");
+            Assert.Equal(peerUp ? (2, 0, 0) : (0, 2, 2), (handed, saved, Files()));
+            Assert.Equal(0, await old.Registry.HandConversationsToPeersAsync(TimeSpan.FromSeconds(10)));
+        }
+        await using var next = await Start("secret", b.Url);
+        foreach (var t in talks)
+        {
+            Next(t, 9);
+            var r = Say(next, t);
+            Assert.True(r.CachedTokens >= 512, $"{r.CachedTokens} tokens carried over");
+            Assert.Equal(ReadWhole(next, t), r.Tokens);
+        }
+        if (peerUp)
+        {
+            Assert.True((long)next.Status["fetched"]! >= 1);
+            // The peer goes on from them itself, too.
+            var t = Talk(3, system: 4);
+            Next(t, 11);
+            Assert.True(Say(b, t).CachedTokens >= 512);
+        }
+    }
+
+    [Fact]
+    public async Task A_Peer_Without_Room_Is_Left_As_It_Is()
+    {
+        if (!_run)
+        {
+            return;
+        }
+        KvPaging.Defaults = new KvPaging { GpuBudgetBytes = 1 };
+        await using var b = await Start();
+        KvPaging.Defaults = new KvPaging();
+        await using var a = await Start("secret", b.Url);
+        Say(a, Talk(2));
+        Assert.Equal(0, await a.Registry.HandConversationsToPeersAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(a.Registry.KvPeers!.Any);   // no room is no failure
+        var talk = Talk(2);
+        Next(talk, 5);
+        Assert.True(Say(a, talk).CachedTokens >= KvPeers.LeastGain);   // still here
+    }
+}

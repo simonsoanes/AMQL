@@ -175,6 +175,8 @@ public static partial class ServerApp
     {
         // The state file records the peer list saved at run time: the registry writes the list the server reads.
         models.Peers = settings.PeerList;
+        var kvPeers = new KvPeers(() => settings.Peers, settings.ApiKey, settings.PeerHandler);
+        models.KvPeers = kvPeers;
         var builder = WebApplication.CreateSlimBuilder(args ?? Array.Empty<string>());
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         // Under systemd (Type=notify, scripts/service/install-server-linux.sh): READY=1 once listening,
@@ -186,6 +188,7 @@ public static partial class ServerApp
         // A conversation carries its images in every request, as text.
         builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 256L << 20);
         var app = builder.Build();
+        app.Lifetime.ApplicationStopped.Register(kvPeers.Dispose);
 
         var imageQueue = new ImageQueue();
         var images = settings.Images;
@@ -298,7 +301,12 @@ public static partial class ServerApp
         }, Json));
 
         // What the server is doing, for a monitor: in-flight and recent requests, per-model totals.
-        app.MapGet("/amql/status", () => Results.Json(ServerStats.Snapshot(models.Models), Json));
+        app.MapGet("/amql/status", () =>
+        {
+            var status = ServerStats.Snapshot(models.Models);
+            status["kv_peers"] = kvPeers.Describe();
+            return Results.Json(status, Json);
+        });
 
         app.MapGet("/v1/models", () => Results.Json(new JsonObject
         {
@@ -319,6 +327,7 @@ public static partial class ServerApp
         ExploreRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
         PeerRoutes.Map(app, models, settings);
+        KvPeerRoutes.Map(app, models, settings, kvPeers);
         VersionRoutes.Map(app, settings);
         TrainingRoutes.Map(app, models, settings);
         MapMicroModels(app, models, settings);

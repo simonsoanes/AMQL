@@ -363,6 +363,61 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     /// models. Null: no peers recorded.</summary>
     public PeerList? Peers { get; set; }
 
+    /// <summary>What the models' conversations go to other servers through, and come from them: given to every model
+    /// loaded and to be loaded. Null: they stay here.</summary>
+    internal KvPeers? KvPeers
+    {
+        get => _kvPeers;
+        set
+        {
+            _kvPeers = value;
+            foreach (var m in Models)
+            {
+                Share(m.Host);
+            }
+        }
+    }
+
+    private KvPeers? _kvPeers;
+
+    private void Share(ModelHost? host)
+    {
+        if (_kvPeers is { } peers)
+        {
+            host?.UsePeers(peers);
+        }
+    }
+
+    /// <summary>Leaves the loaded models' kept conversations with a peer before the process that takes over starts
+    /// (<see cref="Server.KvPeers"/>): it, or the peer, goes on from them, and what a peer has is not written to disk.
+    /// Returns how many a peer keeps now.</summary>
+    internal async Task<int> HandConversationsToPeersAsync(TimeSpan within)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        int handed = 0;
+        foreach (var m in Models)
+        {
+            ModelHost? host;
+            lock (m.Sync)
+            {
+                host = m.State == ModelState.Loaded ? m.Host : null;
+            }
+            if (host is null || within - clock.Elapsed is var left && left <= TimeSpan.Zero)
+            {
+                continue;
+            }
+            try
+            {
+                handed += await host.HandOverAsync(within - clock.Elapsed);
+            }
+            catch (Exception e)
+            {
+                Log($"{m.Id}: its kept conversations could not be left with a peer: {e.Message}");
+            }
+        }
+        return handed;
+    }
+
     /// <summary>The retry's first wait and its longest (tests shorten them).</summary>
     public TimeSpan RetryFirst { get; set; } = TimeSpan.FromSeconds(1);
     public TimeSpan RetryLongest { get; set; } = TimeSpan.FromSeconds(30);
@@ -393,6 +448,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         var m = new ServedModel(spec);
         if (loaded is not null)
         {
+            Share(loaded);
             m.Host = loaded;
             m.State = ModelState.Loaded;
             m.Capabilities = loaded.Capabilities;
@@ -1212,6 +1268,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
             unwanted = m.Removed || _disposing || (spec.Distribution is not null && !m.Wanted) || !ReferenceEquals(spec, m.Spec) && background;
             if (!unwanted)
             {
+                Share(host);
                 m.Host = host;
                 m.Cluster = cluster;
                 m.Capabilities = host.Capabilities;

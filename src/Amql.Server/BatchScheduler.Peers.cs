@@ -1,0 +1,332 @@
+using System.Security.Cryptography;
+using System.Text;
+using Amql.Inference;
+
+namespace Amql.Server;
+
+// ── Conversations between peers (docs/server.md, "Conversations on every peer"; KvPeers.cs) ──────
+//
+// A prompt that goes on from a conversation another server keeps asks for its state on its own request's thread,
+// so the batch keeps stepping meanwhile, and Prepare restores it as it does one read from disk. The server that
+// keeps it copies it off the device between two of the batch's iterations, or two slices of a prompt being read (a
+// long prompt is one iteration), and goes on keeping it. A server about to be replaced hands its own to a peer.
+
+internal sealed partial class BatchScheduler
+{
+    private sealed partial class Job
+    {
+        public (int Mark, ChunkedBuffer State, string Key)? Fetched;   // a peer's state for its prompt
+    }
+
+    /// <summary>Work on the kept sequences asked for by another thread, run under the iteration lock.</summary>
+    private sealed record KeptWork(Action Run, CancellationToken Cancel, TaskCompletionSource Done);
+
+    private readonly System.Collections.Concurrent.ConcurrentQueue<KeptWork> _keptWork = new();
+    private KvPeers? _peers;
+    private Func<string>? _fingerprint;
+    private (string Fingerprint, object? Steering, string Key)? _peerKey;
+
+    /// <summary>Tokens restored from peers.</summary>
+    public long PeerRestoredTokens;
+
+    /// <summary>Lets the model's conversations go to and come from the server's peers. A distributed model's stay on its
+    /// own nodes. <paramref name="fingerprint"/> names the weights and adapters the model runs now.</summary>
+    internal void UsePeers(KvPeers peers, Func<string> fingerprint)
+    {
+        if (!_engine.IsDistributed && KvPeers.Enabled)
+        {
+            _fingerprint = fingerprint;
+            _peers = peers;
+        }
+    }
+
+    /// <summary>What a state must have been made under to be good here: the weights and adapters, the engine's
+    /// geometry and how the first rows are kept. Null when the model shares none.</summary>
+    internal string? PeerKey
+    {
+        get
+        {
+            if (_peers is null || _fingerprint?.Invoke() is not { Length: > 0 } fingerprint)
+            {
+                return null;
+            }
+            var steering = _engine.Steering;
+            if (_peerKey is { } known && known.Fingerprint == fingerprint && ReferenceEquals(known.Steering, steering))
+            {
+                return known.Key;
+            }
+            string text = $"amql-kv-peer-1|{fingerprint}|{_engine.MarkGeometry}|{_paging.ExactPrefix}|{_paging.ExactF16}";
+            string key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+            _peerKey = (fingerprint, steering, key);
+            return key;
+        }
+    }
+
+    /// <summary>The longest start of <paramref name="tokens"/> kept in GPU memory, and the bytes of its state, from what
+    /// the batch thread last published. <paramref name="whole"/>: the start may be all of them.</summary>
+    internal (int Mark, long Bytes) Offer(int[] tokens, bool extended, bool whole = false)
+    {
+        (int Mark, long Bytes) best = default;
+        foreach (var k in _keptView)
+        {
+            if (k.MarkedAt > best.Mark && k.MarkedAt < tokens.Length + (whole ? 1 : 0) && k.Extended == extended && k.Held.Length >= k.MarkedAt &&
+                k.Held.AsSpan(0, k.MarkedAt).SequenceEqual(tokens.AsSpan(0, k.MarkedAt)))
+            {
+                best = (k.MarkedAt, k.Bytes);
+            }
+        }
+        return best;
+    }
+
+    /// <summary>On the request's thread: a peer's state for the prompt, when one goes further than what is here.</summary>
+    private void PeerArrived(Job job)
+    {
+        var run = job.Run;
+        if (_peers is not { Any: true } peers || !PrefixReuse || run.Lora is not null || run.Residual is not null ||
+            run.Prompt.Length <= KvPeers.LeastGain || PeerKey is not { } key)
+        {
+            return;
+        }
+        bool extended = _engine.Extends((long)run.Prompt.Length + Math.Min(run.Budget, 16384));
+        int have = Math.Max(Offer(run.Prompt, extended).Mark, Math.Max(job.Paged?.Mark ?? 0, job.Prefix is { State: not null } p ? p.Boundary : 0));
+        try
+        {
+            if (peers.FetchAsync(key, run.Prompt, have, extended, _readRowsPerSecond, _log, run.Cancel).GetAwaiter().GetResult() is { } f)
+            {
+                job.Fetched = (f.Mark, f.State, key);
+            }
+        }
+        catch (Exception e)
+        {
+            _log?.Invoke($"kv: could not ask the peers for a conversation: {e.Message}");   // it is read, as without them
+        }
+    }
+
+    /// <summary>In Prepare, inside the device turn: a sequence from the state a peer sent, when that goes past the
+    /// <paramref name="have"/> tokens found here and the weights are still those it was made with.</summary>
+    private GpuSequence? RestoreFetched(Job job, int[] prompt, long plannedLength, int have)
+    {
+        if (job.Fetched is not { } f)
+        {
+            return null;
+        }
+        job.Fetched = null;
+        if (f.Mark <= have)
+        {
+            return null;
+        }
+        if (_weightsChanged || PeerKey != f.Key)
+        {
+            _log?.Invoke("kv: a peer's state is not used: the model's weights or adapters changed while it came");
+            return null;
+        }
+        try
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            var seq = _engine.RestoreMark(f.State, ExactFor(prompt));
+            if (seq.MarkedAt != f.Mark || seq.Extended != _engine.Extends(plannedLength))
+            {
+                _engine.Release(seq);
+                throw new InvalidDataException($"it was saved at {seq.MarkedAt}, not {f.Mark}, or for another length");
+            }
+            PeerRestoredTokens += f.Mark;
+            _log?.Invoke($"kv: goes on from a peer's {f.Mark} tokens, put on the device in {System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms");
+            return seq;
+        }
+        catch (Exception e) when (e is InvalidDataException or EndOfStreamException or InvalidOperationException)
+        {
+            _log?.Invoke($"kv: could not restore a peer's state ({e.Message}); prefilling");
+            return null;
+        }
+    }
+
+    /// <summary>The state kept after exactly these tokens, copied off the device for a peer; null when it is not kept
+    /// (any more). The sequence stays, with both its marks.</summary>
+    internal async Task<ChunkedBuffer?> ExportAsync(string key, int[] tokens, bool extended, CancellationToken cancel)
+    {
+        ChunkedBuffer? state = null;
+        await WithKeptAsync(() => state = Copy(key, tokens, extended), cancel).ConfigureAwait(false);
+        return state;
+    }
+
+    private ChunkedBuffer? Copy(string key, int[] tokens, bool extended) => Device(() =>
+    {
+        if (_weightsChanged || PeerKey != key || KeptAt(tokens, extended) is not { } seq)
+        {
+            return null;
+        }
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        var copy = new ChunkedBuffer();
+        _engine.SaveMark(seq, copy, earlier: seq.MarkedAt != tokens.Length);
+        // The running replies wait for this long.
+        _log?.Invoke($"kv: copied {tokens.Length} tokens ({KvPeers.Mb(copy.Length)}) for a peer in {System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms");
+        return copy;
+    });
+
+    private GpuSequence? KeptAt(int[] tokens, bool extended) => _free.FirstOrDefault(s =>
+        s.Extended == extended && GpuEngine.LoraOf(s) is null && (s.MarkedAt == tokens.Length || s.EarlierMarkedAt == tokens.Length) &&
+        _held.TryGetValue(s, out var held) && held.Length >= tokens.Length && held.AsSpan(0, tokens.Length).SequenceEqual(tokens));
+
+    /// <summary>Whether a peer's conversation of this size fits beside what is kept here: it takes no room from this
+    /// server's own, nor from active work.</summary>
+    internal bool RoomToHold(long bytes)
+    {
+        if (_peers is null || (CudaShim.Enabled && GpuEngine.DeviceMemoryAvailable() - bytes < _paging.ReserveFor(_freeAfterLoad)))
+        {
+            return false;
+        }
+        return _paging.GpuBudgetBytes <= 0 || _keptView.GroupBy(k => k.Held).Sum(g => g.Max(k => k.Bytes)) + bytes <= _paging.GpuBudgetBytes;
+    }
+
+    /// <summary>Keeps a peer's conversation as this server's own finished ones are kept, last used when it was there.
+    /// False when it cannot be.</summary>
+    internal async Task<bool> HoldAsync(string key, int[] tokens, ChunkedBuffer state, bool extended, DateTime usedAt, CancellationToken cancel)
+    {
+        bool held = false;
+        await WithKeptAsync(() =>
+        {
+            held = Device(() =>
+            {
+                if (_weightsChanged || PeerKey != key)
+                {
+                    return false;
+                }
+                if (KeptAt(tokens, extended) is not null)
+                {
+                    return true;
+                }
+                if (!RoomToHold(state.Length))
+                {
+                    return false;
+                }
+                state.Position = 0;
+                var seq = _engine.RestoreMark(state);
+                if (seq.MarkedAt != tokens.Length || seq.Extended != extended)
+                {
+                    _engine.Release(seq);
+                    return false;
+                }
+                int at = _free.FindIndex(s => _usedAt[s] > usedAt);   // least recently used first
+                _free.Insert(at < 0 ? _free.Count : at, seq);
+                _held[seq] = tokens;
+                _usedAt[seq] = usedAt;
+                PublishKept();
+                return true;
+            });
+        }, cancel).ConfigureAwait(false);
+        if (held)
+        {
+            _log?.Invoke($"kv: keeps {tokens.Length} tokens ({KvPeers.Mb(state.Length)}) for a peer that is being replaced; {_free.Count} kept");
+        }
+        return held;
+    }
+
+    /// <summary>Leaves every kept conversation with a peer, the most recent first, for as long as <paramref name="within"/>
+    /// allows; each a peer has (or had already) leaves this server's memory. Returns how many. For a server that has
+    /// drained and is about to be replaced: its successor, or the peer itself, goes on from them.</summary>
+    internal async Task<int> HandOverAsync(TimeSpan within)
+    {
+        if (_peers is not { Any: true } peers || PeerKey is not { } key)
+        {
+            return 0;
+        }
+        using var limit = new CancellationTokenSource(within);
+        var handed = new List<(KeptView Kept, string Peer)>();
+        // Every conversation to its last mark, the most recent first; then to the mark before its newest message, for
+        // an agent that moves that message (and the system prompt others share, sent once).
+        var worth = _keptView.Where(k => k.MarkedAt >= _paging.MinPageTokens).GroupBy(k => k.Held)
+            .Select(g => g.OrderByDescending(k => k.MarkedAt).ToList()).OrderByDescending(g => g[0].UsedAt).ToList();
+        try
+        {
+            foreach (var kept in worth.Select(g => g[0]))
+            {
+                if (await LeaveAsync(peers, key, kept, limit.Token).ConfigureAwait(false) is { } peer)
+                {
+                    handed.Add((kept, peer));
+                }
+            }
+            foreach (var kept in worth.SelectMany(g => g.Skip(1)))
+            {
+                await LeaveAsync(peers, key, kept, limit.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            _log?.Invoke($"kv: {handed.Count} of {worth.Count} conversation(s) left with peers in the {within.TotalSeconds:F0} s allowed");
+        }
+        foreach (var (kept, peer) in handed)
+        {
+            await WithKeptAsync(() =>
+            {
+                if (KeptAt(kept.Held[..kept.MarkedAt], kept.Extended) is { } seq)
+                {
+                    Evict(seq, $"kept by {peer} now", page: false);
+                }
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+        return handed.Count;
+    }
+
+    /// <summary>The peer that has the state at one mark, sent to it unless one had it already; null when none takes it.</summary>
+    private async Task<string?> LeaveAsync(KvPeers peers, string key, KeptView kept, CancellationToken cancel)
+    {
+        if (!peers.Any)
+        {
+            return null;
+        }
+        var tokens = kept.Held[..kept.MarkedAt];
+        // One token more, for a mark right there: a state further on does not go back to this one.
+        if (await peers.HolderAsync(key, [.. tokens, 0], kept.MarkedAt, kept.Extended, _log, cancel).ConfigureAwait(false) is { } holder)
+        {
+            return holder;
+        }
+        return KvPeers.HasRoom(kept.Bytes) && await ExportAsync(key, tokens, kept.Extended, cancel).ConfigureAwait(false) is { } state
+            ? await peers.HandAsync(key, tokens, state, DateTime.UtcNow - kept.UsedAt, kept.Extended, _log, cancel).ConfigureAwait(false)
+            : null;
+    }
+
+    /// <summary>Runs work on the kept sequences when the batch is between two iterations or two slices of a prompt:
+    /// on the batch thread when it comes to one, on this one when the batch is idle.</summary>
+    private async Task WithKeptAsync(Action work, CancellationToken cancel)
+    {
+        var ask = new KeptWork(work, cancel, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        _keptWork.Enqueue(ask);
+        while (!ask.Done.Task.IsCompleted)
+        {
+            if (await _iteration.WaitAsync(TimeSpan.FromMilliseconds(5), cancel).ConfigureAwait(false))
+            {
+                try
+                {
+                    ServeKeptWork();
+                }
+                finally
+                {
+                    _iteration.Release();
+                }
+            }
+        }
+        await ask.Done.Task.ConfigureAwait(false);
+    }
+
+    /// <summary>Under the iteration lock, where no reply is half way through a step.</summary>
+    private void ServeKeptWork()
+    {
+        while (_keptWork.TryDequeue(out var ask))
+        {
+            if (ask.Cancel.IsCancellationRequested || _waiting.IsAddingCompleted)
+            {
+                ask.Done.TrySetCanceled();   // nobody waits for it any more, or the model is closing
+                continue;
+            }
+            try
+            {
+                ask.Run();
+                ask.Done.TrySetResult();
+            }
+            catch (Exception e)
+            {
+                ask.Done.TrySetException(e);
+            }
+        }
+    }
+}

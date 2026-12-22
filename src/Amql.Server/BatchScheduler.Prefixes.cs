@@ -70,7 +70,7 @@ internal sealed partial class BatchScheduler
         public PrefixPlan? Prefix;
     }
 
-    private readonly record struct KeptView(int[] Held, int MarkedAt, bool Extended);
+    private readonly record struct KeptView(int[] Held, int MarkedAt, bool Extended, long Bytes, DateTime UsedAt);
 
     private PrefixStore? _prefixes;
     private volatile KeptView[] _keptView = [];
@@ -146,15 +146,17 @@ internal sealed partial class BatchScheduler
         return false;
     }
 
-    /// <summary>On the batch thread, whenever the kept sequences change: what they hold, for <see cref="KeptCovers"/>.</summary>
+    /// <summary>On the batch thread, whenever the kept sequences change: what they hold, for <see cref="KeptCovers"/>
+    /// and the peers (<see cref="Offer"/>).</summary>
     private void PublishKept()
     {
-        if (_prefixes is null)
+        if (_prefixes is null && _peers is null)
         {
             return;
         }
         _keptView = _free.Where(s => _held.ContainsKey(s) && GpuEngine.LoraOf(s) is null)
-            .SelectMany(s => new[] { s.EarlierMarkedAt, s.MarkedAt }.Where(at => at > 0).Select(at => new KeptView(_held[s], at, s.Extended))).ToArray();
+            .SelectMany(s => new[] { s.EarlierMarkedAt, s.MarkedAt }.Where(at => at > 0).Select(at => new KeptView(_held[s], at, s.Extended,
+                _peers is null ? 0 : _engine.MarkBytes(s, earlier: at != s.MarkedAt), _usedAt.GetValueOrDefault(s)))).ToArray();
     }
 
     /// <summary>On the batch thread, in Prepare: a new sequence from the stored state read for the reply, when

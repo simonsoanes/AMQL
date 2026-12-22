@@ -1703,10 +1703,22 @@ public sealed partial class GpuEngine : IDisposable
 
     /// <summary>Bytes <see cref="SaveMark"/> writes for the sequence (a single engine's; a
     /// distributed engine's are on its nodes, see <see cref="PagedBytes"/>).</summary>
-    public long MarkBytes(GpuSequence seq)
+    public long MarkBytes(GpuSequence seq, bool earlier = false)
     {
         RefuseDistributed("MarkBytes (a saved mark's bytes are on its nodes: PagedBytes)");
-        return MarkBytesCore(seq);
+        if (!earlier)
+        {
+            return MarkBytesCore(seq);
+        }
+        seq.SwapMarks();
+        try
+        {
+            return MarkBytesCore(seq);
+        }
+        finally
+        {
+            seq.SwapMarks();
+        }
     }
 
     private long MarkBytesCore(GpuSequence seq)
@@ -1750,8 +1762,28 @@ public sealed partial class GpuEngine : IDisposable
     /// its rows are the same bytes, its steps the same to f32 rounding.)</summary>
     /// <para>On a distributed engine each node writes its own part to its own disk and what is
     /// written to <paramref name="to"/> is the record of where (see GpuEngine.Paging.cs).</para>
-    public void SaveMark(GpuSequence seq, Stream to)
+    /// <para>With <paramref name="earlier"/>, the mark kept beside the last one. The sequence is left as it was either
+    /// way, both its marks included. Not on a distributed engine.</para>
+    public void SaveMark(GpuSequence seq, Stream to, bool earlier = false)
     {
+        if (earlier)
+        {
+            RefuseDistributed("saving the earlier of two marks");
+            if (seq.EarlierMarkedAt <= 0)
+            {
+                throw new InvalidOperationException("the sequence has no earlier mark");
+            }
+            seq.SwapMarks();
+            try
+            {
+                SaveMarkCore(seq, to);
+            }
+            finally
+            {
+                seq.SwapMarks();
+            }
+            return;
+        }
         if (_shard is not null)
         {
             ShardSaveMark(seq, to);

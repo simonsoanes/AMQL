@@ -568,13 +568,46 @@ public sealed class ChunkedBuffer : Stream
             int index = (int)(_position / Chunk), at = (int)(_position % Chunk);
             while (_chunks.Count <= index)
             {
-                _chunks.Add(new byte[Chunk]);
+                _chunks.Add(NewChunk());
             }
             int n = Math.Min(buffer.Length, Chunk - at);
             buffer[..n].CopyTo(_chunks[index].AsSpan(at));
             buffer = buffer[n..];
             _position += n;
             _length = Math.Max(_length, _position);
+        }
+    }
+
+    // Not cleared: Length bounds every read.
+    private static byte[] NewChunk() => GC.AllocateUninitializedArray<byte>(Chunk);
+
+    /// <summary>Appends exactly <paramref name="bytes"/> bytes of a stream, read straight into the buffer's own memory, and
+    /// goes back to the start. <see cref="Length"/> tells how much came when it throws. For a new buffer.</summary>
+    public async Task ReceiveAsync(Stream from, long bytes, CancellationToken cancel)
+    {
+        while (_length < bytes)
+        {
+            int index = (int)(_length / Chunk), at = (int)(_length % Chunk);
+            if (_chunks.Count <= index)
+            {
+                _chunks.Add(NewChunk());
+            }
+            int n = await from.ReadAsync(_chunks[index].AsMemory(at, (int)Math.Min(Chunk - at, bytes - _length)), cancel).ConfigureAwait(false);
+            if (n == 0)
+            {
+                throw new EndOfStreamException($"{_length} of {bytes} bytes came");
+            }
+            _length += n;
+        }
+        _position = 0;
+    }
+
+    /// <summary>Writes the whole buffer to a stream from its own memory; its position stays.</summary>
+    public async Task SendAsync(Stream to, CancellationToken cancel)
+    {
+        for (long at = 0; at < _length; at += Chunk)
+        {
+            await to.WriteAsync(_chunks[(int)(at / Chunk)].AsMemory(0, (int)Math.Min(Chunk, _length - at)), cancel).ConfigureAwait(false);
         }
     }
 

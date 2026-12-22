@@ -56,6 +56,9 @@ internal static class SelfUpdate
     private static int _inference;
     private static volatile bool _draining;
 
+    /// <summary>The longest leaving conversations with a peer may add to an update's outage.</summary>
+    private static readonly TimeSpan PeerHandover = TimeSpan.FromSeconds(15);
+
     /// <summary>Whether new inference requests are being refused while the server drains.</summary>
     public static bool IsDraining => _draining;
 
@@ -226,7 +229,13 @@ internal static class SelfUpdate
             {
                 run.Say($"{micro} micromodel(s) checkpointed and closed for the successor");
             }
-            // conversations kept in GPU memory reach the disk before the successor looks for them
+            // conversations kept in GPU memory go to a peer that is up, where clients sent there meanwhile and the
+            // successor find them; what no peer takes reaches the disk (--kv-restart, --kv-disk) before the successor looks
+            var handing = System.Diagnostics.Stopwatch.StartNew();
+            if (await registry.HandConversationsToPeersAsync(PeerHandover) is var handed and > 0)
+            {
+                run.Say($"{handed} conversation(s) left with a peer in {handing.Elapsed.TotalSeconds:F1} s");
+            }
             var saving = System.Diagnostics.Stopwatch.StartNew();
             if (await Task.Run(registry.SaveConversationsForHandover) is var kept and > 0)
             {

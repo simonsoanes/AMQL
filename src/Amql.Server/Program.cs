@@ -297,6 +297,7 @@ for (int i = 0; i < args.Length; i++)
         }
         case "--kv-disk": KvPaging.DiskEnabled = true; break;
         case "--kv-restart": KvPaging.RestartEnabled = true; break;
+        case "--no-kv-peers": KvPeers.Enabled = false; break;
         case "--kv-exact-format":
         {
             string v = Next().ToLowerInvariant();
@@ -583,7 +584,7 @@ for (int i = 0; i < args.Length; i++)
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
                             [--vote K] [--vote-temperature T]
-                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
+                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--no-kv-peers] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
 
                 Serves each container on the endpoints it can answer:
                   Von decision model          POST /v1/decisions, /v1/systemone, /api/v1/decisions (jevai envelope)
@@ -754,6 +755,9 @@ for (int i = 0; i < args.Length; i++)
                   --kv-disk-budget GB  disk each model's paged-out state may take (default 1; 16 with --kv-restart
                                 alone); oldest deleted first
                   --kv-expire S seconds after its last use paged-out state is deleted (default 1800; 0 never)
+                  --no-kv-peers  do not fetch conversations from the servers in --peers, nor answer theirs. By
+                                default a prompt whose state a peer keeps in memory gets it over the network when
+                                that is quicker than reading it again, and an update leaves this server's with a peer
                   --prefix-disk on|off  keep a few frequent system blocks (system prompt and tools, 1,024+ tokens)
                                 on disk as engine state, written only once the same block has come 3 times, and
                                 restored instead of prefilled after a restart, a reload or eviction (default on;

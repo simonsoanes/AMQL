@@ -87,6 +87,7 @@ public static class ServerLaunch
         if (p.NoPrefixReuse) a.Add("--no-prefix-reuse");
         if (p.KvDisk && !p.NoPrefixReuse) a.Add("--kv-disk");
         if (p.KvRestart && !p.NoPrefixReuse) a.Add("--kv-restart");
+        if (p.NoKvPeers) a.Add("--no-kv-peers");
         if (p.KvGpuReserveGb is { } kvReserve) { a.Add("--kv-gpu-reserve"); a.Add(Num(kvReserve)); }
         if (p.KvGpuBudgetGb is { } kvBudget) { a.Add("--kv-gpu-budget"); a.Add(Num(kvBudget)); }
         if (p.KvIdleSeconds is { } kvIdle) { a.Add("--kv-idle"); a.Add(Num(kvIdle)); }

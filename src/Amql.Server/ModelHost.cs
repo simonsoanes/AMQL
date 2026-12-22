@@ -239,6 +239,13 @@ public sealed partial class ModelHost : IDisposable
     /// loads them as one after the restart does. Returns how many were written.</summary>
     public int SaveKept() => Generator?.Batch?.SaveKept() ?? 0;
 
+    /// <summary>Leaves the conversations kept in GPU memory with the server's peers (<see cref="KvPeers"/>), for as long as
+    /// <paramref name="within"/> allows. Returns how many a peer keeps now; those leave this server's memory.</summary>
+    internal Task<int> HandOverAsync(TimeSpan within) => Generator?.Batch?.HandOverAsync(within) ?? Task.FromResult(0);
+
+    /// <summary>Lets the model's conversations go to and come from the server's peers.</summary>
+    internal void UsePeers(KvPeers peers) => Generator?.Batch?.UsePeers(peers, () => Fingerprint);
+
     /// <summary>
     /// The patch a model spread across nodes is formed under for its LoRA adapters (null for none): each read, checked
     /// against the container (its targets at their shapes) and composed as a local model's are. Decided on the
@@ -1766,6 +1773,9 @@ internal sealed partial class GenerationRun
     /// <summary>Whether the request was given up.</summary>
     public bool Cancelled => _cancel.IsCancellationRequested;
 
+    /// <summary>Set when it is.</summary>
+    public CancellationToken Cancel => _cancel;
+
     /// <summary>The most tokens the reply may take.</summary>
     public int Budget => _budget;
     private readonly int? _logprobsTopK;
@@ -3018,6 +3028,7 @@ internal sealed partial class BatchScheduler : IDisposable
             job.Paged = store.Take(run.Prompt);
         }
         PrefixArrived(job);   // BatchScheduler.Prefixes.cs
+        PeerArrived(job);     // BatchScheduler.Peers.cs
         run.Trace?.Queued();
         _waiting.Add(job);
         return job.Done.Task.GetAwaiter().GetResult();
@@ -3040,6 +3051,7 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 DropAfterWeightSwap();
                 Housekeep();
+                ServeKeptWork();
                 ForkWaiting(active);
                 // Idle with state kept: wake now and then to release what has sat too long.
                 if (active.Count == 0 && _deferred is { } deferred)
@@ -3047,7 +3059,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     _deferred = null;
                     Admit(deferred, active);
                 }
-                else if (active.Count == 0 && TakeIdle(out var first, _free.Count > 0 || !_dropped.IsEmpty ? 1000 : Timeout.Infinite))
+                else if (active.Count == 0 && TakeIdle(out var first, _free.Count > 0 || !_dropped.IsEmpty ? 1000 : _peers is null ? Timeout.Infinite : 10_000))   // a peer may leave one here meanwhile
                 {
                     // Whatever else is already waiting comes in with it, read in shared passes.
                     var together = new List<Job> { first };
@@ -3596,6 +3608,7 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 throw new OperationCanceledException("a request was cancelled while its prompt was read");
             }
+            ServeKeptWork();   // a peer waiting for a kept state does not wait for the whole prompt
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
             {
@@ -3648,7 +3661,7 @@ internal sealed partial class BatchScheduler : IDisposable
             // keeps its trained frequencies for one that stays inside its trained length.
             long plannedLength = (long)prompt.Length + Math.Min(job.Run.Budget, 16384);
             int reused = 0;
-            bool fromDisk = false;
+            bool fromDisk = false, fromPeer = false;
             var paged = job.Paged;
             job.Paged = null;
             // For the log, when most of a long prompt has to be read: how far the closest kept sequence agreed.
@@ -3676,7 +3689,13 @@ internal sealed partial class BatchScheduler : IDisposable
                 // A prompt whose state is kept part way up is read whole: a reused prefix would have none.
                 bool whole = job.Run.Residual is not null;
                 var (seq, seqAt) = PrefixReuse && !whole ? Reusable(prompt, _engine.Extends(plannedLength), lora) : (null, 0);
-                if (paged is { } p && lora is null && !whole && (seq is null || p.Mark > seqAt))
+                if (lora is null && !whole && RestoreFetched(job, prompt, plannedLength, Math.Max(seqAt, paged?.Mark ?? 0)) is { } sent)
+                {
+                    seq = sent;   // a state read from disk goes back to it below
+                    reused = seq.Position;
+                    fromDisk = fromPeer = true;
+                }
+                if (!fromPeer && paged is { } p && lora is null && !whole && (seq is null || p.Mark > seqAt))
                 {
                     try
                     {
@@ -3787,7 +3806,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             seqNow.Images = Spans(job.Run, reused);
             var (mark, late) = MarksFor(prompt, reused, wanted: job.Prefix is { Capture: true } capture ? capture.Boundary : 0);
-            return new Admission(job, prompt, mark, late, reused, fromDisk, plannedLength, prior, a0);
+            return new Admission(job, prompt, mark, late, reused, fromDisk && !fromPeer, plannedLength, prior, a0);
         }
         catch (Exception e)
         {
@@ -3955,6 +3974,7 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 throw new OperationCanceledException("the request was cancelled while its prompt was read");
             }
+            ServeKeptWork();   // a peer waiting for a kept state does not wait for the whole prompt
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
             {
@@ -4329,13 +4349,25 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             // The batch thread has stopped: what is kept goes to disk, for after a restart. Not a
             // distributed model's: its pages go with the cluster's memberships when it is released.
-            if (_store is { } store && !_engine.IsDistributed)
+            // Under the iteration lock: a peer's request may be copying a kept state (it is refused from here on).
+            bool alone = _iteration.Wait(TimeSpan.FromSeconds(10));
+            try
             {
-                SaveKeptNow(store, "shutting down");
+                if (_store is { } store && !_engine.IsDistributed)
+                {
+                    SaveKeptNow(store, "shutting down");
+                }
+                foreach (var seq in _free.ToList())
+                {
+                    Evict(seq, "shutting down", page: false);
+                }
             }
-            foreach (var seq in _free.ToList())
+            finally
             {
-                Evict(seq, "shutting down", page: false);
+                if (alone)
+                {
+                    _iteration.Release();
+                }
             }
         }
         _store?.Dispose();

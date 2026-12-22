@@ -81,6 +81,9 @@ public sealed class ServerProfile
 
     /// <summary>--kv-restart: conversations in GPU memory are written when the server stops and loaded back after.</summary>
     public bool KvRestart { get; set; }
+
+    /// <summary>--no-kv-peers: conversations are neither fetched from the server's peers nor sent to them.</summary>
+    public bool NoKvPeers { get; set; }
     public bool BatchBf16 { get; set; }
     public bool NoLoopGuard { get; set; }
     public bool FreeToolCalls { get; set; }

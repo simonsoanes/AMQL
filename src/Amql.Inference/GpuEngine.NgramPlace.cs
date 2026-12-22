@@ -318,6 +318,9 @@ public sealed partial class GpuEngine
         return NgramNative.amqe_device_integrated() != 0 ? Math.Max(free, HostMemory().Available) : free;
     }
 
+    /// <summary>The host's available physical memory in bytes; 0 when it cannot be told.</summary>
+    public static long HostMemoryAvailable() => HostMemory().Available;
+
     /// <summary>The host's available and total physical memory, in bytes.</summary>
     internal static (long Available, long Total) HostMemory()
     {
