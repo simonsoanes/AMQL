@@ -1468,12 +1468,20 @@ public sealed partial class WeightLoader
     }
 
     /// <summary>The operand's values as stored, widened to f32 (patched, if a
-    /// patch covers it), never through a BF16-resident copy.</summary>
-    internal float[] StoredValues(OperandRef operand, int rows, int cols)
+    /// patch covers it), never through a BF16-resident copy. A tensor-parallel slice is
+    /// refused, since what a caller quantises from it may differ from the whole tensor's;
+    /// <paramref name="rowsAlone"/> says each row is quantised from its own values only, and
+    /// then a slice of whole rows gives the bits those rows have in the whole.</summary>
+    internal float[] StoredValues(OperandRef operand, int rows, int cols, bool rowsAlone = false)
     {
         Probe(operand);
-        if (_slices is not null && SliceOf(operand) is not null)
+        if (_slices is not null && SliceOf(operand) is { } slice)
         {
+            if (rowsAlone && !slice.Columns)
+            {
+                var (fullRows, fullCols) = CheckSlice(operand, slice, rows, cols);
+                return SlicedValues(operand, rows, cols, fullRows, fullCols, slice);
+            }
             throw new UnsupportedOperatorException(
                 "tensor parallelism: quantising weights at load (AMQL_GPU_FORMAT) — a slice's block scales would differ from the whole tensor's");
         }

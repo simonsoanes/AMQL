@@ -273,7 +273,9 @@ reads through a sliced `WeightLoader`, so the engine's upload code is unchanged:
   the same way (patches are sliced; the coordinator now sends the patch file to every node at the join, see [Weight patches](#weight-patches); before, `--tp` with `--patch` was refused because the nodes
   would each need the patch file);
 - quantising at load (`AMQL_GPU_FORMAT` over a BF16 container) is refused: a slice's NVFP4 scales
-  would differ from the whole tensor's.
+  would differ from the whole tensor's. Int8 rows are the exception: a row's scale is its own peak,
+  so a slice of whole rows gets the whole tensor's codes. An untied head is held that way by default,
+  and divides by vocabulary rows.
 
 **The engine.** `Layer()` is not touched. `Forward` calls `ShardLayer` instead when the engine has a
 role; the coordinator there norms, `Exchange`s the operator (input to the holders, its own partial

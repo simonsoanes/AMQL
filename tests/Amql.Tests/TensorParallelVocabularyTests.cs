@@ -5,6 +5,7 @@ using Amql.Hf;
 using Amql.Inference;
 using Amql.Inference.Distributed;
 using Amql.Merge;
+using Amql.Safetensors;
 using Amql.Vindex3;
 using Xunit;
 using Xunit.Abstractions;
@@ -29,6 +30,7 @@ public class TensorParallelVocabularyTests : IDisposable
 
     private readonly ITestOutputHelper _out;
     private readonly string _kvFormat = GpuEngine.RequestedKvFormat;
+    private readonly bool _int8Head = GpuEngine.Int8UntiedHead;
 
     public TensorParallelVocabularyTests(ITestOutputHelper output)
     {
@@ -36,7 +38,11 @@ public class TensorParallelVocabularyTests : IDisposable
         GpuEngine.RequestedKvFormat = "f32";
     }
 
-    public void Dispose() => GpuEngine.RequestedKvFormat = _kvFormat;
+    public void Dispose()
+    {
+        GpuEngine.RequestedKvFormat = _kvFormat;
+        GpuEngine.Int8UntiedHead = _int8Head;
+    }
 
     private static bool GpuAvailable()
     {
@@ -155,6 +161,39 @@ public class TensorParallelVocabularyTests : IDisposable
         Assert.Equal(4, forms.Count);
     }
 
+    /// <summary>Rows cut from a table and quantised to int8 rows alone have the codes and scales
+    /// those rows have in the whole table, patched or not; columns, and forms whose scales a cut
+    /// could change, are refused.</summary>
+    [Theory]
+    [InlineData("big.bf16", false)]
+    [InlineData("big.bf16", true)]
+    [InlineData("big.f32", false)]
+    public void Int8_Rows_Of_A_Slice_Are_The_Whole_Tables(string tensor, bool patched)
+    {
+        using var dir = new TempDir();
+        using var container = Vindex3Container.Open(SegmentIoTests.WriteContainer(dir));
+        using var store = container.CreateOperandStore();
+        var table = new OperandRef("target.decoder_stack", tensor);
+        var shape = store.ShapeOf(table.ObjectId, table.TensorName);
+        int rows = (int)shape[0], cols = (int)shape[1];
+        WeightPatch? patch = null;
+        if (patched)
+        {
+            var delta = Enumerable.Range(0, rows * cols).Select(i => 0.01f * MathF.Sin(i * 0.7f)).ToArray();
+            patch = WeightPatch.FromEntries([new WeightPatchEntry(table.ObjectId, table.TensorName, shape, delta)]);
+        }
+        var weights = new WeightLoader(store, patch);
+        var (codes, scales) = Int8Rows.Quantize(weights.StoredValues(table, rows, cols, rowsAlone: true), rows, cols);
+        int start = rows / 3, count = rows / 2;
+        var cut = weights.WithSlices(new Dictionary<OperandRef, TensorSlice> { [table] = new TensorSlice(false, start, count) });
+        var (sliceCodes, sliceScales) = Int8Rows.Quantize(cut.StoredValues(table, count, cols, rowsAlone: true), count, cols);
+        Assert.Equal(codes.AsSpan(start * cols, count * cols).ToArray(), sliceCodes);
+        Assert.Equal(scales.AsSpan(start, count).ToArray(), sliceScales);
+        Assert.Throws<UnsupportedOperatorException>(() => cut.StoredValues(table, count, cols));
+        var columns = weights.WithSlices(new Dictionary<OperandRef, TensorSlice> { [table] = new TensorSlice(true, 0, cols / 2) });
+        Assert.Throws<UnsupportedOperatorException>(() => columns.StoredValues(table, rows, cols / 2, rowsAlone: true));
+    }
+
     // ── clusters with a divided head ────────────────────────────────────────
 
     /// <summary>Edits the head of the container's system graph (every surface that has one).</summary>
@@ -218,6 +257,8 @@ public class TensorParallelVocabularyTests : IDisposable
         { "qwen3", new[] { 1.0, 1.0 }, "padded" },
         { "qwen3", new[] { 0.0, 1.0, 1.0 }, "none padded" },
         { "qwen3", new[] { 1.0, 1.0 }, "nvfp4" },               // 4-bit rows of the head
+        { "qwen3", new[] { 1.0, 1.0 }, "int8" },                // the default form of an untied head: int8 rows
+        { "qwen3", new[] { 0.0, 1.0, 1.0 }, "none int8" },
         { "gemma4-moe", new[] { 1.0, 1.0, 1.0 }, "" },          // tied, softcapping
         { "gemma4-moe", new[] { 0.02, 1.0, 1.0 }, "small" },    // tied, some rows on the coordinator: lookups on the host
         { "gemma4-moe", new[] { 0.0, 1.0, 1.0 }, "none" },
@@ -242,6 +283,7 @@ public class TensorParallelVocabularyTests : IDisposable
         using var dir = new TempDir();
         string containerDir = Encode(dir, family);
         bool none = variant.Contains("none");
+        GpuEngine.Int8UntiedHead = variant.Contains("int8");   // off for the test run (TestDefaults), on in a server
         if (variant.Contains("post"))
         {
             EditHead(containerDir, h =>
@@ -333,6 +375,10 @@ public class TensorParallelVocabularyTests : IDisposable
             using var session = new DecodeSession(plan, store);
             var local = session.DeviceEngine()!;
             tp.ExactPrefill = local.ExactPrefill = true;
+            if (variant.Contains("int8"))
+            {
+                Assert.Equal((none ? 0 : 1, 1), (tp.Int8Matrices, local.Int8Matrices));
+            }
 
             var (ids, _) = ArchZooTests.Golden(family);
             ids = ids.Select(t => t % plan.Output!.VocabSize).ToArray();

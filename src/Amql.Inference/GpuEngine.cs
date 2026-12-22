@@ -4864,7 +4864,8 @@ public sealed partial class GpuEngine : IDisposable
         {
             return hit;
         }
-        var values = weights.StoredValues(operand, rows, cols);
+        // An int8 row's scale is its own peak, so a node's rows of a divided head take the whole head's codes.
+        var values = weights.StoredValues(operand, rows, cols, rowsAlone: int8);
         if (int8)
         {
             var (codes, rowScale) = Int8Rows.Quantize(values, rows, cols);
