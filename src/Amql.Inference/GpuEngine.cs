@@ -2222,6 +2222,16 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (rows < n)
         {
+            // Every layer's state and history in one launch: apart, the copies' calls take the host
+            // longer than the device takes to move them.
+            List<IntPtr> to = [], from = [];
+            List<nuint> sizes = [];
+            void Restore(IntPtr dst, IntPtr snap, long size)
+            {
+                to.Add(dst);
+                from.Add(snap + (nint)((rows - 1) * size));
+                sizes.Add((nuint)size);
+            }
             for (int i = 0; i < _layers.Length; i++)
             {
                 if (seq.State[i] == IntPtr.Zero)
@@ -2229,10 +2239,10 @@ public sealed partial class GpuEngine : IDisposable
                     continue;
                 }
                 long sb = _layers[i].StateBytes, cb = _layers[i].ConvHistoryBytes;
-                Check(Native.amqe_copy_async(_engine, seq.State[i], seq.SnapState![i] + (nint)((rows - 1) * sb), (nuint)sb, 3), "accept");
+                Restore(seq.State[i], seq.SnapState![i], sb);
                 if (seq.Conv[i] != IntPtr.Zero)
                 {
-                    Check(Native.amqe_copy_async(_engine, seq.Conv[i], seq.SnapConv![i] + (nint)((rows - 1) * cb), (nuint)cb, 3), "accept");
+                    Restore(seq.Conv[i], seq.SnapConv![i], cb);
                 }
             }
             for (int i = 0; i < _layers.Length; i++)
@@ -2242,9 +2252,10 @@ public sealed partial class GpuEngine : IDisposable
                     continue;
                 }
                 var ng = _layers[i].Ngram!;
-                Check(Native.amqe_copy_async(_engine, seq.NgramTok[i], seq.SnapNgramTok![i] + (nint)((rows - 1) * ng.TokBytes), (nuint)ng.TokBytes, 3), "accept");
-                Check(Native.amqe_copy_async(_engine, seq.NgramConv[i], seq.SnapNgramConv![i] + (nint)((rows - 1) * ng.ConvBytes), (nuint)ng.ConvBytes, 3), "accept");
+                Restore(seq.NgramTok[i], seq.SnapNgramTok![i], ng.TokBytes);
+                Restore(seq.NgramConv[i], seq.SnapNgramConv![i], ng.ConvBytes);
             }
+            Check(Native.amqe_copy_many(_engine, [.. to], [.. from], [.. sizes], to.Count), "accept");
             Check(Native.amqe_set_int(_engine, seq.Pos, seq.VerifyFrom + rows), "accept");
             if (seq.WinPos != IntPtr.Zero)
             {
@@ -5379,6 +5390,7 @@ public sealed partial class GpuEngine : IDisposable
         [DllImport(Lib)] public static extern int amqe_upload(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
         [DllImport(Lib)] public static extern int amqe_download(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
         [DllImport(Lib)] public static extern int amqe_copy_async(IntPtr e, IntPtr dst, IntPtr src, nuint bytes, int kind);
+        [DllImport(Lib)] public static extern int amqe_copy_many(IntPtr e, IntPtr[] dst, IntPtr[] src, nuint[] bytes, int n);
         [DllImport(Lib)] public static extern int amqe_memset(IntPtr e, IntPtr dst, int value, nuint bytes);
         [DllImport(Lib)] public static extern int amqe_sync(IntPtr e);
         [DllImport(Lib)] public static extern int amqe_stream_mark(IntPtr e);

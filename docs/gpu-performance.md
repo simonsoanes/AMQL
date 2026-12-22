@@ -470,7 +470,9 @@ small. The engine runs projections stored at 4 bits as they are stored.
   | `HYPER=mxfp8` | 8.912 | 0.083 / 0.314 | 87.9% | |
 
   The int8 head is nearly free; the MXFP8 mixes are not (basalt reports ~0.002 for
-  FP8 rows with a scale a row, so a row scale or int8 rows may do better there).
+  FP8 rows with a scale a row). Neither int8 rows nor MXFP8 is worth building there: the
+  8-bit read is no faster, and most of that KL is what any last-bit change to these weights
+  gives ([measured](qwen4-speed-plan.md#decode)).
   `quantise compare` takes `<dir>@head=int8|nvfp4|bf16` and `<dir>@hyper=mxfp8|bf16`.
 - **Decode** decodes FP4 in registers. A lane loads 16 bytes (32 elements) a step,
   and a byte permute turns four elements at a time into f32s: E2M1's magnitudes

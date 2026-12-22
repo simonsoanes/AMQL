@@ -600,6 +600,15 @@ static int route_rows_gemm(Engine* e, const MoeRouteArgs& a, int wType, int rows
     return ok(cudaGetLastError());
 }
 
+/// 1 when this engine's steps can take the split router (its scores are made), 0 when a
+/// step recorded now would keep the one-block kernel. For tests.
+AMQE_EXPORT int amqe_moe_route_splits(Engine* e)
+{ AMQL_BIND_DEVICE();
+    std::lock_guard<std::mutex> lock(gRouteMutex);
+    auto it = gRouteScores.find(e);
+    return it != gRouteScores.end() && it->second ? 1 : 0;
+}
+
 /// Each row's topK experts and their weights. With inNormW, normed[r] = x[r]
 /// normalised by it (what the experts read, when the router reads x itself).
 AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
@@ -613,6 +622,10 @@ AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts,
     if (smem > 44 * 1024) return -101;
     const int threads = experts > 64 ? 1024 : experts > 32 ? 512 : 256;
     const int per = route_split();
+    // The split router's scores, made on the first routed pass of any size and before any path
+    // returns: a prompt comes first, and a captured step can't allocate, so it would keep the
+    // one-block kernel (~19 us a layer against ~9) for as long as its graph lives.
+    if (per > 0 && experts > per && experts <= kRouteExperts) route_scores(e);
     const bool plain = (wType == 0 || wType == 1) && a.normEps == 0.f && !a.inScale && !a.inNormW;   // x as it lies
     if (rows >= 9 && plain && !e->prefillF32 && route_tile_from() == 0 && route_gemm())   // the exact prompt path keeps its sums
     {
@@ -635,8 +648,6 @@ AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts,
             return ok(cudaGetLastError());
         }
     }
-    // Made on the first routed pass of any size (a prompt, before any step is captured).
-    if (per > 0 && experts > per && experts <= kRouteExperts) route_scores(e);
     if (per > 0 && rows <= kRouteRows && experts > per && experts <= kRouteExperts && (wType == 0 || wType == 1))
     {
         if (float* scores = route_scores(e))
@@ -1097,6 +1108,13 @@ __global__ void __launch_bounds__(256) moe_mix_kernel(MoeMixArgs a)
 
 __device__ __forceinline__ int moe_swz(int u) { return u ^ ((u >> 3) & 7); }
 
+// The block scales of a lane's 32 elements from idx, fetched as one, and the one for its
+// group of eight t. Weights are never written, so both kernels fetch before they need them.
+__device__ __forceinline__ unsigned moe_scales(const Fp4Nv*, const unsigned char* s, long long idx) { return __ldg(reinterpret_cast<const unsigned short*>(s + (idx >> 4))); }
+__device__ __forceinline__ unsigned moe_scales(const Fp4Mx*, const unsigned char* s, long long idx) { return __ldg(s + (idx >> 5)); }
+__device__ __forceinline__ float moe_scale_of(const Fp4Nv*, unsigned b, int t) { return e4m3_value((unsigned char)(t < 2 ? b & 0xff : b >> 8)); }
+__device__ __forceinline__ float moe_scale_of(const Fp4Mx*, unsigned b, int) { return e8m0_value((unsigned char)b); }
+
 // The gate and up products of one pair a group (a step's few rows), 4-bit
 // weights, as moe_gemv_kernel<WT, 1, RW, GLU> computes them.
 template <typename WT, int RW, bool GLU>
@@ -1124,11 +1142,30 @@ __global__ void __launch_bounds__(256) moe_gemv_sx_kernel(MoeGemvArgs a)
             base[s][q] = (rowBase0 + jj + (s ? a.n : 0)) * k;
         }
     pdl_trigger();
+    const bool live = jb < a.n;
+    uint4 packs[S][RW];
+    unsigned scales[S][RW];
+    auto fetch = [&](int c0, uint4 (&p)[S][RW], unsigned (&b)[S][RW])
+    {
+        #pragma unroll
+        for (int s = 0; s < S; s++)
+            #pragma unroll
+            for (int q = 0; q < RW; q++)
+            {
+                if (live && c0 < k)
+                {
+                    p[s][q] = __ldg(reinterpret_cast<const uint4*>(static_cast<const unsigned char*>(a.w) + ((base[s][q] + c0) >> 1)));
+                    b[s][q] = moe_scales(W, a.wScales, base[s][q] + c0);
+                }
+                else { p[s][q] = make_uint4(0, 0, 0, 0); b[s][q] = 0; }
+            }
+    };
     pdl_wait();
+    fetch(lane * E, packs, scales);
     const float* xr = a.x + (long long)(g / a.xDiv) * a.ldx;
     for (int i = threadIdx.x; i < k4; i += blockDim.x) mxs[moe_swz(i)] = reinterpret_cast<const float4*>(xr)[i];
     __syncthreads();
-    if (jb >= a.n) return;
+    if (!live) return;
     float acc[S][RW];
     #pragma unroll
     for (int s = 0; s < S; s++)
@@ -1137,12 +1174,9 @@ __global__ void __launch_bounds__(256) moe_gemv_sx_kernel(MoeGemvArgs a)
     #pragma unroll 2
     for (int c0 = lane * E; c0 < k; c0 += 32 * E)
     {
-        uint4 packs[S][RW];
-        #pragma unroll
-        for (int s = 0; s < S; s++)
-            #pragma unroll
-            for (int q = 0; q < RW; q++)
-                packs[s][q] = __ldg(reinterpret_cast<const uint4*>(static_cast<const unsigned char*>(a.w) + ((base[s][q] + c0) >> 1)));
+        uint4 np[S][RW];
+        unsigned ns[S][RW];
+        fetch(c0 + 32 * E, np, ns);   // the next run on its way while this one is summed
         #pragma unroll
         for (int t = 0; t < E / 8; t++)
         {
@@ -1156,7 +1190,7 @@ __global__ void __launch_bounds__(256) moe_gemv_sx_kernel(MoeGemvArgs a)
                     float wv[8];
                     const uint4 p = packs[s][q];
                     decode8_e2m1(t == 0 ? p.x : t == 1 ? p.y : t == 2 ? p.z : p.w, wv);
-                    const float gsc = fp4_block_scale(W, a.wScales, base[s][q] + c);
+                    const float gsc = moe_scale_of(W, scales[s][q], t);
                     float v = wv[0] * x0.x;
                     v = fmaf(wv[1], x0.y, v);
                     v = fmaf(wv[2], x0.z, v); v = fmaf(wv[3], x0.w, v);
@@ -1165,6 +1199,10 @@ __global__ void __launch_bounds__(256) moe_gemv_sx_kernel(MoeGemvArgs a)
                     acc[s][q] = fmaf(gsc, v, acc[s][q]);
                 }
         }
+        #pragma unroll
+        for (int s = 0; s < S; s++)
+            #pragma unroll
+            for (int q = 0; q < RW; q++) { packs[s][q] = np[s][q]; scales[s][q] = ns[s][q]; }
     }
     float* y = a.y + (long long)g * a.n;
     #pragma unroll
@@ -1226,9 +1264,13 @@ __global__ void __launch_bounds__(256) moe_mix_sx_kernel(MoeMixArgs a)
         for (int c0 = li * E; c0 < k; c0 += 32 * E)
         {
             uint4 packs[4];
+            unsigned scales[4];
             #pragma unroll
             for (int v = 0; v < 4; v++)
+            {
                 packs[v] = __ldg(reinterpret_cast<const uint4*>(static_cast<const unsigned char*>(a.w) + ((rowAt[v] + c0) >> 1)));
+                scales[v] = moe_scales(W, a.wScales, rowAt[v] + c0);
+            }
             #pragma unroll
             for (int v = 0; v < 4; v++)
             {
@@ -1242,7 +1284,7 @@ __global__ void __launch_bounds__(256) moe_mix_sx_kernel(MoeMixArgs a)
                     float wv[8];
                     const uint4 p = packs[v];
                     decode8_e2m1(uu == 0 ? p.x : uu == 1 ? p.y : uu == 2 ? p.z : p.w, wv);
-                    const float gsc = fp4_block_scale(W, a.wScales, rowAt[v] + c);
+                    const float gsc = moe_scale_of(W, scales[v], uu);
                     float s = wv[0] * x0.x;
                     s = fmaf(wv[1], x0.y, s);
                     s = fmaf(wv[2], x0.z, s); s = fmaf(wv[3], x0.w, s);

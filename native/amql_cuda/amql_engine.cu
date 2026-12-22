@@ -112,6 +112,60 @@ AMQE_EXPORT int amqe_copy_async(Engine* e, void* dst, const void* src, size_t by
     return ok(cudaMemcpyAsync(dst, src, bytes, (cudaMemcpyKind)kind, e->stream));
 }
 
+// Several copies on the device in one launch: a rewind restores a state and a history a
+// layer, and as many separate copies cost the host more than the device spends moving the bytes.
+constexpr int COPY_MANY = 128;                 // copies a launch (its arguments stay under 4 KB)
+constexpr size_t COPY_MANY_CHUNK = 32 * 1024;  // bytes a block
+struct CopyManyArgs
+{
+    uint4* dst[COPY_MANY]; const uint4* src[COPY_MANY];
+    unsigned end[COPY_MANY];                   // the blocks of copies 0..i
+    unsigned units[COPY_MANY];                 // 16-byte units of copy i
+    int n;
+};
+__global__ void copy_many_kernel(const CopyManyArgs a)
+{
+    pdl_enter();
+    int i = 0;
+    while (i < a.n - 1 && blockIdx.x >= a.end[i]) i++;
+    const unsigned first = (blockIdx.x - (i ? a.end[i - 1] : 0)) * (unsigned)(COPY_MANY_CHUNK / 16);
+    const unsigned last = min(a.units[i], first + (unsigned)(COPY_MANY_CHUNK / 16));
+    for (unsigned u = first + threadIdx.x; u < last; u += blockDim.x) a.dst[i][u] = a.src[i][u];
+}
+
+/// n device copies in the stream's order, as one launch where they allow it (16-byte aligned
+/// and sized); no copy's destination may overlap another's source or destination.
+AMQE_EXPORT int amqe_copy_many(Engine* e, void* const* dst, const void* const* src, const size_t* bytes, int n)
+{ AMQL_BIND_DEVICE();
+    CopyManyArgs a;
+    a.n = 0;
+    unsigned blocks = 0;
+    auto flush = [&]()
+    {
+        if (a.n > 0) launch(copy_many_kernel, blocks, 256, 0, e->stream, a);
+        a.n = 0;
+        blocks = 0;
+        return ok(cudaGetLastError());
+    };
+    for (int i = 0; i < n; i++)
+    {
+        if (bytes[i] == 0) continue;
+        if (((reinterpret_cast<uintptr_t>(dst[i]) | reinterpret_cast<uintptr_t>(src[i]) | bytes[i]) & 15) != 0 || bytes[i] / 16 > 0xffffffffull)
+        {
+            const int rc = ok(cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyDeviceToDevice, e->stream));
+            if (rc) return rc;
+            continue;
+        }
+        a.dst[a.n] = static_cast<uint4*>(dst[i]);
+        a.src[a.n] = static_cast<const uint4*>(src[i]);
+        a.units[a.n] = (unsigned)(bytes[i] / 16);
+        blocks += (unsigned)((bytes[i] + COPY_MANY_CHUNK - 1) / COPY_MANY_CHUNK);
+        a.end[a.n++] = blocks;
+        if (a.n == COPY_MANY) if (const int rc = flush()) return rc;
+    }
+    return flush();
+}
+
 AMQE_EXPORT int amqe_memset(Engine* e, void* dst, int value, size_t bytes)
 { AMQL_BIND_DEVICE();
     return ok(cudaMemsetAsync(dst, value, bytes, e->stream));
@@ -680,9 +734,13 @@ __device__ __forceinline__ float multi_warp_sum(float (&v)[N], int lane)
 
 __host__ __device__ constexpr int pow2_at_least(int x) { return x <= 1 ? 1 : x <= 2 ? 2 : x <= 4 ? 4 : x <= 8 ? 8 : x <= 16 ? 16 : 32; }
 __host__ __device__ constexpr int log2_of(int x) { return x <= 1 ? 0 : 1 + log2_of(x / 2); }
-// Warps a block and output rows a warp (measured on an RTX 5090 over k = 512-4096).
-__host__ __device__ constexpr int gemv_sx_warps(int R, int split, bool glu) { return !glu && (R >= 5 || (R == 4 && split > 1)) ? 16 : 8; }
-__host__ __device__ constexpr int gemv_sx_rw(int R, int split, bool glu) { return split > 1 && R >= 2 && R <= 4 && !glu ? 4 : 2; }
+// Warps a block and output rows a warp (measured on an RTX 5090 over k = 2048-6144).
+__host__ __device__ constexpr int gemv_sx_warps(int R, int split, bool glu) { return !glu && R >= 4 && split > 1 ? 16 : 8; }
+__host__ __device__ constexpr int gemv_sx_rw(int R, int split, bool glu) { return split > 1 && R >= 2 && R <= 3 && !glu ? 4 : 2; }
+// Blocks an SM. Every block stages all of x, so past a few KB of it more blocks than an SM
+// runs at once read x again for a few outputs each (at 5 rows by 4,096, five times the
+// bytes of the weights): fewer blocks loop over the outputs instead.
+static int gemv_sx_blocks_per_sm(size_t smem) { return smem <= 8 * 1024 ? 4 : smem <= 48 * 1024 ? 2 : 1; }
 constexpr int kGemvSxSmem = 96 * 1024;   // x of R rows, R·k f32s; past it gemv_kernel runs
 int gGemvSharedX = -1;   // -1: AMQE_GEMV_SHARED_X decides (0 turns it off); amqe_set_shared_x sets it
 
@@ -944,8 +1002,7 @@ static void launch_gemv_sx_kernel(Engine* e, const GemvArgs& a, size_t smem)
     constexpr int warps = gemv_sx_warps(R, SPLIT, GLU);
     constexpr int group = warps / SPLIT * gemv_sx_rw(R, SPLIT, GLU);
     const long long groups = ((long long)a.n + group - 1) / group;
-    // A wide matrix (a head) loops its blocks over rows rather than staging x for each.
-    const long long cap = (long long)sm_count() * (warps == 16 ? 4 : 8);
+    const long long cap = (long long)sm_count() * gemv_sx_blocks_per_sm(smem);
     launch(kernel, (int)(groups < cap ? groups : cap), warps * 32, smem, e->stream, a);
 }
 
@@ -979,7 +1036,17 @@ static bool launch_gemv_sx(Engine* e, const GemvArgs& a, int rows, int split, bo
         if (a.normW && !rmsNorm) return false;
         if ((a.k & 31) != 0 || (a.ldx & 3) != 0 || (reinterpret_cast<uintptr_t>(a.x) & 15) != 0) return false;
         const size_t smem = (size_t)rows * a.k * sizeof(float);
-        if (smem > (size_t)kGemvSxSmem) return false;
+        if (smem > (size_t)kGemvSxSmem)
+        {
+            // Too wide for every row at once: four rows, then the rest. A row's sums do not
+            // depend on the rows beside it, and the second launch finds the weights in L2.
+            if (rows <= 4 || (size_t)4 * a.k * sizeof(float) > (size_t)kGemvSxSmem) return false;
+            GemvArgs rest = a;
+            rest.x += 4LL * a.ldx;
+            rest.y += 4LL * a.ldy;
+            if (a.residual) rest.residual += 4LL * a.ldr;
+            return launch_gemv_sx<WT>(e, a, 4, split, rmsNorm) && launch_gemv_sx<WT>(e, rest, rows - 4, split, rmsNorm);
+        }
         const bool glu = a.glu != 0;
 #define GEMV_SX(SP) \
         if (rmsNorm) { if (glu) launch_gemv_sx_rows<WT, SP, true, true>(e, a, rows, smem); else launch_gemv_sx_rows<WT, SP, true, false>(e, a, rows, smem); } \
@@ -3742,16 +3809,12 @@ __global__ void gdn_prep_kernel(const float* conv, int keyDim, int convDim, int 
 // value columns); four lanes share a column, each holding a quarter of its
 // key rows of the state in registers, so no barrier sits inside the loop.
 //   S ← decay·S;  δ = β·(v − Sᵀk);  S ← S + k ⊗ δ;  o = Sᵀq / √K
-// FUSED (decode): one block covers the whole head and applies the z-gated
-// RMSNorm itself — a barrier per row, which a few rows can afford.
-template <int KD, bool FUSED>
-__global__ void __launch_bounds__(FUSED ? 512 : 128) gdn_scan_kernel(const float* conv, const float* qk, const float* gb,
-    int rows, int keyDim, int convDim, int nk, int nv, int vd, float* state, float* out, int valueDim,
-    const float* proj, int ldp, int zOff, const float* normW, float normEps, float* stateSnap, int gateAct)
+template <int KD>
+__global__ void __launch_bounds__(128) gdn_scan_kernel(const float* conv, const float* qk, const float* gb,
+    int rows, int keyDim, int convDim, int nk, int nv, int vd, float* state, float* out, int valueDim)
 {
     pdl_enter();
     constexpr int KP = KD / 4;
-    __shared__ float red[32];
     int h = blockIdx.x;
     int col = blockIdx.y * 32 + (threadIdx.x >> 2);
     int part = threadIdx.x & 3;
@@ -3803,29 +3866,122 @@ __global__ void __launch_bounds__(FUSED ? 512 : 128) gdn_scan_kernel(const float
         o += __shfl_xor_sync(0xffffffffu, o, 1);
         o += __shfl_xor_sync(0xffffffffu, o, 2);
         o *= qScale;
-        if (FUSED)
+        if (part == 0) out[(long long)r * valueDim + h * vd + col] = o;
+    }
+    #pragma unroll
+    for (int i = 0; i < KP; i++) st[(long long)(part * KP + i) * vd + col] = S[i];
+}
+
+// A few rows (decode, a verify): the recurrence with the z-gated RMSNorm in it, one block a head.
+// Every row's q, k, v and gate are staged in shared memory at the start, so no row waits on
+// global memory, and the rows' z-gated RMS norms, which nothing in the recurrence reads, are
+// formed together after the last row: one set of barriers for the pass, not one a row. Every
+// sum keeps its order, so each value is the same bits at any row count (a verify's rows match one-row steps).
+constexpr int kGdnFewRows = 8;
+struct GdnFewArgs
+{
+    const float* conv; const float* qk; const float* gb;
+    int rows, keyDim, convDim, nk, nv, vd;
+    float* state; float* out; int valueDim;
+    const float* proj; int ldp, zOff;
+    const float* normW; float normEps; float* stateSnap; int gateAct;
+};
+
+template <int KD>
+__global__ void __launch_bounds__(512) gdn_scan_few_kernel(GdnFewArgs a)
+{
+    pdl_enter();
+    constexpr int KP = KD / 4, VM = 128;             // the launch's vd * 4 <= 512
+    __shared__ float4 ks[kGdnFewRows][KP], qs[kGdnFewRows][KP];
+    __shared__ float vs[kGdnFewRows][VM], os[kGdnFewRows][VM], sums[kGdnFewRows][32], db[kGdnFewRows][2];
+    const int rows = a.rows, vd = a.vd, nv = a.nv;
+    const int h = blockIdx.x, col = threadIdx.x >> 2, part = threadIdx.x & 3;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int kh = h / (nv / a.nk);
+    for (int i = threadIdx.x; i < rows * KP; i += blockDim.x)
+    {
+        const int r = i / KP, c = i % KP;
+        const float* qr = a.qk + (long long)r * 2 * a.keyDim + kh * KD;
+        ks[r][c] = reinterpret_cast<const float4*>(qr + a.keyDim)[c];
+        qs[r][c] = reinterpret_cast<const float4*>(qr)[c];
+    }
+    for (int i = threadIdx.x; i < rows * vd; i += blockDim.x)
+    {
+        const int r = i / vd, c = i % vd;
+        vs[r][c] = a.conv[(long long)r * a.convDim + 2 * a.keyDim + h * vd + c];
+    }
+    if (threadIdx.x < 2 * rows) db[threadIdx.x >> 1][threadIdx.x & 1] = a.gb[(long long)(threadIdx.x >> 1) * 2 * nv + (threadIdx.x & 1) * nv + h];
+    float S[KP];
+    float* st = a.state + (long long)h * KD * vd;
+    #pragma unroll
+    for (int i = 0; i < KP; i++) S[i] = st[(long long)(part * KP + i) * vd + col];
+    const float qScale = rsqrtf((float)KD);
+    __syncthreads();
+    for (int r = 0; r < rows; r++)
+    {
+        const float decay = db[r][0], beta = db[r][1];
+        float kv[KP];
+        #pragma unroll
+        for (int i = 0; i < KP; i += 4)
         {
-            float ss = block_sum(part == 0 ? o * o : 0.f, red);
-            if (part == 0)
-            {
-                float z = proj[(long long)r * ldp + zOff + h * vd + col];
-                out[(long long)r * valueDim + h * vd + col] = o * rsqrtf(ss / vd + normEps) * normW[col] * (gateAct ? sigmoidf_(z) : silu(z));
-            }
+            const float4 x = ks[r][(part * KP + i) >> 2];
+            kv[i] = x.x; kv[i + 1] = x.y; kv[i + 2] = x.z; kv[i + 3] = x.w;
         }
-        else if (part == 0)
+        float m0 = 0.f, m1 = 0.f;
+        #pragma unroll
+        for (int i = 0; i < KP; i += 2)
         {
-            out[(long long)r * valueDim + h * vd + col] = o;
+            S[i] *= decay; S[i + 1] *= decay;
+            m0 = fmaf(S[i], kv[i], m0);
+            m1 = fmaf(S[i + 1], kv[i + 1], m1);
         }
+        float kvMem = m0 + m1;
+        kvMem += __shfl_xor_sync(0xffffffffu, kvMem, 1);
+        kvMem += __shfl_xor_sync(0xffffffffu, kvMem, 2);
+        const float delta = (vs[r][col] - kvMem) * beta;
+        float o0 = 0.f, o1 = 0.f;
+        #pragma unroll
+        for (int i = 0; i < KP; i += 4)
+        {
+            const float4 q = qs[r][(part * KP + i) >> 2];
+            S[i] = fmaf(kv[i], delta, S[i]); S[i + 1] = fmaf(kv[i + 1], delta, S[i + 1]);
+            S[i + 2] = fmaf(kv[i + 2], delta, S[i + 2]); S[i + 3] = fmaf(kv[i + 3], delta, S[i + 3]);
+            o0 = fmaf(S[i], q.x, o0); o1 = fmaf(S[i + 1], q.y, o1);
+            o0 = fmaf(S[i + 2], q.z, o0); o1 = fmaf(S[i + 3], q.w, o1);
+        }
+        float o = o0 + o1;
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+        o *= qScale;
+        if (part == 0) os[r][col] = o;
+        const float ss = warp_sum(part == 0 ? o * o : 0.f);
+        if (lane == 0) sums[r][warp] = ss;
         // The state after row r, for a verify that keeps only rows 0..r.
-        if (stateSnap && r < rows - 1)
+        if (a.stateSnap && r < rows - 1)
         {
-            float* sn = stateSnap + (long long)r * nv * KD * vd + (long long)h * KD * vd;
+            float* sn = a.stateSnap + (long long)r * nv * KD * vd + (long long)h * KD * vd;
             #pragma unroll
             for (int i = 0; i < KP; i++) sn[(long long)(part * KP + i) * vd + col] = S[i];
         }
     }
     #pragma unroll
     for (int i = 0; i < KP; i++) st[(long long)(part * KP + i) * vd + col] = S[i];
+    __syncthreads();
+    // block_sum's second half for every row at once: a warp a row.
+    const int warps = (blockDim.x + 31) >> 5;
+    for (int r = warp; r < rows; r += warps)
+    {
+        const float t = warp_sum(lane < warps ? sums[r][lane] : 0.f);
+        if (lane == 0) sums[r][0] = t;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < rows * vd; i += blockDim.x)
+    {
+        const int r = i / vd, c = i % vd;
+        const float z = a.proj[(long long)r * a.ldp + a.zOff + h * vd + c];
+        a.out[(long long)r * a.valueDim + h * vd + c] =
+            os[r][c] * rsqrtf(sums[r][0] / vd + a.normEps) * a.normW[c] * (a.gateAct ? sigmoidf_(z) : silu(z));
+    }
 }
 
 // The recurrence over a prompt: the same arithmetic as gdn_scan_kernel, laid
@@ -4454,20 +4610,17 @@ AMQE_EXPORT int amqe_gdn(Engine* e, const float* proj, int ldp, int rows, int ke
         launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps, gateAct);
         return ok(cudaGetLastError());
     }
-    dim3 grid(nv, fused ? 1 : vd / 32);
-    int threads = fused ? vd * 4 : 128;
-    if (kd == 128)
+    if (fused)
     {
-        if (fused) launch(gdn_scan_kernel<128, true>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct);
-        else launch(gdn_scan_kernel<128, false>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct);
+        const GdnFewArgs a{ conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct };
+        if (kd == 128) launch(gdn_scan_few_kernel<128>, nv, vd * 4, 0, e->stream, a);
+        else launch(gdn_scan_few_kernel<64>, nv, vd * 4, 0, e->stream, a);
+        return ok(cudaGetLastError());
     }
-    else
-    {
-        if (fused) launch(gdn_scan_kernel<64, true>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct);
-        else launch(gdn_scan_kernel<64, false>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct);
-    }
-    if (!fused)
-        launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps, gateAct);
+    const dim3 grid(nv, vd / 32);
+    if (kd == 128) launch(gdn_scan_kernel<128>, grid, 128, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim);
+    else launch(gdn_scan_kernel<64>, grid, 128, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim);
+    launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps, gateAct);
     return ok(cudaGetLastError());
 }
 

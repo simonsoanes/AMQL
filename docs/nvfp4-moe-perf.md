@@ -504,7 +504,9 @@ each verify row equal to its step. The fixtures' expert width (32) is below what
 `moe_mix_sx_kernel` takes, so that kernel is held only by the microbench and by
 the real container's tokens and checksum.
 
-**Not done.** Block attention (+0.49 ms over 3 extra rows) is latency-bound,
+**Done since (2026-12-22),** with block attention, the scan and the gated read's shape:
+see [the speed plan's decode section](qwen4-speed-plan.md#decode). As it stood on 2026-12-10:
+block attention (+0.49 ms over 3 extra rows) is latency-bound,
 one block a (head, row, split) with a serial pass over the keys, and wants a
 rewrite; the GDN scan's growth is mostly its per-row state snapshots for the
 rewind; the gated read's down and up kernels (+0.57 ms together) are the next

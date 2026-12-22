@@ -459,13 +459,112 @@ __device__ __forceinline__ float sx_softcapped(float s, float softcap)
     return softcap > 0.f ? softcap * tanhf(s / softcap) : s;
 }
 
+// Where a listed key's row starts and how to read it. A value takes a code, a block scale and
+// its head's scale in NVFP4, so the row and the head's scale are found once a key, and the
+// loops below fetch a group of values before they add them: waiting for each load in turn was
+// most of this kernel's time. The sums keep their order, so the values are sx_kv_at's bits.
+constexpr int SX_AHEAD = 8;    // keys whose values are fetched together
+enum { SX_ROWS_F32 = 0, SX_ROWS_F16 = 1, SX_ROWS_NV4 = 2, SX_ROWS_MIXED = 3 };
+
+template <int MODE>
+struct SxValue
+{
+    // One value's fetched bytes, and its decode.
+    float f; unsigned int code, scale;
+    __device__ __forceinline__ void fetch(const float* cache, long long key, int col, int kvDim, int d, int exact)
+    {
+        if constexpr (MODE == SX_ROWS_F32) f = cache[key * kvDim + col];
+        else if constexpr (MODE == SX_ROWS_F16) code = reinterpret_cast<const unsigned short*>(cache)[key * kvDim + col];
+        else if constexpr (MODE == SX_ROWS_NV4)
+        {
+            const unsigned char* row = reinterpret_cast<const unsigned char*>(cache) + sx_row_at(key, exact, kvDim, kvDim / d);
+            code = row[col >> 1];
+            scale = row[kvDim / 2 + (col >> 4)];
+        }
+        else f = sx_kv_at<true>(cache, key, col, kvDim, d, exact);
+    }
+    __device__ __forceinline__ float value(int col, float headScale) const
+    {
+        if constexpr (MODE == SX_ROWS_F16)
+        {
+            const unsigned short u = (unsigned short)code;
+            return __half2float(*reinterpret_cast<const __half*>(&u));
+        }
+        else if constexpr (MODE == SX_ROWS_NV4) return sx_e2m1((code >> ((col & 1) << 2)) & 15u) * (e4m3_value((unsigned char)scale) * headScale);
+        else return f;
+    }
+};
+
+struct BlockAttnRun
+{
+    const float* kCache; const float* vCache; const float* q;
+    int n, kvh, kvDim, d, exact, lane, warp;
+    float scale, softcap;
+};
+
+template <int MODE, int DPL>
+__device__ __forceinline__ void block_attention_scores(const BlockAttnRun& t, const int* keyOf, const float* kHead, float* sp)
+{
+    const int lane = t.lane, D = t.d;
+    float qv[DPL];
+    #pragma unroll
+    for (int i = 0; i < DPL; i++) qv[i] = lane + 32 * i < D ? t.q[lane + 32 * i] : 0.f;
+    for (int j0 = t.warp * 4; j0 < t.n; j0 += SX_THREADS / 32 * 4)
+    {
+        SxValue<MODE> x[4][DPL];
+        float hs[4], s[4];
+        #pragma unroll
+        for (int u = 0; u < 4; u++)
+        {
+            const int j = min(j0 + u, t.n - 1);
+            const long long key = keyOf[j];
+            hs[u] = MODE == SX_ROWS_NV4 ? kHead[j] : 0.f;
+            #pragma unroll
+            for (int i = 0; i < DPL; i++) x[u][i].fetch(t.kCache, key, t.kvh * D + min(lane + 32 * i, D - 1), t.kvDim, D, t.exact);
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; u++)
+        {
+            s[u] = 0.f;
+            #pragma unroll
+            for (int i = 0; i < DPL; i++)
+                if (lane + 32 * i < D) s[u] = fmaf(qv[i], x[u][i].value(t.kvh * D + lane + 32 * i, hs[u]), s[u]);
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; u++)
+        {
+            float v = warp_sum(s[u]) * t.scale;
+            if (lane == 0 && j0 + u < t.n) sp[j0 + u] = sx_softcapped(v, t.softcap);
+        }
+    }
+}
+
+template <int MODE>
+__device__ __forceinline__ void block_attention_values(const BlockAttnRun& t, const int* keyOf, const float* vHead, const float* sp, float* out)
+{
+    for (int c = threadIdx.x; c < t.d; c += blockDim.x)
+    {
+        const int col = t.kvh * t.d + c;
+        float acc = 0.f;
+        for (int j0 = 0; j0 < t.n; j0 += SX_AHEAD)
+        {
+            SxValue<MODE> x[SX_AHEAD];
+            #pragma unroll
+            for (int u = 0; u < SX_AHEAD; u++) x[u].fetch(t.vCache, keyOf[min(j0 + u, t.n - 1)], col, t.kvDim, t.d, t.exact);
+            #pragma unroll
+            for (int u = 0; u < SX_AHEAD; u++)
+                if (j0 + u < t.n) acc = fmaf(sp[j0 + u], x[u].value(col, MODE == SX_ROWS_NV4 ? vHead[j0 + u] : 0.f), acc);
+        }
+        out[c] = acc;
+    }
+}
+
 template <int DPL, bool FP4>
 __global__ void __launch_bounds__(SX_THREADS) block_attention_kernel(BlockAttnArgs a)
 {
     pdl_enter();
     const int D = a.d;
-    constexpr int WARPS = SX_THREADS / 32;
-    __shared__ float sp[SX_KEYS];
+    __shared__ float sp[SX_KEYS], kHead[SX_KEYS], vHead[SX_KEYS];
     __shared__ int keyOf[SX_KEYS];
     __shared__ float red[32];
     int h = blockIdx.x, r = blockIdx.y, split = blockIdx.z;
@@ -486,42 +585,38 @@ __global__ void __launch_bounds__(SX_THREADS) block_attention_kernel(BlockAttnAr
     }
     int n = v1 - v0;
     const int* sel = a.sel + (long long)r * a.topK;
+    const int kvh = h / (a.hq / a.hkv);
+    const int kvDim = a.hkv * D;
+    const int exact = FP4 ? (a.posTab ? a.posTab[r][1] : a.pos[1]) : 0;
+    bool plainRow = false, codedRow = false;
     if ((int)threadIdx.x < n)
     {
         int j = v0 + (int)threadIdx.x;
-        keyOf[threadIdx.x] = j < listed ? sel[j / a.ratio] * a.ratio + j % a.ratio : nb * a.ratio + (j - listed);
+        const int key = j < listed ? sel[j / a.ratio] * a.ratio + j % a.ratio : nb * a.ratio + (j - listed);
+        keyOf[threadIdx.x] = key;
+        plainRow = key < sx_ex_rows(exact);
+        codedRow = !plainRow;
+        if (FP4 && codedRow)
+        {
+            const long long at = sx_row_at(key, exact, kvDim, a.hkv) + sx_head_off(kvDim) + 4LL * kvh;
+            const float ks = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(kCache) + at);
+            const float vs = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(vCache) + at);
+            kHead[threadIdx.x] = ks;
+            vHead[threadIdx.x] = vs;
+        }
     }
-    __syncthreads();
-    int kvh = h / (a.hq / a.hkv);
-    int kvDim = a.hkv * D;
-    int exact = FP4 ? (a.posTab ? a.posTab[r][1] : a.pos[1]) : 0;
-    const float* qr = a.q + ((long long)r * a.hq + h) * D;
-    float qv[DPL];
-    #pragma unroll
-    for (int i = 0; i < DPL; i++) qv[i] = lane + 32 * i < D ? qr[lane + 32 * i] : 0.f;
-
-    for (int j0 = warp * 4; j0 < n; j0 += WARPS * 4)
+    int mode = SX_ROWS_F32;
+    if (FP4)
     {
-        float s[4] = { 0.f, 0.f, 0.f, 0.f };
-        #pragma unroll
-        for (int u = 0; u < 4; u++)
-        {
-            int j = j0 + u;
-            if (j < n)
-            {
-                long long key = keyOf[j];
-                #pragma unroll
-                for (int i = 0; i < DPL; i++)
-                    if (lane + 32 * i < D) s[u] = fmaf(qv[i], sx_kv_at<FP4>(kCache, key, kvh * D + lane + 32 * i, kvDim, D, exact), s[u]);
-            }
-        }
-        #pragma unroll
-        for (int u = 0; u < 4; u++)
-        {
-            float t = warp_sum(s[u]) * a.scale;
-            if (lane == 0 && j0 + u < n) sp[j0 + u] = sx_softcapped(t, a.softcap);
-        }
+        const bool anyPlain = __syncthreads_or(plainRow), anyCoded = __syncthreads_or(codedRow);
+        mode = anyPlain ? (anyCoded || !sx_ex_f16(exact) ? SX_ROWS_MIXED : SX_ROWS_F16) : SX_ROWS_NV4;
     }
+    else __syncthreads();
+    const BlockAttnRun t{ kCache, vCache, a.q + ((long long)r * a.hq + h) * D, n, kvh, kvDim, D, exact, lane, warp, a.scale, a.softcap };
+    if (!FP4) block_attention_scores<SX_ROWS_F32, DPL>(t, keyOf, kHead, sp);
+    else if (mode == SX_ROWS_F16) block_attention_scores<SX_ROWS_F16, DPL>(t, keyOf, kHead, sp);
+    else if (mode == SX_ROWS_NV4) block_attention_scores<SX_ROWS_NV4, DPL>(t, keyOf, kHead, sp);
+    else block_attention_scores<SX_ROWS_MIXED, DPL>(t, keyOf, kHead, sp);
     __syncthreads();
     float m = -INFINITY;
     for (int j = threadIdx.x; j < n; j += blockDim.x) m = fmaxf(m, sp[j]);
@@ -534,12 +629,10 @@ __global__ void __launch_bounds__(SX_THREADS) block_attention_kernel(BlockAttnAr
         l += p;
     }
     l = block_sum(l, red);   // its barriers also publish sp
-    for (int c = threadIdx.x; c < D; c += blockDim.x)
-    {
-        float acc = 0.f;
-        for (int j = 0; j < n; j++) acc = fmaf(sp[j], sx_kv_at<FP4>(vCache, keyOf[j], kvh * D + c, kvDim, D, exact), acc);
-        out[2 + c] = acc;
-    }
+    if (!FP4) block_attention_values<SX_ROWS_F32>(t, keyOf, vHead, sp, out + 2);
+    else if (mode == SX_ROWS_F16) block_attention_values<SX_ROWS_F16>(t, keyOf, vHead, sp, out + 2);
+    else if (mode == SX_ROWS_NV4) block_attention_values<SX_ROWS_NV4>(t, keyOf, vHead, sp, out + 2);
+    else block_attention_values<SX_ROWS_MIXED>(t, keyOf, vHead, sp, out + 2);
     if (threadIdx.x == 0) { out[0] = m; out[1] = l; }
 }
 
@@ -567,8 +660,18 @@ __global__ void block_attention_combine_kernel(const float* part, const float* g
     for (int c = threadIdx.x; c < d; c += blockDim.x)
     {
         float v = 0.f;
-        for (int s = 0; s < nsplit; s++)
-            if (wts[s] != 0.f) v = fmaf(wts[s], base[(long long)s * (d + 2) + 2 + c], v);
+        for (int s0 = 0; s0 < nsplit; s0 += SX_AHEAD)
+        {
+            float x[SX_AHEAD];   // fetched together, added in order; an empty split's sums were never written
+            #pragma unroll
+            for (int u = 0; u < SX_AHEAD; u++) x[u] = base[(long long)min(s0 + u, nsplit - 1) * (d + 2) + 2 + c];
+            #pragma unroll
+            for (int u = 0; u < SX_AHEAD; u++)
+            {
+                const float w = s0 + u < nsplit ? wts[s0 + u] : 0.f;
+                if (w != 0.f) v = fmaf(w, x[u], v);
+            }
+        }
         v *= inv;
         long long o = ((long long)r * hq + h) * d + c;
         if (gate) v *= sigmoidf_(gate[o]);

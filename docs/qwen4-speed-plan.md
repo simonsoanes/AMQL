@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B: a plan for faster prompts, then faster decode
 
 Status, 2026-12-22: changes 1-5 and the router are built, on by default and measured ([below](#built)).
-6, 7 and the decode ideas are design; their savings are estimates.
+The decode work is built too ([below](#decode)). 6 and 7 are design; their savings are estimates.
 Companion to [nvfp4-moe-perf.md](nvfp4-moe-perf.md) (what has been tried) and
 [gpu-performance.md](gpu-performance.md) (how the engine works).
 
@@ -252,18 +252,44 @@ hardware's block-scaled FP8 form takes one power-of-two scale per 32 values, not
 
 ## Decode
 
-Plain decode is about 225 tok/s (4.4 ms) and 427 with the block drafter on code. Two directions, both
-smaller than the prompt work:
+Built 2026-12-22. On the RTX 5090, in tok/s (512-token prompt, 200 tokens of a code reply, two rounds of
+separate launches in turn; at 8K, 128 tokens, best of 3):
 
-- **Cheaper verify rows.** A verify grows from 4.1 ms at one row to 12.5 at eight, which caps the block
-  drafter at 4 useful drafts. The FP4 GEMV and expert parts have been worked over. Left are block
-  attention (+0.49 ms over three extra rows, one latency-bound block a head and row) and the DeltaNet's
-  per-row state snapshots (+0.34 ms). Keep each row's k, v, β and g and replay the accepted rows, rather
-  than saving the state after every row. Together perhaps 0.5 ms of a 7.6 ms verify.
-- **8-bit gated-residual weights.** The two reads take ~0.79 ms a step at BF16, already at bandwidth. MXFP8
-  was measured and is too lossy (KL 0.083, top-1 87.9%, KV pinned). Int8 with a scale a row is the
-  untried form, and it was nearly free for the head (KL 0.0003). Worth up to 0.35 ms, about 8%. Accept
-  only under KL 0.01.
+| | Before (b9cd48d) | Router fix alone | All of it |
+|---|---|---|---|
+| Plain | 212-215 | 236-237 | **245-249** (+15%) |
+| Block drafter, 2 drafts | 309-315 | 329-331 | **359-361** (+15%) |
+| Block drafter, 3 drafts | 305-310 | 321-324 | **361-362** (+17%) |
+| Plain at 8K, FP16 KV | 177.5 | | **214.4** (+21%) |
+| Plain at 8K, NVFP4 KV | 170.3 | | **197.0** (+16%) |
+
+**Part of this is a repair.** b049b22's prompt router returned before the split router's scores were
+allocated. A captured step cannot allocate, so every step kept the one-block router (~19 µs a layer, not
+~9), and plain decode lost about 10%. Against decode without that fault the new kernels give 4-5% plain
+and 9-12% with drafts. Prompt speed is unchanged.
+
+No output bit changes: checksums at 8K, reply hashes, and every draft run equal to plain decode.
+
+- **Block attention** fetches eight keys ahead, and a key's scales with it. This is most of the gain at 8K.
+- **Dense 4-bit products of 4-8 rows** use fewer blocks. Each block stages all of x, so more blocks than run
+  at once read it again. 15-22% a call. The drafter's 6,144-wide product, too wide for eight rows
+  together, runs as four and the rest (42 to 32 µs).
+- **The DeltaNet scan** stages its rows in shared memory and forms their norms together: ~2 µs a layer.
+- **Expert products** fetch the next run's weights and scales early; the **gated read** takes four
+  outputs a warp at every row count. Under 1 µs a call each.
+- **A rewind** is one launch (`amqe_copy_many`) in place of ~60 copies: 0.2-0.5 ms to ~0.1 ms a step.
+
+**8-bit gated-residual weights: closed.** The MXFP8 read, timed alone, takes as long as BF16's (19.6 against
+19.7 µs at one row, 25.6 against 24.8 at five), so half the bytes buy nothing.
+
+**The KL limit of 0.01 cannot judge a weight that feeds the residual.** Moving one gated-residual weight in
+1,000 by its last BF16 bit gives KL 0.063 and top-1 89.2% over 2,048 tokens; int8 rows give 0.087 and 87.4%,
+MXFP8 0.081 and 87.4%. The unchanged weights reloaded give exactly 0. So most of that KL is this model
+amplifying any change at all. Compare a candidate with such a control, and use perplexity over enough
+text. The head's 0.0003 is small because nothing is computed after the head.
+
+Left: a verify still grows from 4.2 ms at one row to 8.1 at five, mostly in the experts' and dense
+products, which at five rows are near the memory's bandwidth.
 
 Any new verify kernel must give each row the bits a one-row step gives. That is what keeps speculation
 lossless, and it is where the tensor-core experts (`AMQE_MOE_TC`) failed.
@@ -276,7 +302,7 @@ lossless, and it is where the tensor-core experts (`AMQE_MOE_TC`) failed.
 | Graph capture of prompt chunks | at most ~4% to gain, re-captured every chunk |
 | Union attention at 64-row tiles through cuBLAS | no faster than the mask |
 | Tensor-core experts for decode | verify 8.0 against 8.06 ms, and not lossless |
-| MXFP8 gated residual | KL 0.083 |
+| 8-bit gated residual | no faster than BF16 (see Decode) |
 | Shrinking the dense cache to afford bigger chunks | loses more than it gains |
 
 ## How each change is accepted

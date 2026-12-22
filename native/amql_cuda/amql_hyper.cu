@@ -325,10 +325,11 @@ __global__ void __launch_bounds__(256) hyper_up_kernel(HyperReadArgs a)
         #pragma unroll
         for (int r = 0; r < R; r++)
         {
-            const float* m = mixS + r * L + l;
+            const float4* m = reinterpret_cast<const float4*>(mixS + r * L + l);
+            const float4 m0 = m[0], m1 = m[1];
             float d = dot[r];
-            #pragma unroll
-            for (int k = 0; k < 8; k++) d = fmaf(wv[k], m[k], d);
+            d = fmaf(wv[0], m0.x, d); d = fmaf(wv[1], m0.y, d); d = fmaf(wv[2], m0.z, d); d = fmaf(wv[3], m0.w, d);
+            d = fmaf(wv[4], m1.x, d); d = fmaf(wv[5], m1.y, d); d = fmaf(wv[6], m1.z, d); d = fmaf(wv[7], m1.w, d);
             dot[r] = d;
         }
     }
@@ -354,16 +355,17 @@ __global__ void __launch_bounds__(256) hyper_up_kernel(HyperReadArgs a)
     }
 }
 
-// Down outputs a block (RW): rw at one or two rows, fewer as the rows'
-// accumulators grow. Each output's sum does not depend on it.
+// Down outputs a block (RW). A block reads its stream's x (every row) and norm weights
+// itself, so at two outputs that is more bytes than its weights; four halve it. Eight
+// only at one or two rows, for the accumulators. No output's sum depends on it.
 template <typename WT, int R>
 static void launch_hyper_down(Engine* e, const HyperReadArgs& a, int rw)
 {
     const int S = a.streams;
     auto grid = [&](int per) { return (unsigned)(((a.outs + per - 1) / per) * S); };
-    constexpr int RW8 = R <= 2 ? 8 : 2, RW4 = R <= 4 ? 4 : 2;
+    constexpr int RW8 = R <= 2 ? 8 : 4;
     if (rw >= 8 && R <= 2) launch(hyper_down_kernel<WT, R, RW8>, grid(RW8), 256, 0, e->stream, a);
-    else if (rw >= 4 && R <= 4) launch(hyper_down_kernel<WT, R, RW4>, grid(RW4), 256, 0, e->stream, a);
+    else if (rw >= 4) launch(hyper_down_kernel<WT, R, 4>, grid(4), 256, 0, e->stream, a);
     else if (rw >= 2) launch(hyper_down_kernel<WT, R, 2>, grid(2), 256, 0, e->stream, a);
     else launch(hyper_down_kernel<WT, R, 1>, grid(1), 256, 0, e->stream, a);
 }
@@ -424,8 +426,8 @@ AMQE_EXPORT int amqe_hyper_read(Engine* e, const float* x, long long ldx, int ro
     if ((long long)rows * (outs + 2) * streams > scratchFloats) return -100;
     if (branch && !injectOut) return -100;
     if ((size_t)rows * (lowrank + streams) * sizeof(float) > 48 * 1024) return -100;
-    static int rwEnv = -1;   // AMQL_HYPER_RW=1|2|4|8: down outputs a block at one or two rows (default 2)
-    if (rwEnv < 0) { const char* v = getenv("AMQL_HYPER_RW"); rwEnv = v ? atoi(v) : 2; }
+    static int rwEnv = -1;   // AMQL_HYPER_RW=1|2|4|8: down outputs a block (8 at one or two rows only)
+    if (rwEnv < 0) { const char* v = getenv("AMQL_HYPER_RW"); rwEnv = v ? atoi(v) : 4; }
     HyperReadArgs a{ x, ldx, streams, hidden, lowrank, outs, normW, normOff, normEps,
                      down, downScales, downRowScale, up, upScales, upRowScale,
                      inject, injectScales, injectRowScale, branch, const_cast<float*>(x), injectOut, scratch, read, injectOut };

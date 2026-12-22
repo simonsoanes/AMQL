@@ -160,7 +160,7 @@ internal static partial class Program
             var seq = engine.NewSequence();
             var reply = new List<int> { Sampler.ArgMax(engine.Prefill(seq, prompt)) };
             int cycles = 0, drafted = 0, kept = 0;
-            long tDraft = 0, tVerify = 0;
+            long tDraft = 0, tVerify = 0, tChoose = 0, tAccept = 0;
             var held = new int[GpuEngine.MaxDrafts];
             sw.Restart();
             while (reply.Count < steps)
@@ -170,7 +170,8 @@ internal static partial class Program
                 proposal = floor > 0 && n > 0 ? proposal[..Math.Min(proposal.Length, engine.WorthVerifying(floor))] : proposal;
                 long t1 = Stopwatch.GetTimestamp();
                 engine.Verify(seq, [reply[^1], .. proposal]);
-                tVerify += Stopwatch.GetTimestamp() - t1;
+                long t2 = Stopwatch.GetTimestamp();
+                tVerify += t2 - t1;
                 tDraft += t1 - t0;
                 int rows = 0;
                 while (true)
@@ -184,7 +185,10 @@ internal static partial class Program
                     }
                     held[rows - 1]++;
                 }
+                long t3 = Stopwatch.GetTimestamp();
                 engine.Accept(seq, rows);
+                tChoose += t3 - t2;
+                tAccept += Stopwatch.GetTimestamp() - t3;
                 pace?.Saw(proposal.Length, rows - 1);
                 cycles++;
                 drafted += proposal.Length;
@@ -199,7 +203,7 @@ internal static partial class Program
             double ms(long t) => t * 1000.0 / Stopwatch.Frequency / cycles;
             Console.WriteLine($"draft {(pace is null ? n.ToString() : "auto")}:   {rate,8:F1} tok/s   {(double)(reply.Count - 1) / cycles:F2} tokens a step, {100.0 * kept / Math.Max(1, drafted):F0}% of drafts kept" +
                               $" [{string.Join(" ", held.Take(n).Select(x => $"{100.0 * x / cycles:F0}"))}]" +
-                              $", draft {ms(tDraft):F2} ms, verify {ms(tVerify):F2} ms; {same} of {steps} tokens as plain decode");
+                              $", draft {ms(tDraft):F2} ms, verify {ms(tVerify):F2} ms, choose {ms(tChoose):F2} ms, accept {ms(tAccept):F2} ms; {same} of {steps} tokens as plain decode");
             engine.Release(seq);
         }
         return 0;
