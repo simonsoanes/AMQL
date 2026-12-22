@@ -42,9 +42,10 @@ public sealed partial class TrainingSession
         string containerName = RemoteTraining.ContainerName(container);
         var arguments = TrainingArguments.RemoteArguments(settings);
         var tp = TrainingArguments.RemoteTp(settings);
+        var dp = TrainingArguments.RemoteDp(settings);
         var link = new RemoteRunLink(server.Settings.Id, name)
         {
-            ServerName = server.Label, Container = containerName, Tp = tp, Result = settings.Result,
+            ServerName = server.Label, Container = containerName, Tp = tp, Dp = dp, Result = settings.Result,
             NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
         };
         TrainingRuns.WriteRemote(run, link);
@@ -55,7 +56,7 @@ public sealed partial class TrainingSession
         _link = link;
         var reader = new TrainLogReader(Path.Combine(run, TrainLog.FileName));
         reader.ReadNew();
-        CommandLine = RemoteCommandLine(server.Label, containerName, arguments, tp);
+        CommandLine = RemoteCommandLine(server.Label, containerName, arguments, tp, dp);
         State = TrainingState.Starting;
         var kill = _kill = new CancellationTokenSource();
         Raise();
@@ -109,7 +110,7 @@ public sealed partial class TrainingSession
                         }
                     }
                 }
-                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona);
+                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona, dp);
                 if (!started.Ok)
                 {
                     Fail(generation, $"{server.Label} did not start the run: {started.Error}" + Hint(started));
@@ -174,7 +175,7 @@ public sealed partial class TrainingSession
         _link = link;
         var reader = new TrainLogReader(Path.Combine(directory, TrainLog.FileName));
         Progress.Apply(reader.ReadNew());
-        CommandLine = $"On {server.Label}: amql-cli train {link.Container ?? "<container>"} --out {link.Run} --resume" + TpText(link.Tp);
+        CommandLine = $"On {server.Label}: amql-cli train {link.Container ?? "<container>"} --out {link.Run} --resume" + TpText(link.Tp) + DpText(link.Dp);
         State = TrainingState.Starting;
         var kill = _kill = new CancellationTokenSource();
         Raise();
@@ -183,7 +184,7 @@ public sealed partial class TrainingSession
             var client = server.Client;
             try
             {
-                var resumed = await client.ResumeTrainingAsync(link.Run, link.Tp, kill.Token);
+                var resumed = await client.ResumeTrainingAsync(link.Run, link.Tp, kill.Token, link.Dp);
                 if (!resumed.Ok)
                 {
                     Fail(generation, $"{server.Label} did not resume the run: {resumed.Error}" + Hint(resumed));
@@ -542,8 +543,28 @@ public sealed partial class TrainingSession
     };
 
     /// <summary>A remote run's command as the server will run it, for showing.</summary>
-    internal static string RemoteCommandLine(string server, string container, IEnumerable<string> arguments, JsonObject? tp) =>
-        $"On {server}: " + TrainingArguments.CommandLine(new[] { container, "--data", "<sent>", "--out", "<run>" }.Concat(arguments)) + TpText(tp);
+    internal static string RemoteCommandLine(string server, string container, IEnumerable<string> arguments, JsonObject? tp, JsonObject? dp = null) =>
+        $"On {server}: " + TrainingArguments.CommandLine(new[] { container, "--data", "<sent>", "--out", "<run>" }.Concat(arguments)) + TpText(tp) + DpText(dp);
+
+    /// <summary>A <c>dp</c> block as the options the server turns it into.</summary>
+    private static string DpText(JsonObject? dp)
+    {
+        if (dp is null)
+        {
+            return "";
+        }
+        string Join(string name) => string.Join(',', (dp[name] as JsonArray ?? []).Select(n => n?.ToString() ?? ""));
+        string text = "";
+        if (Join("local") is { Length: > 0 } local) text += " --dp-local " + local;
+        if (Join("nodes") is { Length: > 0 } nodes) text += " --dp " + nodes;
+        if (Join("capacities") is { Length: > 0 } capacities) text += " --dp-capacity " + capacities;
+        foreach (var (name, option) in new[] { ("sync", "--dp-sync"), ("outer", "--dp-outer"), ("outerLr", "--dp-outer-lr"),
+                                               ("outerMomentum", "--dp-outer-momentum"), ("wire", "--dp-wire") })
+        {
+            if (dp[name] is { } value) text += $" {option} {value}";
+        }
+        return text;
+    }
 
     private static string TpText(JsonObject? tp)
     {

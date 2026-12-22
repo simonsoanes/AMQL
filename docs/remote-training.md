@@ -26,8 +26,8 @@ All routes need the server's API key like the other `/amql` management routes. R
 |---|---|
 | `GET /amql/training` | `{ enabled, cli, runs: [RunInfo] }` |
 | `PUT /amql/training/runs/{name}/data/{data\|eval}` | streams the body to `<run>/input/<data\|eval>.<ext>` (`?ext=jsonl\|txt`, default jsonl; several training files: `?index=N`, 0-based in training order, stored as `data`, `data-1`, …, all passed as repeated `--data`); answers `{bytes, sha256}` |
-| `POST /amql/training/runs/{name}` | starts a run. Body `{ container, arguments: [..], tp?: {...} }` (below). Server builds `train <store>/<container> --data <run>/input/data.* [--eval …] --out <run> …arguments` |
-| `POST /amql/training/runs/{name}/resume` | `train <container> --out <run> --resume` (+ the same tp block, optional) |
+| `POST /amql/training/runs/{name}` | starts a run. Body `{ container, arguments: [..], tp?: {...} | dp?: {...} }` (below). Server builds `train <store>/<container> --data <run>/input/data.* [--eval …] --out <run> …arguments` |
+| `POST /amql/training/runs/{name}/resume` | `train <container> --out <run> --resume` (+ the same tp or dp block, optional; a `dp` run with `sync: every:K` needs it, since each worker holds optimiser state) |
 | `POST /amql/training/runs/{name}/bake` | the run's weights into the store (below, "Bake"). Body `{ as?, best?, container? }`; answers `{ name, staged, path?, files: [{path, bytes, sha256}] }` |
 | `POST /amql/training/runs/{name}/pause` | writes `<run>/PAUSE` |
 | `POST /amql/training/runs/{name}/stop` | kills the process tree (no save) |
@@ -109,6 +109,16 @@ reads it: latest.json, state.json, the log). `new`: a run folder with inputs upl
 cluster endpoints; the key is the server's own cluster key (`PUT /v1/cluster/key`), passed to the child
 as `AMQL_CLUSTER_KEY`, never sent back. No key with `nodes` → 409 `no_cluster_key`.
 
+`dp` (optional, in place of `tp`; both → 400): a whole copy of the model on each worker beside the
+server's own (docs/training.md, "Data-parallel").
+`{ local: ["1","cpu"], nodes: ["host:port", …], capacities: [weight, …], sync?: "step" | "every:K",
+outer?: "avg" | "nesterov", outerLr?, outerMomentum?, wire?: "f32" | "bf16" }` → `--dp-local`, `--dp`,
+`--dp-capacity` (relative shares of a step, the server's own first; 0 or more), `--dp-sync`, `--dp-outer`,
+`--dp-outer-lr`, `--dp-outer-momentum` and `--dp-wire`. At least one of `local` and `nodes` names a worker.
+The key is found and passed as for `tp`. Workers are sent their sequences by the head (`--dp-data head`);
+shard files are paths and are not taken. Which combinations amql-cli runs (Sven with `every:K` only, no
+teacher, no persona) is amql-cli's to refuse: its message is in the run's output.
+
 The process is a child of amql-server at below-normal priority; stopping the server stops it (the
 run then shows *interrupted* and resumes from its checkpoint). A served model and a run share the GPU:
 the server does not refuse it, the page warns (GPU memory from `/amql/system`).
@@ -149,6 +159,12 @@ The files listed by `/files`: `run.json`, `train.log.jsonl`, `latest.json`, `pat
   devices on that server (`--tp-local`, from its `/amql/system` GPUs plus cpu) and cluster partners
   (`host:port`), capacities optional. A local run may also use `--tp-local` devices (this exposes the
   existing CLI option; empty = single device as today).
+- **Use more devices to** in the Nodes section chooses what the devices and partners are for: one
+  model spread across them (`tp`, the default) or a copy of the model on each (`dp`). For copies the
+  section also takes each one's share of a step, when they are brought together (every step, or after K
+  steps each: the averaging, its rate and momentum), and what they send (f32 or bf16). A local run of
+  copies passes `--dp-local` and the rest; Studio keeps its devices in `<run>/studio-nodes.json` and
+  passes them again on a resume, since amql-cli saves how copies are averaged, not which devices they were.
 - The run is mirrored into the local runs folder `<runs>/<name>/` with `remote.json`
   (`{ server, run }`). `train.log.jsonl` is appended from `/log?from=<local length>` and output lines
   from `/output`, so `TrainLogReader`, `TrainingProgress`, the chart and the runs list work unchanged.

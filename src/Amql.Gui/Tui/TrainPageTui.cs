@@ -375,15 +375,52 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 { IsEnabled = Idle, Validate = Whole(1) },
 
             new HeaderField("Nodes", "Empty trains on one device, as usual."),
+            new ChoiceField<bool>("Use more devices to", new[] { ("Spread one model across them", false), ("Train a copy of the model on each", true) },
+                () => f.DataParallel, v => f.DataParallel = v,
+                "Spread one model (--tp-local): its layers are divided between the devices, for a model too large for one; a step is not faster. " +
+                "A copy on each (--dp-local): every device holds the whole model beside the training machine's own and takes a share of each step's sequences, so a step takes less time.")
+                { IsEnabled = Idle },
             new TextValueField("Devices", () => f.TpLocal, v => f.TpLocal = v.Trim(),
-                "--tp-local: GPU numbers (and cpu) of the training machine, separated by commas (0,1, or 0,cpu), to spread the model across them, for a model too large for one.")
+                "GPU numbers (and cpu) of the training machine, separated by commas (0,1, or 0,cpu). Spreading one model: the devices it is divided between (--tp-local). " +
+                "Copies: one more copy on each, beside the training machine's own (--dp-local): 1 for a second GPU.")
                 { IsEnabled = Idle, Placeholder = "one device", Validate = v => TrainingArguments.NodeProblems(new TrainingSettings { TpLocal = v }).FirstOrDefault() },
             new TextValueField("Cluster partners", () => f.TpNodes, v => f.TpNodes = v.Trim(),
-                "--tp: other machines that train with the server, host:port of each (an amql-cli tp-worker, or another server's cluster endpoint), separated by commas. The server uses its own cluster key to reach them.")
+                "--tp, or --dp for copies: other machines that train with the server, host:port of each (an amql-cli tp-worker, or another server's cluster endpoint), separated by commas. The server uses its own cluster key to reach them.")
                 { IsEnabled = Idle, IsVisible = () => !f.IsLocal, Placeholder = "none" },
             new TextValueField("Capacities (GB)", () => f.TpCapacities, v => f.TpCapacities = v.Trim(),
                 "--tp-capacity: how much memory each node may use, in GB, the training machine's own first, separated by commas. Empty lets each node say what it has.")
-                { IsEnabled = Idle, Placeholder = "as each node says", Validate = v => TrainingArguments.NodeProblems(new TrainingSettings { TpCapacities = v }).FirstOrDefault() },
+                { IsEnabled = Idle, IsVisible = () => !f.DataParallel, Placeholder = "as each node says",
+                  Validate = v => TrainingArguments.NodeProblems(new TrainingSettings { TpCapacities = v }).FirstOrDefault() },
+            new TextValueField("Shares", () => f.TpCapacities, v => f.TpCapacities = v.Trim(),
+                "--dp-capacity: each copy's share of a step's sequences, the training machine's own first, separated by commas, such as 2,1,1. Empty gives every copy the same.")
+                { IsEnabled = Idle, IsVisible = () => f.DataParallel, Placeholder = "equal",
+                  Validate = v => TrainingArguments.List(v).All(x => double.TryParse(x, NumberStyles.Float, CultureInfo.InvariantCulture, out double w) && w >= 0 && double.IsFinite(w))
+                      ? null : "Enter numbers, 0 or more, separated by commas." },
+            new ChoiceField<bool>("Bring the copies together", new[] { ("Every step (what one device would learn)", false), ("After several steps each", true) },
+                () => f.DpLocalSteps > 0, v => f.DpLocalSteps = v ? Math.Max(f.DpLocalSteps, 16) : 0,
+                "--dp-sync. Every step: each copy works out its share and the training machine adds the results up, as one device would learn, sooner. " +
+                "After several steps each: every copy trains on its own, then they are averaged; far less is sent between them, but the result is no longer one device's. " +
+                "It cannot be changed once the run has started.")
+                { IsEnabled = Idle, IsVisible = () => f.DataParallel },
+            new TextValueField("Steps between averaging", () => Num(f.DpLocalSteps), v => f.DpLocalSteps = I(v),
+                "--dp-sync every:K: the steps each copy takes on its own before they are averaged.")
+                { IsEnabled = Idle, IsVisible = () => f.DataParallel && f.DpLocalSteps > 0, Validate = Whole(1) },
+            new ChoiceField<string>("Averaging", new[] { ("The mean of the copies", "avg"), ("With Nesterov momentum", "nesterov") },
+                () => f.DpOuter == "nesterov" ? "nesterov" : "avg", v => f.DpOuter = v, "--dp-outer: avg or nesterov.")
+                { IsEnabled = Idle, IsVisible = () => f.DataParallel && f.DpLocalSteps > 0 },
+            new TextValueField("Averaging rate", () => f.DpOuterLearningRate is { } r ? Num(r) : "", v => f.DpOuterLearningRate = v.Trim().Length == 0 ? null : D(v),
+                "--dp-outer-lr: how far the model moves towards the copies' mean. Empty: 1 for the mean, 0.7 with Nesterov momentum.")
+                { IsEnabled = Idle, IsVisible = () => f.DataParallel && f.DpLocalSteps > 0, Placeholder = "amql-cli's own",
+                  Validate = v => v.Trim().Length == 0 ? null : Number(positive: true)(v) },
+            new TextValueField("Averaging momentum", () => f.DpOuterMomentum is { } m ? Num(m) : "", v => f.DpOuterMomentum = v.Trim().Length == 0 ? null : D(v),
+                "--dp-outer-momentum: from 0 up to, not including, 1. Empty: 0.9.")
+                { IsEnabled = Idle, IsVisible = () => f.DataParallel && f.DpLocalSteps > 0 && f.DpOuter == "nesterov", Placeholder = "0.9",
+                  Validate = v => v.Trim().Length == 0 || (double.TryParse(v.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double m) && m >= 0 && m < 1)
+                      ? null : "Enter a number from 0 up to, not including, 1." },
+            new ChoiceField<string>("Copies send", new[] { ("Full precision (f32)", "f32"), ("Half the bytes (bf16)", "bf16") },
+                () => f.DpWire == "bf16" ? "bf16" : "f32", v => f.DpWire = v,
+                "--dp-wire: what each copy sends the training machine. bf16 halves it and rounds what is sent; the weights sent back are always full precision.")
+                { IsEnabled = Idle, IsVisible = () => f.DataParallel },
 
             new HeaderField("Advanced", "Everything here starts at amql-cli's own default; a setting left at its default adds nothing to the command line."),
             new ChoiceField<string>("Device", new[] { ("The GPU when there is one, else the CPU", "auto"), ("GPU only", "cuda"), ("CPU", "cpu") },
@@ -461,7 +498,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private static string CommandLine(TrainingSettings f) =>
         !f.IsLocal && RemoteServers.Find(f.Target) is { } server
             ? TrainingSession.RemoteCommandLine(server.Label, Path.GetFileName(f.Container.TrimEnd('/', '\\')),
-                TrainingArguments.RemoteArguments(f), TrainingArguments.RemoteTp(f))
+                TrainingArguments.RemoteArguments(f), TrainingArguments.RemoteTp(f), TrainingArguments.RemoteDp(f))
             : TrainingArguments.CommandLine(TrainingArguments.Start(f));
 
     private void Changed()

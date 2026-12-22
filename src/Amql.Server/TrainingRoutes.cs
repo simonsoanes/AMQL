@@ -222,7 +222,7 @@ internal static partial class TrainingRoutes
                 code: "invalid_argument", param: "container");
             string container = ContainerPath(settings, containerName);
             var extra = CheckArguments(body);
-            var (tp, key, nodes) = TpArguments(body, registry);
+            var (tp, key, nodes) = NodeArguments(body, registry);
             if (File.Exists(Path.Combine(dir, LogFile)) || File.Exists(Path.Combine(dir, LatestFile)))
             {
                 throw new ApiException(409, $"run '{name}' has already trained: resume it, or delete it first", code: "run_exists");
@@ -294,7 +294,7 @@ internal static partial class TrainingRoutes
                     code: "persona_not_supported", param: "persona");
             }
             TeacherRefusal(extra);
-            (List<string> tp, string? key, List<string>? nodes) = doc is null ? (new List<string>(), null, null) : TpArguments(body, registry);
+            (List<string> tp, string? key, List<string>? nodes) = doc is null ? (new List<string>(), null, null) : NodeArguments(body, registry);
             if (!File.Exists(Path.Combine(dir, LatestFile)))
             {
                 throw new ApiException(409, $"run '{name}' has no checkpoint to resume from", code: "no_checkpoint");
@@ -646,6 +646,122 @@ internal static partial class TrainingRoutes
             list.Add(token);
         }
         return list;
+    }
+
+    /// <summary>The run's nodes: a <c>tp</c> block (one model spread across them) or a <c>dp</c> block (a copy of the
+    /// model on each), never both, as amql-cli's options with the cluster key remote nodes need.</summary>
+    private static (List<string> Args, string? Key, List<string>? Nodes) NodeArguments(JsonElement body, ModelRegistry registry)
+    {
+        bool Has(string name) => body.TryGetProperty(name, out var block) && block.ValueKind != JsonValueKind.Null;
+        if (Has("tp") && Has("dp"))
+        {
+            throw new ApiException(400, "a run is tensor-parallel ('tp') or data-parallel ('dp'), not both", code: "invalid_argument", param: "dp");
+        }
+        return Has("dp") ? DpArguments(body, registry) : TpArguments(body, registry);
+    }
+
+    /// <summary>
+    /// The <c>dp</c> block as <c>--dp-local</c>, <c>--dp</c>, <c>--dp-capacity</c>, <c>--dp-sync</c>, <c>--dp-outer</c>,
+    /// <c>--dp-outer-lr</c>, <c>--dp-outer-momentum</c> and <c>--dp-wire</c>, with the cluster key remote nodes need.
+    /// Every worker reads its sequences from the head (<c>--dp-data head</c>): a shard is a path, and a client names none.
+    /// </summary>
+    private static (List<string> Args, string? Key, List<string>? Nodes) DpArguments(JsonElement body, ModelRegistry registry)
+    {
+        var args = new List<string>();
+        var dp = body.GetProperty("dp");
+        if (dp.ValueKind != JsonValueKind.Object)
+        {
+            throw new ApiException(400, "'dp' is an object", code: "invalid_argument", param: "dp");
+        }
+        var local = Strings(dp, "local");
+        var nodes = Strings(dp, "nodes");
+        if (local.Any(d => d.Length is 0 or > 16 || !d.All(char.IsAsciiLetterOrDigit)))
+        {
+            throw new ApiException(400, "'dp.local' lists device ordinals or 'cpu'", code: "invalid_argument", param: "dp.local");
+        }
+        if (nodes.Any(n => n.Length is 0 or > 255 || n.LastIndexOf(':') <= 0 ||
+                           !n.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or ':' or '[' or ']' or '_')))
+        {
+            throw new ApiException(400, "'dp.nodes' lists host:port addresses", code: "invalid_argument", param: "dp.nodes");
+        }
+        if (local.Count + nodes.Count == 0)
+        {
+            throw new ApiException(400, "'dp' names a worker for each copy beside the server's own: 'dp.local' devices or 'dp.nodes' addresses",
+                code: "invalid_argument", param: "dp");
+        }
+        var capacities = new List<string>();
+        if (dp.TryGetProperty("capacities", out var caps) && caps.ValueKind != JsonValueKind.Null)
+        {
+            if (caps.ValueKind != JsonValueKind.Array)
+            {
+                throw new ApiException(400, "'dp.capacities' is a list of weights, the server's own first", code: "invalid_argument", param: "dp.capacities");
+            }
+            foreach (var c in caps.EnumerateArray())
+            {
+                if (c.ValueKind != JsonValueKind.Number || !c.TryGetDouble(out double w) || !(w >= 0) || !double.IsFinite(w))
+                {
+                    throw new ApiException(400, "'dp.capacities' is a list of weights, 0 or more", code: "invalid_argument", param: "dp.capacities");
+                }
+                capacities.Add(w.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+        double? Number(string name, Func<double, bool> ok, string what)
+        {
+            if (!dp.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null)
+            {
+                return null;
+            }
+            return v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out double d) && double.IsFinite(d) && ok(d) ? d
+                : throw new ApiException(400, $"'dp.{name}' is {what}", code: "invalid_argument", param: "dp." + name);
+        }
+        string? Choice(string name, params string[] allowed)
+        {
+            if (!dp.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null)
+            {
+                return null;
+            }
+            return v.ValueKind == JsonValueKind.String && allowed.Contains(v.GetString()) ? v.GetString()
+                : throw new ApiException(400, $"'dp.{name}' is {string.Join(" or ", allowed)}", code: "invalid_argument", param: "dp." + name);
+        }
+        string? sync = null;
+        if (dp.TryGetProperty("sync", out var s) && s.ValueKind != JsonValueKind.Null)
+        {
+            sync = s.ValueKind == JsonValueKind.String ? s.GetString() : null;
+            bool every = sync is not null && sync.StartsWith("every:", StringComparison.Ordinal) && sync.Length <= 16 &&
+                         int.TryParse(sync[6..], NumberStyles.None, CultureInfo.InvariantCulture, out int k) && k >= 1;
+            if (sync != "step" && !every)
+            {
+                throw new ApiException(400, "'dp.sync' is \"step\" or \"every:K\" (K at least 1)", code: "invalid_argument", param: "dp.sync");
+            }
+        }
+        string? outer = Choice("outer", "avg", "nesterov");
+        double? outerLr = Number("outerLr", d => d > 0, "a number above 0");
+        double? outerMomentum = Number("outerMomentum", d => d is >= 0 and < 1, "a number from 0 up to, not including, 1");
+        string? wire = Choice("wire", "f32", "bf16");
+        if (local.Count > 0)
+        {
+            args.AddRange(["--dp-local", string.Join(',', local)]);
+        }
+        string? key = null;
+        if (nodes.Count > 0)
+        {
+            var ring = registry.Keys;
+            var found = ring.Get(ClusterKeyRing.DefaultName) ?? ring.Keys.FirstOrDefault()
+                ?? throw new ApiException(409, "this server has no cluster key to join other nodes with: PUT /v1/cluster/key first", code: "no_cluster_key");
+            key = Encoding.UTF8.GetString(found.Secret);
+            args.AddRange(["--dp", string.Join(',', nodes)]);
+        }
+        if (capacities.Count > 0)
+        {
+            args.AddRange(["--dp-capacity", string.Join(',', capacities)]);
+        }
+        if (sync is not null) args.AddRange(["--dp-sync", sync]);
+        if (outer is not null) args.AddRange(["--dp-outer", outer]);
+        if (outerLr is { } lr) args.AddRange(["--dp-outer-lr", lr.ToString(CultureInfo.InvariantCulture)]);
+        if (outerMomentum is { } momentum) args.AddRange(["--dp-outer-momentum", momentum.ToString(CultureInfo.InvariantCulture)]);
+        if (wire is not null) args.AddRange(["--dp-wire", wire]);
+        var all = local.Select(d => "local:" + d).Concat(nodes).ToList();
+        return (args, key, all);
     }
 
     /// <summary>The <c>tp</c> block as <c>--tp-local</c>, <c>--tp</c> and <c>--tp-capacity</c>, with the cluster key it needs.</summary>

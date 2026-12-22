@@ -97,6 +97,117 @@ public sealed class StudioRemoteTrainingTests : IDisposable
     }
 
     [Fact]
+    public void Copies_of_the_model_become_dp_local_and_read_back()
+    {
+        var s = new TrainingSettings
+        {
+            Container = "c", DataFile = "d.jsonl", RunDirectory = "r", TpLocal = " 1, 2", TpCapacities = "2,1,1", DataParallel = true,
+            ExtraArguments = "--beta2 0.99",
+        };
+        // Every step, f32: amql-cli's defaults add nothing.
+        Assert.Equal(new[] { "c", "--data", "d.jsonl", "--out", "r", "--epochs", "3", "--dp-local", "1,2", "--dp-capacity", "2,1,1", "--beta2", "0.99" },
+            TrainingArguments.Start(s));
+        Assert.Empty(TrainingArguments.NodeProblems(s));
+
+        s.DpLocalSteps = 16;
+        s.DpOuter = "nesterov";
+        s.DpOuterLearningRate = 0.5;
+        s.DpOuterMomentum = 0.8;
+        s.DpWire = "bf16";
+        var args = TrainingArguments.Start(s);
+        Assert.Equal(new[] { "--dp-local", "1,2", "--dp-capacity", "2,1,1", "--dp-sync", "every:16", "--dp-outer", "nesterov", "--dp-outer-lr", "0.5",
+                             "--dp-outer-momentum", "0.8", "--dp-wire", "bf16" }, args.Skip(7).Take(14));
+        var back = TrainingArguments.Parse(args);
+        Assert.True(back.DataParallel);
+        Assert.Equal(("1,2", "2,1,1", 16, "nesterov", 0.5, 0.8, "bf16"),
+            (back.TpLocal, back.TpCapacities, back.DpLocalSteps, back.DpOuter, back.DpOuterLearningRate, back.DpOuterMomentum, back.DpWire));
+        Assert.Equal(args, TrainingArguments.Start(back));
+
+        // amql-cli takes a momentum with nesterov alone, and no outer optimiser when the copies meet every step.
+        s.DpOuter = "avg";
+        Assert.DoesNotContain("--dp-outer-momentum", TrainingArguments.Start(s));
+        Assert.DoesNotContain("--dp-outer", TrainingArguments.Start(s));
+        s.DpLocalSteps = 0;
+        Assert.DoesNotContain("--dp-sync", TrainingArguments.Start(s));
+        Assert.DoesNotContain("--dp-outer-lr", TrainingArguments.Start(s));
+
+        // What a resume is given again: the devices, their shares and the wire, not how they are averaged (the run saves that).
+        Assert.Equal(new[] { "--dp-local", "1,2", "--dp-capacity", "2,1,1", "--dp-wire", "bf16" }, TrainingArguments.ResumeNodes(s));
+        Assert.Empty(TrainingArguments.ResumeNodes(new TrainingSettings { TpLocal = "0,1" }));
+        Assert.Equal(new[] { "c", "--out", "r", "--resume", "--dp-local", "1" }, TrainingArguments.Resume("c", "r", ["--dp-local", "1"]));
+        Assert.Equal(new[] { "c", "--out", "r", "--resume" }, TrainingArguments.Resume("c", "r"));
+    }
+
+    [Fact]
+    public void Copies_of_the_model_are_checked()
+    {
+        TrainingSettings Copies(Action<TrainingSettings>? change = null)
+        {
+            var s = new TrainingSettings { DataParallel = true, TpLocal = "1" };
+            change?.Invoke(s);
+            return s;
+        }
+        Assert.Empty(TrainingArguments.NodeProblems(Copies()));
+        Assert.Empty(TrainingArguments.NodeProblems(Copies(s => s.TpCapacities = "0,1")));        // a share of 0 is allowed
+        Assert.Contains(TrainingArguments.NodeProblems(Copies(s => s.TpLocal = "")), p => p.Contains("Devices"));
+        Assert.Contains(TrainingArguments.NodeProblems(Copies(s => s.TpCapacities = "1,1,1")), p => p.Contains("2 here"));
+        Assert.NotEmpty(TrainingArguments.NodeProblems(Copies(s => s.TpCapacities = "0,0")));
+        Assert.NotEmpty(TrainingArguments.NodeProblems(Copies(s => s.TpCapacities = "-1,1")));
+        Assert.NotEmpty(TrainingArguments.NodeProblems(Copies(s => s.DpOuter = "adam")));
+        Assert.NotEmpty(TrainingArguments.NodeProblems(Copies(s => s.DpOuterLearningRate = 0)));
+        Assert.NotEmpty(TrainingArguments.NodeProblems(Copies(s => s.DpOuterMomentum = 1)));
+        Assert.NotEmpty(TrainingArguments.NodeProblems(Copies(s => s.DpWire = "f16")));
+        Assert.Contains(TrainingArguments.NodeProblems(Copies(s => s.StartPatch = "p.safetensors")), p => p.Contains("patch"));
+        // On a server, cluster partners count as copies.
+        Assert.Empty(TrainingArguments.NodeProblems(Copies(s => { s.Target = "abc"; s.TpLocal = ""; s.TpNodes = "10.0.0.3:9000"; })));
+    }
+
+    [Fact]
+    public void A_remote_run_of_copies_sends_a_dp_block_and_no_tp_block()
+    {
+        var s = new TrainingSettings
+        {
+            Container = "c", DataFile = "d.jsonl", RunDirectory = "runs/x", Target = "abc", Length = TrainingLength.Steps, Steps = 50,
+            TpLocal = "1", TpNodes = "10.0.0.3:9000", TpCapacities = "2,1,1", DataParallel = true,
+        };
+        Assert.Equal(new[] { "--steps", "50" }, TrainingArguments.RemoteArguments(s));
+        Assert.Null(TrainingArguments.RemoteTp(s));
+        Assert.Equal("""{"local":["1"],"nodes":["10.0.0.3:9000"],"capacities":[2,1,1]}""", TrainingArguments.RemoteDp(s)!.ToJsonString());
+        s.DpLocalSteps = 8;
+        s.DpOuter = "nesterov";
+        s.DpOuterMomentum = 0.8;
+        s.DpWire = "bf16";
+        Assert.Equal("""{"local":["1"],"nodes":["10.0.0.3:9000"],"capacities":[2,1,1],"sync":"every:8","outer":"nesterov","outerMomentum":0.8,"wire":"bf16"}""",
+            TrainingArguments.RemoteDp(s)!.ToJsonString());
+        s.DataParallel = false;
+        Assert.Null(TrainingArguments.RemoteDp(s));
+        Assert.NotNull(TrainingArguments.RemoteTp(s));
+        Assert.Null(TrainingArguments.RemoteDp(new TrainingSettings { DataParallel = true }));
+    }
+
+    [Fact]
+    public void The_copies_of_a_local_run_are_kept_for_its_resume()
+    {
+        string run = Path.Combine(_dir, "runs", "copies");
+        Assert.Empty(TrainingRuns.ReadNodes(run));
+        TrainingRuns.WriteNodes(run, []);
+        Assert.False(File.Exists(Path.Combine(run, TrainingRuns.NodesFile)));
+        TrainingRuns.WriteNodes(run, ["--dp-local", "1,cpu", "--dp-capacity", "2,1.5,1", "--dp-wire", "bf16"]);
+        Assert.Equal(new[] { "--dp-local", "1,cpu", "--dp-capacity", "2,1.5,1", "--dp-wire", "bf16" }, TrainingRuns.ReadNodes(run));
+        // Anything but those options and plain values is not passed on.
+        foreach (string bad in new[] { """{"resume":["--patch","x"]}""", """{"resume":["--dp-local","--bake"]}""", """{"resume":["--dp-local","1 --bake x"]}""", "not json" })
+        {
+            File.WriteAllText(Path.Combine(run, TrainingRuns.NodesFile), bad);
+            Assert.Empty(TrainingRuns.ReadNodes(run));
+        }
+        var dp = new JsonObject { ["local"] = new JsonArray("1"), ["nodes"] = new JsonArray(), ["sync"] = "every:8" };
+        TrainingRuns.WriteRemote(run, new RemoteRunLink("srv1", "copies") { Dp = dp });
+        var back = TrainingRuns.ReadRemote(run)!;
+        Assert.Null(back.Tp);
+        Assert.Equal(dp.ToJsonString(), back.Dp!.ToJsonString());
+    }
+
+    [Fact]
     public void Remote_arguments_leave_out_paths_and_nodes()
     {
         var s = new TrainingSettings

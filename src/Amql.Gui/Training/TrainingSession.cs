@@ -118,6 +118,7 @@ public sealed partial class TrainingSession
         string run = Path.GetFullPath(settings.RunDirectory.Trim());
         // A folder that held a run cut off before its first checkpoint keeps that log; this run's lines follow it.
         Launch(TrainingArguments.Start(settings), run, settings.Container.Trim(), replay: false, ClassifyEnvironment(apiKey));
+        RecordNodes(run, settings);
         RecordStart(settings);
     }
 
@@ -183,6 +184,19 @@ public sealed partial class TrainingSession
         }
     }
 
+    /// <summary>Keeps a data-parallel run's copies in its folder for a resume; a note that cannot be written is no
+    /// reason to stop the run (a resume then says which workers it needs).</summary>
+    private static void RecordNodes(string run, TrainingSettings settings)
+    {
+        try
+        {
+            TrainingRuns.WriteNodes(run, TrainingArguments.ResumeNodes(settings));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+        }
+    }
+
     private static Dictionary<string, string>? ClassifyEnvironment(string? apiKey) =>
         apiKey is { Length: > 0 } key ? new Dictionary<string, string> { [ClassifyApiKeyVariable] = key } : null;
 
@@ -223,7 +237,8 @@ public sealed partial class TrainingSession
         // A run that classifies its data asks its classifier again as it resumes: the key Studio holds for the server
         // the run records (the key itself is never saved in the run).
         string? apiKey = ResumeClassifyKey(info.Directory);
-        Launch(TrainingArguments.Resume(info.Container, info.Directory), info.Directory, info.Container, replay: true, ClassifyEnvironment(apiKey));
+        // A run that trains copies of the model is given its devices again: amql-cli saves how they are averaged, not which they were.
+        Launch(TrainingArguments.Resume(info.Container, info.Directory, TrainingRuns.ReadNodes(info.Directory)), info.Directory, info.Container, replay: true, ClassifyEnvironment(apiKey));
     }
 
     /// <summary>Follows a run another process is training (one left going when the app last closed, or started in a terminal).</summary>

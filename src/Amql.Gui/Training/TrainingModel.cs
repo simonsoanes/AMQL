@@ -208,6 +208,28 @@ public sealed class TrainingSettings
     /// <summary>--tp-capacity: GB for each node, comma-separated, the coordinator's first; empty to let them say.</summary>
     public string TpCapacities { get; set; } = string.Empty;
 
+    /// <summary>What the devices and partners under Nodes are for. False (the default): one model is spread across them
+    /// (tensor-parallel, --tp-local/--tp). True: each holds a whole copy of the model beside the trainer's own and takes
+    /// a share of every step's sequences (data-parallel, --dp-local/--dp); <see cref="TpLocal"/>, <see cref="TpNodes"/>
+    /// and <see cref="TpCapacities"/> then name the copies and their shares (--dp-capacity: relative weights, not GB).</summary>
+    public bool DataParallel { get; set; }
+
+    /// <summary>--dp-sync: 0 sums the copies' gradients every step (step); K above 0 lets each copy take K steps of its
+    /// own before they are averaged (every:K, local SGD).</summary>
+    public int DpLocalSteps { get; set; }
+
+    /// <summary>--dp-outer, for local SGD: avg (the mean of the copies' changes) or nesterov.</summary>
+    public string DpOuter { get; set; } = "avg";
+
+    /// <summary>--dp-outer-lr; null for amql-cli's default (1 for avg, 0.7 for nesterov).</summary>
+    public double? DpOuterLearningRate { get; set; }
+
+    /// <summary>--dp-outer-momentum, for nesterov; null for amql-cli's default (0.9).</summary>
+    public double? DpOuterMomentum { get; set; }
+
+    /// <summary>--dp-wire: what the copies send the trainer, f32 or bf16 (half the bytes).</summary>
+    public string DpWire { get; set; } = "f32";
+
     /// <summary>True when the run trains on this computer.</summary>
     public bool IsLocal => Target.Trim().Length == 0;
 
@@ -407,11 +429,38 @@ public static class TrainingArguments
         else if (s.Result == TrainingResult.PatchOnly) a.Add("--patch-only");
         if (List(s.TpLocal) is { Count: > 0 } devices)
         {
-            Add("--tp-local", string.Join(',', devices));
-            if (List(s.TpCapacities) is { Count: > 0 } capacities) Add("--tp-capacity", string.Join(',', capacities));
+            if (s.DataParallel)
+            {
+                Add("--dp-local", string.Join(',', devices));
+                if (List(s.TpCapacities) is { Count: > 0 } shares) Add("--dp-capacity", string.Join(',', shares));
+                a.AddRange(DataParallelOptions(s));
+            }
+            else
+            {
+                Add("--tp-local", string.Join(',', devices));
+                if (List(s.TpCapacities) is { Count: > 0 } capacities) Add("--tp-capacity", string.Join(',', capacities));
+            }
         }
         a.AddRange(TrainingPersona.Arguments(s.Persona));
         a.AddRange(SplitArguments(s.ExtraArguments));
+        return a;
+    }
+
+    /// <summary>How a data-parallel run's copies are brought together: <c>--dp-sync</c>, the outer optimiser of local
+    /// SGD and <c>--dp-wire</c>; nothing for amql-cli's defaults (every step, f32).</summary>
+    public static List<string> DataParallelOptions(TrainingSettings s)
+    {
+        var a = new List<string>();
+        if (s.DpLocalSteps > 0)
+        {
+            a.AddRange(["--dp-sync", "every:" + s.DpLocalSteps.ToString(CultureInfo.InvariantCulture)]);
+            bool nesterov = s.DpOuter == "nesterov";
+            if (nesterov) a.AddRange(["--dp-outer", "nesterov"]);
+            if (s.DpOuterLearningRate is { } rate) a.AddRange(["--dp-outer-lr", Num(rate)]);
+            // amql-cli takes a momentum for nesterov alone.
+            if (nesterov && s.DpOuterMomentum is { } momentum) a.AddRange(["--dp-outer-momentum", Num(momentum)]);
+        }
+        if (s.DpWire == "bf16") a.AddRange(["--dp-wire", "bf16"]);
         return a;
     }
 
@@ -473,6 +522,30 @@ public static class TrainingArguments
                 case "--patch-only": s.Result = TrainingResult.PatchOnly; break;
                 case "--tp-local": s.TpLocal = Next(); break;
                 case "--tp-capacity": s.TpCapacities = Next(); break;
+                case "--dp-local": s.DataParallel = true; s.TpLocal = Next(); break;
+                case "--dp-capacity": s.DataParallel = true; s.TpCapacities = Next(); break;
+                case "--dp-sync":
+                {
+                    string sync = Next();
+                    if (sync == "step")
+                    {
+                        s.DpLocalSteps = 0;
+                    }
+                    else if (sync.StartsWith("every:", StringComparison.Ordinal) &&
+                             int.TryParse(sync[6..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int every) && every >= 1)
+                    {
+                        s.DpLocalSteps = every;
+                    }
+                    else
+                    {
+                        extra.AddRange(["--dp-sync", sync]);     // amql-cli says what is wrong with it
+                    }
+                    break;
+                }
+                case "--dp-outer": s.DpOuter = Next(); break;
+                case "--dp-outer-lr": s.DpOuterLearningRate = D(Next()); break;
+                case "--dp-outer-momentum": s.DpOuterMomentum = D(Next()); break;
+                case "--dp-wire": s.DpWire = Next(); break;
                 default:
                     if (TrainingPersona.TryParse(s.Persona, a, Next))
                     {
@@ -539,12 +612,14 @@ public static class TrainingArguments
 
     /// <summary>
     /// The <c>arguments</c> of a remote run: what <see cref="Start"/> writes after the container, without the paths
-    /// (<c>--data --eval --out --patch</c>) and the nodes (the <c>tp</c> block, <see cref="RemoteTp"/>), which the server fills in.
+    /// (<c>--data --eval --out --patch</c>) and the nodes (the <c>tp</c> block, <see cref="RemoteTp"/>, or the <c>dp</c>
+    /// block, <see cref="RemoteDp"/>), which the server fills in.
     /// </summary>
     public static List<string> RemoteArguments(TrainingSettings s)
     {
         var local = s.Clone();
         local.TpLocal = local.TpCapacities = "";
+        local.DataParallel = false;
         var all = Start(local);
         var a = new List<string>();
         for (int i = 1; i < all.Count; i++)
@@ -568,7 +643,7 @@ public static class TrainingArguments
     {
         var local = List(s.TpLocal);
         var nodes = List(s.TpNodes);
-        if (local.Count == 0 && nodes.Count == 0)
+        if (s.DataParallel || (local.Count == 0 && nodes.Count == 0))
         {
             return null;
         }
@@ -584,6 +659,39 @@ public static class TrainingArguments
                 .Select(c => (System.Text.Json.Nodes.JsonNode?)double.Parse(c, NumberStyles.Float, CultureInfo.InvariantCulture)).ToArray());
         }
         return tp;
+    }
+
+    /// <summary>A remote run's <c>dp</c> block (docs/remote-training.md): the copies of the model beside the server's
+    /// own and how they are brought together; null when the run is not data-parallel.</summary>
+    public static System.Text.Json.Nodes.JsonObject? RemoteDp(TrainingSettings s)
+    {
+        var local = List(s.TpLocal);
+        var nodes = List(s.TpNodes);
+        if (!s.DataParallel || (local.Count == 0 && nodes.Count == 0))
+        {
+            return null;
+        }
+        var dp = new System.Text.Json.Nodes.JsonObject
+        {
+            ["local"] = new System.Text.Json.Nodes.JsonArray(local.Select(d => (System.Text.Json.Nodes.JsonNode?)d).ToArray()),
+            ["nodes"] = new System.Text.Json.Nodes.JsonArray(nodes.Select(n => (System.Text.Json.Nodes.JsonNode?)n).ToArray()),
+        };
+        var capacities = List(s.TpCapacities);
+        if (capacities.Count > 0)
+        {
+            dp["capacities"] = new System.Text.Json.Nodes.JsonArray(capacities
+                .Select(c => (System.Text.Json.Nodes.JsonNode?)double.Parse(c, NumberStyles.Float, CultureInfo.InvariantCulture)).ToArray());
+        }
+        if (s.DpLocalSteps > 0)
+        {
+            dp["sync"] = "every:" + s.DpLocalSteps.ToString(CultureInfo.InvariantCulture);
+            bool nesterov = s.DpOuter == "nesterov";
+            if (nesterov) dp["outer"] = "nesterov";
+            if (s.DpOuterLearningRate is { } rate) dp["outerLr"] = rate;
+            if (nesterov && s.DpOuterMomentum is { } momentum) dp["outerMomentum"] = momentum;
+        }
+        if (s.DpWire == "bf16") dp["wire"] = "bf16";
+        return dp;
     }
 
     /// <summary>A name a remote server takes for a run: [A-Za-z0-9._-]{1,64}, not "..".</summary>
@@ -640,6 +748,11 @@ public static class TrainingArguments
                 problems.Add($"Devices are GPU numbers or cpu, separated by commas: '{device}' is neither.");
             }
         }
+        if (s.DataParallel)
+        {
+            problems.AddRange(DataParallelProblems(s));
+            return problems;
+        }
         foreach (var capacity in List(s.TpCapacities))
         {
             if (!(double.TryParse(capacity, NumberStyles.Float, CultureInfo.InvariantCulture, out double gb) && gb > 0))
@@ -650,9 +763,84 @@ public static class TrainingArguments
         return problems;
     }
 
-    /// <summary><c>train &lt;container&gt; --out &lt;run&gt; --resume</c>: the run's own saved options continue.</summary>
-    public static List<string> Resume(string container, string runDirectory) =>
-        new() { container, "--out", runDirectory, "--resume" };
+    /// <summary>What is wrong with the settings of a run that trains copies of the model (data-parallel).</summary>
+    private static List<string> DataParallelProblems(TrainingSettings s)
+    {
+        var problems = new List<string>();
+        int copies = List(s.TpLocal).Count + (s.IsLocal ? 0 : List(s.TpNodes).Count);
+        if (copies == 0)
+        {
+            problems.Add(s.IsLocal
+                ? "Training copies of the model needs a device for each copy beside this one: name them under Devices (1, or 0,1), or choose to spread one model instead."
+                : "Training copies of the model needs a device or a cluster partner for each copy beside the server's own: name them under Devices or Cluster partners, or choose to spread one model instead.");
+        }
+        var shares = new List<double>();
+        foreach (var share in List(s.TpCapacities))
+        {
+            if (double.TryParse(share, NumberStyles.Float, CultureInfo.InvariantCulture, out double w) && w >= 0 && double.IsFinite(w))
+            {
+                shares.Add(w);
+            }
+            else
+            {
+                problems.Add($"Shares are numbers, 0 or more: '{share}' is not.");
+            }
+        }
+        if (shares.Count > 0 && shares.Sum() <= 0)
+        {
+            problems.Add("Shares: some copy must train (they cannot all be 0).");
+        }
+        if (shares.Count > 0 && copies > 0 && shares.Count != copies + 1)
+        {
+            problems.Add($"Shares: one for each copy, the training machine's own first ({copies + 1} here), or none for equal shares.");
+        }
+        if (s.DpLocalSteps < 0)
+        {
+            problems.Add("Steps between averaging must be 1 or more (or every step).");
+        }
+        if (s.DpOuter is not ("avg" or "nesterov"))
+        {
+            problems.Add("The copies are averaged plainly (avg) or with Nesterov momentum (nesterov).");
+        }
+        if (s.DpOuterLearningRate is { } rate && !(rate > 0 && double.IsFinite(rate)))
+        {
+            problems.Add("The averaging rate must be more than 0.");
+        }
+        if (s.DpOuterMomentum is { } momentum && !(momentum >= 0 && momentum < 1))
+        {
+            problems.Add("The averaging momentum is from 0 up to, not including, 1.");
+        }
+        if (s.DpWire is not ("f32" or "bf16"))
+        {
+            problems.Add("The copies send f32 or bf16.");
+        }
+        if (s.StartPatch.Trim().Length > 0)
+        {
+            problems.Add("Starting from a patch cannot be combined with training copies: every copy would need the patch file. Make a model from the patch first.");
+        }
+        return problems;
+    }
+
+    /// <summary><c>train &lt;container&gt; --out &lt;run&gt; --resume</c>: the run's own saved options continue.
+    /// <paramref name="nodes"/> names a data-parallel run's copies again (<see cref="TrainingRuns.ReadNodes"/>): amql-cli
+    /// saves how they are averaged, not which devices they were.</summary>
+    public static List<string> Resume(string container, string runDirectory, IEnumerable<string>? nodes = null) =>
+        [container, "--out", runDirectory, "--resume", .. nodes ?? []];
+
+    /// <summary>What a data-parallel run on this computer is given again when it resumes: its devices, their shares and
+    /// the wire format. Empty for any other run.</summary>
+    public static List<string> ResumeNodes(TrainingSettings s)
+    {
+        var a = new List<string>();
+        if (!s.DataParallel || !s.IsLocal || List(s.TpLocal) is not { Count: > 0 } devices)
+        {
+            return a;
+        }
+        a.AddRange(["--dp-local", string.Join(',', devices)]);
+        if (List(s.TpCapacities) is { Count: > 0 } shares) a.AddRange(["--dp-capacity", string.Join(',', shares)]);
+        if (s.DpWire == "bf16") a.AddRange(["--dp-wire", "bf16"]);
+        return a;
+    }
 
     /// <summary><c>train check &lt;container&gt;</c>: is every operator of the model trainable, and do its gradients agree.</summary>
     public static List<string> Check(string container, string device = "auto")
@@ -801,7 +989,15 @@ public static class TrainingArguments
         }
         if (s.TrainRows.Trim().Length > 0 && List(s.TpLocal).Count > 0)
         {
-            problems.Add("Training only some rows (--train-rows) runs on one device: leave Devices empty.");
+            // amql-cli trains some rows across copies that sum their gradients every step, and nowhere else.
+            if (!s.DataParallel)
+            {
+                problems.Add("Training only some rows (--train-rows) runs on one device: leave Devices empty.");
+            }
+            else if (s.DpLocalSteps > 0)
+            {
+                problems.Add("Training only some rows (--train-rows) across copies needs them brought together every step: set Bring together to every step.");
+            }
         }
         if (s.Classifying)
         {
@@ -898,7 +1094,14 @@ public static class TrainingArguments
         }
         if (List(s.TpLocal).Count > 0)
         {
-            problems.Add("A run that classifies its data trains on one device: leave Devices empty.");
+            if (!s.DataParallel)
+            {
+                problems.Add("A run that classifies its data trains on one device: leave Devices empty.");
+            }
+            else if (s.DpLocalSteps > 0)
+            {
+                problems.Add("A run that classifies its data trains copies only when they are brought together every step: set Bring together to every step.");
+            }
         }
         return problems;
     }
@@ -1780,6 +1983,11 @@ public static class TrainingRuns
             {
                 tp = System.Text.Json.Nodes.JsonNode.Parse(t.GetRawText()) as System.Text.Json.Nodes.JsonObject;
             }
+            System.Text.Json.Nodes.JsonObject? dp = null;
+            if (o.TryGetProperty("dp", out var d) && d.ValueKind == JsonValueKind.Object)
+            {
+                dp = System.Text.Json.Nodes.JsonNode.Parse(d.GetRawText()) as System.Text.Json.Nodes.JsonObject;
+            }
             var result = Text(o, "result") switch
             {
                 "new" => TrainingResult.NewModel,
@@ -1788,7 +1996,7 @@ public static class TrainingRuns
             };
             return new RemoteRunLink(server, run)
             {
-                ServerName = Text(o, "serverName"), Container = Text(o, "container"), Tp = tp, Result = result, NewModel = Text(o, "newModel"),
+                ServerName = Text(o, "serverName"), Container = Text(o, "container"), Tp = tp, Dp = dp, Result = result, NewModel = Text(o, "newModel"),
             };
         }
     }
@@ -1801,9 +2009,58 @@ public static class TrainingRuns
         if (link.ServerName is { } name) o["serverName"] = name;
         if (link.Container is { } container) o["container"] = container;
         if (link.Tp is { } tp) o["tp"] = tp.DeepClone();
+        if (link.Dp is { } dp) o["dp"] = dp.DeepClone();
         o["result"] = link.Result switch { TrainingResult.NewModel => "new", TrainingResult.PatchOnly => "patch", _ => "update" };
         if (link.NewModel is { } newModel) o["newModel"] = newModel;
         File.WriteAllText(Path.Combine(directory, RemoteFile), o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    /// <summary>Studio's note of a local data-parallel run's copies, in the run folder: amql-cli is given them again on a resume.</summary>
+    public const string NodesFile = "studio-nodes.json";
+
+    /// <summary>Writes <see cref="NodesFile"/>: <c>{ "resume": ["--dp-local", "1", …] }</c>. Nothing for an empty list.</summary>
+    public static void WriteNodes(string directory, IReadOnlyList<string> arguments)
+    {
+        if (arguments.Count == 0)
+        {
+            return;
+        }
+        Directory.CreateDirectory(directory);
+        var o = new System.Text.Json.Nodes.JsonObject
+        {
+            ["resume"] = new System.Text.Json.Nodes.JsonArray(arguments.Select(a => (System.Text.Json.Nodes.JsonNode?)a).ToArray()),
+        };
+        File.WriteAllText(Path.Combine(directory, NodesFile), o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    /// <summary>The arguments <see cref="WriteNodes"/> kept, or none. Only <c>--dp-…</c> options and their values are
+    /// taken: the file sits in a folder anything may write to.</summary>
+    public static List<string> ReadNodes(string directory)
+    {
+        var a = new List<string>();
+        if (ReadJson(Path.Combine(directory, NodesFile)) is not { } doc)
+        {
+            return a;
+        }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("resume", out var list) ||
+                list.ValueKind != JsonValueKind.Array)
+            {
+                return a;
+            }
+            var items = list.EnumerateArray().Select(x => x.ValueKind == JsonValueKind.String ? x.GetString()! : "").ToList();
+            for (int i = 0; i + 1 < items.Count; i += 2)
+            {
+                if (items[i] is not ("--dp-local" or "--dp-capacity" or "--dp-wire") || items[i + 1].Length == 0 ||
+                    items[i + 1].StartsWith('-') || !items[i + 1].All(c => char.IsAsciiLetterOrDigit(c) || c is ',' or '.'))
+                {
+                    return [];
+                }
+                a.AddRange([items[i], items[i + 1]]);
+            }
+        }
+        return a;
     }
 
     /// <summary>Asks a running trainer to stop at the end of its step and save: an empty file named PAUSE in the run folder.</summary>
@@ -1839,6 +2096,9 @@ public sealed record RemoteRunLink(string Server, string Run)
 
     /// <summary>The run's <c>tp</c> block, sent again on a resume; null for one device.</summary>
     public System.Text.Json.Nodes.JsonObject? Tp { get; init; }
+
+    /// <summary>The run's <c>dp</c> block (copies of the model), sent again on a resume; null when it has none.</summary>
+    public System.Text.Json.Nodes.JsonObject? Dp { get; init; }
 
     /// <summary>What Studio asks the server for when the run finishes: the trained container updated (the default,
     /// also for links written before there was a choice), a new container named <see cref="NewModel"/>, or nothing.</summary>

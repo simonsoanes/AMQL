@@ -117,6 +117,13 @@ public partial class TrainPage : UserControl
         TpLocalBox.Text = f.TpLocal;
         TpNodesBox.Text = f.TpNodes;
         TpCapacitiesBox.Text = f.TpCapacities;
+        Select(NodesModeBox, f.DataParallel ? "dp" : "tp");
+        Select(DpSyncBox, f.DpLocalSteps > 0 ? "every" : "step");
+        DpStepsBox.Text = Num(f.DpLocalSteps > 0 ? f.DpLocalSteps : DefaultLocalSteps);
+        Select(DpOuterBox, f.DpOuter == "nesterov" ? "nesterov" : "avg");
+        DpOuterLrBox.Text = f.DpOuterLearningRate is { } outerRate ? Num(outerRate) : "";
+        DpOuterMomentumBox.Text = f.DpOuterMomentum is { } outerMomentum ? Num(outerMomentum) : "";
+        Select(DpWireBox, f.DpWire == "bf16" ? "bf16" : "f32");
         SelectModel(f.Container);
         FillDataList(f.DataList, 0);
         MixCheck.IsChecked = f.MixData;
@@ -363,6 +370,28 @@ public partial class TrainPage : UserControl
         f.TpLocal = TpLocalBox.Text.Trim();
         f.TpNodes = TpNodesBox.Text.Trim();
         f.TpCapacities = TpCapacitiesBox.Text.Trim();
+        f.DataParallel = TagOf(NodesModeBox, "tp") == "dp";
+        bool localSgd = TagOf(DpSyncBox, "step") == "every";
+        if (localSgd)
+        {
+            int every = Whole(DpStepsBox, "Steps between averaging", Math.Max(f.DpLocalSteps, 1), f.DataParallel);
+            if (every < 1)
+            {
+                if (f.DataParallel) problems?.Add("Steps between averaging must be 1 or more.");
+                every = Math.Max(f.DpLocalSteps, 1);
+            }
+            f.DpLocalSteps = every;
+        }
+        else
+        {
+            f.DpLocalSteps = 0;
+        }
+        f.DpOuter = TagOf(DpOuterBox, "avg");
+        f.DpOuterLearningRate = DpOuterLrBox.Text.Trim().Length == 0 ? null
+            : Number(DpOuterLrBox, "Averaging rate", f.DpOuterLearningRate ?? 1, f.DataParallel && localSgd);
+        f.DpOuterMomentum = DpOuterMomentumBox.Text.Trim().Length == 0 ? null
+            : Number(DpOuterMomentumBox, "Averaging momentum", f.DpOuterMomentum ?? 0.9, f.DataParallel && localSgd);
+        f.DpWire = TagOf(DpWireBox, "f32");
         var c = f.Classify;
         c.Enabled = ClassifyCheck.IsChecked == true;
         string server = TagOf(ClassifyServerBox, "");
@@ -455,10 +484,21 @@ public partial class TrainPage : UserControl
         }
         bool remote = !f.IsLocal;
         PartnersPanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
+        DpPanel.Visibility = f.DataParallel ? Visibility.Visible : Visibility.Collapsed;
+        DpLocalPanel.Visibility = f.DpLocalSteps > 0 ? Visibility.Visible : Visibility.Collapsed;
+        DpMomentumRow.Visibility = f.DpOuter == "nesterov" ? Visibility.Visible : Visibility.Collapsed;
+        NodesModeHelp.Text = f.DataParallel
+            ? "Each device named below holds a whole copy of the model beside the training machine's own, so the model must fit on every one. A step's sequences are shared out between the copies: with a batch large enough to share (batch × accumulation at least the number of copies), a step takes less time."
+            : "The model's layers are divided between the devices named below, so a model too large for one device can be trained. A step is not faster for it.";
+        CapacitiesLabel.Text = f.DataParallel ? "Shares" : "Capacities (GB)";
+        CapacitiesHelp.Text = f.DataParallel
+            ? "Optional: each copy's share of a step's sequences, the training machine's own first, such as 2,1,1 when it is twice as fast as two others. Empty gives every copy the same."
+            : "Optional: how much memory each node may use, in GB, the training machine's own first. Empty lets each node say what it has.";
+        ShowDevicesHelp();
         SendModelButton.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
         CommandLineText.Text = remote && RemoteServers.Find(f.Target) is { } server
             ? TrainingSession.RemoteCommandLine(server.Label, Path.GetFileName(shown.Container.TrimEnd('/', '\\')),
-                TrainingArguments.RemoteArguments(shown), TrainingArguments.RemoteTp(shown))
+                TrainingArguments.RemoteArguments(shown), TrainingArguments.RemoteTp(shown), TrainingArguments.RemoteDp(shown))
             : TrainingArguments.CommandLine(TrainingArguments.Start(shown));
     }
 
@@ -474,8 +514,24 @@ public partial class TrainPage : UserControl
         "This computer trains the run, as amql-cli train. For a larger run, choose a remote server (one added with Connect to remote server): " +
         "it trains there, across its GPUs and cluster partners if you choose, and the run is followed and its results fetched here.";
 
-    private const string LocalDevicesHelp =
-        "Empty trains on one device, as usual. GPU numbers separated by commas (0,1, or 0,cpu) spread the model across them (--tp-local), for a model too large for one.";
+    /// <summary>The steps between averaging first offered for local SGD.</summary>
+    private const int DefaultLocalSteps = 16;
+
+    /// <summary>The chosen server's devices, as text, once it has said; null for this computer or a server that has not.</summary>
+    private string? _serverDevices;
+    private string _serverDevicesNote = "";
+
+    /// <summary>What the Devices box takes, for the kind of run chosen and where it trains.</summary>
+    private void ShowDevicesHelp()
+    {
+        bool copies = Form.DataParallel;
+        string what = copies
+            ? "GPU numbers separated by commas put a copy of the model on each, beside the training machine's own (--dp-local): 1 for a second GPU, 0,1 for three copies with two on the first GPU."
+            : "GPU numbers separated by commas (0,1, or 0,cpu) spread the model across them (--tp-local), for a model too large for one.";
+        DevicesHelp.Text = _serverDevices is { } list && !Form.IsLocal
+            ? $"{list}; and cpu. Empty trains on one device, as usual. {what}{_serverDevicesNote}"
+            : $"Empty trains on one device, as usual. {what}";
+    }
 
     /// <summary>The Run on list: this computer first, then each remote server.</summary>
     private void FillRunOn()
@@ -521,7 +577,8 @@ public partial class TrainPage : UserControl
         if (Form.IsLocal || RemoteServers.Find(Form.Target) is not { } server)
         {
             RunOnInfo.Text = LocalInfo;
-            DevicesHelp.Text = LocalDevicesHelp;
+            _serverDevices = null;
+            ShowDevicesHelp();
             return;
         }
         RunOnInfo.Text = $"Asking {server.Label} what it has…";
@@ -558,13 +615,14 @@ public partial class TrainPage : UserControl
             var gpus = system.Value!.Gpus;
             string list = gpus.Count == 0 ? "no GPU" : string.Join(", ", gpus.Select(g =>
                 $"{g.Index}: {g.Name}" + (g.TotalBytes is { } total ? $" ({Format.Bytes(g.UsedBytes ?? 0)} of {Format.Bytes(total)} in use)" : "")));
-            DevicesHelp.Text = $"{server.Label}'s devices: {list}; and cpu. Empty trains on one device, as usual; numbers separated by commas spread the model across them (--tp-local)." +
-                               (gpus.Any(g => g.UsedBytes > 1L << 30) ? " A served model shares the GPU with the run: the server does not refuse it, but both need room." : "");
+            _serverDevices = $"{server.Label}'s devices: {list}";
+            _serverDevicesNote = gpus.Any(g => g.UsedBytes > 1L << 30) ? " A served model shares the GPU with the run: the server does not refuse it, but both need room." : "";
         }
         else
         {
-            DevicesHelp.Text = LocalDevicesHelp;
+            _serverDevices = null;
         }
+        ShowDevicesHelp();
     }
 
     private void OnSendModel(object sender, RoutedEventArgs e)

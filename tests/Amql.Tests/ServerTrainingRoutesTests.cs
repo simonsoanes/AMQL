@@ -520,6 +520,56 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
         await Send(HttpMethod.Post, "/amql/training/runs/tp/stop");
     }
 
+    [Fact]
+    public async Task A_dp_block_becomes_the_data_parallel_options()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await Upload("dp");
+        string body = """
+            { "container": "tiny", "dp": { "local": ["1","cpu"], "nodes": ["10.0.0.2:7000"], "capacities": [2, 1, 1, 0.5],
+              "sync": "every:8", "outer": "nesterov", "outerLr": 0.5, "outerMomentum": 0.8, "wire": "bf16" } }
+            """;
+        var (status, refused) = await Send(HttpMethod.Post, "/amql/training/runs/dp", body);
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("no_cluster_key", refused!["error"]!["code"]!.GetValue<string>());
+
+        _registry.Keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, "s3cret"));
+        (status, var started) = await Send(HttpMethod.Post, "/amql/training/runs/dp", body);
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.DoesNotContain("s3cret", started!.ToJsonString());
+        Assert.Equal(["local:1", "local:cpu", "10.0.0.2:7000"], started["nodes"]!.AsArray().Select(n => n!.GetValue<string>()));
+        await WaitFor("dp", i => State(i) == "running");
+        string dir = Path.Combine(Runs, "dp");
+        string args = File.ReadAllText(Path.Combine(dir, "args.txt")).Trim();
+        Assert.EndsWith("--dp-local 1,cpu --dp 10.0.0.2:7000 --dp-capacity 2,1,1,0.5 --dp-sync every:8 --dp-outer nesterov --dp-outer-lr 0.5 --dp-outer-momentum 0.8 --dp-wire bf16", args);
+        Assert.DoesNotContain("s3cret", args);
+        Assert.Equal("key=s3cret", File.ReadAllText(Path.Combine(dir, "key.txt")).Trim());
+        await Send(HttpMethod.Post, "/amql/training/runs/dp/stop");
+    }
+
+    [Theory]
+    [InlineData("""{ "local": ["1"] }, "tp": { "local": ["0"] }""", "dp")]
+    [InlineData("""{ }""", "dp")]
+    [InlineData("""{ "local": ["1 --bake"] }""", "dp.local")]
+    [InlineData("""{ "nodes": ["nohost"] }""", "dp.nodes")]
+    [InlineData("""{ "local": ["1"], "capacities": [1, -1] }""", "dp.capacities")]
+    [InlineData("""{ "local": ["1"], "sync": "every:0" }""", "dp.sync")]
+    [InlineData("""{ "local": ["1"], "sync": "every:2 --bake x" }""", "dp.sync")]
+    [InlineData("""{ "local": ["1"], "outer": "adam" }""", "dp.outer")]
+    [InlineData("""{ "local": ["1"], "outerLr": 0 }""", "dp.outerLr")]
+    [InlineData("""{ "local": ["1"], "outerMomentum": 1 }""", "dp.outerMomentum")]
+    [InlineData("""{ "local": ["1"], "wire": "f16" }""", "dp.wire")]
+    public async Task A_dp_block_that_is_wrong_is_refused(string dp, string named)
+    {
+        await Upload("d");
+        var (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/d", $$"""{ "container": "tiny", "dp": {{dp}} }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal(named, body!["error"]!["param"]!.GetValue<string>());
+    }
+
     [Theory]
     [InlineData("""["--data", "x.jsonl"]""", "--data")]
     [InlineData("""["--out", "elsewhere"]""", "--out")]

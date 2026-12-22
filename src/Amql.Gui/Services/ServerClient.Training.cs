@@ -105,7 +105,7 @@ public sealed partial class ServerClient
 
     /// <summary><c>POST /amql/training/runs/{name}</c>: starts a run of the store's <paramref name="container"/>.</summary>
     public async Task<ApiResult<RemoteTrainingRun>> StartTrainingAsync(string run, string container, IEnumerable<string> arguments,
-        JsonObject? tp, CancellationToken cancel = default, bool persona = false)
+        JsonObject? tp, CancellationToken cancel = default, bool persona = false, JsonObject? dp = null)
     {
         var body = new JsonObject
         {
@@ -120,17 +120,25 @@ public sealed partial class ServerClient
         {
             body["tp"] = tp.DeepClone();
         }
+        if (dp is not null)
+        {
+            body["dp"] = dp.DeepClone();    // copies of the model (data-parallel) in place of one model spread
+        }
         var r = await SendJsonAsync(HttpMethod.Post, RunPath(run), body, ProbeTimeout, cancel);
         return r.Map(n => TrainingJson.Run(n as JsonObject ?? new JsonObject()));
     }
 
     /// <summary><c>POST …/resume</c>: continues the run from its latest checkpoint on the server.</summary>
-    public async Task<ApiResult<RemoteTrainingRun>> ResumeTrainingAsync(string run, JsonObject? tp, CancellationToken cancel = default)
+    public async Task<ApiResult<RemoteTrainingRun>> ResumeTrainingAsync(string run, JsonObject? tp, CancellationToken cancel = default, JsonObject? dp = null)
     {
         var body = new JsonObject();
         if (tp is not null)
         {
             body["tp"] = tp.DeepClone();
+        }
+        if (dp is not null)
+        {
+            body["dp"] = dp.DeepClone();
         }
         var r = await SendJsonAsync(HttpMethod.Post, RunPath(run) + "/resume", body, ProbeTimeout, cancel);
         return r.Map(n => TrainingJson.Run(n as JsonObject ?? new JsonObject()));

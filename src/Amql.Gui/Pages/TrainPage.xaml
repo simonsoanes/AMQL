@@ -513,9 +513,18 @@
                     <StackPanel>
                         <TextBlock Text="Nodes" Style="{StaticResource SectionTitle}"/>
                         <DockPanel Margin="0,2">
+                            <TextBlock Text="Use more devices to" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <ComboBox x:Name="NodesModeBox" SelectionChanged="OnSettingChanged" MinWidth="420" HorizontalAlignment="Left"
+                                      ToolTip="What the devices named below are for: one model spread across them (--tp-local), or a whole copy of the model on each (--dp-local)">
+                                <ComboBoxItem Content="Spread one model across them (a model too large for one)" Tag="tp"/>
+                                <ComboBoxItem Content="Train a copy of the model on each (more sequences a second)" Tag="dp"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <TextBlock x:Name="NodesModeHelp" Style="{StaticResource HelpText}" Margin="200,0,0,8"/>
+                        <DockPanel Margin="0,2">
                             <TextBlock Text="Devices" Style="{StaticResource FieldLabel}" Width="188"/>
                             <TextBox x:Name="TpLocalBox" Width="200" HorizontalAlignment="Left" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
-                                     ToolTip="--tp-local: GPU numbers (and cpu), separated by commas, such as 0,1. Empty: one device, as usual."/>
+                                     ToolTip="GPU numbers (and cpu), separated by commas, such as 0,1 (--tp-local, or --dp-local for copies). Empty: one device, as usual."/>
                         </DockPanel>
                         <TextBlock x:Name="DevicesHelp" Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                    Text="Empty trains on one device, as usual. GPU numbers separated by commas (0,1, or 0,cpu) spread the model across them (--tp-local), for a model too large for one."/>
@@ -523,18 +532,68 @@
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Cluster partners" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <TextBox x:Name="TpNodesBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
-                                         ToolTip="--tp: host:port of each partner, separated by commas"/>
+                                         ToolTip="host:port of each partner, separated by commas (--tp, or --dp for copies)"/>
                             </DockPanel>
                             <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                        Text="Other machines that train with the server: host:port of each (an amql-cli tp-worker, or another server's cluster endpoint), separated by commas. The server uses its own cluster key to reach them."/>
                         </StackPanel>
                         <DockPanel Margin="0,2">
-                            <TextBlock Text="Capacities (GB)" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <TextBlock x:Name="CapacitiesLabel" Text="Capacities (GB)" Style="{StaticResource FieldLabel}" Width="188"/>
                             <TextBox x:Name="TpCapacitiesBox" Width="200" HorizontalAlignment="Left" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
-                                     ToolTip="--tp-capacity: GB for each node, the trainer's own first, separated by commas. Empty: each node says what it has."/>
+                                     ToolTip="--tp-capacity: GB for each node, the trainer's own first. --dp-capacity for copies: each one's share of a step, the trainer's own first. Separated by commas."/>
                         </DockPanel>
-                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,0"
+                        <TextBlock x:Name="CapacitiesHelp" Style="{StaticResource HelpText}" Margin="200,0,0,0"
                                    Text="Optional: how much memory each node may use, in GB, the training machine's own first. Empty lets each node say what it has."/>
+                        <!-- Copies of the model (data-parallel): how they are brought together -->
+                        <StackPanel x:Name="DpPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Bring the copies together" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <ComboBox x:Name="DpSyncBox" SelectionChanged="OnSettingChanged" MinWidth="420" HorizontalAlignment="Left"
+                                          ToolTip="--dp-sync: step, or every:K">
+                                    <ComboBoxItem Content="Every step (what one device would learn)" Tag="step"/>
+                                    <ComboBoxItem Content="After several steps each (less sent between them)" Tag="every"/>
+                                </ComboBox>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                       Text="Every step: each copy works out its share of the step and the training machine adds the results up, so the run learns what it would on one device, sooner. After several steps each: every copy trains on its own for a while, then the copies are averaged; far less is sent between them, which suits slow links, but the result is no longer the same as one device's. This cannot be changed once the run has started."/>
+                            <StackPanel x:Name="DpLocalPanel" Visibility="Collapsed">
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="Steps between averaging" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <TextBox x:Name="DpStepsBox" Width="80" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                             ToolTip="--dp-sync every:K: the steps each copy takes on its own before they are averaged"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="Averaging" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <ComboBox x:Name="DpOuterBox" SelectionChanged="OnSettingChanged" MinWidth="320" HorizontalAlignment="Left"
+                                              ToolTip="--dp-outer: avg or nesterov">
+                                        <ComboBoxItem Content="The mean of the copies" Tag="avg"/>
+                                        <ComboBoxItem Content="With Nesterov momentum" Tag="nesterov"/>
+                                    </ComboBox>
+                                </DockPanel>
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="Averaging rate" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <TextBox x:Name="DpOuterLrBox" Width="80" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                             ToolTip="--dp-outer-lr: how far the model moves towards the copies' mean. Empty: 1 for the mean, 0.7 with Nesterov momentum."/>
+                                </DockPanel>
+                                <DockPanel x:Name="DpMomentumRow" Margin="0,2">
+                                    <TextBlock Text="Averaging momentum" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <TextBox x:Name="DpOuterMomentumBox" Width="80" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                             ToolTip="--dp-outer-momentum: from 0 up to, not including, 1. Empty: 0.9."/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                           Text="Leave the rate and the momentum empty for amql-cli's own values. Each copy keeps its own optimiser, so a run like this resumes on the same number of copies."/>
+                            </StackPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Copies send" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <ComboBox x:Name="DpWireBox" SelectionChanged="OnSettingChanged" MinWidth="320" HorizontalAlignment="Left"
+                                          ToolTip="--dp-wire: f32 or bf16">
+                                    <ComboBoxItem Content="Full precision (f32)" Tag="f32"/>
+                                    <ComboBoxItem Content="Half the bytes (bf16)" Tag="bf16"/>
+                                </ComboBox>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,0"
+                                       Text="What each copy sends the training machine. bf16 halves it and rounds what is sent; the weights sent back are always full precision."/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 
