@@ -227,6 +227,12 @@ internal static partial class Program
         o.PauseGraceSeconds = D("--pause-grace", o.PauseGraceSeconds);
         o.MaxMinutes = s_maxMinutes ?? 0;
         if (HasOption(args, "--tf32")) o.Tf32 = true;
+        var precision = HasOption(args, "--precision") ? OptionValue(args, "--precision")?.ToLowerInvariant() : o.Precision;
+        if (precision is not ("f32" or "bf16"))
+            throw new CliException("--precision must be f32 or bf16");
+        if (saved is not null && saved.Precision != precision)
+            throw new CliException($"--precision cannot change on resume (started with {saved.Precision})");
+        o.Precision = precision;
         if (HasOption(args, "--no-recompute")) o.Recompute = false;
         if (saved is null && OptionValue(args, "--optimizer") is { } optimizer)
         {
@@ -328,6 +334,23 @@ internal static partial class Program
         PersonaOptionsFrom(args, o, resumed: saved is not null);
         // Across replicas (--dp, --dp-local; Program.TrainDataParallel.cs).
         DataParallelOptionsFrom(args, o, saved);
+        if (o.Precision == "bf16")
+        {
+            string? conflict = o.Tf32 ? "--tf32"
+                : StreamRequested(args) ? "--stream"
+                : TensorParallelRequested(args) ? "--tp/--tp-local"
+                : o.DataParallel is not null ? "--dp/--dp-local"
+                : o.Nvfp4Native ? "--nvfp4 native"
+                : o.OptimizerState != StateFormat.F32 ? "--optimizer-state bf16/8bit"
+                : o.Optimizer != Optimizer.AdamW ? "--optimizer (only adamw is supported)"
+                : o.Teacher is not null ? "--teacher"
+                : o.Persona is not null ? "--persona"
+                : HasOption(args, "--classify") ? "--classify"
+                : HasOption(args, "--train-rows") || o.TrainRows is not null ? "--train-rows"
+                : OptionValue(args, "--device") == "cpu" ? "--device cpu"
+                : null;
+            if (conflict is not null) throw new CliException($"--precision bf16 is not supported with {conflict}");
+        }
         if (o.DataParallel is { } dpo)
         {
             if (o.Teacher is not null)
@@ -599,6 +622,7 @@ internal static partial class Program
                 ["tokenizerHash"] = tokenizerHash,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,
                 ["tensorParallel"] = TensorParallelRequested(args),
+                ["precision"] = o.Precision,
                 ["dataParallel"] = o.DataParallel is not null,
                 // What becomes of the finished weights (in-place, bake, patch-only): a resume keeps it.
                 ["result"] = resultRecord,
@@ -615,6 +639,13 @@ internal static partial class Program
         File.Delete(Path.Combine(outDir, "PAUSE"));
 
         var backend = TrainDevice(args);
+        if (o.Precision == "bf16")
+        {
+            if (backend is not CudaBackend cuda || GpuRuntime.Selected is { Vendor: GpuVendor.Amd })
+                throw new CliException("--precision bf16 requires NVIDIA CUDA (CPU and HIP are unsupported)");
+            cuda.Bf16 = true;
+            Console.WriteLine("precision: bf16 (f32 accumulation)");
+        }
         var selection = TrainSelection.From(o.TrainPatterns, o.FreezePatterns);
         Console.WriteLine($"container: {containerDir} ({container.Index.Model})");
         Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} {(onPolicy ? "prompts" : "sequences")}" : "")}");

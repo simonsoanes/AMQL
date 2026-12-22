@@ -3626,7 +3626,7 @@ internal static partial class Program
                               [--train-rows new|<ids file>: only these rows of the embedding and untied head learn, every
                               other weight fixed; new = tokenizer-change.json's new ids; one node only]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
-                              [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile]
+                              [--device auto|cuda|cpu] [--threads N] [--precision f32|bf16] [--tf32] [--no-recompute] [--profile]
                               [--gpu-memory <GB>: the most device memory training may hold]
                               [--nvfp4 aware|native|off: NVFP4 weights trained against their codes through an f32 master
                               (aware, the default), held and trained as their codes alone with no f32 copy (native, AdamW

@@ -139,6 +139,7 @@ public sealed class TrainOptions
     /// Fixed when a run starts.</summary>
     public StateFormat OptimizerState { get; set; } = StateFormat.F32;
     public bool Tf32 { get; set; }
+    public string Precision { get; set; } = "f32";
     public List<string> TrainPatterns { get; set; } = new();
     public List<string> FreezePatterns { get; set; } = new();
 
