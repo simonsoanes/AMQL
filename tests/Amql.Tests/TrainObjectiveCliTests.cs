@@ -128,6 +128,12 @@ public class TrainObjectiveCliTests(ITestOutputHelper output)
         var evals = Log(straight, "grpo-eval");
         Assert.Equal(new[] { 0, 2, 4, 6 }, evals.Select(l => (int)l["step"]!));
         Assert.Equal(evals.Max(l => (double)l["meanReward"]!), Trainer.ReadState(Trainer.LatestCheckpoint(straight)!).BestEval);
+        if (kl != "0")
+        {
+            // Baked into its container, a finished run's reference is gone: a longer resume is refused, not run against the trained weights.
+            Assert.Equal(0, Train([.. Resume(container, straight, 6).Where(x => x != "--patch-only"), "--in-place"]));
+            Assert.Contains("no longer holds them", Refused(Resume(container, straight, 8)));
+        }
         output.WriteLine(lines[^1].ToJsonString());
         output.WriteLine(Log(straight, "rollout")[^1].ToJsonString());
         output.WriteLine(evals[^1].ToJsonString());
