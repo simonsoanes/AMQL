@@ -21,6 +21,7 @@ public static partial class ServerApp
         MicroModelRoutes.Map(app, () => catalog, new MicroModelRouteOptions
         {
             Manager = ctx => ManagementRoutes.Manager(ctx, settings),
+            Peers = new MicroModelPeers(settings),
             Stopping = stopping.Token,
         });
     }

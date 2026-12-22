@@ -194,15 +194,58 @@ made at any time (backup, Studio's Send, a file copy) holds the live model as of
 every version; what was learnt since is not in it. The replay buffer and Adam moments are not persisted:
 after a restore the model keeps learning from its weights with an empty ring.
 
-- **Replication**: Studio's *Send to server* (the store upload, then `PUT /v1/models`) carries the
-  container like any other; the peer serves it at once. Studio checkpoints it through this computer's
-  server first when that server is running.
+- **A copy to another server**: Studio's *Send to server* (the store upload, then `PUT /v1/models`)
+  carries the container like any other, live weights included; the peer serves it at once. Studio
+  checkpoints it through this computer's server first when that server is running. It is a copy made
+  once: a server that already serves the micromodel refuses a second one. Keeping servers in step is
+  "On every peer", below.
 - **Backup and provisioning**: `POST /amql/backup` copies their containers with the other models, each
   loaded one held still while it is copied; the manifest records a sha256 for each micromodel file, and
   provisioning compares those by content (not size and date). A node started with `--provision` brings
   them down and serves them.
 - **At start**: the state file lists micromodels like other models; a wanted one is loaded again from
   its container's `live.amm`.
+
+### On every peer
+
+A server with peers (`--peers`, `AMQL_PEERS`, `"peers"` in `--config`, or `PUT /amql/peers`; docs/server.md,
+"Peers") repeats a micromodel's changes on each of them. The micromodel on a peer is the one with the same
+key.
+
+| Change here | On each peer |
+|---|---|
+| `POST /amql/micromodels` | created from the same spec (unchanged when it has it already) |
+| `POST …/snapshot` | the version's artifact, under the same number, and its promotion when `"promote": true` |
+| `POST …/promote` | the same version promoted (sent first when the peer lacks it) |
+| `POST …/rollback` | the peer's live model takes the same version's weights (sent first when it lacks it) |
+| `DELETE …` | deleted (unchanged when it has none) |
+
+The answer gains `peers`: one entry a peer, `{address, model, state, detail}` with `state` one of `changed`,
+`unchanged`, `failed`, `unreachable`. The change here stands whatever a peer answers. A request with
+`?peers=none` stays on this server; a peer's own repeat carries it, so nothing goes round twice.
+
+`POST /amql/micromodels/{key}/sync` brings every peer to this server's state of one micromodel: created
+when missing, every version it lacks sent, the promotion moved to this server's. `POST
+/amql/micromodels/sync` does it for every micromodel. A peer that was down for a change catches up at a
+sync, and also at the next change to that micromodel (a peer without the micromodel or the version a
+change names is given it first). Sync deletes nothing: a micromodel or a version only the peer has is
+left there, and a version only the peer has is named in `detail`.
+
+`PUT /amql/micromodels/{key}/versions/{n}` is how a version arrives: the artifact as the body
+(`?promote=true`, `steps`, `created`), at most 16 MB. It must be that key's version n with this model's
+schema (400 `invalid_artifact`, 409 `schema_mismatch`); the same bytes again change nothing. It is never
+repeated on.
+
+What travels is what is frozen: the spec, the versions (immutable, sha256 checked on both sides) and which
+is promoted. **The live weights do not.** Each server's live model learns from what that server is
+shown, so clients that ask for `promoted` or a version number get the same answer everywhere, and clients
+that ask for `live` get that server's own. To move learning between servers, snapshot it and promote or
+roll back.
+
+Versions are numbered on the server that freezes them. Freeze on one server: when two servers each freeze
+a version under the same number, the second to arrive is refused (409 `version_conflict`), the peer is
+reported `failed` with both sha256s, and neither is overwritten. A peer whose micromodel under that key
+has another schema is reported `failed` and left alone.
 
 ### Access
 

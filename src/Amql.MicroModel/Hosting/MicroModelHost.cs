@@ -415,6 +415,72 @@ public sealed class MicroModelHost : IDisposable
         }
     }
 
+    /// <summary>
+    /// Takes a version another server froze (docs/micromodels.md, "On every peer"): its artifact under the number it
+    /// has there, and optionally promotes it. The artifact must be this model's (its key, that number, this schema)
+    /// and hold a network. A version this model already has under that number is left as it is when the bytes are the
+    /// same, and refused (409 <c>version_conflict</c>) when they differ: two servers froze different weights under one
+    /// number. The live model is not touched. Returns whether anything changed.
+    /// </summary>
+    public bool Receive(string key, int version, byte[] bytes, bool promote, long? steps = null, DateTime? createdUtc = null)
+    {
+        if (version < 1)
+        {
+            throw new MicroModelException(400, "invalid_request", "a version is 1 or more");
+        }
+        string sha = ContentAddressedArtifactCache.ComputeSha256Hex(bytes);
+        lock (_lock)
+        {
+            var e = Find(key);
+            if (e.Versions.FirstOrDefault(v => v.Version == version) is { } have)
+            {
+                if (have.Sha256 != sha)
+                {
+                    throw new MicroModelException(409, "version_conflict",
+                        $"'{key}' already has a version {version} with other weights (sha256 {have.Sha256}, not {sha}): two servers froze different versions under one number");
+                }
+                if (!promote || e.Promoted == version)
+                {
+                    return false;
+                }
+                e.Promoted = version;
+                SaveMeta(e);
+                return true;
+            }
+            MicroModelArtifact art;
+            try
+            {
+                art = MicroModelArtifact.Read(bytes);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException or ArgumentException or FormatException or
+                                           EndOfStreamException or InvalidOperationException or KeyNotFoundException or NullReferenceException)
+            {
+                throw new MicroModelException(400, "invalid_artifact", $"the body is not a micromodel artifact: {ex.Message}");
+            }
+            var d = art.Descriptor;
+            if (art.Network is null || d.ModelKey != key || d.Version != version)
+            {
+                throw new MicroModelException(400, "invalid_artifact",
+                    $"the artifact is version {d.Version} of '{d.ModelKey}', not version {version} of '{key}' with a network");
+            }
+            if (d.FeatureSchemaHash != e.SchemaHash || d.InputDimension != e.Spec.Features.Count || d.OutputDimension != e.Spec.Outputs.Count)
+            {
+                throw new MicroModelException(409, "schema_mismatch",
+                    $"the artifact's schema {d.FeatureSchemaHash} is not this model's {e.SchemaHash}: another micromodel has this key here");
+            }
+            MicroModelContainer.WriteAtomic(Path.Combine(e.Dir, MicroModelContainer.VersionsFolder, $"{version}.amm"), bytes);
+            e.Versions.Add(new MicroVersion(version, sha, bytes.Length, createdUtc ?? DateTime.UtcNow, steps ?? 0, art.Network.Widths.ToArray()));
+            // kept in order: the next snapshot takes the number after the last
+            e.Versions.Sort((a, b) => a.Version.CompareTo(b.Version));
+            if (promote)
+            {
+                e.Promoted = version;
+            }
+            SaveMeta(e);
+            return true;
+        }
+    }
+
     public void Promote(string key, int version)
     {
         lock (_lock)

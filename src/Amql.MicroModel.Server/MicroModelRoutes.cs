@@ -9,6 +9,42 @@ using Microsoft.AspNetCore.Routing;
 
 namespace Amql.MicroModel.Server;
 
+/// <summary>A change to a micromodel that a server with peers repeats on them.</summary>
+public enum MicroModelChange
+{
+    /// <summary>Created: a peer without it makes it from the same spec.</summary>
+    Create,
+
+    /// <summary>A version was frozen: a peer takes its artifact (and its promotion, when it was promoted).</summary>
+    Version,
+
+    /// <summary>A version was promoted.</summary>
+    Promote,
+
+    /// <summary>The live model took a version's weights: so does the peer's.</summary>
+    Rollback,
+
+    /// <summary>Deleted.</summary>
+    Delete,
+
+    /// <summary>Asked for: the peer is brought to this server's versions and promotion.</summary>
+    Sync,
+}
+
+/// <summary>The other servers a micromodel's changes are repeated on (docs/micromodels.md, "On every peer").</summary>
+public interface IMicroModelPeers
+{
+    /// <summary>Whether there is any peer now.</summary>
+    bool Any { get; }
+
+    /// <summary>
+    /// Repeats <paramref name="change"/> to <paramref name="key"/> (about <paramref name="version"/>, where it names
+    /// one) on every peer and answers one entry a peer: <c>address</c>, <c>model</c>, <c>state</c> (changed,
+    /// unchanged, failed, unreachable) and <c>detail</c>. It never throws for a peer: the local change stands.
+    /// </summary>
+    Task<JsonArray> PushAsync(IMicroModelCatalog catalog, string key, MicroModelChange change, int version, CancellationToken cancel);
+}
+
 /// <summary>How the routes fit their server.</summary>
 public sealed class MicroModelRouteOptions
 {
@@ -18,6 +54,9 @@ public sealed class MicroModelRouteOptions
     /// key check runs before every route already.
     /// </summary>
     public Action<HttpContext>? Manager { get; init; }
+
+    /// <summary>The server's peers; null: changes stay on this server.</summary>
+    public IMicroModelPeers? Peers { get; init; }
 
     /// <summary>Cancelled when the server begins to stop: open streams close (before the host checkpoints and goes).</summary>
     public CancellationToken Stopping { get; init; }
@@ -51,7 +90,12 @@ public sealed class MicroModelRouteOptions
 /// GET    /amql/micromodels/{key}/versions/{n}/artifact   the artifact (X-Artifact-Sha256)
 /// POST   /amql/micromodels/{key}/predict            JSON convenience: {"features": [[…]], "schema_hash": "…", "version": "live"|"promoted"|n}
 /// POST   /amql/micromodels/{key}/observe            JSON convenience: {"features": [[…]], "targets": [[…]], "weights"|"rewards": […], "schema_hash": "…"}
+/// PUT    /amql/micromodels/{key}/versions/{n}       a version another server froze (its artifact; ?promote=true), never repeated on
+/// POST   /amql/micromodels/{key}/sync               bring every peer to this server's versions and promotion
+/// POST   /amql/micromodels/sync                     the same for every micromodel
 /// </code>
+/// With peers, create, delete, snapshot, promote and rollback are repeated on each (the answer's <c>peers</c>) unless
+/// the request carries <c>?peers=none</c>, as a peer's own repeat does.
 /// </summary>
 public static class MicroModelRoutes
 {
@@ -69,15 +113,44 @@ public static class MicroModelRoutes
             return catalog;
         }
 
+        // Whether this request's change goes on to the peers: there are some, and it is not a peer's own repeat.
+        bool Repeats(HttpContext ctx) => o.Peers is { Any: true } && ctx.Request.Query["peers"] != "none";
+        // The peers are told after the local change, which stands whatever they answer; the caller going away does
+        // not stop them being told.
+        async Task<JsonObject> WithPeers(HttpContext ctx, JsonObject answer, string key, MicroModelChange change, int version = 0)
+        {
+            if (Repeats(ctx))
+            {
+                answer["peers"] = await o.Peers!.PushAsync(catalogOf(), key, change, version, CancellationToken.None);
+            }
+            return answer;
+        }
+
         app.MapPost(Root, (Delegate)(async (HttpContext ctx) => await Guard(ctx, async () =>
         {
             Manage(ctx);
             var spec = MicroModelSpec.Parse(await Body(ctx));
             var catalog = catalogOf();
             await catalog.CreateAsync(spec, ctx.RequestAborted);
+            var answer = await WithPeers(ctx, catalog.Host.Describe(spec.Key), spec.Key, MicroModelChange.Create);
             ctx.Response.StatusCode = 201;
             ctx.Response.Headers.Location = $"{Root}/{spec.Key}";
-            await Json(ctx, catalog.Host.Describe(spec.Key));
+            await Json(ctx, answer);
+        })));
+        app.MapPost(Root + "/sync", (Delegate)(async (HttpContext ctx) => await Guard(ctx, async () =>
+        {
+            Manage(ctx);
+            var catalog = catalogOf();
+            var data = new JsonArray();
+            foreach (var key in catalog.Keys)
+            {
+                data.Add(new JsonObject
+                {
+                    ["key"] = key,
+                    ["peers"] = o.Peers is { Any: true } peers ? await peers.PushAsync(catalog, key, MicroModelChange.Sync, 0, CancellationToken.None) : new JsonArray(),
+                });
+            }
+            await Json(ctx, new JsonObject { ["object"] = "list", ["data"] = data });
         })));
         app.MapGet(Root, (Delegate)(async (HttpContext ctx) => await Guard(ctx, () =>
         {
@@ -118,7 +191,7 @@ public static class MicroModelRoutes
         {
             Manage(ctx);
             await catalogOf().DeleteAsync(key, ctx.RequestAborted);
-            await Json(ctx, new JsonObject { ["id"] = key, ["object"] = "micromodel", ["deleted"] = true });
+            await Json(ctx, await WithPeers(ctx, new JsonObject { ["id"] = key, ["object"] = "micromodel", ["deleted"] = true }, key, MicroModelChange.Delete));
         })));
         app.MapGet(Root + "/{key}/versions", (Delegate)(async (HttpContext ctx, string key) => await Guard(ctx, async () =>
         {
@@ -139,22 +212,52 @@ public static class MicroModelRoutes
             var body = await Body(ctx, optional: true);
             bool promote = body?["promote"]?.GetValue<bool>() ?? false;
             var v = (await Open(key, ctx.RequestAborted)).Host.Snapshot(key, promote);
+            var answer = await WithPeers(ctx, MicroModelHost.VersionJson(key, v), key, MicroModelChange.Version, v.Version);
             ctx.Response.StatusCode = 201;
-            await Json(ctx, MicroModelHost.VersionJson(key, v));
+            await Json(ctx, answer);
+        })));
+        // A version a peer froze, under its number there. It is not repeated on: the peer that froze it tells every peer itself.
+        app.MapPut(Root + "/{key}/versions/{version:int}", (Delegate)(async (HttpContext ctx, string key, int version) => await Guard(ctx, async () =>
+        {
+            Manage(ctx);
+            var bytes = await ReadCapped(ctx);
+            bool promote = ctx.Request.Query["promote"] == "true";
+            long? steps = long.TryParse(ctx.Request.Query["steps"], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long s) ? s : null;
+            DateTime? created = DateTime.TryParse(ctx.Request.Query["created"], System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.RoundtripKind, out var at) ? at.ToUniversalTime() : null;
+            var host = (await Open(key, ctx.RequestAborted)).Host;
+            bool changed = host.Receive(key, version, bytes, promote, steps, created);
+            var answer = MicroModelHost.VersionJson(key, host.Versions(key).First(v => v.Version == version));
+            answer["changed"] = changed;
+            answer["promoted"] = host.PromotedVersion(key) == version;
+            await Json(ctx, answer);
+        })));
+        app.MapPost(Root + "/{key}/sync", (Delegate)(async (HttpContext ctx, string key) => await Guard(ctx, async () =>
+        {
+            Manage(ctx);
+            var catalog = catalogOf();
+            _ = catalog.DirOf(key);     // 404 for a key that is no micromodel
+            await Json(ctx, new JsonObject
+            {
+                ["key"] = key,
+                ["peers"] = o.Peers is { Any: true } peers ? await peers.PushAsync(catalog, key, MicroModelChange.Sync, 0, CancellationToken.None) : new JsonArray(),
+            });
         })));
         app.MapPost(Root + "/{key}/promote", (Delegate)(async (HttpContext ctx, string key) => await Guard(ctx, async () =>
         {
             Manage(ctx);
             var host = (await Open(key, ctx.RequestAborted)).Host;
-            host.Promote(key, VersionField(await Body(ctx)));
-            await Json(ctx, host.Describe(key));
+            int version = VersionField(await Body(ctx));
+            host.Promote(key, version);
+            await Json(ctx, await WithPeers(ctx, host.Describe(key), key, MicroModelChange.Promote, version));
         })));
         app.MapPost(Root + "/{key}/rollback", (Delegate)(async (HttpContext ctx, string key) => await Guard(ctx, async () =>
         {
             Manage(ctx);
             var host = (await Open(key, ctx.RequestAborted)).Host;
-            host.Rollback(key, VersionField(await Body(ctx)));
-            await Json(ctx, host.Describe(key));
+            int version = VersionField(await Body(ctx));
+            host.Rollback(key, version);
+            await Json(ctx, await WithPeers(ctx, host.Describe(key), key, MicroModelChange.Rollback, version));
         })));
         app.MapPost(Root + "/{key}/checkpoint", (Delegate)(async (HttpContext ctx, string key) => await Guard(ctx, async () =>
         {

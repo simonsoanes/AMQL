@@ -58,10 +58,10 @@ public sealed class MicroModelServerTests : IDisposable
         }
     }
 
-    private async Task<Server> Start(string? store, ModelRegistry? registry = null)
+    private async Task<Server> Start(string? store, ModelRegistry? registry = null, PeerList? peers = null)
     {
         registry ??= new ModelRegistry(new LocalModelLoader(warm: false));
-        var app = ServerApp.Build(registry, new ServerSettings(DefaultMaxTokens: 2) { ModelStore = store });
+        var app = ServerApp.Build(registry, new ServerSettings(DefaultMaxTokens: 2) { ModelStore = store, PeerList = peers ?? new PeerList([]) });
         app.Urls.Add("http://127.0.0.1:0");
         await app.StartAsync();
         string url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
@@ -369,5 +369,171 @@ public sealed class MicroModelServerTests : IDisposable
         Assert.Equal(live, await Predict(b, hash, "live"));
         var (_, d) = await b.Send(HttpMethod.Get, "/amql/micromodels/robot.reach");
         Assert.Equal(80, d!["live"]!["observed"]!.GetValue<long>());
+    }
+
+    // ── on every peer (docs/micromodels.md, "On every peer") ────────────────────────────
+
+    private static string[] States(JsonNode? answer) =>
+        answer!["peers"]!.AsArray().Select(p => p!["state"]!.GetValue<string>()).ToArray();
+
+    private static async Task<(string Versions, int? Promoted)> VersionsAt(Server s)
+    {
+        var (st, body) = await s.Send(HttpMethod.Get, "/amql/micromodels/robot.reach/versions");
+        Assert.True(st == HttpStatusCode.OK, body?.ToJsonString());
+        return (string.Join(",", body!["data"]!.AsArray().Select(v => v!["version"]!.GetValue<int>())), body["promoted"]?.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task With_A_Peer_Its_Versions_Promotion_Rollback_And_Deletion_Are_Repeated_There()
+    {
+        await using var b = await Start(Store("b"));
+        await using var a = await Start(Store("a"), peers: new PeerList([b.Url]));
+
+        var (st, created) = await a.Send(HttpMethod.Post, "/amql/micromodels", Spec);
+        Assert.True(st == HttpStatusCode.Created, created?.ToJsonString());
+        Assert.Equal(["changed"], States(created));
+        string hash = Hash(created!);
+        var (_, atB) = await b.Send(HttpMethod.Get, "/amql/micromodels/robot.reach");
+        Assert.Equal(hash, Hash(atB!));
+        Assert.True(File.Exists(Path.Combine(Store("b"), "robot.reach", "index.json")));
+
+        // a frozen version travels with its promotion; the peer answers with the same weights
+        await Teach(a, hash);
+        (st, var one) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/snapshot", """{"promote": true}""");
+        Assert.True(st == HttpStatusCode.Created, one?.ToJsonString());
+        Assert.Equal(["changed"], States(one));
+        Assert.Equal(("1", (int?)1), await VersionsAt(b));
+        var firstAtA = await Predict(a, hash, "promoted");
+        Assert.Equal(firstAtA, await Predict(b, hash, "promoted"));
+        Assert.Equal(File.ReadAllBytes(Path.Combine(Store("a"), "robot.reach", "versions", "1.amm")),
+            File.ReadAllBytes(Path.Combine(Store("b"), "robot.reach", "versions", "1.amm")));
+        // what a learnt is its own: the peer's live model was shown nothing
+        Assert.NotEqual(await Predict(a, hash, "live"), await Predict(b, hash, "live"));
+
+        // a version that is not promoted leaves the promotion where it was; promoting it moves it on both
+        await Teach(a, hash);
+        (_, var two) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/snapshot");
+        Assert.Equal(["changed"], States(two));
+        Assert.Equal(("1,2", (int?)1), await VersionsAt(b));
+        (st, var promoted) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/promote", """{"version": 2}""");
+        Assert.True(st == HttpStatusCode.OK, promoted?.ToJsonString());
+        Assert.Equal(["changed"], States(promoted));
+        Assert.Equal(("1,2", (int?)2), await VersionsAt(b));
+        Assert.Equal(await Predict(a, hash, "promoted"), await Predict(b, hash, "promoted"));
+        // told again, the peer has nothing to change
+        (_, promoted) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/promote", """{"version": 2}""");
+        Assert.Equal(["unchanged"], States(promoted));
+
+        // a rollback puts the same version's weights into both live models
+        (st, var back) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/rollback", """{"version": 1}""");
+        Assert.True(st == HttpStatusCode.OK, back?.ToJsonString());
+        Assert.Equal(["changed"], States(back));
+        Assert.Equal(firstAtA, await Predict(a, hash, "live"));
+        Assert.Equal(firstAtA, await Predict(b, hash, "live"));
+
+        // a peer's own repeat is not passed on, and one asked for with ?peers=none stays here
+        (_, var quiet) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/snapshot?peers=none");
+        Assert.Null(quiet!["peers"]);
+        Assert.Equal("1,2", (await VersionsAt(b)).Versions);
+
+        (st, var deleted) = await a.Send(HttpMethod.Delete, "/amql/micromodels/robot.reach");
+        Assert.True(st == HttpStatusCode.OK, deleted?.ToJsonString());
+        Assert.Equal(["changed"], States(deleted));
+        Assert.Equal(HttpStatusCode.NotFound, (await b.Send(HttpMethod.Get, "/amql/micromodels/robot.reach")).Status);
+        Assert.False(Directory.Exists(Path.Combine(Store("b"), "robot.reach")));
+    }
+
+    [Fact]
+    public async Task A_Peer_That_Missed_Changes_Is_Brought_Up_To_Date_By_A_Sync_And_A_Clash_Is_Reported()
+    {
+        var peers = new PeerList([]);
+        await using var b = await Start(Store("b"));
+        await using var a = await Start(Store("a"), peers: peers);
+
+        // made, taught and frozen while a had no peer
+        var (_, created) = await a.Send(HttpMethod.Post, "/amql/micromodels", Spec);
+        Assert.Null(created!["peers"]);
+        string hash = Hash(created);
+        await Teach(a, hash);
+        await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/snapshot", """{"promote": true}""");
+        await Teach(a, hash);
+        await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/snapshot");
+        var (st, none) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/sync");
+        Assert.True(st == HttpStatusCode.OK, none?.ToJsonString());
+        Assert.Empty(none!["peers"]!.AsArray());
+
+        peers.Set([b.Url]);
+        (st, var synced) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/sync");
+        Assert.True(st == HttpStatusCode.OK, synced?.ToJsonString());
+        Assert.Equal(["changed"], States(synced));
+        Assert.Equal(("1,2", (int?)1), await VersionsAt(b));
+        Assert.Equal(await Predict(a, hash, "promoted"), await Predict(b, hash, "promoted"));
+        Assert.Equal(await Predict(a, hash, "2"), await Predict(b, hash, "2"));
+        (_, var all) = await a.Send(HttpMethod.Post, "/amql/micromodels/sync");
+        Assert.Equal("robot.reach", all!["data"]![0]!["key"]!.GetValue<string>());
+        Assert.Equal(["unchanged"], States(all["data"]![0]));
+
+        // a version frozen on the peer alone is said, and left there
+        await Teach(b, hash, rounds: 5);
+        await b.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/snapshot");
+        (_, synced) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/sync");
+        Assert.Equal(["unchanged"], States(synced));
+        Assert.Contains("version(s) 3", synced!["peers"]![0]!["detail"]!.GetValue<string>());
+
+        // the same number frozen on both: reported, the peer's kept, this server's change stands
+        (st, var clash) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/snapshot");
+        Assert.True(st == HttpStatusCode.Created, clash?.ToJsonString());
+        Assert.Equal(3, clash!["version"]!.GetValue<int>());
+        Assert.Equal(["failed"], States(clash));
+        Assert.Contains("another version 3", clash["peers"]![0]!["detail"]!.GetValue<string>());
+        Assert.NotEqual(File.ReadAllBytes(Path.Combine(Store("a"), "robot.reach", "versions", "3.amm")),
+            File.ReadAllBytes(Path.Combine(Store("b"), "robot.reach", "versions", "3.amm")));
+
+        // a peer that cannot be reached is reported; nothing here fails for it
+        peers.Set(["http://127.0.0.1:9"]);
+        (st, var away) = await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/promote", """{"version": 2}""");
+        Assert.True(st == HttpStatusCode.OK, away?.ToJsonString());
+        Assert.Equal(["unreachable"], States(away));
+        Assert.Equal(2, (await VersionsAt(a)).Promoted);
+    }
+
+    [Fact]
+    public async Task A_Version_From_A_Peer_Must_Be_This_Models_Own()
+    {
+        await using var a = await Start(Store("a"));
+        var (_, created) = await a.Send(HttpMethod.Post, "/amql/micromodels", Spec);
+        string hash = Hash(created!);
+        await Teach(a, hash, rounds: 5);
+        await a.Send(HttpMethod.Post, "/amql/micromodels/robot.reach/snapshot");
+        byte[] one = File.ReadAllBytes(Path.Combine(Store("a"), "robot.reach", "versions", "1.amm"));
+
+        async Task<(HttpStatusCode Status, JsonNode? Body)> Put(string path, byte[] bytes)
+        {
+            using var content = new ByteArrayContent(bytes);
+            using var resp = await a.Http.PutAsync(a.Url.TrimEnd('/') + path, content);
+            string text = await resp.Content.ReadAsStringAsync();
+            return (resp.StatusCode, text.Length > 0 ? JsonNode.Parse(text) : null);
+        }
+        // the same bytes under the same number: nothing to do; promoting with them is a change
+        var (st, body) = await Put("/amql/micromodels/robot.reach/versions/1", one);
+        Assert.True(st == HttpStatusCode.OK, body?.ToJsonString());
+        Assert.False(body!["changed"]!.GetValue<bool>());
+        (st, body) = await Put("/amql/micromodels/robot.reach/versions/1?promote=true", one);
+        Assert.True(body!["changed"]!.GetValue<bool>());
+        Assert.Equal(1, (await VersionsAt(a)).Promoted);
+
+        // version 1's artifact is not version 2; noise is no artifact; other bytes under a number taken are a clash
+        (st, body) = await Put("/amql/micromodels/robot.reach/versions/2", one);
+        Assert.Equal(HttpStatusCode.BadRequest, st);
+        Assert.Equal("invalid_artifact", body!["error"]!["code"]!.GetValue<string>());
+        (st, body) = await Put("/amql/micromodels/robot.reach/versions/2", [1, 2, 3, 4, 5, 6, 7, 8]);
+        Assert.Equal(HttpStatusCode.BadRequest, st);
+        Assert.Equal("invalid_artifact", body!["error"]!["code"]!.GetValue<string>());
+        (st, body) = await Put("/amql/micromodels/robot.reach/versions/1", [1, 2, 3, 4, 5, 6, 7, 8]);
+        Assert.Equal(HttpStatusCode.Conflict, st);
+        Assert.Equal("version_conflict", body!["error"]!["code"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.NotFound, (await Put("/amql/micromodels/robot.none/versions/1", one)).Status);
+        Assert.Equal("1", (await VersionsAt(a)).Versions);
+        Assert.False(File.Exists(Path.Combine(Store("a"), "robot.reach", "versions", "2.amm")));
     }
 }

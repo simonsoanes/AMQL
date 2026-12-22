@@ -10,7 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Amql.Server;
 
 /// <summary>
-/// The server's peers (docs/server.md, "Peers"): the other servers' base URLs that adapter changes, dynamic
+/// The server's peers (docs/server.md, "Peers"): the other servers' base URLs that adapter changes, micromodel changes, dynamic
 /// adapters and <c>POST /amql/update</c> reach. One list, read by every one of those: <see cref="Current"/> is an
 /// immutable snapshot, replaced whole, so a repeat in flight keeps the list it started with and the next one sees
 /// a change without a restart.

@@ -1824,7 +1824,8 @@ The peer list is also the default `nodes` of `POST /amql/update` ([Updating a ru
 
 ### Peers
 
-The peers are one list that every feature above reads (adapter repeat and sync, dynamic adapters, the default
+The peers are one list that every feature above reads (adapter repeat and sync, dynamic adapters,
+[micromodels on every peer](micromodels.md#on-every-peer), the default
 `nodes` of `POST /amql/update`). It comes from the start settings — `--peers`, else `AMQL_PEERS`, else `"peers"` at
 the top of `--config` — or from a list set at run time and saved in the state file, which wins whenever there is one
 (an empty one included: no peers). A change is seen by the next repeat without a restart; a repeat already under way

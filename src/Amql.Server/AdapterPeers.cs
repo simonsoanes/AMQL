@@ -236,7 +236,7 @@ internal static class AdapterPeers
         return results;
     }
 
-    private static HttpClient Client(ServerSettings settings, TimeSpan within)
+    internal static HttpClient Client(ServerSettings settings, TimeSpan within)
     {
         var http = settings.PeerHandler is { } handler ? new HttpClient(handler(), disposeHandler: true) : new HttpClient();
         http.Timeout = TimeSpan.FromSeconds(120 + within.TotalSeconds);
