@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
@@ -18,6 +19,7 @@ namespace Amql.Gui.Windows;
 public partial class ServerMonitorWindow : Window
 {
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly ObservableCollection<ModelRow> _modelRows = new();
     private bool _polling;
     private int _tick;
     private long? _lastTokens;
@@ -43,6 +45,7 @@ public partial class ServerMonitorWindow : Window
     public ServerMonitorWindow()
     {
         InitializeComponent();
+        ModelsGrid.ItemsSource = _modelRows;
         WheelScrolling.Attach(PageScroll);
         SpeedChart.FormatValue = v => $"{v:0.#} tok/s";
         LoadChart.FormatValue = v => $"{v:0}%";
@@ -207,6 +210,70 @@ public partial class ServerMonitorWindow : Window
                        $"process {status.Process.Pid} · {(status.Process.Gpu ? "GPU" : "CPU only")}";
     }
 
+    // Keep DataGrid containers and selection intact across one-second polls.
+    private void ShowModels(IReadOnlyList<ModelStatus> models)
+    {
+        var rows = _modelRows.ToDictionary(row => row.Id);
+        for (int i = 0; i < models.Count; i++)
+        {
+            var model = models[i];
+            if (!rows.TryGetValue(model.Id, out var row))
+            {
+                row = new ModelRow(model.Id);
+                row.Update(model, Res);
+                _modelRows.Insert(i, row);
+                continue;
+            }
+            if (!ReferenceEquals(_modelRows[i], row))
+            {
+                _modelRows.Move(_modelRows.IndexOf(row), i);
+            }
+            row.Update(model, Res);
+        }
+        while (_modelRows.Count > models.Count)
+        {
+            _modelRows.RemoveAt(_modelRows.Count - 1);
+        }
+    }
+
+    private sealed class ModelRow(string id) : INotifyPropertyChanged
+    {
+        public string Id { get; } = id;
+        public string? Serves { get; private set => Set(ref field, value); }
+        public string? State { get; private set => Set(ref field, value); }
+        public Brush? StateBrush { get; private set => Set(ref field, value); }
+        public string? Requests { get; private set => Set(ref field, value); }
+        public string? TokensOut { get; private set => Set(ref field, value); }
+        public string? CacheHits { get; private set => Set(ref field, value); }
+        public string? CachedPerRequest { get; private set => Set(ref field, value); }
+        public string? Decode { get; private set => Set(ref field, value); }
+        public string? Prefill { get; private set => Set(ref field, value); }
+        public string? LastUsed { get; private set => Set(ref field, value); }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        private void Set<T>(ref T current, T value, [System.Runtime.CompilerServices.CallerMemberName] string? name = null)
+        {
+            if (EqualityComparer<T>.Default.Equals(current, value)) return;
+            current = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        }
+
+        public void Update(ModelStatus m, Func<string, Brush> resolve)
+        {
+            Serves = string.Join(", ", m.Capabilities) + (m.Adapters.Count > 0 ? $" + {string.Join(", ", m.Adapters)}" : "");
+            State = m.Active > 0 ? $"Busy ({m.Active})" : "Idle";
+            StateBrush = resolve(m.Active > 0 ? "WarnBrush" : "GoodBrush");
+            Requests = m.Requests.ToString("N0") + (m.Errors > 0 ? $" ({m.Errors} failed)" : "");
+            TokensOut = m.CompletionTokens.ToString("N0");
+            CacheHits = m.CacheRequests == 0 ? "–" : $"{m.CacheTokenRate:P0} of tokens · {m.CacheHits:N0}/{m.CacheRequests:N0}";
+            CachedPerRequest = m.CacheRequests == 0 ? "–" : $"{(double)m.CachedTokens / m.CacheRequests:N0}";
+            Decode = m.MeanDecodeTps is { } t ? $"{t:0.#} tok/s" : "–";
+            Prefill = m.MeanPrefillTps is { } p ? $"{p:N0} tok/s" : "–";
+            LastUsed = m.LastUsed is { } u ? Ago(u) : "never";
+        }
+    }
+
     private void Show(ServerStatus s)
     {
         var now = DateTime.Now;
@@ -244,21 +311,7 @@ public partial class ServerMonitorWindow : Window
         MemorySub.Text = $"{Format.Bytes(s.Process.PrivateBytes)} committed" + (_haveGpu ? "" : $" · CPU {cpuPercent:0}%");
         ShowCache(s);
 
-        // Models
-        ModelsGrid.ItemsSource = s.Models.Select(m => new
-        {
-            m.Id,
-            Serves = string.Join(", ", m.Capabilities) + (m.Adapters.Count > 0 ? $" + {string.Join(", ", m.Adapters)}" : ""),
-            State = m.Active > 0 ? $"Busy ({m.Active})" : "Idle",
-            StateBrush = Res(m.Active > 0 ? "WarnBrush" : "GoodBrush"),
-            Requests = m.Requests.ToString("N0") + (m.Errors > 0 ? $" ({m.Errors} failed)" : ""),
-            TokensOut = m.CompletionTokens.ToString("N0"),
-            CacheHits = m.CacheRequests == 0 ? "–" : $"{m.CacheTokenRate:P0} of tokens · {m.CacheHits:N0}/{m.CacheRequests:N0}",
-            CachedPerRequest = m.CacheRequests == 0 ? "–" : $"{(double)m.CachedTokens / m.CacheRequests:N0}",
-            Decode = m.MeanDecodeTps is { } t ? $"{t:0.#} tok/s" : "–",
-            Prefill = m.MeanPrefillTps is { } p ? $"{p:N0} tok/s" : "–",
-            LastUsed = m.LastUsed is { } u ? Ago(u) : "never",
-        }).ToList();
+        ShowModels(s.Models);
 
         // In flight
         NoActiveText.Visibility = generating == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -349,7 +402,7 @@ public partial class ServerMonitorWindow : Window
     /// <summary>Opens the selected model in the main window's Explorer, described by this server.</summary>
     private void Explore()
     {
-        if (ModelsGrid.SelectedItem?.GetType().GetProperty("Id")?.GetValue(ModelsGrid.SelectedItem) is not string id
+        if (ModelsGrid.SelectedItem is not ModelRow { Id: var id }
             || Application.Current.MainWindow is not MainWindow main)
         {
             return;
