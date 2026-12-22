@@ -150,8 +150,40 @@ persistent gradients that collect over the micro-batches of a step.
 
 **Two backends, one contract.** `CpuBackend` is plain C# over a bounded number of threads (half the
 cores by default, `--threads` to change); `CudaBackend` calls `native/amql_cuda/amql_train.cu`, with
-products through cuBLAS in f32 (`--tf32` for tensor cores). Every kernel has the same meaning on
-both, and the tests run each operation's forward and backward on both and compare them.
+products through cuBLAS in f32 by default (`--tf32` for tensor cores). The operation tests compare
+forward and backward on both backends. CUDA also offers mixed precision.
+
+### Mixed precision
+
+`--precision f32|bf16` defaults to `f32`. A run records the choice in `run.json` and the options in
+each checkpoint's `state.json`. Resume inherits it, rejects a different choice and reads an older
+checkpoint as f32. `--tf32` is a separate product mode for f32 runs.
+
+With `--precision bf16`, forward and backward matrix products use BF16 inputs, f32 accumulation
+and f32 destinations. This includes the chunked head, expert slices, and the batched products
+in ordinary and biased attention. A weight is rounded from its current f32 value for the product.
+The weight gradient adds directly into f32, including across micro-batches. AdamW, master weights,
+activation gradients, loss, cross-entropy, norms, softmax, reductions, gate arithmetic and the
+delta-rule recurrence and its state checkpoints stay f32. The CUDA 13.3
+[cuBLAS product table](https://docs.nvidia.com/cuda/archive/13.3.0/cublas/index.html#cublasgemmex)
+lists this combination as `CUDA_R_16BF` inputs, `CUDA_R_32F` output and `CUBLAS_COMPUTE_32F`.
+
+The tape rounds completed projections, residual additions, elementwise activations, gathered
+and scattered rows (including experts), rotary and convolution outputs, attention outputs and
+layer boundaries to BF16. It saves attention probabilities in BF16 after the f32 softmax.
+Ordinary products can read packed inputs directly. Other kernels widen them into temporary
+f32 buffers. Norm outputs and statistics, capped scores and convolution preactivations stay
+f32. The same rounding runs on the first pass, on replay, with `--no-recompute` and in evaluation.
+Backward passes through rounding unchanged. Rounding is nearest, ties to even. Very small values
+can round to zero and the largest finite floats can round to infinity. There is no loss scaling
+or saturation. The existing non-finite loss and gradient checks skip the affected step.
+
+This mode supports resident AdamW on one NVIDIA GPU with f32 moments. It refuses CPU and HIP,
+`--tf32`, `--nvfp4 native`, compact `--optimizer-state`, other optimisers, `--stream`, `--tp`,
+`--dp` (including local variants), `--teacher`, `--persona`, `--classify` and `--train-rows`.
+FP16 is unsupported.
+
+### Training passes and optimisers
 
 **Recomputation.** By default each layer runs once without keeping its activations, and again during
 the backward pass to back-propagate through it, so activation memory is one layer's, not all of them
@@ -884,6 +916,7 @@ model and data; bf16's effect on a long run; RDMA links; Studio has no data-para
 | `--optimizer-state bf16\|8bit` | yes | yes (AdamW) | yes | yes | refused |
 | `--nvfp4 native` (+ residual, compact state) | yes | yes (AdamW) | yes | yes | refused |
 | `--tp` | yes | refused | refused | refused | refused |
+| `--precision bf16` | NVIDIA, AdamW with f32 moments | refused | refused | refused | refused |
 | `--persona` (all modes) | yes (NVFP4-aware tested; `--nvfp4 native` refused) | refused | refused | refused | refused |
 
 `--persona` is also refused with `--tp`, `--classify`, `--teacher` and `--optimizer sven`; see docs/persona-vectors.md, "The trainer side".
@@ -1243,7 +1276,12 @@ shape (see "SOAP-Muon" above). Rowan holds 12 bytes a matrix parameter (the weig
 moment) plus 8 bytes a row, and AdamW's 16 for the weights it steps itself (see "Rowan" above):
 10.2 GB for Qwen 3.5 0.8B full-parameter against AdamW's 13.6. Activations with recomputation are
 one layer's at a time plus each layer's input; attention probabilities are `batch × heads × seq²`
-floats for the layer being recomputed.
+values for the layer being recomputed. With `--precision bf16`, those saved probabilities and
+the layer inputs take 2 bytes per element instead of 4. The f32 weight, gradient and moment
+counts above are unchanged. Peak memory also includes temporary f32 outputs, widened inputs,
+the f32 attention score and backward buffers, and BF16 product operands. In particular, a
+chunk of head logits still needs the head weight packed for its product. These allocations
+and the pool of reusable blocks count against `--gpu-memory`.
 
 A looped model keeps each visit's input (and its bank of block inputs) rather than each layer's, so
 a loop of 4 layers run 3 times holds 12 visit inputs. Attention with a relative bias or a sparse
