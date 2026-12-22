@@ -157,11 +157,11 @@ internal sealed partial class BatchScheduler
         // has not grown back since a copy draft broke), where a copied reply departs from its source.
         if (Drafts > 0 && _engine.HasDrafter && job.CopyPace is { } pace && pace.Next < pace.Most)
         {
-            job.Pace ??= new DraftPace(Drafts, _engine.DraftsToStart);
+            job.Pace ??= _engine.NewPace(Drafts);
             var mtp = _engine.Draft(job.Seq!, token, Math.Min(job.Pace.Next, GpuEngine.MaxDrafts));
             if (DraftsSet is null && mtp.Length > 0)
             {
-                mtp = mtp[..Math.Min(mtp.Length, _engine.WorthVerifying(DraftPace.Floor))];
+                mtp = mtp[..Math.Min(mtp.Length, job.Pace.Worth(_engine.LastDraftShares))];
             }
             if (Rival(copy, mtp))
             {
@@ -411,9 +411,9 @@ internal sealed partial class BatchScheduler
                     }
                     else if (drafter)
                     {
-                        job.Pace ??= new DraftPace(Drafts, _engine.DraftsToStart);
+                        job.Pace ??= _engine.NewPace(Drafts);
                         var proposal = _engine.Draft(job.Seq!, job.Token, Math.Min(job.Pace.Next, cap));
-                        proposals[i] = proposal[..Math.Min(proposal.Length, _engine.WorthVerifying(DraftPace.Floor))];
+                        proposals[i] = proposal[..Math.Min(proposal.Length, job.Pace.Worth(_engine.LastDraftShares))];
                     }
                     else
                     {

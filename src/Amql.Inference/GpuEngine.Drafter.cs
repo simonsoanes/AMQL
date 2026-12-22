@@ -95,11 +95,11 @@ public sealed partial class GpuEngine
     }
 
     /// <summary>The most drafts a step that pay with the drafter there is.</summary>
-    public int DraftsThatPay => _block is not null ? Math.Min(4, _block.Block - 1) : _drafter is not null ? 4 : 3;
+    public int DraftsThatPay => _block is not null ? Math.Min(MaxDrafts, _block.Block - 1) : _drafter is not null ? 4 : 3;
 
-    /// <summary>Drafts a reply's first step asks for (<see cref="DraftPace"/>): all that pay for a
-    /// block drafter, whose block costs the same however many are taken; two for the others.</summary>
-    public int DraftsToStart => _block is not null ? DraftsThatPay : 2;
+    /// <summary>How a reply's drafts are paced, at most <paramref name="most"/> a step: the whole block for a block
+    /// drafter, whose block costs the same however many are taken; from two a step, by how they hold, for the others.</summary>
+    public DraftPace NewPace(int most) => _block is not null ? DraftPace.Whole(Math.Clamp(most, 1, Math.Max(1, DraftsThatPay))) : new DraftPace(most);
 
     // Passes captured for one sequence, by what they do (the key): verifies of n rows (n, and
     // n + 16 with the drafter's hidden states), runs of n drafts from the drafter that reads the

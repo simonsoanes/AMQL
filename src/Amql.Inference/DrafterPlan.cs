@@ -105,6 +105,37 @@ public sealed class DraftPace(int most, int start = 2)
     /// <summary>The least chance of holding, by the drafter's own reckoning, that a draft is checked at.</summary>
     public const float Floor = 0.45f;
 
+    /// <summary>The same for a drafter whose drafts all come from one pass (<see cref="Whole"/>). A draft already made
+    /// costs only its verify row, so it is worth checking while its chance of holding is above what that row's time
+    /// would give anyway: tokens a millisecond × a row's milliseconds, 0.2 to 0.4 on the devices measured
+    /// (docs/block-drafter.md). The drafter states chances around this somewhat high, hence the upper part of it.</summary>
+    public const float WholeFloor = 0.35f;
+
+    /// <summary>The same past the first <see cref="CheapRows"/> drafts, whose rows cost about twice as much.</summary>
+    public const float WholeFloorPast = 0.7f;
+
+    /// <summary>Drafts of a whole block checked at <see cref="WholeFloor"/>.</summary>
+    public const int CheapRows = 4;
+
+    /// <summary>The pace of a drafter that makes a block of drafts in one pass: all of them asked for each step, since
+    /// fewer would cost the same, and only their chances of holding decide how many are checked.</summary>
+    public static DraftPace Whole(int most) => new(most, most) { _whole = true };
+
+    private bool _whole;
+
+    /// <summary>How many drafts are worth a verify's row each, given the drafter's chance of each after those before it:
+    /// those that hold, along with all before them, with at least the chance this pace asks.</summary>
+    public int Worth(IReadOnlyList<float> shares)
+    {
+        float held = 1f;
+        int n = 0;
+        while (n < shares.Count && (held *= shares[n]) >= (!_whole ? Floor : n < CheapRows ? WholeFloor : WholeFloorPast))
+        {
+            n++;
+        }
+        return n;
+    }
+
     /// <summary>
     /// Tokens a unit of time against plain decode, when up to <paramref name="most"/> drafts are made a
     /// step, each costing <paramref name="cost"/> of a step, each checked (a verify row,
@@ -132,6 +163,10 @@ public sealed class DraftPace(int most, int start = 2)
 
     public void Saw(int drafted, int kept)
     {
+        if (_whole)
+        {
+            return;
+        }
         if (drafted >= Next && kept == drafted)
         {
             if (++_held == 2)

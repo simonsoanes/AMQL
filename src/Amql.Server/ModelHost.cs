@@ -3268,7 +3268,7 @@ internal sealed partial class BatchScheduler : IDisposable
             return false;
         }
         var seq = job.Seq!;
-        job.Pace ??= new DraftPace(Drafts, _engine.DraftsToStart);
+        job.Pace ??= _engine.NewPace(Drafts);
         job.Context ??= NewContext(job);
         job.Context?.Add(token);
         var copies = CopyDrafts(job, GpuEngine.MaxDrafts, MayBranch(job) ? DraftBranchCount : 1);
@@ -3291,7 +3291,7 @@ internal sealed partial class BatchScheduler : IDisposable
             var drafts = suffix ?? _engine.Draft(seq, token, DraftsSet ?? job.Pace!.Next);
             if (suffix is null && DraftsSet is null && drafts.Length > 0)
             {
-                drafts = drafts[..Math.Min(drafts.Length, _engine.WorthVerifying(DraftPace.Floor))];
+                drafts = drafts[..Math.Min(drafts.Length, job.Pace!.Worth(_engine.LastDraftShares))];
             }
             var all = new int[drafts.Length + 1];
             all[0] = token;

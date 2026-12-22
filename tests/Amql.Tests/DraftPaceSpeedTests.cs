@@ -7,6 +7,40 @@ namespace Amql.Tests;
 public class DraftPaceSpeedTests
 {
     [Fact]
+    public void Drafts_Are_Checked_While_They_And_All_Before_Them_Are_Likely_Enough()
+    {
+        var whole = DraftPace.Whole(7);
+        var stepped = new DraftPace(4);
+        Assert.Equal(0, whole.Worth([]));
+        Assert.Equal(0, whole.Worth([0.3f, 1f]));
+        // 0.6, then 0.36: enough for a draft that is already made, not for one that cost a pass.
+        Assert.Equal(2, whole.Worth([0.6f, 0.6f, 0.6f]));
+        Assert.Equal(1, stepped.Worth([0.6f, 0.6f, 0.6f]));
+        // The dearer rows past the fourth ask for more.
+        Assert.Equal(4, whole.Worth([0.6f, 1f, 1f, 1f, 1f, 1f, 1f]));
+        Assert.Equal(6, whole.Worth([0.9f, 1f, 1f, 1f, 1f, 1f, 0.7f]));
+        Assert.Equal(7, whole.Worth([0.9f, 1f, 1f, 1f, 1f, 1f, 1f]));
+    }
+
+    [Fact]
+    public void A_Whole_Block_Is_Asked_For_However_The_Last_Drafts_Held()
+    {
+        var whole = DraftPace.Whole(7);
+        Assert.Equal(7, whole.Next);
+        whole.Saw(7, 0);
+        whole.Saw(1, 0);
+        Assert.Equal(7, whole.Next);
+        // One draft at a time: fewer after a miss, one more after two steps that held whole.
+        var stepped = new DraftPace(4);
+        Assert.Equal(2, stepped.Next);
+        stepped.Saw(2, 0);
+        Assert.Equal(1, stepped.Next);
+        stepped.Saw(1, 1);
+        stepped.Saw(1, 1);
+        Assert.Equal(2, stepped.Next);
+    }
+
+    [Fact]
     public void A_draft_that_never_holds_costs_its_making_and_its_check()
     {
         Assert.Equal(1 / (1 + 0.25 + 0.1), DraftPace.Speed(cost: 0.25, rowCost: 0.1, sure: 1, right: 0, most: 1), 6);

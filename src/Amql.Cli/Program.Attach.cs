@@ -152,11 +152,7 @@ internal static partial class Program
         float floor = FloatOption(args, "--draft-floor", 0f);
         for (int n = 0; n <= drafts + 1; n++)
         {
-            var pace = n > drafts ? new DraftPace(engine.DraftsThatPay, engine.DraftsToStart) : null;   // last, as the server does it
-            if (pace is not null)
-            {
-                floor = DraftPace.Floor;
-            }
+            var pace = n > drafts ? engine.NewPace(engine.DraftsThatPay) : null;   // last, as the server does it
             var seq = engine.NewSequence();
             var reply = new List<int> { Sampler.ArgMax(engine.Prefill(seq, prompt)) };
             int cycles = 0, drafted = 0, kept = 0;
@@ -167,7 +163,8 @@ internal static partial class Program
             {
                 long t0 = Stopwatch.GetTimestamp();
                 var proposal = n == 0 ? [] : engine.Draft(seq, reply[^1], pace?.Next ?? n);
-                proposal = floor > 0 && n > 0 ? proposal[..Math.Min(proposal.Length, engine.WorthVerifying(floor))] : proposal;
+                proposal = pace is not null ? proposal[..Math.Min(proposal.Length, pace.Worth(engine.LastDraftShares))]
+                    : floor > 0 && n > 0 ? proposal[..Math.Min(proposal.Length, engine.WorthVerifying(floor))] : proposal;
                 long t1 = Stopwatch.GetTimestamp();
                 engine.Verify(seq, [reply[^1], .. proposal]);
                 long t2 = Stopwatch.GetTimestamp();

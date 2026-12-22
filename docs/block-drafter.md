@@ -62,9 +62,33 @@ it took 2.5 ms. The model's MTP drafter keeps the same share of the story's firs
 (54%), so greedy prose is simply hard to draft. A verify grows from 4.1 ms (1 row) to
 12.5 ms (8 rows), which is what limits a block of 7.
 
-The server starts a reply at its most drafts (4) for a block drafter, since a block costs
-the same however many drafts are taken. It then paces and cuts on the drafter's confidence
-as for any other drafter.
+**How many drafts are checked.** The block costs the same however many drafts are taken, so
+the server asks for all of them every step and decides only how many to check
+(`DraftPace.Whole`): the first four while the drafter gives them, along with all before them,
+at least a 35% chance of holding, and any past those at 70%, since their rows cost about
+twice as much. A draft is worth its row while its chance is above the tokens the row's time
+would give anyway. The table's "server pacing" is the rule before (at most 4 drafts, fewer
+after misses, 45%), which suits a drafter that pays for each draft.
+
+Verify time by rows on the model above, in ms: RTX 5090 4.2, 4.9, 5.8, 6.5, 8.1, 9.7 for 1 to
+6 rows; DGX Spark about 15 for one, 2.6 for each further row up to 5, about 40 at 7.6 rows
+(from the live server's own counters), with 7 a step outside the verify.
+
+The rule was chosen by replaying four recorded replies (two code, two prose) against those
+times. On the RTX 5090, in tok/s (`bench --draft`, "auto"; every reply the same as plain
+decode's; runs vary by about 4%):
+
+| Reply | Before | Now |
+|---|---|---|
+| Python date parser | 412.8 | 430.3 |
+| C# downloader | 401.4 | 441.4 |
+| Bridge (prose) | 255.6 | 284.3 |
+| TypeScript hook, not used in choosing | 361.0 | 367.3 |
+| Climates (prose), not used in choosing | 286.2 | 283.0 |
+
+So the gain on this card is mostly on the replies the rule was chosen on; on the other two
+it is within the noise. On the DGX Spark the replay predicts +12% (its figures for the old rule, 110.6 and 63.6,
+match the 110 and 63 measured there). Not measured there yet.
 
 ## A block drafter of our own, from the model's MTP layer
 
