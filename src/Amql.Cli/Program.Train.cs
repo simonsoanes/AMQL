@@ -323,6 +323,7 @@ internal static partial class Program
             }
         }
         // After the sequence length, which bounds the new tokens.
+        ObjectiveOptionsFrom(args, o, resumed: saved is not null);   // --dpo, --reward (Program.TrainObjective.cs)
         OnPolicyOptionsFrom(args, o, resumed: saved is not null);
         // --persona (Program.TrainPersona.cs).
         PersonaOptionsFrom(args, o, resumed: saved is not null);
@@ -480,6 +481,7 @@ internal static partial class Program
         bool onPolicy = o.Teacher is not null;
         // --stream (Program.TrainStream.cs): weights, gradients and optimiser state in tiers, read in as the walk needs them.
         bool streamed = StreamRequested(args);
+        var objectiveData = ObjectiveDataFor(args, o, streamed);   // --dpo, --reward (Program.TrainObjective.cs)
         if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.DataParallel is { LocalSteps: > 0 })
         {
             // docs/training.md, "What runs together": step mode only.
@@ -521,7 +523,8 @@ internal static partial class Program
         var summaries = new List<string>();
         foreach (string path in classify is null ? dataPaths : [])
         {
-            var part = onPolicy ? ReadPromptSequences(path, tokenizer, o.SeqLen, o.OnPolicy!.MaxNewTokens, out string partSummary)
+            var part = objectiveData is not null ? ReadObjectiveData(path, objectiveData, eval: false, o, tokenizer, eos, out string partSummary)
+                : onPolicy ? ReadPromptSequences(path, tokenizer, o.SeqLen, o.OnPolicy!.MaxNewTokens, out partSummary)
                 : ReadTrainSequences(path, tokenizer, o.SeqLen, eos, out partSummary);
             train.AddRange(part);
             groups.Add(part.Count);
@@ -536,6 +539,7 @@ internal static partial class Program
             evalPath = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eval"]?.GetValue<string>();
         }
         var eval = evalPath is null ? new List<TrainSequence>()
+            : objectiveData is not null ? ReadObjectiveData(evalPath, objectiveData, eval: true, o, tokenizer, eos, out _)
             : onPolicy ? ReadPromptSequences(evalPath, tokenizer, o.SeqLen, o.OnPolicy!.MaxNewTokens, out _)
             : ReadTrainSequences(evalPath, tokenizer, o.SeqLen, eos, out _);
         // One file hashes as it always did; several also record how they are ordered.
@@ -609,6 +613,10 @@ internal static partial class Program
                 // Only with --persona, so a run without one records what it always did.
                 runRecord["persona"] = new JsonObject { ["spec"] = po.Spec, ["mode"] = po.Mode.ToString().ToLowerInvariant() };
             }
+            if (objectiveData is not null)
+            {
+                runRecord["objective"] = ObjectiveRunRecord(o, container);
+            }
             File.WriteAllText(Path.Combine(outDir, "run.json"), runRecord.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         }
         if (!resume && classify is not null) RecordClassifyRun(outDir, classify);
@@ -617,7 +625,7 @@ internal static partial class Program
         var backend = TrainDevice(args);
         var selection = TrainSelection.From(o.TrainPatterns, o.FreezePatterns);
         Console.WriteLine($"container: {containerDir} ({container.Index.Model})");
-        Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} {(onPolicy ? "prompts" : "sequences")}" : "")}");
+        Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} {(objectiveData is not null ? ObjectiveNoun(o) : onPolicy ? "prompts" : "sequences")}" : "")}");
         Console.WriteLine($"device:    {backend.Describe()}");
         if (o.Optimizer == Optimizer.Sven)
         {
@@ -632,7 +640,7 @@ internal static partial class Program
         var sw = Stopwatch.StartNew();
         // On-policy, a sequence is a prompt and the student's continuation, up to the whole sequence length.
         // With a persona, its anchors take up to a whole sequence too.
-        int maxSeq = onPolicy || classify is not null || o.Persona is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
+        int maxSeq = onPolicy || objectiveData is not null || classify is not null || o.Persona is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
         var nativeSettings = o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null;
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware,
@@ -711,7 +719,8 @@ internal static partial class Program
         string logPath = Path.Combine(outDir, "train.log.jsonl");
         using var logWriter = new StreamWriter(logPath, append: true) { AutoFlush = true };
         var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
-        double? trainBytes = onPolicy ? null : TrainBytesPerTarget(train, tokenizer), evalBytes = onPolicy ? null : TrainBytesPerTarget(eval, tokenizer);
+        bool ownLoss = onPolicy || objectiveData is not null;   // not a cross-entropy: no bits per byte
+        double? trainBytes = ownLoss ? null : TrainBytesPerTarget(train, tokenizer), evalBytes = ownLoss ? null : TrainBytesPerTarget(eval, tokenizer);
         void Log(string kind, object payload)
         {
             var node = JsonSerializer.SerializeToNode(payload, jsonOptions)!.AsObject();
@@ -772,8 +781,14 @@ internal static partial class Program
                 case "soap":
                     Console.WriteLine($"  soap    bases refreshed: {node["matrices"]} matrix weights in {(double)node["seconds"]!:F2} s");
                     break;
+                case "rollout" when payload is SampleRecord drawn:
+                    PrintSamples(drawn);
+                    break;
                 case "rollout":
                     PrintRollout((RolloutRecord)payload);
+                    break;
+                case "dpo" or "dpo-eval" or "dpo-reference" or "grpo" or "grpo-eval":
+                    PrintObjective(kind, node);
                     break;
                 case "dp":
                     PrintDataParallel(node);
@@ -799,6 +814,13 @@ internal static partial class Program
         try
         {
             using var distil = onPolicy ? OpenDistiller(o, tokenizer, tokenizerDir, model, plan, store, startPatch, train, Log, out teacherOwned) : null;
+            using var objective = objectiveData is null ? null
+                : OpenObjective(o, objectiveData, state, outDir, resume, tokenizer, tokenizerDir, model, container, plan, store, startPatch, pause, Log);
+            if (objectiveData is not null && objective is null)
+            {
+                Console.WriteLine($"stopped before the first step ({pause.Reason}): nothing was trained or saved; run the same command again");
+                return 0;
+            }
             if (classify is not null && o.TrainRows is not null)
             {
                 throw new CliException("--train-rows is not built for --classify runs");
@@ -820,8 +842,10 @@ internal static partial class Program
                 DataParallel = replicas?.Run,
                 RowMask = rowMask,
                 DataGroups = dataMix ? null : groups,
-                Batches = distil is null ? null : distil.Rollout,
-                Evaluation = distil is null ? null : () => distil.Evaluate(eval),
+                Batches = objective is not null ? objective.Batches : distil is null ? null : distil.Rollout,
+                Evaluation = objective is not null ? objective.Evaluation : distil is null ? null : () => distil.Evaluate(eval),
+                EvalHigherIsBetter = objective?.HigherIsBetter == true,
+                StepDone = objective?.StepDone,
                 Persona = persona,
             };
             CudaBackend.Profile = HasOption(args, "--profile") && model.Backend is CudaBackend;
@@ -846,6 +870,10 @@ internal static partial class Program
             if (classified is not null && ClassifyTrainEnd(classified, final, containerDir, outDir) is { } classifyExit)
             {
                 return classifyExit;
+            }
+            if (objective is not null && ObjectiveEnd(objective, final, containerDir, outDir) is { } objectiveExit)
+            {
+                return objectiveExit;
             }
             if (HasOption(args, "--profile"))
             {
