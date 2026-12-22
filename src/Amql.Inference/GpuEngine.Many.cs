@@ -196,7 +196,7 @@ public sealed partial class GpuEngine
         _segRows = segRows;
         try
         {
-            Forward(seqs, rows, head);
+            Forward(seqs, rows, head, unread: !head);
         }
         finally
         {

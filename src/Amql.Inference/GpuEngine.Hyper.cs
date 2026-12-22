@@ -34,6 +34,14 @@ public sealed partial class GpuEngine
     // until that is found. The fused decode read's own inject phase is validated.
     private static readonly bool HyperInjectKernel = Environment.GetEnvironmentVariable("AMQL_HYPER_INJECT") == "1";
 
+    /// <summary>A prompt pass's down projection and write gates in one GEMM over the normed streams,
+    /// which both read: one rounding of the rows and one read of them, not two
+    /// (<c>AMQL_HYPER_STACK=0</c> runs them apart). Settable for the parity tests.</summary>
+    internal static bool HyperStackedRead { get; set; } = Environment.GetEnvironmentVariable("AMQL_HYPER_STACK") != "0";
+
+    /// <summary>Reads that ran the stacked GEMM (for tests).</summary>
+    internal long HyperStackedReads { get; private set; }
+
     // The hyper read's scratch: the grouped-normed streams, the up-projection's
     // gates, the low-rank mix and the per-stream write gates.
     private IntPtr _hyNormed, _hyGates, _hyMix, _hyInj;
@@ -53,6 +61,9 @@ public sealed partial class GpuEngine
         public required DeviceMatrix Down { get; init; }
         public required DeviceMatrix Up { get; init; }
         public DeviceMatrix? Inject { get; init; }
+
+        /// <summary>Down's rows then Inject's in one buffer, which the two are views of; null where they are held apart.</summary>
+        public DeviceMatrix? Stacked { get; init; }
         public int Streams => Op.Streams;
         public int Lowrank => Op.Lowrank;
     }
@@ -64,15 +75,27 @@ public sealed partial class GpuEngine
     private HyperDevice UploadHyper(WeightLoader weights, HyperConnectionOp op)
     {
         _maxLowrank = Math.Max(_maxLowrank, op.Lowrank);
+        // Both BF16 as stored: one buffer, down's rows first, and each a view of its own rows, so
+        // the few-row reads take them as before. Quantised forms stay apart.
+        DeviceMatrix? stacked = null, down = null, inject = null;
+        if (op.Inject is { } gates && !Fp8Hyper && (_stackFormat ?? WeightFormat) == GpuWeightFormat.Fp16 &&
+            weights.DtypeOf(op.Down) == Amql.Safetensors.Dtype.BF16 && weights.DtypeOf(gates) == Amql.Safetensors.Dtype.BF16)
+        {
+            stacked = Concat(weights, op.Width, (op.Down, op.Lowrank), (gates, op.Streams));
+            long rowBytes = (long)op.Width * (stacked.Type == F32 ? 4 : 2);   // F32 where a patch changed either
+            down = new DeviceMatrix { Ptr = stacked.Ptr, Type = stacked.Type, Rows = op.Lowrank, Cols = op.Width };
+            inject = new DeviceMatrix { Ptr = stacked.Ptr + (nint)(op.Lowrank * rowBytes), Type = stacked.Type, Rows = op.Streams, Cols = op.Width };
+        }
         return new HyperDevice
         {
             Op = op,
             NormW = Vector(weights, op.Norm, op.Width),
             NormOff = op.NormWeightOffset,
             NormEps = (float)op.Eps,
-            Down = HyperMatrix(weights, op.Down, op.Lowrank, op.Width),
+            Stacked = stacked,
+            Down = down ?? HyperMatrix(weights, op.Down, op.Lowrank, op.Width),
             Up = HyperMatrix(weights, op.Up, op.Width, op.Lowrank),
-            Inject = op.Inject is { } inj ? HyperMatrix(weights, inj, op.Streams, op.Width) : null,
+            Inject = inject is not null ? inject : op.Inject is { } inj ? HyperMatrix(weights, inj, op.Streams, op.Width) : null,
         };
     }
 
@@ -116,6 +139,21 @@ public sealed partial class GpuEngine
         }
         Check(Native.amqe_norm_grouped(_engine, x, width, _hyNormed, width, rows, width, hidden,
             h.NormW, h.NormOff, h.NormEps), "hyper norm");
+        if (h.Stacked is { } both && HyperStackedRead && rows >= GemmFrom)
+        {
+            // [rows x (lowrank + streams)]: the write gates' columns copied out, then the mix's
+            // activation over the whole buffer (nothing reads what it leaves in theirs).
+            int wide = h.Lowrank + streams;
+            Linear(both, _hyNormed, width, rows, _hyMix, wide, IntPtr.Zero, what: "hyper down");
+            Check(Native.amqe_copy_rows(_engine, inject, (nuint)(streams * 4), _hyMix + h.Lowrank * 4, (nuint)(wide * 4),
+                (nuint)(streams * 4), rows), "hyper inject");
+            Check(Native.amqe_act_scaled(_engine, inject, (long)rows * streams, 1f / streams, 4, 2f), "hyper inject gates");
+            Check(Native.amqe_act_scaled(_engine, _hyMix, (long)rows * wide, 1f / streams, 1, 1f), "hyper mix");
+            Linear(h.Up, _hyMix, wide, rows, _hyGates, width, IntPtr.Zero, what: "hyper up");
+            Check(Native.amqe_hyper_mix(_engine, _hyNormed, _hyGates, read, rows, streams, hidden), "hyper read");
+            HyperStackedReads++;
+            return;
+        }
         Linear(h.Down, _hyNormed, width, rows, _hyMix, h.Lowrank, IntPtr.Zero, what: "hyper down");
         Check(Native.amqe_act_scaled(_engine, _hyMix, (long)rows * h.Lowrank, 1f / streams, 1, 1f), "hyper mix");
         Linear(h.Up, _hyMix, h.Lowrank, rows, _hyGates, width, IntPtr.Zero, what: "hyper up");

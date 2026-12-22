@@ -1,0 +1,264 @@
+# Qwen4-35B-A3B: a plan for faster prompts, then faster decode
+
+Status, 2026-12-22: change 1 and stage 1 of change 2 are built and measured ([below](#built-so-far)); the rest
+is design. Savings are estimates unless a line says measured.
+Companion to [nvfp4-moe-perf.md](nvfp4-moe-perf.md) (what has been tried) and
+[gpu-performance.md](gpu-performance.md) (how the engine works).
+
+## Summary
+
+On the RTX 5090 a 1,024-row prompt chunk takes 114 ms early in a prompt (9,000 tok/s) and 137 ms at 32K
+(7,500 tok/s), measured with the router GEMM on. Changes 1-5 should bring those to about 91 ms
+(**11,200 tok/s, +25%**) and about 93 ms (**11,000 tok/s, +47%**), without rounding any weight or
+activation to fewer bits.
+
+| # | Change | Saves at 3K, ms of 114 | Saves at 32K, ms of 137 | Confidence | Output bits |
+|---|---|---|---|---|---|
+| 1 | Skip the last layer's unread work on intermediate chunks | 2.7 | 3 | high | same |
+| 2 | Gated residual: read and write in two fused launches | 16 (10-18) | 16 (10-17) | medium-high | change by rounding |
+| 3 | Fused prompt attention for NVFP4 KV rows | 4 (2-6) | none | medium | change by rounding |
+| 4 | Attention past 8K: 16-row tiles on the tensor cores | none | 22 (15-25) | medium | change by rounding |
+| 5 | Block selection without the per-head score buffer | under 1 | 3; about 6 at 64K | medium | near-ties may flip |
+| 6 | Gated DeltaNet: less scratch traffic | about 4 | about 4 | low-medium | change by rounding |
+| 7 | W4A4 experts in the layers that tolerate it | about 5 | about 5 | medium | change; needs the quality gate |
+
+Order: 1 and stage 1 of 2 first (C# only). Then the kernels of 2-5 written together, so that one native
+build covers them. Then a new profile to decide on 6 and 7.
+
+## Built so far
+
+Change 1 (`AMQL_SKIP_UNREAD=0` turns it off) and stage 1 of change 2 (`AMQL_HYPER_STACK=0`). An 8,192-token
+prompt on the RTX 5090, the arms alternated inside one process, 12 rounds, nothing else on the GPU:
+
+| Arm | ms | tok/s | Faster |
+|---|---|---|---|
+| neither | 872.2 | 9,393 | |
+| skip the last layer's unread work | 853.9 | 9,594 | 2.1% |
+| down and inject stacked | 858.4 | 9,543 | 1.7% |
+| both | 839.9 | 9,753 | 3.8% |
+
+Each arm beat the baseline in all 12 rounds. The skip leaves every bit the same. The stacked read changes
+the order of sums: over 3,840 scored positions of three texts its KL from the f32 products is 0.0339,
+against 0.0346 for the separate GEMMs, and its mean loss is 0.0026 lower, so it is no further from exact.
+Not measured on the GB10.
+
+Launches of the same build differ by more than these effects (8,200 to 9,380 tok/s), so only arms
+alternated inside one process can show them: `Prefill_Switches_Alternated_On_A_Real_Container`.
+
+## Where a chunk's time goes
+
+`bench --profile-at`, RTX 5090, NVFP4 KV, `AMQE_MOE_ROUTE_GEMM=1`, 2026-12-22, one run each. Calls are
+timed one at a time with a wait after each, so they sum to more than the chunk does; savings in this plan
+are scaled by the ratio (0.87 at 3K, 0.91 at 32K).
+
+| Part, ms waited | at 3,072 | 16,384 | 32,768 | 65,536 |
+|---|---|---|---|---|
+| Experts (A16) | 32.2 | 34.9 | 35.5 | 33.9 |
+| **Block attention** | 11.7 | **35.1** | **36.2** | **36.3** |
+| **Gated residual, 8 kinds of call** | **28.4** | **27.9** | **26.8** | **28.2** |
+| Dense projections (`linear`, `qkv`, `o`) | 19.8 | 18.7 | 17.8 | 26.6 |
+| Gated DeltaNet | 14.7 | 13.5 | 14.2 | 15.2 |
+| **Block selection** (`index select`) | 1.0 | 3.5 | 5.7 | **11.5** |
+| Shared expert | 9.5 | 4.5 | 4.2 | 5.3 |
+| Router | 3.4 | 3.1 | 2.6 | 3.0 |
+| All calls | 130.9 | 147.4 | 150.5 | 167.1 |
+| **The chunk, without waits** | **114.2** | **134.0** | **136.9** | **147.5** |
+| tok/s | 8,970 | 7,644 | 7,482 | 6,944 |
+
+Single calls are noisy: a second run at 3,072 gave a 108.5 ms chunk but 168 ms of waited calls. The shared
+expert's 9.5 ms is one such outlier, so it gets no change of its own.
+
+The router GEMM is in the working tree, uncommitted, and is not part of this plan. It took the route
+from 10.1 to 3.4 ms and pp4096 from 8,830 to 9,378 tok/s (+6%).
+
+## 1. Skip the last layer's unread work
+
+`PrefillCore` runs `Forward` with `head: false` on every chunk but the last, and `Forward` still runs all
+40 layers whole. On such a chunk nothing reads what the last layer writes to the residual. Only its
+state matters: the KV rows and the indexer's keys, both made from the mixer's input.
+
+So for the last layer of an intermediate chunk, stop after `attn prep` and `index prep`. That drops the
+block selection, block attention, `o`, the gated write, the FFN's gated read, router, experts and shared
+expert: 3.1 ms waited, 2.7 scaled. At 32K it is worth about 5 ms today and 3 once change 4 has landed.
+
+- **Where:** `GpuEngine.Layer` and `PrefillCore`. C# only, no native build.
+- **When not to:** the MTP drafter reads final hidden states (`hidden: true`), and so do `KeepHidden`,
+  `PrefillHidden`, the residual and mixer taps, probes, Grams, steering and LoRA capture. Use one
+  predicate for "someone reads the last residual", defaulting to yes. The block drafter's taps are at
+  layers 20-36, so it does not block this.
+- **Recurrent last layer:** its state update must run; only the work after it is skipped. Decide from
+  the layer's structure, not from the model's name.
+- **Check:** identical checksums at pp4096 and pp32000, then decode steps equal bit for bit.
+- **Later:** on the last chunk only the final row is needed after the last mixer. That changes which
+  kernels run, so it is not bit-identical and is left out here.
+
+## 2. The gated residual in two launches
+
+### Why it is slow
+
+It is limited by bytes moved, not arithmetic. The residual is four streams of 2,048, so one f32 copy of a
+chunk's rows is 32 MiB. Each read-and-write site moves:
+
+| Call | Reads + writes, MiB |
+|---|---|
+| `hyper norm`: f32 in, f32 out | 64 |
+| `hyper down`: round to BF16, then GEMM | 69 |
+| `hyper mix` (activation) | 2 |
+| `hyper up`: f32 gates out | 38 |
+| `hyper inject`: round **the same rows** to BF16 again, then a 4-output GEMM | 64 |
+| `hyper read`: normed rows and gates in | 72 |
+| `hyper write`: residual in and out | 72 |
+| **Total** | **381** |
+
+Eighty sites make 32 GB a chunk. In 28.4 ms that is 1.1 TB/s, 63% of the card's 1.79 TB/s, for 8 MiB of
+weights a site. (Some of it hits the 96 MB L2, so this is traffic, not pure DRAM reads.) Making each
+kernel faster cannot gain much; moving fewer bytes can.
+
+The GB10 agrees. At its ~240 GB/s the same 32 GB is ~130 ms of a ~550 ms chunk's worth of 1,024 rows.
+
+### What to build
+
+Decode already does this for 1-8 rows (`amqe_hyper_read`). This is the same algebra on tensor cores.
+
+**Launch A, down and inject.** Read `x + branch · inject_old` once. Multiply by the norm's weight, round
+to BF16 in shared memory, and run the 260 outputs (256 down, 4 inject) with **one partial sum a stream**.
+Sum each stream's squares in the same pass. The norm's `1/rms` is one factor a stream and row, so it
+applies to the partials afterwards and needs no pass of its own.
+
+**Launch B, up, mean and write.** Finish the down projection from the partials (scale, sum, SiLU) into
+shared memory. Tile the output by hidden column, with the same column of all four streams in one block:
+128 rows × 32 columns × 4 streams is a 128 × 128 tile. The gates stay in registers; the epilogue reads
+the four stream values, forms the gated mean and stores the updated residual.
+
+Only B writes `x`, and each block owns its columns, so no block reads what another writes. A must copy
+the old write gates before replacing them, as the decode kernel does.
+
+This moves about 136 MiB a site. At today's rate that is 10 ms instead of 28: 18 waited, 16 scaled.
+
+### Stages
+
+1. **Stack inject under down** as one [260 × 8192] matrix at load, one GEMM and one rounding. This alone
+   removes 64 MiB a site, about 4 ms, with no new kernel. It also proves the numerics change is harmless.
+2. **Launches A and B**, with the write before the FFN's read fused in.
+3. **Fuse the FFN's write into the next layer's read.** Fall back to a separate write before a layer with
+   an n-gram embedding (layer 2 adds to every stream first), after the last layer, and wherever a tap,
+   steering or a probe looks at the residual between layers.
+
+- **Where:** `amql_hyper.cu` and `GpuEngine.Hyper.cs`. Keep it out of `amql_engine.cu`, the slow file to
+  compile. Generic over streams, widths and rank; other shapes decline with -100 and take today's path.
+- **Risk:** launch A's shape is awkward. K is 8,192 and there are few outputs, so either the weights or
+  `x` are read again between blocks. The weights are 4 MiB and stay in L2. If A runs under 60% of the
+  current byte rate, half the gain is gone.
+- **Stop if** stage 2 saves under 8 ms on the chunk.
+- **Do not revive** `AMQL_HYPER_INJECT=1`. It drifts by ~5% at width 8,192 for a reason never found.
+  Stage 1 replaces it.
+
+## 3. Fused prompt attention for NVFP4 KV
+
+`flash_prefill` (commit 54ce893) keeps scores in registers and gave +14% on an 8K prompt on the GB10. It
+**returns -200 for NVFP4 rows** (`amql_engine.cu`, "NVFP4 rows would be decoded a value at a time here,
+not yet measured"). This container records `kv_format: nvfp4`, so Qwen4 never takes that kernel: its
+prompts still widen the whole span to f32, write the scores to memory and run two GEMMs.
+
+- **Build:** an NVFP4 branch in `fa_load_kv`. Load 16 bytes (32 values) a lane, expand through the
+  16-entry table, multiply by the block and head scales, store FP16 in shared memory.
+  `rows_listed_kernel` already decodes this way. Handle the exact-prefix rows per key, not per span.
+- **Expect:** the GB10 result implies about 40% off the attention's time, so 4 ms here.
+- **Check:** against the GEMM path on the same cache; block lists; spans crossing the exact prefix.
+
+## 4. Attention past 8K positions
+
+Agent conversations run at 50K-200K tokens, so this is likely the change users notice most.
+
+Past 8,192 positions each row reads its own 2,048 listed keys in f32 on the CUDA cores
+(`rows_listed_kernel`). That is the largest call from 16K up, about a quarter of the chunk. Neighbouring
+rows choose mostly the same blocks and each reads them again: 1.24 GB a layer.
+
+- **Build:** tiles of 16 rows, the mma's own row count. Each tile takes the union of its rows' blocks and
+  tails (`rows_union_kernel` makes this already), stages those keys as FP16 with change 3's loader, and
+  scores all 8 query heads of the KV head on the tensor cores. A bit a (row, block) masks the softmax.
+- **Why it should win now:** the earlier union attempt used 64-row tiles, whose unions cover 60-90% of
+  the span, gathered them to memory and called cuBLAS. At 16 rows the union is about 3x one row's list
+  (measured), so 16 rows read 3 lists instead of 16: 0.23 GB a layer, 5.3x less. It does 3x the
+  products, on cores with about 4x the FP16 rate of f32.
+- **Expect:** 36 ms to about 12.
+- **Risk:** the 3x is an average. Where a tile's union passes a limit (start at 6x), run that tile through
+  the listed kernel.
+- **Stop if** it does not halve the call at 32K.
+
+## 5. Block selection without the per-head score buffer
+
+`index select` is the one part that grows with context: 1.0, 3.5, 5.7, 11.5 ms, so about 23 at 128K if it
+keeps doubling. `amqe_index_select_rows` writes every head's score of every block (rows × 4 heads × blocks
+in f32, 268 MB a layer at 64K), and a second kernel reads them back to form the sum of relu.
+
+- **Build:** score on the tensor cores with the four heads of a (row, block) in one tile, and form the
+  relu sum in the epilogue. Only the summed scores are written, a fifth of the bytes written now.
+- **Expect:** about half the call.
+- **Risk:** FP16 inputs can flip blocks of nearly equal score. Count rows whose lists differ and hold the
+  result to the KL limit below; keep the keys in f32 with TF32 products if it fails.
+
+## 6-7. After a new profile
+
+**6. Gated DeltaNet, 14.7 ms.** The chunked path writes three transposed key/query arrays, U, P and a state
+snapshot a chunk to device memory, then reads them back: roughly 250 MB a layer. Try, in order:
+computing a chunk's output in the block that already holds its state (drops the snapshots), then tensor
+cores for the Q·Kᵀ and K·Kᵀ tiles. Keep the state in f32. Stop if the first saves under 2 ms, because it
+trades parallel work for serial work.
+
+**7. W4A4 where it is cheap.** Everywhere, it saves ~11 ms of expert time and costs 0.4-2.3% perplexity, so
+it was rightly left opt-in. Measure the KL of switching one layer at a time, rank them, and enable the best
+half. Record the layer list in the container as the KV format is, so nothing is keyed on the model.
+If too few layers qualify, try two-term activations: quantise `x`, then quantise the remainder, two FP4
+products against one weight read. An 8-bit activation is not an option with these weights, since the
+hardware's block-scaled FP8 form takes one power-of-two scale per 32 values, not NVFP4's E4M3 per 16.
+
+## Decode
+
+Plain decode is about 225 tok/s (4.4 ms) and 427 with the block drafter on code. Two directions, both
+smaller than the prompt work:
+
+- **Cheaper verify rows.** A verify grows from 4.1 ms at one row to 12.5 at eight, which caps the block
+  drafter at 4 useful drafts. The FP4 GEMV and expert parts have been worked over. Left are block
+  attention (+0.49 ms over three extra rows, one latency-bound block a head and row) and the DeltaNet's
+  per-row state snapshots (+0.34 ms). Keep each row's k, v, β and g and replay the accepted rows, rather
+  than saving the state after every row. Together perhaps 0.5 ms of a 7.6 ms verify.
+- **8-bit gated-residual weights.** The two reads take ~0.79 ms a step at BF16, already at bandwidth. MXFP8
+  was measured and is too lossy (KL 0.083, top-1 87.9%, KV pinned). Int8 with a scale a row is the
+  untried form, and it was nearly free for the head (KL 0.0003). Worth up to 0.35 ms, about 8%. Accept
+  only under KL 0.01.
+
+Any new verify kernel must give each row the bits a one-row step gives. That is what keeps speculation
+lossless, and it is where the tensor-core experts (`AMQE_MOE_TC`) failed.
+
+## Already tried; do not repeat
+
+| Idea | Result |
+|---|---|
+| Larger chunks on 32 GB | slower, and less than 3 GB left free. Sweep again after change 2 |
+| Graph capture of prompt chunks | at most ~4% to gain, re-captured every chunk |
+| Union attention at 64-row tiles through cuBLAS | no faster than the mask |
+| Tensor-core experts for decode | verify 8.0 against 8.06 ms, and not lossless |
+| MXFP8 gated residual | KL 0.083 |
+| Shrinking the dense cache to afford bigger chunks | loses more than it gains |
+
+## How each change is accepted
+
+1. **Same process, alternated arms**, nothing else on the GPU; separate launches vary by more than most of
+   these changes save. Each change has an environment switch that restores the old path.
+2. **Bits.** Change 1 must keep every checksum. The others change the order of sums, so they need the
+   parity suites and a gate over whole prompt chunks: KL from the f32 products no larger than the old
+   path's (`Stacked_Read_Is_As_Close_To_F32_On_A_Real_Container`). `quantise compare` cannot serve: it
+   reads 8 rows at a time, so it never runs the prompt kernels.
+3. **Quality.** Change 7 also takes the three-domain perplexity gate in nvfp4-moe-perf.md.
+4. **Memory.** At least 3 GB free on the 5090 after pp32000.
+5. **Both devices.** Bench the GB10 before making a default: its chunks are 4,096 rows and its bandwidth
+   is a seventh, so changes 2, 4 and 5 should gain more there.
+
+## Sources
+
+- Measurements: `.qwen/tmp/route-bench` and one `--profile-at` run over this folder's text (2026-12-22), nvfp4-moe-perf.md, gpu-performance.md, block-drafter.md.
+- mma forms and scale types: [PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html),
+  [CUTLASS warp ops](https://docs.nvidia.com/cutlass/4.6.0/media/docs/pythonDSL/cute_dsl_api/cute_nvgpu_warp.html).
+- RTX 5090 bandwidth and L2: [TechPowerUp](https://techpowerup.com/review/nvidia-geforce-rtx-5090-founders-edition),
+  [HotHardware](https://hothardware.com/reviews/nvidia-geforce-rtx-5090-review?page=1).

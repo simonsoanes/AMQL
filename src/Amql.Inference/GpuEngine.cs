@@ -370,7 +370,7 @@ public sealed partial class GpuEngine : IDisposable
                 _hyNormed = Alloc(rows * _resWidth * 4);
                 _hyGates = Alloc(rows * _resWidth * 4);
                 _hyGatesFloats = (long)rows * _resWidth;
-                _hyMix = Alloc(rows * Math.Max(1, _maxLowrank) * 4);
+                _hyMix = Alloc(rows * Math.Max(1, _maxLowrank + _streams) * 4);   // the write gates' rows stacked beside it
                 _hyInj = Alloc(rows * _streams * 4);
             }
             if (_ngHeads > 0)
@@ -2047,7 +2047,10 @@ public sealed partial class GpuEngine : IDisposable
                     Check(Native.amqe_set_attention_mass(_engine, _massOut, _massScratch, _massSplits), "attention mass");
                 }
                 _tapping = _lowerLayer < 0 && (BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null));
-                Forward(new[] { seq }, rows, head: produceLogits && start + rows == ids.Length, hidden: drafting, images: seq.Images is not null);
+                // Before the prompt's end, and at it when only the state is wanted, the last residual has no reader.
+                bool ends = start + rows == ids.Length;
+                Forward(new[] { seq }, rows, head: produceLogits && ends, hidden: drafting, images: seq.Images is not null,
+                    unread: !ends || (!produceLogits && !_keepHidden));
                 if (!produceLogits && _keepHidden && start + rows == ids.Length)
                 {
                     KeepHeadRows(_x + (rows - 1) * _resWidth * 4, 1);
@@ -3100,8 +3103,9 @@ public sealed partial class GpuEngine : IDisposable
     /// and the recurrence treats the rows alike; those two run per sequence.
     /// The head reads the last row of one sequence, or every row of a batch.
     /// </summary>
-    private void Forward(GpuSequence[] seqs, int rows, bool head, bool allRows = false, bool hidden = false, bool snap = false, bool images = false)
+    private void Forward(GpuSequence[] seqs, int rows, bool head, bool allRows = false, bool hidden = false, bool snap = false, bool images = false, bool unread = false)
     {
+        int stateOnly = unread && !head && !hidden ? StateOnlyLayer() : -1;   // GpuEngine.Unread.cs
         // A batch: one row per sequence. Segmented: several rows of each (GpuEngine.Many.cs).
         bool segmented = Segmented;
         bool batch = seqs.Length > 1 && !segmented;
@@ -3186,7 +3190,11 @@ public sealed partial class GpuEngine : IDisposable
                 ShardLayer(_layers[i], i, seqs, rows, snap);   // a distributed model (GpuEngine.Shard.cs)
                 continue;
             }
-            Layer(_layers[i], i, seqs, rows, null, snap);
+            Layer(_layers[i], i, seqs, rows, null, snap, stateOnly: i == stateOnly);
+            if (i == stateOnly)
+            {
+                break;   // the last layer, its caches and states written: the residual was not finished
+            }
             SteerResidual(i, _x, rows);   // GpuEngine.Steering.cs: nothing unless steering is set
             TapResidual(i, _x, rows);
             HandResidualRows(i, seqs, rows);   // a prefill read at this layer (GpuEngine.Hidden.cs)
@@ -3688,8 +3696,10 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>One layer over the rows in <c>_x</c> (in place). With
     /// <paramref name="kv"/> its attention reads and writes that cache instead
     /// of the sequence's; with <paramref name="snap"/> each Gated DeltaNet keeps
-    /// its state after every row but the last (a single sequence's verify).</summary>
-    private void Layer(LayerDevice l, int i, GpuSequence[] seqs, int rows, KvTarget? kv, bool snap)
+    /// its state after every row but the last (a single sequence's verify). With
+    /// <paramref name="stateOnly"/> it stops once its caches and states hold the rows, leaving
+    /// the residual unfinished (GpuEngine.Unread.cs).</summary>
+    private void Layer(LayerDevice l, int i, GpuSequence[] seqs, int rows, KvTarget? kv, bool snap, bool stateOnly = false)
     {
         if (_streams > 1 && l.MixerHc is null)
         {
@@ -3782,6 +3792,12 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     throw new InvalidOperationException("block-sparse attention over another cache needs its indexer's, and one sequence");
                 }
+                if (stateOnly)
+                {
+                    IndexedPrep(l, i, seqs, rows, qkvWidth);
+                    IndexSelect(l, i, seqs, rows, hIn, inNorm, prepOnly: true);
+                    return;
+                }
                 IndexedAttention(l, i, seqs, rows, hIn, inNorm, qkvWidth, kv);
             }
             else if (batch)
@@ -3807,6 +3823,10 @@ public sealed partial class GpuEngine : IDisposable
                     l.QNormRow ? IntPtr.Zero : l.QNormW, l.QNormOff, l.QNormEps,
                     l.KNormRow ? IntPtr.Zero : l.KNormW, l.KNormOff, l.KNormEps,
                     InvFreq(l, seq), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, l.InvFreq != IntPtr.Zero ? 1 : 0, l.VNormEps), "attn prep");
+                if (stateOnly)
+                {
+                    continue;
+                }
                 if (_probeFrom >= 0 && kv is null && QueryProbe is { } probe)
                 {
                     // Prompt chunks only: never inside a captured graph.
@@ -3848,6 +3868,10 @@ public sealed partial class GpuEngine : IDisposable
                 }
                 Check(rc, "attention");
             }
+            if (stateOnly)
+            {
+                return;
+            }
             if (gram)
             {
                 Gram(GramMixerOut, _ctx, attn.QDim, rows, attn.QDim);
@@ -3877,6 +3901,10 @@ public sealed partial class GpuEngine : IDisposable
                     _gdn + (nint)(at * lin.ValueDim * 4),
                     snap ? seqs[s].SnapState![i] : IntPtr.Zero, snap ? seqs[s].SnapConv![i] : IntPtr.Zero,
                     lin.SigmoidGate ? 1 : 0), "gated deltanet");
+            }
+            if (stateOnly)
+            {
+                return;
             }
             if (gram)
             {

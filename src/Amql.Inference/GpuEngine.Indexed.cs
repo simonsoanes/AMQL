@@ -441,9 +441,10 @@ public sealed partial class GpuEngine
     private long BlockListBytes(int i, int rows) => TpWire.BlockListBytes(rows, _shard!.Full.Layers[i].Attention!.Indexer!.BlockTopK);
 
     /// <summary>The indexer over the rows: its prep (queries, keys, the blocks they complete)
-    /// and each row's block list into <c>_ixSel</c> ([rows x topK]).</summary>
+    /// and each row's block list into <c>_ixSel</c> ([rows x topK]). With <paramref name="prepOnly"/>
+    /// (one sequence's rows, or segments) only the prep: the indexer's caches, no lists.</summary>
     private void IndexSelect(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr hIn,
-        (IntPtr, IntPtr, float, float, int)? inNorm, KvTarget? kv = null)
+        (IntPtr, IntPtr, float, float, int)? inNorm, KvTarget? kv = null, bool prepOnly = false)
     {
         var ix = l.Index!;
         var op = ix.Op;
@@ -476,7 +477,7 @@ public sealed partial class GpuEngine
             Check(IndexNative.amqe_index_prep(_engine, _ixProj + (nint)(at * ix.Width * 4), ix.Width, segRows, op.Heads, hd, ixQ,
                 kv?.IxKeys ?? seq.IxKeys![i], kv?.IxBlocks ?? seq.IxBlocks![i], kv?.Pos ?? seq.Pos, ix.Ratio, ix.QNormW, ix.KNormW, op.NormWeightOffset, eps,
                 IndexFreq(ix, seq), ix.RopePairs, ix.RopeScale, op.RopeInterleaved ? 1 : 0, rope), "index prep");
-            for (int r0 = 0; r0 < segRows; r0 += _ixScoreRows)
+            for (int r0 = 0; r0 < segRows && !prepOnly; r0 += _ixScoreRows)
             {
                 int n = Math.Min(_ixScoreRows, segRows - r0);
                 if (segRows > 8 && _ixScoreTmp != IntPtr.Zero)
