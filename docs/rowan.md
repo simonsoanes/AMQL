@@ -287,15 +287,35 @@ Device kernel microbenchmark (optimizer only, 40 iterations, synchronised): Rowa
 16384×1024 (a tall embedding), **0.40× on 2048×2048** — the row reductions cost more than the saved
 traffic when the gradient stays in L2 between AdamW's single pass — and 0.87× at 64×64. CPU: 1.20× /
 1.23× / 0.65× on the same shapes. Whole-step time is unchanged either way: the forward/backward
-dominates. A multi-row-per-block or warp-per-row device kernel for short rows is the phase-4 candidate
-if optimizer latency ever matters.
+dominates. A warp-per-row device kernel for short rows was the phase-4 candidate if optimizer
+latency ever matters — it was built and measured, and did not pay off (below).
 
 The square case is covered by the device-parity tests (`The_Device_Kernel_Matches_The_Cpu` runs
 6×9, 300×17, 2×13000 — the wide-row recompute path — and 64×64): the kernel launches one block a
 row with 256 threads whatever the shape, there is no rows == cols special case in the kernel or its
 launch, and a square weight steps exactly as a same-width rectangular one (checked against the CPU
-reference on the device). The 0.87× at 64×64 above is the short-row cost the phase-4 kernel would
-recover, not a square-shape regression.
+reference on the device). The 0.87× at 64×64 above is the short-row cost, not a square-shape
+regression — but the phase-4 warp-per-row kernel built to recover it did not (below).
+
+**Phase 4 — the warp-per-row kernel, tried and measured (negative result).** The candidate above was
+built as `native/amql_cuda/amql_rowan_warp.cu`: a standalone translation unit (its own compilation,
+seconds not minutes, the block kernel in `amql_train.cu` untouched), one warp a row, eight rows a
+block, no `__syncthreads` — the three row reductions become five warp shuffles each, and the
+look-ahead U is recomputed in the apply pass (no shared memory). The arithmetic is the block kernel's
+element for element; device parity against the CPU reference passed at ~1e-9 (tolerance 3e-5). It did
+not make the square case faster. Isolated RTX 5090 runs, optimizer only, 40 synchronised iterations,
+Rowan ms/step (warp vs block): 2048×2048 **0.066 vs 0.053 (1.25× slower)**, 16384×1024 0.254 vs
+0.235 (1.08× slower), 64×64 0.011–0.019 vs 0.018 (within noise — the same kernel measured 0.011 and
+0.019 on consecutive runs). The barrier count was not the bottleneck: at L2-resident sizes the cost
+is FP64 throughput (1/64 rate on a GeForce) and memory touches, and the warp layout puts a 64-element
+serial FP64 chain in each of 32 lanes instead of an 8-element chain in each of 256, and the U
+recompute adds two reads an element — more work than the barriers it removes. So the square case is
+not a thread-layout problem; Rowan's win there is memory (5 touches against AdamW's 7, half the
+optimizer state), not optimizer-kernel speed, and no rearrangement of threads changes that while the
+data is L2-resident. The kernel is kept in the tree as a reference artifact — **not in the build list,
+not routed by the CudaBackend, not compiled** — to be revisited only if the FP64 strategy changes
+(e.g. float per-thread partials within the parity tolerance) or for rows short enough that the block
+kernel's 256 threads would mostly idle.
 
 ## Risks and limitations (what is not verified)
 
