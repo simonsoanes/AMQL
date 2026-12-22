@@ -22,6 +22,7 @@ public static partial class Ops
         {
             b.Gemm(false, false, n, m, k, 1f, x.Value, 0, k, wv.Tensor, wv.Offset, m, 0f, y.Value, 0, m);
         }
+        tape.StoreActivation(y.Value);
         tape.Record(y, () =>
         {
             if (x.RequiresGrad)
@@ -53,6 +54,7 @@ public static partial class Ops
         {
             b.Gemm(false, true, n, rows, k, 1f, x.Value, 0, k, wv.Tensor, wv.Offset, k, 0f, y.Value, 0, rows);
         }
+        tape.StoreActivation(y.Value);
         tape.Record(y, () =>
         {
             if (x.RequiresGrad)
@@ -84,6 +86,7 @@ public static partial class Ops
             b.ScatterColsAdd(parts[i].Value, maps[i], y.Value);
             at += parts[i].Cols;
         }
+        tape.StoreActivation(y.Value);
         tape.Record(y, () =>
         {
             for (int i = 0; i < parts.Length; i++)
@@ -122,6 +125,7 @@ public static partial class Ops
         }
         var y = tape.Output(b.Alloc(n, c), Any(x, w));
         b.Mul(x.Value, expanded, y.Value, accumulate: false);
+        tape.StoreActivation(y.Value);
         if (!Keeps(tape, y))
         {
             expanded.Dispose();
@@ -164,6 +168,7 @@ public static partial class Ops
         {
             b.EmbeddingBackward(idx, part.Value, y.Value);
         }
+        tape.StoreActivation(y.Value);
         tape.Record(y, () =>
         {
             foreach (var (part, idx) in parts)
@@ -195,6 +200,7 @@ public static partial class Ops
         var b = tape.Backend;
         var y = tape.Output(b.Alloc(x.Rows, x.Cols), Any(x));
         b.ClipForward(width, (float)threshold, x.Value, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.ClipBackward(width, (float)threshold, x.Value, y.Grad!, tape.GradOf(x)));
         return y;
     }
@@ -231,6 +237,7 @@ public static partial class Ops
         var b = tape.Backend;
         var y = tape.Output(b.Alloc(x.Rows, x.Cols), Any(x));
         b.SignedRoot(floor, x.Value, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.SignedRootBackward(floor, x.Value, y.Grad!, tape.GradOf(x)));
         return y;
     }
@@ -243,6 +250,7 @@ public static partial class Ops
         int channels = x.Cols;
         var y = tape.Output(b.Alloc(x.Rows, channels), Any(x, taps, dyn));
         b.DynamicConvForward(batch, seq, channels, kernel, heads, x.Value, taps.Value, dyn.Value, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.DynamicConvBackward(batch, seq, channels, kernel, heads, x.Value, taps.Value, dyn.Value, y.Grad!,
             GradOrScratch(tape, x), GradOrScratch(tape, taps), GradOrScratch(tape, dyn)));
         return y;
@@ -255,6 +263,7 @@ public static partial class Ops
         int channels = x.Cols;
         var y = tape.Output(b.Alloc(x.Rows, channels), Any(x, w));
         b.DilatedConvForward(batch, seq, channels, kernel, dilation, x.Value, w.Value, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.DilatedConvBackward(batch, seq, channels, kernel, dilation, x.Value, w.Value, y.Grad!,
             GradOrScratch(tape, x), GradOrScratch(tape, w)));
         return y;
@@ -270,12 +279,14 @@ public static partial class Ops
         var probs = b.Alloc(probRows, s.Seq);
         Tensor? capped = s.Softcap > 0 ? b.Alloc(probRows, s.Seq) : null;
         b.AttentionExForward(s, q.Value, k.Value, v.Value, o.Value, probs, capped, profile?.Value, extent, sinks?.Value);
+        tape.StoreActivation(o.Value);
         if (!Keeps(tape, o))
         {
             probs.Dispose();
             capped?.Dispose();
             return o;
         }
+        tape.StoreActivation(probs);
         tape.Record(o, () => b.AttentionExBackward(s, q.Value, k.Value, v.Value, probs, capped, o.Grad!,
             GradOrScratch(tape, q), GradOrScratch(tape, k), GradOrScratch(tape, v),
             profile is { RequiresGrad: true } ? tape.GradOf(profile) : null, extent,

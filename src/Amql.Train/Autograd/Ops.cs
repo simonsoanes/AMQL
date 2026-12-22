@@ -47,6 +47,7 @@ public static partial class Ops
         {
             b.AddRowVector(y.Value, bias.Value);
         }
+        tape.StoreActivation(y.Value);
         tape.Record(y, () =>
         {
             var dy = y.Grad!;
@@ -77,6 +78,7 @@ public static partial class Ops
         var y = tape.Output(b.Alloc(x.Rows, x.Cols), Any(x, z));
         b.Copy(z.Value, y.Value);
         b.Axpby(a, x.Value, c, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () =>
         {
             if (x.RequiresGrad)
@@ -97,6 +99,7 @@ public static partial class Ops
         var y = tape.Output(b.Alloc(x.Rows, x.Cols), Any(x));
         b.Copy(x.Value, y.Value);
         b.Axpby(0f, x.Value, s, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.Axpby(s, y.Grad!, 1f, tape.GradOf(x)));
         return y;
     }
@@ -106,6 +109,7 @@ public static partial class Ops
         var b = tape.Backend;
         var y = tape.Output(b.Alloc(x.Rows, x.Cols), Any(x, z));
         b.Mul(x.Value, z.Value, y.Value, accumulate: false);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () =>
         {
             if (x.RequiresGrad)
@@ -125,6 +129,7 @@ public static partial class Ops
         var b = tape.Backend;
         var y = tape.Output(b.Alloc(x.Rows, x.Cols), Any(x));
         b.Act(kind, x.Value, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.ActBackward(kind, x.Value, y.Grad!, tape.GradOf(x)));
         return y;
     }
@@ -135,6 +140,7 @@ public static partial class Ops
         var b = tape.Backend;
         var y = tape.Output(b.Alloc(g.Rows, g.Cols), Any(g, u));
         b.Glu(kind, g.Value, u.Value, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.GluBackward(kind, g.Value, u.Value, y.Grad!, GradOrScratch(tape, g), GradOrScratch(tape, u)));
         return y;
     }
@@ -163,6 +169,7 @@ public static partial class Ops
         var b = tape.Backend;
         var y = tape.Output(b.Alloc(x.Rows, map.Length), Any(x));
         b.GatherCols(x.Value, map, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.ScatterColsAdd(y.Grad!, map, tape.GradOf(x)));
         return y;
     }
@@ -173,6 +180,7 @@ public static partial class Ops
         var b = tape.Backend;
         var y = tape.Output(b.Alloc(ids.Length, table.Cols), Any(table));
         b.Embedding(table.Value, ids, y.Value);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () => b.EmbeddingBackward(ids, y.Grad!, tape.GradOf(table)));
         return y;
     }
@@ -234,6 +242,7 @@ public static partial class Ops
         var b = tape.Backend;
         var y = tape.Output(b.Alloc(x.Rows, x.Cols), Any(x));
         b.Rope(x.Value, positions, table.Partner, table.Self, table.Other, heads, table.HeadDim, y.Value, transpose: false);
+        tape.StoreActivation(y.Value);
         tape.Record(y, () =>
             b.Rope(y.Grad!, positions, table.Partner, table.Self, table.Other, heads, table.HeadDim, tape.GradOf(x), transpose: true));
         return y;
@@ -247,12 +256,14 @@ public static partial class Ops
         var probs = b.Alloc(probRows, s.Seq);
         Tensor? capped = s.Softcap > 0 ? b.Alloc(probRows, s.Seq) : null;
         b.AttentionForward(s, q.Value, k.Value, v.Value, o.Value, probs, capped);
+        tape.StoreActivation(o.Value);
         if (!Keeps(tape, o))
         {
             probs.Dispose();
             capped?.Dispose();
             return o;
         }
+        tape.StoreActivation(probs);
         tape.Record(o, () => b.AttentionBackward(s, q.Value, k.Value, v.Value, probs, capped, o.Grad!,
             GradOrScratch(tape, q), GradOrScratch(tape, k), GradOrScratch(tape, v)),
             capped is null ? new[] { probs } : new[] { probs, capped });
@@ -266,6 +277,7 @@ public static partial class Ops
         var y = tape.Output(b.Alloc(x.Rows, channels), Any(x, w, bias));
         Tensor? pre = silu ? b.Alloc(x.Rows, channels) : null;
         b.CausalConvForward(batch, seq, channels, kernel, x.Value, w.Value, bias?.Value, silu, y.Value, pre);
+        tape.StoreActivation(y.Value);
         if (!Keeps(tape, y))
         {
             pre?.Dispose();
@@ -353,6 +365,7 @@ public static partial class Ops
             var output = segment(only, Var.Constant(x.Value));
             var kept = b.Alloc(output.Rows, output.Cols);
             b.Copy(output.Value, kept);
+            tape.StoreActivation(kept);
             return tape.Output(kept, false);
         }
         Tensor result;
@@ -363,6 +376,7 @@ public static partial class Ops
             b.Copy(output.Value, result);
         }
         var y = tape.Output(result, true);
+        tape.StoreActivation(result);
         tape.Record(y, () =>
         {
             using var again = new Tape(b) { Parent = tape };

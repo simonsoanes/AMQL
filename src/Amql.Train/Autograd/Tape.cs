@@ -118,10 +118,22 @@ public sealed class Tape : IDisposable
         return v;
     }
 
+    // Finish a value before any consumer sees it, including on the non-recording
+    // first pass of a checkpoint. Rounding has the identity backward.
+    internal void StoreActivation(Tensor value)
+    {
+        if (Backend is CudaBackend { Bf16: true } gpu)
+        {
+            gpu.EndOperation();
+            gpu.Pack(value);
+        }
+    }
+
     /// <summary>Records <paramref name="backward"/> for <paramref name="output"/>;
     /// <paramref name="saved"/> are freed as soon as it has run.</summary>
     internal void Record(Var output, Action backward, params Tensor[] saved)
     {
+        if (Backend is CudaBackend { Bf16: true } gpu) gpu.EndOperation();
         if (!Recording || !output.RequiresGrad)
         {
             return;
@@ -170,6 +182,7 @@ public sealed class Tape : IDisposable
             if (entry.Output.Grad is not null)
             {
                 entry.Backward();
+                if (Backend is CudaBackend { Bf16: true } gpu) gpu.EndOperation();
             }
             // Nothing recorded earlier reads this output's gradient or what this op saved.
             if (!entry.Output.IsParameter)
@@ -201,6 +214,7 @@ public sealed class Tape : IDisposable
 
     public void Dispose()
     {
+        if (Backend is CudaBackend { Bf16: true } gpu) gpu.EndOperation();
         foreach (var t in _owned)
         {
             if (!t.Disposed)
@@ -209,6 +223,10 @@ public sealed class Tape : IDisposable
             }
         }
         _owned.Clear();
+        foreach (var entry in _entries)
+        {
+            foreach (var t in entry.Saved) Free(t);
+        }
         _entries.Clear();
         foreach (var o in _others)
         {
