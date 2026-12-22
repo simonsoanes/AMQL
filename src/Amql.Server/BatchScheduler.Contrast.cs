@@ -82,13 +82,17 @@ internal sealed partial class BatchScheduler
         {
             var seq = Device(() =>
             {
-                var s = PrefixReuse ? Reusable(w, _engine.Extends(planned), null) : null;
-                if (s is not null)
+                var (s, at) = PrefixReuse ? Reusable(w, _engine.Extends(planned), null) : (null, 0);
+                if (s is not null && Beside(s, at, w) is { } own)
+                {
+                    s = own;
+                }
+                else if (s is not null)
                 {
                     _free.Remove(s);
                     _copyIndexes.Remove(s);   // the contrast sequence does not use copy drafts
                     _usedAt.Remove(s);
-                    _engine.Rewind(s);
+                    _engine.Rewind(s, earlier: at != s.MarkedAt);
                 }
                 else
                 {

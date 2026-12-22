@@ -12,11 +12,14 @@ public sealed partial class GpuEngine
     /// <para>
     /// The copy is device to device (<c>amqe_copy_async</c>), with no native change:
     /// it costs the prefix's KV memory once more per fork, and no time to speak of.
-    /// The source keeps its mark; the fork has none. Sequences run by visits (looped
+    /// <paramref name="exactRows"/>: the exact rows the fork keeps in an NVFP4 cache, in place of the source's, for
+    /// a prompt that shares only the copied rows; they must lie in the same format under both, as for
+    /// <see cref="RestoreMark"/> (<see cref="InvalidDataException"/>). Not on a distributed engine.
+    /// The source keeps its marks; the fork has none. Sequences run by visits (looped
     /// plans) cannot be forked: their slots do not batch either.
     /// </para>
     /// </summary>
-    public GpuSequence Fork(GpuSequence source)
+    public GpuSequence Fork(GpuSequence source, int? exactRows = null)
     {
         if (_visits is not null)
         {
@@ -24,6 +27,10 @@ public sealed partial class GpuEngine
         }
         if (_shard?.Coordinator is not null && !_tpQuiet)
         {
+            if (exactRows is not null)
+            {
+                throw new InvalidOperationException("a distributed engine forks a sequence with its own exact rows");
+            }
             return ShardFork(source);   // forked here, then on every worker
         }
         Live(source);
@@ -32,10 +39,19 @@ public sealed partial class GpuEngine
             throw new InvalidOperationException("a sequence is forked between steps, not with a verify's rows still to accept");
         }
         int at = source.Position;
+        int exact = source.ExactRows;
+        if (exactRows is { } want && _kvFp4 && !_kvAllF16)
+        {
+            if (Math.Min(at, Math.Clamp(want, 0, AllRows)) != Math.Min(at, exact))
+            {
+                throw new InvalidDataException($"a sequence with {exact} exact rows cannot be forked with {want} at position {at}");
+            }
+            exact = want;
+        }
         var seq = NewSequence();
         try
         {
-            SetExactRows(seq, source.ExactRows, source.ExactF16);
+            SetExactRows(seq, exact, source.ExactF16);
             seq.Extended = source.Extended;
             seq.Lora = source.Lora;   // a copy of its state runs what computed it
             seq.RopeChosen = source.RopeChosen;

@@ -1001,6 +1001,7 @@ public sealed partial class GpuEngine : IDisposable
             _graphReady = false;
         }
         foreach (var ptr in seq.K.Concat(seq.V).Concat(seq.State).Concat(seq.Conv).Concat(seq.MarkState ?? []).Concat(seq.MarkConv ?? [])
+                     .Concat(seq.Earlier?.Buffers() ?? [])
                      .Concat(seq.SnapState ?? []).Concat(seq.SnapConv ?? [])
                      .Concat(seq.NgramTok).Concat(seq.NgramConv)
                      .Concat(seq.MarkNgramTok ?? []).Concat(seq.MarkNgramConv ?? [])
@@ -1039,6 +1040,7 @@ public sealed partial class GpuEngine : IDisposable
         UploadPos(seq.Pos, 0, ExactSpec(seq));
         seq.WinBase = 0;
         seq.MarkWinRows = 0;
+        seq.Earlier?.Forget();
         UploadWinPos(seq, 0);
         if (seq.MtpPos != IntPtr.Zero)
         {
@@ -1077,14 +1079,24 @@ public sealed partial class GpuEngine : IDisposable
     /// so a later prompt that starts with the same tokens can <see cref="Rewind"/>
     /// here instead of prefilling them again. The KV cache needs no copy: its
     /// entries before the mark stay as they are until the sequence passes the
-    /// mark again.</summary>
-    public void Mark(GpuSequence seq)
+    /// mark again. With <paramref name="keepEarlier"/> the mark the sequence had stays beside the new one
+    /// (<see cref="GpuSequence.EarlierMarkedAt"/>), for the memory of one more recurrent state.</summary>
+    public void Mark(GpuSequence seq, bool keepEarlier = false)
     {
         if (_visits is not null)
         {
             throw NotOnVisits("a mark");
         }
         Live(seq);
+        keepEarlier &= seq.MarkedAt > 0 && seq.MarkedAt < seq.Position;
+        if (keepEarlier)
+        {
+            seq.SwapMarks();
+        }
+        else if (seq.EarlierMarkedAt >= seq.Position)
+        {
+            seq.Earlier!.Forget();
+        }
         seq.MarkState ??= new IntPtr[_layers.Length];
         seq.MarkConv ??= new IntPtr[_layers.Length];
         for (int i = 0; i < _layers.Length; i++)
@@ -1147,19 +1159,34 @@ public sealed partial class GpuEngine : IDisposable
         seq.MarkWinRows = 0;   // the windowed rows before it are in the cache until it slides
         if (_shard is not null)
         {
-            Mirror(TpCallKind.Mark, seq);
+            Mirror(TpCallKind.Mark, seq, keepEarlier ? 1 : 0);
         }
     }
 
     /// <summary>Takes the sequence back to its <see cref="Mark"/>: the recurrent
-    /// state saved there and its position, with the KV cache as it was.</summary>
-    public void Rewind(GpuSequence seq)
+    /// state saved there and its position, with the KV cache as it was. With <paramref name="earlier"/>, to
+    /// the mark kept beside it (<see cref="Mark"/>), which becomes the sequence's one mark: the rows read next
+    /// overwrite those the later one stands on. With <paramref name="keepLater"/> too both marks stay, for a
+    /// sequence that is only to be <see cref="Fork"/>ed there and reads nothing before its next rewind.</summary>
+    public void Rewind(GpuSequence seq, bool earlier = false, bool keepLater = false)
     {
         if (_visits is not null)
         {
             throw NotOnVisits("a rewind");
         }
         Live(seq);
+        if (earlier)
+        {
+            if (seq.EarlierMarkedAt <= 0)
+            {
+                throw new InvalidOperationException("the sequence has no earlier mark");
+            }
+            seq.SwapMarks();
+            if (!keepLater)
+            {
+                seq.Earlier!.Forget();
+            }
+        }
         if (seq.MarkedAt < 0 || seq.MarkState is null || seq.MarkConv is null)
         {
             throw new InvalidOperationException("the sequence has no mark");
@@ -1203,7 +1230,9 @@ public sealed partial class GpuEngine : IDisposable
         seq.VerifyRows = 0;
         if (_window > 0 && seq.MarkWinRows > 0 && seq.WinBase != seq.MarkedAt - seq.MarkWinRows)
         {
-            // The windowed caches have slid past the mark: the rows it needs, put back.
+            // The windowed caches have slid past the mark: the rows it needs, put back. They go over
+            // rows the mark beside it may still read there, which are kept aside first.
+            KeepOtherMarkWindow(seq);
             for (int i = 0; i < _layers.Length; i++)
             {
                 if (Windowed(i))
@@ -1221,7 +1250,11 @@ public sealed partial class GpuEngine : IDisposable
         seq.Position = seq.MarkedAt;
         if (_shard is not null)
         {
-            Mirror(TpCallKind.Rewind, seq);
+            Mirror(TpCallKind.Rewind, seq, earlier ? 1 : 0, keepLater ? 1 : 0);
+        }
+        if (earlier && keepLater)
+        {
+            seq.SwapMarks();
         }
     }
 
@@ -1451,7 +1484,36 @@ public sealed partial class GpuEngine : IDisposable
         {
             throw new InvalidOperationException($"windowed caches of {WinCapacity(seq)} rows cannot take {rows} more at row {row}");
         }
-        // What the mark needs is about to go: kept aside until the next mark.
+        // What the marks need is about to go: kept aside until the next mark.
+        KeepMarkWindow(seq);
+        KeepOtherMarkWindow(seq);
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (Windowed(i))
+            {
+                nint at = (nint)WinBytes(i, from);
+                nuint bytes = (nuint)WinBytes(i, WinKeep);
+                Check(Native.amqe_copy_async(_engine, seq.K[i], seq.K[i] + at, bytes, 3), "slide");
+                Check(Native.amqe_copy_async(_engine, seq.V[i], seq.V[i] + at, bytes, 3), "slide");
+            }
+        }
+        seq.WinBase += from;
+        UploadWinPos(seq, seq.Position);
+    }
+
+    private void KeepOtherMarkWindow(GpuSequence seq)
+    {
+        if (seq.EarlierMarkedAt > 0)
+        {
+            seq.SwapMarks();
+            KeepMarkWindow(seq);
+            seq.SwapMarks();
+        }
+    }
+
+    /// <summary>Keeps aside the windowed rows the last mark needs, unless they are already.</summary>
+    private void KeepMarkWindow(GpuSequence seq)
+    {
         if (seq.MarkedAt >= 0 && seq.MarkWinRows == 0 && seq.MarkedAt > 0)
         {
             int kept = Math.Min(seq.MarkedAt - seq.WinBase, WinKeep);
@@ -1473,18 +1535,6 @@ public sealed partial class GpuEngine : IDisposable
             }
             seq.MarkWinRows = kept;
         }
-        for (int i = 0; i < _layers.Length; i++)
-        {
-            if (Windowed(i))
-            {
-                nint at = (nint)WinBytes(i, from);
-                nuint bytes = (nuint)WinBytes(i, WinKeep);
-                Check(Native.amqe_copy_async(_engine, seq.K[i], seq.K[i] + at, bytes, 3), "slide");
-                Check(Native.amqe_copy_async(_engine, seq.V[i], seq.V[i] + at, bytes, 3), "slide");
-            }
-        }
-        seq.WinBase += from;
-        UploadWinPos(seq, seq.Position);
     }
 
     private void UploadPos(IntPtr pos, int position, int exact, int rowBase = 0, int ropeDelta = 0)
@@ -1622,15 +1672,18 @@ public sealed partial class GpuEngine : IDisposable
             if (_layers[i].Plan.Attention is { } attn)
             {
                 bytes += 2L * LayerBytes(i, seq.KvCapacity, seq);
-                if (seq.MarkWinK?[i] is { } aside && aside != IntPtr.Zero)
+                foreach (var kept in new[] { seq.MarkWinK, seq.Earlier?.WinK })
                 {
-                    bytes += 2L * WinBytes(i, WinKeep);
+                    if (kept?[i] is { } aside && aside != IntPtr.Zero)
+                    {
+                        bytes += 2L * WinBytes(i, WinKeep);
+                    }
                 }
             }
             if (seq.State[i] != IntPtr.Zero)
             {
                 long state = _layers[i].StateBytes + _layers[i].ConvHistoryBytes;
-                int copies = 1 + (seq.MarkState?[i] is { } m && m != IntPtr.Zero ? 1 : 0) + (seq.SnapState?[i] is { } s && s != IntPtr.Zero ? seq.SnapRows : 0);
+                int copies = 1 + (seq.MarkState?[i] is { } m && m != IntPtr.Zero ? 1 : 0) + (seq.Earlier?.State?[i] is { } e && e != IntPtr.Zero ? 1 : 0) + (seq.SnapState?[i] is { } s && s != IntPtr.Zero ? seq.SnapRows : 0);
                 bytes += copies * state;
             }
         }
@@ -5660,6 +5713,43 @@ public sealed class GpuSequence
     /// <summary>The position <see cref="GpuEngine.Mark"/> last saved, or -1:
     /// <see cref="GpuEngine.Rewind"/> takes the sequence back there.</summary>
     public int MarkedAt { get; internal set; } = -1;
+
+    /// <summary>The position of the mark kept beside the last one (<see cref="GpuEngine.Mark"/> with
+    /// <c>keepEarlier</c>), or -1.</summary>
+    public int EarlierMarkedAt => Earlier?.At ?? -1;
+
+    internal EarlierMark? Earlier;
+
+    /// <summary>The last mark and the one beside it, exchanged: the engine's code works on the last one.</summary>
+    internal void SwapMarks()
+    {
+        var e = Earlier ??= new EarlierMark();
+        (MarkedAt, e.At) = (e.At, MarkedAt);
+        (MarkState, e.State) = (e.State, MarkState);
+        (MarkConv, e.Conv) = (e.Conv, MarkConv);
+        (MarkNgramTok, e.NgramTok) = (e.NgramTok, MarkNgramTok);
+        (MarkNgramConv, e.NgramConv) = (e.NgramConv, MarkNgramConv);
+        (MarkMtpPending, e.MtpPending) = (e.MtpPending, MarkMtpPending);
+        (MarkMtpValid, e.MtpValid) = (e.MtpValid, MarkMtpValid);
+        (MarkWinK, e.WinK) = (e.WinK, MarkWinK);
+        (MarkWinV, e.WinV) = (e.WinV, MarkWinV);
+        (MarkWinRows, e.WinRows) = (e.WinRows, MarkWinRows);
+    }
+
+    /// <summary>What a mark saves, for the mark that is not the last.</summary>
+    internal sealed class EarlierMark
+    {
+        public int At = -1, WinRows;
+        public IntPtr[]? State, Conv, NgramTok, NgramConv, WinK, WinV;
+        public IntPtr MtpPending;
+        public bool MtpValid;
+
+        /// <summary>No mark here now; its buffers stay for the next.</summary>
+        public void Forget() => (At, WinRows) = (-1, 0);
+
+        public IEnumerable<IntPtr> Buffers() =>
+            new[] { State, Conv, NgramTok, NgramConv, WinK, WinV }.SelectMany(b => b ?? []).Append(MtpPending);
+    }
 
     /// <summary>Tokens the sequence has consumed.</summary>
     public int Position { get; internal set; }

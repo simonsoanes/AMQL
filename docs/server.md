@@ -925,10 +925,29 @@ agrees with a kept one up to its mark rewinds that sequence there (`GpuEngine.Re
 state and conv history are copied back, and the KV entries before the mark were never overwritten) and
 prefills only the rest.
 
-- **The mark** is at the prompt's second-last `<|im_start|>`. The last opens the reply's turn. The message
+- **Two marks.** The first is at the prompt's second-last `<|im_start|>`. The last opens the reply's turn. The message
   before it is the newest, and an agent may move it: Hydra sends its notes as a user message after the
   newest message, so in the next call that position holds the reply instead. Everything before the mark is
-  the same from one call to the next.
+  the same from one call to the next. The second is at the last `<|im_start|>`, after the newest message
+  (`PromptMark.Late`): a client that keeps its messages where they were reads on from there, and only the last
+  reply and the new message are read. With the first mark alone every turn read the message before again, and
+  the second turn of a conversation its whole first message. A prompt goes back to the later mark it agrees with.
+  A mark splits the read, and a short piece costs a pass of its own, so one that would save fewer than 256
+  tokens (`BatchScheduler.MarkSpan`) is not made: a short chat turn is read as before. The second mark holds one
+  more copy of the recurrent state. The disk tier stores the first.
+- **A conversation keeps its state when another opens with the same system prompt.** A prompt that shares only the
+  system block with a kept sequence gets a sequence of its own: a block under 256 tokens is read again, a
+  longer one copied on the device (`GpuEngine.Fork` at the first mark). Before, it took the kept sequence, and the
+  conversation that sequence belonged to started again from the system prompt. A distributed model still takes it.
+- **What the second mark saves:** Qwen4-35B-A3B on an RTX 5090, mean time to first token after the first turn:
+
+  | Conversation | One mark | Two |
+  |---|---|---|
+  | Two taking turns, messages of about 4,000 tokens | 2,051 ms | 1,091 ms |
+  | The same with a shared system prompt of about 1,500 tokens | 1,989 ms | 969 ms |
+  | An agent, results of about 3,000 tokens | 1,520 ms | 818 ms |
+  | Short chat, about 40 new tokens a turn | 82 ms | 83 ms |
+
 - **What it saves:** replaying eight calls of a Hydra turn on the 4B, prefill went from 1.5-2.0 s to 125-212 ms
   for every call after the first (17-20k tokens reused of 18-21k), and a 64-token reply from 2.2-2.8 s to 0.8 s.
 - **Kept by time and memory, not by count.** Every finished sequence is kept, so any number of conversations

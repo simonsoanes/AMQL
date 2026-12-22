@@ -153,19 +153,20 @@ internal sealed partial class BatchScheduler
         {
             return;
         }
-        _keptView = _free.Where(s => _held.ContainsKey(s) && GpuEngine.LoraOf(s) is null).Select(s => new KeptView(_held[s], s.MarkedAt, s.Extended)).ToArray();
+        _keptView = _free.Where(s => _held.ContainsKey(s) && GpuEngine.LoraOf(s) is null)
+            .SelectMany(s => new[] { s.EarlierMarkedAt, s.MarkedAt }.Where(at => at > 0).Select(at => new KeptView(_held[s], at, s.Extended))).ToArray();
     }
 
     /// <summary>On the batch thread, in Prepare: a new sequence from the stored state read for the reply, when
     /// no kept sequence goes as far; null otherwise (the state is dropped, and deleted if the engine refused it).</summary>
-    private GpuSequence? RestorePrefix(Job job, int[] prompt, long plannedLength, GpuSequence? kept)
+    private GpuSequence? RestorePrefix(Job job, int[] prompt, long plannedLength, int keptAt)
     {
         if (job.Prefix is not { State: { } state } p)
         {
             return null;
         }
         p.State = null;
-        if (kept is not null && kept.MarkedAt >= p.Boundary)
+        if (keptAt >= p.Boundary)
         {
             return null;
         }

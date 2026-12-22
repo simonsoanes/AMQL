@@ -2596,6 +2596,22 @@ public static class PromptMark
         return prompt.Length - 1;
     }
 
+    /// <summary>Where the state after the newest message is saved too: before the reply's own turn, or before the
+    /// last token of a prompt that ends in a call's result there. The next call of a conversation that keeps its
+    /// newest message reads on from here, where <see cref="At"/> would have it read that message again; one that
+    /// moves it goes back to <see cref="At"/>. 0 when there is no such place past <see cref="At"/>.</summary>
+    public static int Late(int[] prompt, int? turnStart, int? resultStart = null, int? replyStart = null)
+    {
+        int at = At(prompt, turnStart, resultStart, replyStart);
+        if (turnStart is not { } start)
+        {
+            return 0;
+        }
+        int last = Math.Max(Array.LastIndexOf(prompt, start), replyStart is { } reply ? Array.LastIndexOf(prompt, reply) : -1);
+        int late = at > last ? prompt.Length - 1 : last;
+        return late > at ? late : 0;
+    }
+
     /// <summary>The most first positions auto keeps exact.</summary>
     public const int AutoExactMost = 16384;
 
@@ -2648,7 +2664,7 @@ internal sealed partial class BatchScheduler : IDisposable
         public GpuSequence? Seq;
         public IEntailAdapter[] Adapters = Array.Empty<IEntailAdapter>();
         /// <summary>The adapters' readers as they were at the mark of the kept sequence this reply took, if it took one.</summary>
-        public KeptReaders? Readers;
+        public KeptReaders[]? Readers;
         public SharedAdapter[] Held = Array.Empty<SharedAdapter>();   // the live adapters its own copies read through
         public int Token;
         public int Row;     // its row in the last step
@@ -2682,7 +2698,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private sealed record KeptReaders(int At, int[] Prompt, IEntailAdapter[] Roots, IEntailAdapter?[] States);
 
     // Beside the sequence for as long as the sequence lives, wherever it is released.
-    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<GpuSequence, KeptReaders> _readers = new();
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<GpuSequence, KeptReaders[]> _readers = new();   // one for each mark
     private readonly int? _turnStart, _userRole, _resultStart, _replyStart;
     private GpuSequence? _priorSeq;
     private KvPaging _paging = KvPaging.Defaults;
@@ -3380,11 +3396,11 @@ internal sealed partial class BatchScheduler : IDisposable
     }
 
     /// <summary>A reply on its way in: its sequence is ready and its cache reserved, its prompt not yet read.</summary>
-    private sealed class Admission(Job job, int[] prompt, int mark, int reused, bool fromDisk, long planned, double[]? prior, long started)
+    private sealed class Admission(Job job, int[] prompt, int mark, int late, int reused, bool fromDisk, long planned, double[]? prior, long started)
     {
         public readonly Job Job = job;
         public readonly int[] Prompt = prompt;
-        public readonly int Mark = mark, Reused = reused;
+        public readonly int Mark = mark, Late = late, Reused = reused;   // where its state is saved (0: not there)
         public readonly bool FromDisk = fromDisk;
         public readonly long Planned = planned, Started = started;
         public readonly double[]? Prior = prior;
@@ -3406,7 +3422,7 @@ internal sealed partial class BatchScheduler : IDisposable
             KeepResidual(job.Run.Residual);
             try
             {
-                // Up to the mark, save the state there, then the rest of the prompt.
+                // Up to each mark, save the state there, then the rest of the prompt.
                 if (PrefixReuse && a.Mark > a.Reused)
                 {
                     Read(job, seqNow, a.Prompt, a.Mark, active);
@@ -3417,6 +3433,15 @@ internal sealed partial class BatchScheduler : IDisposable
                     });
                 }
                 CaptureAt(a);
+                if (PrefixReuse && a.Late > a.Reused)
+                {
+                    Read(job, seqNow, a.Prompt, a.Late, active);
+                    Device(() =>
+                    {
+                        _engine.Mark(seqNow, keepEarlier: true);
+                        return 0;
+                    });
+                }
                 logits = Read(job, seqNow, a.Prompt, a.Prompt.Length, active);
             }
             finally
@@ -3467,19 +3492,23 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             try
             {
-                // Each to its mark (saved there), then each to its end.
-                var marked = shared.Where(a => PrefixReuse && a.Mark > a.Reused).ToList();
-                if (marked.Count > 0)
+                // Each to its marks (saved there), then each to its end.
+                foreach (bool late in new[] { false, true })
                 {
-                    ReadTogether(marked, marked.Select(a => a.Mark).ToArray(), active);
-                    Device(() =>
+                    int To(Admission a) => late ? a.Late : a.Mark;
+                    var marked = shared.Where(a => PrefixReuse && To(a) > a.Reused).ToList();
+                    if (marked.Count > 0)
                     {
-                        foreach (var a in marked)
+                        ReadTogether(marked, marked.Select(To).ToArray(), active);
+                        Device(() =>
                         {
-                            _engine.Mark(a.Job.Seq!);
-                        }
-                        return 0;
-                    });
+                            foreach (var a in marked)
+                            {
+                                _engine.Mark(a.Job.Seq!, keepEarlier: late);
+                            }
+                            return 0;
+                        });
+                    }
                 }
                 var logits = ReadTogether(shared, shared.Select(a => a.Prompt.Length).ToArray(), active);
                 for (int s = 0; s < shared.Count; s++)
@@ -3600,7 +3629,6 @@ internal sealed partial class BatchScheduler : IDisposable
         try
         {
             int[] prompt = job.Run.Prompt;
-            int mark = MarkFor(prompt);
             // How far the conversation may get this turn: a model with a context extension
             // keeps its trained frequencies for one that stays inside its trained length.
             long plannedLength = (long)prompt.Length + Math.Min(job.Run.Budget, 16384);
@@ -3615,7 +3643,8 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 foreach (var kept in _free)
                 {
-                    if (_held.TryGetValue(kept, out var was) && was.AsSpan().CommonPrefixLength(prompt) is var agrees && agrees > closest)
+                    if (_held.TryGetValue(kept, out var was) && was.AsSpan().CommonPrefixLength(prompt) is var agrees &&
+                        (agrees > closest || (agrees == closest && kept.MarkedAt > closestMark)))
                     {
                         (closest, closestMark) = (agrees, kept.MarkedAt);
                     }
@@ -3625,14 +3654,14 @@ internal sealed partial class BatchScheduler : IDisposable
                     foreach (var kept in _free)
                     {
                         int common = _held.TryGetValue(kept, out var h) ? h.AsSpan().CommonPrefixLength(prompt) : -1;
-                        Console.Error.WriteLine($"reuse: kept sequence marked at {kept.MarkedAt}, agrees for {common} tokens");
+                        Console.Error.WriteLine($"reuse: kept sequence marked at {kept.EarlierMarkedAt} and {kept.MarkedAt}, agrees for {common} tokens");
                     }
                 }
                 var lora = job.Run.Lora;
                 // A prompt whose state is kept part way up is read whole: a reused prefix would have none.
                 bool whole = job.Run.Residual is not null;
-                var seq = PrefixReuse && !whole ? Reusable(prompt, _engine.Extends(plannedLength), lora) : null;
-                if (paged is { } p && lora is null && !whole && (seq is null || p.Mark > seq.MarkedAt))
+                var (seq, seqAt) = PrefixReuse && !whole ? Reusable(prompt, _engine.Extends(plannedLength), lora) : (null, 0);
+                if (paged is { } p && lora is null && !whole && (seq is null || p.Mark > seqAt))
                 {
                     try
                     {
@@ -3673,7 +3702,7 @@ internal sealed partial class BatchScheduler : IDisposable
                         }
                     }
                 }
-                if (!fromDisk && lora is null && !whole && RestorePrefix(job, prompt, plannedLength, seq) is { } stored)
+                if (!fromDisk && lora is null && !whole && RestorePrefix(job, prompt, plannedLength, seqAt) is { } stored)
                 {
                     seq = stored;   // a stored system block that goes further than any kept sequence
                     reused = seq.Position;
@@ -3681,15 +3710,22 @@ internal sealed partial class BatchScheduler : IDisposable
                 }
                 if (!fromDisk && seq is not null)
                 {
-                    _free.Remove(seq);
-                    _usedAt.Remove(seq);
-                    PublishKept();
-                    _copyIndexes.Remove(seq, out job.PreviousContext);
-                    _engine.Rewind(seq);
+                    // Its adapters' readers, those kept at its marks of the prompt it still holds.
+                    job.Readers = _readers.TryGetValue(seq, out var readers) && _held.TryGetValue(seq, out var holds)
+                        ? readers.Where(r => ReferenceEquals(holds, r.Prompt) && r.At <= seqAt).ToArray() : null;
+                    if (Beside(seq, seqAt, prompt) is { } own)
+                    {
+                        seq = own;   // the kept one stays for its own conversation
+                    }
+                    else
+                    {
+                        _free.Remove(seq);
+                        _usedAt.Remove(seq);
+                        PublishKept();
+                        _copyIndexes.Remove(seq, out job.PreviousContext);
+                        _engine.Rewind(seq, earlier: seqAt != seq.MarkedAt);
+                    }
                     reused = seq.Position;
-                    // Its adapters' readers, if they were kept at this mark of the prompt it still holds.
-                    job.Readers = _readers.TryGetValue(seq, out var readers) && readers.At == reused
-                        && _held.TryGetValue(seq, out var holds) && ReferenceEquals(holds, readers.Prompt) ? readers : null;
                 }
                 else if (!fromDisk)
                 {
@@ -3735,7 +3771,8 @@ internal sealed partial class BatchScheduler : IDisposable
                     : $"{keptCount} kept, the closest agrees for {closest} tokens and is marked at {closestMark}"));
             }
             seqNow.Images = Spans(job.Run, reused);
-            return new Admission(job, prompt, mark, reused, fromDisk, plannedLength, prior, a0);
+            var (mark, late) = MarksFor(prompt, reused, wanted: job.Prefix is { Capture: true } capture ? capture.Boundary : 0);
+            return new Admission(job, prompt, mark, late, reused, fromDisk, plannedLength, prior, a0);
         }
         catch (Exception e)
         {
@@ -3770,17 +3807,15 @@ internal sealed partial class BatchScheduler : IDisposable
         // Each reads the whole prompt, on the processor, while every running reply waits: side by side (each
         // is this reply's own reader, and the verdicts merge in the adapters' order whichever finishes first).
         var verdicts = new EntailVerdict[job.Adapters.Length];
-        var kept = job.Readers;
+        // The adapters attached now must be those read then.
+        var before = (job.Readers ?? []).Where(r => r.Roots.Length == verdicts.Length &&
+            r.Roots.Zip(job.Held).All(p => ReferenceEquals(p.First, p.Second.Root))).ToArray();
         job.Readers = null;
-        bool resume = kept is not null && kept.Roots.Length == verdicts.Length;
-        for (int i = 0; resume && i < verdicts.Length; i++)
-        {
-            resume = ReferenceEquals(kept!.Roots[i], job.Held[i].Root);   // the adapters attached now are those read then
-        }
-        // Where the sequence's state is saved: this prompt's mark, or the mark of the sequence it took.
-        int at = PrefixReuse ? Math.Max(a.Mark, reused) : 0;
-        at = at < prompt.Length ? at : 0;
-        var states = new IEntailAdapter?[verdicts.Length];
+        var kept = before.FirstOrDefault(r => r.At == reused);
+        bool resume = kept is not null;
+        // Where the sequence's state is saved: at its marks, this prompt's or those of the sequence it took.
+        int[] marks = PrefixReuse ? new[] { seqNow.EarlierMarkedAt, seqNow.MarkedAt }.Where(m => m > 0 && m < prompt.Length).ToArray() : [];
+        var states = marks.Select(_ => new IEntailAdapter?[verdicts.Length]).ToArray();
         Parallel.For(0, verdicts.Length, i =>
         {
             var adapter = job.Adapters[i];
@@ -3797,20 +3832,26 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 adapter.Reset();
             }
-            if (at > 0 && adapter.Reach is null)
+            for (int m = 0; m < marks.Length && adapter.Reach is null; m++)
             {
-                if (at > from)
+                if (resumed && marks[m] <= kept!.At)
                 {
-                    adapter.Prefill(prompt[from..at]);
-                    from = at;
+                    states[m][i] = before.FirstOrDefault(r => r.At == marks[m])?.States[i];
+                    continue;
                 }
-                states[i] = resumed && kept!.At == at ? kept.States[i] : adapter.Copy();
+                if (marks[m] > from)
+                {
+                    adapter.Prefill(prompt[from..marks[m]]);
+                    from = marks[m];
+                }
+                states[m][i] = adapter.Copy();
             }
             verdicts[i] = from == 0 ? adapter.Prefill(prompt) : adapter.Prefill(prompt[from..]);
         });
-        if (states.Any(s => s is not null))
+        if (states.Any(s => s.Any(r => r is not null)))
         {
-            _readers.AddOrUpdate(seqNow, new KeptReaders(at, prompt, job.Held.Select(h => h.Root).ToArray(), states));
+            var roots = job.Held.Select(h => h.Root).ToArray();
+            _readers.AddOrUpdate(seqNow, marks.Select((m, k) => new KeptReaders(m, prompt, roots, states[k])).ToArray());
         }
         else
         {
@@ -3952,23 +3993,86 @@ internal sealed partial class BatchScheduler : IDisposable
 
     private int MarkFor(int[] prompt) => PromptMark.At(prompt, _turnStart, _resultStart, _replyStart);
 
+    /// <summary>A mark splits the read of a prompt in two, and the short piece costs a pass of its own: a mark
+    /// that would save the next call fewer tokens than this is not made.</summary>
+    internal static int MarkSpan = 256;
+
+    /// <summary>Where a prompt's state is saved, given how much of it is not read (0: not there): before its
+    /// newest message, which an agent may move, and after it. The mark before is left out when it
+    /// is close past <paramref name="reused"/> and the one after is made: the state the prompt was read on from, if
+    /// any, stands in for it. Never when it is <paramref name="wanted"/>, the end of a system block to be stored.</summary>
+    private (int Mark, int Late) MarksFor(int[] prompt, int reused, int wanted)
+    {
+        int mark = MarkFor(prompt);
+        int late = PromptMark.Late(prompt, _turnStart, _resultStart, _replyStart);
+        if (late - Math.Max(mark, reused) < MarkSpan)
+        {
+            late = 0;
+        }
+        if (late > 0 && mark - reused < MarkSpan && mark != wanted)
+        {
+            mark = 0;
+        }
+        return (mark, late);
+    }
+
+    /// <summary>A sequence of the prompt's own when it would rewind a kept one no further than the system block and
+    /// that one holds more: another conversation's, which shares the block alone and goes on from its later mark. A
+    /// short block is read again; a longer one is copied on the device. Null: the kept sequence is to be taken
+    /// (it is this conversation's, there is no memory for a copy, or the engine is distributed).</summary>
+    private GpuSequence? Beside(GpuSequence kept, int at, int[] prompt)
+    {
+        if (at == kept.MarkedAt || _engine.IsDistributed || at > PrefixBoundary.At(prompt, _turnStart, _userRole))
+        {
+            return null;
+        }
+        GpuSequence? own = null;
+        try
+        {
+            if (at < MarkSpan)
+            {
+                own = _engine.NewSequence();
+                _engine.SetExactRows(own, ExactFor(prompt), _paging.ExactF16);
+                return own;
+            }
+            _engine.Rewind(kept, earlier: true, keepLater: true);
+            own = _engine.Fork(kept, ExactFor(prompt));
+            _engine.Mark(own);
+            return own;
+        }
+        catch (Exception e) when (e is InvalidOperationException or InvalidDataException)
+        {
+            if (own is not null)
+            {
+                _engine.Release(own);
+            }
+            return null;
+        }
+    }
+
     /// <summary>How many of a new conversation's first positions stay f32 in an NVFP4 cache.</summary>
     private int ExactFor(int[] prompt) => PromptMark.Exact(prompt, _paging.ExactPrefix, _turnStart, _userRole);
 
     /// <summary>The kept sequence that the prompt can rewind into: it runs the same LoRA beside the weights (or
-    /// none, as the reply does), its mark is short of the prompt's end and the prompt agrees with what it held up
-    /// to there. The latest mark wins.</summary>
-    private GpuSequence? Reusable(int[] prompt, bool extended, DeviceLora? lora)
+    /// none, as the reply does), one of its marks is short of the prompt's end and the prompt agrees with what it
+    /// held up to there. The latest mark wins; of two at one place, the one that is its sequence's last.</summary>
+    private (GpuSequence? Seq, int At) Reusable(int[] prompt, bool extended, DeviceLora? lora)
     {
-        GpuSequence? best = null;
+        (GpuSequence? Seq, int At) best = (null, 0);
         foreach (var seq in _free)
         {
-            int at = seq.MarkedAt;
-            if (at > 0 && at < prompt.Length && at > (best?.MarkedAt ?? 0) && seq.Extended == extended &&
-                ReferenceEquals(GpuEngine.LoraOf(seq), lora) && _held.TryGetValue(seq, out var held)
-                && held.Length >= at && held.AsSpan(0, at).SequenceEqual(prompt.AsSpan(0, at)))
+            if (seq.Extended != extended || !ReferenceEquals(GpuEngine.LoraOf(seq), lora) || !_held.TryGetValue(seq, out var held))
             {
-                best = seq;
+                continue;
+            }
+            foreach (int at in new[] { seq.MarkedAt, seq.EarlierMarkedAt })
+            {
+                if (at > 0 && at < prompt.Length && held.Length >= at &&
+                    (at > best.At || (at == best.At && at == seq.MarkedAt && best.Seq!.MarkedAt != at)) &&
+                    held.AsSpan(0, at).SequenceEqual(prompt.AsSpan(0, at)))
+                {
+                    best = (seq, at);
+                }
             }
         }
         return best;
@@ -4124,6 +4228,10 @@ internal sealed partial class BatchScheduler : IDisposable
                 var state = new ChunkedBuffer();
                 Device(() =>
                 {
+                    if (seq.EarlierMarkedAt >= _paging.MinPageTokens)
+                    {
+                        _engine.Rewind(seq, earlier: true);   // one mark is stored: the one a moved message does not spoil
+                    }
                     _engine.SaveMark(seq, state);
                     return 0;
                 });

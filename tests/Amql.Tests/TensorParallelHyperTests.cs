@@ -142,11 +142,8 @@ public sealed class TensorParallelHyperTests : IDisposable
                 var b = local.NewSequence();
                 var lb = local.Prefill(b, prompt);
                 Close(tp.Prefill(a, prompt), lb, $"{name}: {length}-token prompt");
-                if (length == 5)
-                {
-                    tp.Mark(a);
-                    local.Mark(b);
-                }
+                tp.Mark(a);
+                local.Mark(b);
                 int token = Prompt(1, salt: 5)[0];
                 for (int step = 0; step < 6; step++)
                 {
@@ -166,6 +163,18 @@ public sealed class TensorParallelHyperTests : IDisposable
                     }
                     tp.Release(fa);
                     local.Release(fb);
+
+                    // A second mark beside the first, on every node: back to the later, then to the earlier.
+                    tp.Mark(a, keepEarlier: true);
+                    local.Mark(b, keepEarlier: true);
+                    Assert.Equal(700, a.EarlierMarkedAt);
+                    foreach (bool earlier in new[] { false, true })
+                    {
+                        Close(tp.Step(new[] { a }, [6])[0], local.Step(new[] { b }, [6])[0], $"{name}: past the marks");
+                        tp.Rewind(a, earlier);
+                        local.Rewind(b, earlier);
+                        Close(tp.Step(new[] { a }, [7])[0], local.Step(new[] { b }, [7])[0], $"{name}: back at the {(earlier ? "earlier" : "later")} mark");
+                    }
                 }
                 if (length == 5)
                 {

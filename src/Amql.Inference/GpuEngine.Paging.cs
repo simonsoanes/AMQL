@@ -425,7 +425,7 @@ public sealed partial class GpuEngine
                     if (g.Windowed[i])
                     {
                         long row = _kvAllF16 ? g.KvRowF32[i] / 2 : g.KvRow[i];
-                        bytes += 2L * row * Math.Min(capacity, WinRows) + (seq.MarkWinK is not null ? 2L * row * WinKeep : 0);
+                        bytes += 2L * row * Math.Min(capacity, WinRows) + ((seq.MarkWinK is not null ? 1 : 0) + (seq.Earlier?.WinK is not null ? 1 : 0)) * 2L * row * WinKeep;
                     }
                     else
                     {
@@ -434,7 +434,7 @@ public sealed partial class GpuEngine
                 }
                 if (g.State[i] > 0)
                 {
-                    int copies = 1 + (seq.MarkState is not null ? 1 : 0) + (seq.SnapState is not null ? seq.SnapRows : 0);
+                    int copies = 1 + (seq.MarkState is not null ? 1 : 0) + (seq.Earlier?.State is not null ? 1 : 0) + (seq.SnapState is not null ? seq.SnapRows : 0);
                     bytes += copies * g.State[i];
                 }
             }

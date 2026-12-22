@@ -1054,10 +1054,10 @@ public sealed partial class GpuEngine
                 Reset(Seq(0));
                 break;
             case TpCallKind.Mark:
-                Mark(Seq(0));
+                Mark(Seq(0), call.A != 0);
                 break;
             case TpCallKind.Rewind:
-                Rewind(Seq(0));
+                Rewind(Seq(0), call.A != 0, call.B != 0);
                 break;
             case TpCallKind.Reserve:
                 Reserve(Seq(0), call.A);

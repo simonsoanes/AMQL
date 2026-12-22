@@ -428,9 +428,9 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
             string r1 = await reference.Chat("ref", first);
             string r2 = await reference.Chat("ref", [("user", first), ("assistant", r1), ("user", second)]);
 
-            // Every kept prompt leaves GPU memory at once (a budget of 0) and pages to disk: the record
+            // Every kept prompt leaves GPU memory at once (a budget of 1 byte) and pages to disk: the record
             // in the model's folder, each node's part in its own folder under the server's KV folder.
-            KvPaging.Defaults = KvPaging.Defaults with { GpuBudgetBytes = 0, MinPageTokens = 1 };
+            KvPaging.Defaults = KvPaging.Defaults with { GpuBudgetBytes = 1, MinPageTokens = 1 };
             KvPaging.DiskRoot = dir.Path;
             await using var a = await Start("shared-secret");
             await using var b = await Start("shared-secret");
