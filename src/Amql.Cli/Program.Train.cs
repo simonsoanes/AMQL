@@ -227,6 +227,8 @@ internal static partial class Program
         o.PauseGraceSeconds = D("--pause-grace", o.PauseGraceSeconds);
         o.MaxMinutes = s_maxMinutes ?? 0;
         if (HasOption(args, "--tf32")) o.Tf32 = true;
+        if (args.Count(a => a == "--precision") > 1)
+            throw new CliException("give --precision only once");
         var precision = HasOption(args, "--precision") ? OptionValue(args, "--precision")?.ToLowerInvariant() : o.Precision;
         if (precision is not ("f32" or "bf16"))
             throw new CliException("--precision must be f32 or bf16");
@@ -475,6 +477,8 @@ internal static partial class Program
             state.StoppedBecause = null;
             state.Finished = false;
             var saved = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!;
+            if ((saved["precision"]?.GetValue<string>() ?? "f32") != state.Options.Precision)
+                throw new CliException("--precision differs between run.json and the checkpoint");
             if (dataPaths.Count == 0)
             {
                 // "data" is one path (runs before several files) or the list of them, in order.

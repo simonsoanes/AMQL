@@ -166,6 +166,7 @@ internal static partial class Program
             : throw new CliException("train serve-stream requires '--listen <port>'");
         var key = StreamKey(args);
         var o = TrainOptionsFrom(args, null);
+        if (o.Precision != "f32") throw new CliException("train serve-stream does not support --precision bf16");
         if (HasOption(args, "--reset") && Directory.Exists(outDir))
         {
             // A fresh store: the last run's checkpoints, changed parts and identity deleted.

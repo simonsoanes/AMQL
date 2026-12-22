@@ -33,6 +33,7 @@ public class TrainPrecisionOptionsTests
 
     [Theory]
     [InlineData("--precision fp16", "--precision")]
+    [InlineData("--precision f32 --precision bf16", "--precision")]
     [InlineData("--precision", "--precision")]
     [InlineData("--precision bf16 --device cpu", "--device cpu")]
     [InlineData("--precision bf16 --tf32", "--tf32")]
