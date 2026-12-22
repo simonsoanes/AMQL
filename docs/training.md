@@ -181,7 +181,33 @@ or saturation. The existing non-finite loss and gradient checks skip the affecte
 This mode supports resident AdamW on one NVIDIA GPU with f32 moments. It refuses CPU and HIP,
 `--tf32`, `--nvfp4 native`, compact `--optimizer-state`, other optimisers, `--stream`, `--tp`,
 `--dp` (including local variants), `--teacher`, `--persona`, `--classify` and `--train-rows`.
-FP16 is unsupported.
+Preference and reward training (`--dpo`, `--reward`) and FP16 are unsupported.
+
+#### Precision comparison on the RTX 5090
+
+2026-12-22, Qwen 3.5 0.8B, AdamW, embedding frozen, 498,113,344 trained weights. The data
+are the frozen Sven files (787 training windows and 110 evaluation sequences). The f32 run
+was stopped after step 59 when GPU use rose during another workload. Its median and peak
+below are partial. The peak counts live trainer allocations from the memory log, excluding
+cached blocks and other processes. No speed or quality comparison is available yet.
+
+| Mode | Median step | Trainer peak | Held-out loss at 0 | At 20 | At 40 | At 60 |
+|---|---:|---:|---:|---:|---:|---:|
+| f32, steps 1–59 | 1.293 s | 9,006 MiB | 3.746 | 3.097 | 2.998 | — |
+| f32 with `--tf32` | — | — | — | — | — | — |
+| `--precision bf16` | — | — | — | — | — | — |
+
+To complete the comparison, run once per mode with a fresh output directory and an idle GPU.
+Add `--tf32` or `--precision bf16` for the other two runs. The partial run used a 16 GiB cap.
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --device cuda --gpu-memory 12 --max-minutes 8 --threads 4 --patch-only --freeze embedding --data bin/sven-compare/data/train.txt --eval bin/sven-compare/data/eval.txt --out bin/precision/comparison-f32 --steps 60 --warmup 5 --batch 2 --accumulate 4 --seq-len 512 --eval-every 20 --lr 1e-5 --min-lr 1e-6
+```
+
+The model-free CUDA tests compared BF16 operation outputs and input gradients to CPU f32
+within 2.5% of each reference tensor's peak plus 2e-6, including attention and replayed
+expert rows. They also checked rounding, f32 accumulation and storage size. The full BF16
+hybrid fixture, real-model BF16 training, GPU resume and NVFP4-aware BF16 remain unverified.
 
 ### Training passes and optimisers
 
