@@ -293,9 +293,43 @@ AMQT_EXPORT int amqt_gemm(int transA, int transB, int m, int n, int k, float alp
     return s == CUBLAS_STATUS_SUCCESS ? Status() : -1000 - (int)s;
 }
 
-static int GemmBatched(int transA, int transB, int m, int n, int k, float alpha,
+#ifndef AMQL_HIP
+AMQT_EXPORT int amqt_gemm_bf16(int transA, int transB, int m, int n, int k, float alpha,
+    const void* a, int lda, const void* b, int ldb, float beta, float* c, int ldc) { AMQL_BIND_DEVICE();
+    if (m == 0 || n == 0) return 0;
+    auto s = cublasGemmEx(gBlas, transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,
+        n, m, k, &alpha, b, CUDA_R_16BF, ldb, a, CUDA_R_16BF, lda, &beta, c, CUDA_R_32F, ldc,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    return s == CUBLAS_STATUS_SUCCESS ? Status() : -1000 - (int)s;
+}
+
+__device__ __forceinline__ unsigned short nv_bf16_encode(float x);
+
+// Gather one group of interleaved heads into contiguous row-major matrices.
+__global__ void k_pack_heads(i64 size, int cols, const float* x, int ld, i64 stride, unsigned short* y) {
+    int h = blockIdx.y;
+    GRID_STRIDE(i, size) y[h * size + i] = nv_bf16_encode(x[h * stride + (i / cols) * ld + i % cols]);
+}
+#endif
+
+static int GemmBatched(unsigned short* work, int transA, int transB, int m, int n, int k, float alpha,
     const float* a, int lda, i64 strideA, const float* b, int ldb, i64 strideB,
     float beta, float* c, int ldc, i64 strideC, int count) {
+#ifndef AMQL_HIP
+    if (work) {
+        i64 na = (i64)m * k, nb = (i64)n * k;
+        int ca = transA ? m : k, cb = transB ? k : n;
+        auto aw = work;
+        auto bw = work + na * count;
+        k_pack_heads<<<dim3(Blocks(na), count), 256>>>(na, ca, a, lda, strideA, aw);
+        k_pack_heads<<<dim3(Blocks(nb), count), 256>>>(nb, cb, b, ldb, strideB, bw);
+        auto s = cublasGemmStridedBatchedEx(gBlas,
+            transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,
+            n, m, k, &alpha, bw, CUDA_R_16BF, cb, nb, aw, CUDA_R_16BF, ca, na,
+            &beta, c, CUDA_R_32F, ldc, strideC, count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        return s == CUBLAS_STATUS_SUCCESS ? Status() : -1000 - (int)s;
+    }
+#endif
     cublasStatus_t s = cublasSgemmStridedBatched(gBlas,
         transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,
         n, m, k, &alpha, b, ldb, strideB, a, lda, strideA, &beta, c, ldc, strideC, count);
@@ -537,8 +571,8 @@ __global__ void k_attn_softmax_bwd(int seq, const float* p, float* dp, const flo
 }
 
 // q [B·T, Hq·D], k/v [B·T, Hkv·D], o [B·T, Hq·D], probs [B·Hq·T, T].
-AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
-    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped) { AMQL_BIND_DEVICE();
+static int amqt_attn_fwd_impl(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped, unsigned short* work) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
     i64 tt = (i64)seq * seq;
@@ -549,7 +583,7 @@ AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int h
         float* pb = probs + (i64)b * qHeads * tt;
         for (int j = 0; j < group; j++) {
             // S[h] = scale·Q_h·K_kvᵀ for h = kv·group + j, batched over kv.
-            int s = GemmBatched(0, 1, seq, seq, headDim, scale,
+            int s = GemmBatched(work, 0, 1, seq, seq, headDim, scale,
                 qb + j * headDim, qDim, (i64)group * headDim,
                 kb, kvDim, headDim,
                 0.f, pb + (i64)j * tt, seq, (i64)group * tt, kvHeads);
@@ -558,7 +592,7 @@ AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int h
         int threads = seq >= 1024 ? 1024 : (seq >= 256 ? 256 : 64);
         k_attn_softmax<<<(unsigned)(qHeads * seq), threads>>>(seq, pb, capped ? capped + (i64)b * qHeads * tt : nullptr, cap, causal, window);
         for (int j = 0; j < group; j++) {
-            int s = GemmBatched(0, 0, seq, headDim, seq, 1.f,
+            int s = GemmBatched(work, 0, 0, seq, headDim, seq, 1.f,
                 pb + (i64)j * tt, seq, (i64)group * tt,
                 vb, kvDim, headDim,
                 0.f, o + (i64)b * seq * qDim + j * headDim, qDim, (i64)group * headDim, kvHeads);
@@ -568,10 +602,22 @@ AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int h
     return Status();
 }
 
+AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped) {
+    return amqt_attn_fwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, nullptr);
+}
+
+#ifndef AMQL_HIP
+AMQT_EXPORT int amqt_attn_fwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped, unsigned short* work) {
+    return amqt_attn_fwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, work);
+}
+#endif
+
 // scratch: [Hq·T, T] floats.
-AMQT_EXPORT int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+static int amqt_attn_bwd_impl(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
-    float* dq, float* dk, float* dv, float* scratch) { AMQL_BIND_DEVICE();
+    float* dq, float* dk, float* dv, float* scratch, unsigned short* work) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
     i64 tt = (i64)seq * seq;
@@ -581,13 +627,13 @@ AMQT_EXPORT int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int h
         const float* pb = probs + (i64)b * qHeads * tt;
         for (int j = 0; j < group; j++) {
             // dP = dO_h·V_kvᵀ
-            int s = GemmBatched(0, 1, seq, seq, headDim, 1.f,
+            int s = GemmBatched(work, 0, 1, seq, seq, headDim, 1.f,
                 dOut + qo + j * headDim, qDim, (i64)group * headDim,
                 v + ko, kvDim, headDim,
                 0.f, scratch + (i64)j * tt, seq, (i64)group * tt, kvHeads);
             if (s) return s;
             // dV_kv += P_hᵀ·dO_h
-            s = GemmBatched(1, 0, seq, headDim, seq, 1.f,
+            s = GemmBatched(work, 1, 0, seq, headDim, seq, 1.f,
                 pb + (i64)j * tt, seq, (i64)group * tt,
                 dOut + qo + j * headDim, qDim, (i64)group * headDim,
                 1.f, dv + ko, kvDim, headDim, kvHeads);
@@ -597,12 +643,12 @@ AMQT_EXPORT int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int h
             capped ? capped + (i64)b * qHeads * tt : nullptr, cap, scale);
         for (int j = 0; j < group; j++) {
             // dQ_h += dS_h·K_kv;  dK_kv += dS_hᵀ·Q_h
-            int s = GemmBatched(0, 0, seq, headDim, seq, 1.f,
+            int s = GemmBatched(work, 0, 0, seq, headDim, seq, 1.f,
                 scratch + (i64)j * tt, seq, (i64)group * tt,
                 k + ko, kvDim, headDim,
                 1.f, dq + qo + j * headDim, qDim, (i64)group * headDim, kvHeads);
             if (s) return s;
-            s = GemmBatched(1, 0, seq, headDim, seq, 1.f,
+            s = GemmBatched(work, 1, 0, seq, headDim, seq, 1.f,
                 scratch + (i64)j * tt, seq, (i64)group * tt,
                 q + qo + j * headDim, qDim, (i64)group * headDim,
                 1.f, dk + ko, kvDim, headDim, kvHeads);
@@ -611,6 +657,20 @@ AMQT_EXPORT int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int h
     }
     return Status();
 }
+
+AMQT_EXPORT int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
+    float* dq, float* dk, float* dv, float* scratch) {
+    return amqt_attn_bwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, nullptr);
+}
+
+#ifndef AMQL_HIP
+AMQT_EXPORT int amqt_attn_bwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
+    float* dq, float* dk, float* dv, float* scratch, unsigned short* work) {
+    return amqt_attn_bwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, work);
+}
+#endif
 
 // ── causal depthwise convolution ─────────────────────────────────────────
 
@@ -1467,9 +1527,9 @@ __global__ void k_attnx_softmax_bwd(int seq, int heads, const float* p, float* d
 }
 
 // As amqt_attn_fwd; profile [B·T, Hq·extent] and sinks [B·T, Hq] may be null.
-AMQT_EXPORT int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+static int amqt_attnx_fwd_impl(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped,
-    const float* profile, int extent, const float* sinks) { AMQL_BIND_DEVICE();
+    const float* profile, int extent, const float* sinks, unsigned short* work) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
     i64 tt = (i64)seq * seq;
@@ -1479,7 +1539,7 @@ AMQT_EXPORT int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int 
         const float* vb = v + (i64)b * seq * kvDim;
         float* pb = probs + (i64)b * qHeads * tt;
         for (int j = 0; j < group; j++) {
-            int s = GemmBatched(0, 1, seq, seq, headDim, scale,
+            int s = GemmBatched(work, 0, 1, seq, seq, headDim, scale,
                 qb + j * headDim, qDim, (i64)group * headDim,
                 kb, kvDim, headDim,
                 0.f, pb + (i64)j * tt, seq, (i64)group * tt, kvHeads);
@@ -1490,7 +1550,7 @@ AMQT_EXPORT int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int 
             cap, causal, window, profile ? profile + (i64)b * seq * qHeads * extent : nullptr, extent,
             sinks ? sinks + (i64)b * seq * qHeads : nullptr);
         for (int j = 0; j < group; j++) {
-            int s = GemmBatched(0, 0, seq, headDim, seq, 1.f,
+            int s = GemmBatched(work, 0, 0, seq, headDim, seq, 1.f,
                 pb + (i64)j * tt, seq, (i64)group * tt,
                 vb, kvDim, headDim,
                 0.f, o + (i64)b * seq * qDim + j * headDim, qDim, (i64)group * headDim, kvHeads);
@@ -1500,10 +1560,24 @@ AMQT_EXPORT int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int 
     return Status();
 }
 
+AMQT_EXPORT int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped,
+    const float* profile, int extent, const float* sinks) {
+    return amqt_attnx_fwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, profile, extent, sinks, nullptr);
+}
+
+#ifndef AMQL_HIP
+AMQT_EXPORT int amqt_attnx_fwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped,
+    const float* profile, int extent, const float* sinks, unsigned short* work) {
+    return amqt_attnx_fwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, profile, extent, sinks, work);
+}
+#endif
+
 // scratch: [Hq·T, T] floats.
-AMQT_EXPORT int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+static int amqt_attnx_bwd_impl(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
-    float* dq, float* dk, float* dv, float* scratch, float* dProfile, int extent, float* dSinks) { AMQL_BIND_DEVICE();
+    float* dq, float* dk, float* dv, float* scratch, float* dProfile, int extent, float* dSinks, unsigned short* work) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
     i64 tt = (i64)seq * seq;
@@ -1512,12 +1586,12 @@ AMQT_EXPORT int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int 
         i64 qo = (i64)b * seq * qDim, ko = (i64)b * seq * kvDim;
         const float* pb = probs + (i64)b * qHeads * tt;
         for (int j = 0; j < group; j++) {
-            int s = GemmBatched(0, 1, seq, seq, headDim, 1.f,
+            int s = GemmBatched(work, 0, 1, seq, seq, headDim, 1.f,
                 dOut + qo + j * headDim, qDim, (i64)group * headDim,
                 v + ko, kvDim, headDim,
                 0.f, scratch + (i64)j * tt, seq, (i64)group * tt, kvHeads);
             if (s) return s;
-            s = GemmBatched(1, 0, seq, headDim, seq, 1.f,
+            s = GemmBatched(work, 1, 0, seq, headDim, seq, 1.f,
                 pb + (i64)j * tt, seq, (i64)group * tt,
                 dOut + qo + j * headDim, qDim, (i64)group * headDim,
                 1.f, dv + ko, kvDim, headDim, kvHeads);
@@ -1528,12 +1602,12 @@ AMQT_EXPORT int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int 
             dProfile ? dProfile + (i64)b * seq * qHeads * extent : nullptr, extent,
             dSinks ? dSinks + (i64)b * seq * qHeads : nullptr);
         for (int j = 0; j < group; j++) {
-            int s = GemmBatched(0, 0, seq, headDim, seq, 1.f,
+            int s = GemmBatched(work, 0, 0, seq, headDim, seq, 1.f,
                 scratch + (i64)j * tt, seq, (i64)group * tt,
                 k + ko, kvDim, headDim,
                 1.f, dq + qo + j * headDim, qDim, (i64)group * headDim, kvHeads);
             if (s) return s;
-            s = GemmBatched(1, 0, seq, headDim, seq, 1.f,
+            s = GemmBatched(work, 1, 0, seq, headDim, seq, 1.f,
                 scratch + (i64)j * tt, seq, (i64)group * tt,
                 q + qo + j * headDim, qDim, (i64)group * headDim,
                 1.f, dk + ko, kvDim, headDim, kvHeads);
@@ -1542,6 +1616,20 @@ AMQT_EXPORT int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int 
     }
     return Status();
 }
+
+AMQT_EXPORT int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
+    float* dq, float* dk, float* dv, float* scratch, float* dProfile, int extent, float* dSinks) {
+    return amqt_attnx_bwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, dProfile, extent, dSinks, nullptr);
+}
+
+#ifndef AMQL_HIP
+AMQT_EXPORT int amqt_attnx_bwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
+    float* dq, float* dk, float* dv, float* scratch, float* dProfile, int extent, float* dSinks, unsigned short* work) {
+    return amqt_attnx_bwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, dProfile, extent, dSinks, work);
+}
+#endif
 
 // ══ SOAP-Muon (src/Amql.Train/Training/SoapMuon.cs) ══════════════════════════
 // The two factorisations the optimiser needs on small square matrices (the side

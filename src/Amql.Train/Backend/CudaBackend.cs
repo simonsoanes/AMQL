@@ -33,6 +33,8 @@ internal static class TrainNative
     [DllImport(Lib)] public static extern int amqt_embedding_bwd(long n, int width, IntPtr ids, IntPtr dy, IntPtr dt);
     [DllImport(Lib)] public static extern int amqt_gemm(int transA, int transB, int m, int n, int k, float alpha,
         IntPtr a, int lda, IntPtr b, int ldb, float beta, IntPtr c, int ldc);
+    [DllImport(Lib)] public static extern int amqt_gemm_bf16(int transA, int transB, int m, int n, int k, float alpha,
+        IntPtr a, int lda, IntPtr b, int ldb, float beta, IntPtr c, int ldc);
     [DllImport(Lib)] public static extern int amqt_norm_fwd(int kind, long rows, int width, IntPtr x, IntPtr w, float offset, IntPtr bias,
         float eps, IntPtr y, IntPtr stats);
     [DllImport(Lib)] public static extern int amqt_norm_bwd(int kind, long rows, int width, IntPtr x, IntPtr w, float offset, IntPtr stats,
@@ -46,8 +48,12 @@ internal static class TrainNative
         IntPtr self, IntPtr other, IntPtr y, int transpose);
     [DllImport(Lib)] public static extern int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
         int causal, int window, IntPtr q, IntPtr k, IntPtr v, IntPtr o, IntPtr probs, IntPtr capped);
+    [DllImport(Lib)] public static extern int amqt_attn_fwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+        int causal, int window, IntPtr q, IntPtr k, IntPtr v, IntPtr o, IntPtr probs, IntPtr capped, IntPtr work);
     [DllImport(Lib)] public static extern int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
         IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch);
+    [DllImport(Lib)] public static extern int amqt_attn_bwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+        IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch, IntPtr work);
     [DllImport(Lib)] public static extern int amqt_conv_fwd(int batch, int seq, int ch, int kernel, IntPtr x, IntPtr w, IntPtr bias, int silu, IntPtr y, IntPtr pre);
     [DllImport(Lib)] public static extern int amqt_conv_bwd(int batch, int seq, int ch, int kernel, IntPtr x, IntPtr w, int silu, IntPtr pre,
         IntPtr dy, IntPtr dx, IntPtr dw, IntPtr db, IntPtr scratch);
@@ -281,10 +287,11 @@ public sealed partial class CudaBackend : IBackend
 
     public void Release(Tensor t)
     {
-        if (t.Device != IntPtr.Zero)
+        ReleaseWide(t);
+        if (t.Packed != IntPtr.Zero)
         {
-            Return(t.Device, t.Length * 4);
-            t.Device = IntPtr.Zero;
+            Return(t.Packed, t.Length * 2);
+            t.Packed = IntPtr.Zero;
         }
     }
 
@@ -343,9 +350,20 @@ public sealed partial class CudaBackend : IBackend
 
     public void Gemm(bool transA, bool transB, int m, int n, int k, float alpha,
         Tensor a, long aOffset, int lda, Tensor b, long bOffset, int ldb,
-        float beta, Tensor c, long cOffset, int ldc) =>
+        float beta, Tensor c, long cOffset, int ldc)
+    {
+        if (Bf16 && m != 0 && n != 0)
+        {
+            // Pack only the addressed rows, including any inter-row padding.
+            using var left = ProductInput(a, aOffset, transA ? k : m, transA ? m : k, lda, out var pa);
+            using var right = ProductInput(b, bOffset, transB ? n : k, transB ? k : n, ldb, out var pb);
+            Check(TrainNative.amqt_gemm_bf16(transA ? 1 : 0, transB ? 1 : 0, m, n, k, alpha,
+                pa, lda, pb, ldb, beta, P(c, cOffset), ldc), "bf16 gemm");
+            return;
+        }
         Check(TrainNative.amqt_gemm(transA ? 1 : 0, transB ? 1 : 0, m, n, k, alpha,
             P(a, aOffset), lda, P(b, bOffset), ldb, beta, P(c, cOffset), ldc), "gemm");
+    }
 
     // ── norms ────────────────────────────────────────────────────────────
 
@@ -377,14 +395,30 @@ public sealed partial class CudaBackend : IBackend
 
     // ── mixers ───────────────────────────────────────────────────────────
 
-    public void AttentionForward(AttentionShape s, Tensor q, Tensor k, Tensor v, Tensor o, Tensor probs, Tensor? capped) =>
+    public void AttentionForward(AttentionShape s, Tensor q, Tensor k, Tensor v, Tensor o, Tensor probs, Tensor? capped)
+    {
+        if (Bf16)
+        {
+            using var work = AttentionWorkspace(s);
+            Check(TrainNative.amqt_attn_fwd_bf16(s.Batch, s.Seq, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap, s.Causal ? 1 : 0, s.Window,
+                q.Device, k.Device, v.Device, o.Device, probs.Device, P(capped), work.Device), "attention");
+            return;
+        }
         Check(TrainNative.amqt_attn_fwd(s.Batch, s.Seq, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap, s.Causal ? 1 : 0, s.Window,
             q.Device, k.Device, v.Device, o.Device, probs.Device, P(capped)), "attention");
+    }
 
     public void AttentionBackward(AttentionShape s, Tensor q, Tensor k, Tensor v, Tensor probs, Tensor? capped, Tensor dOut,
         Tensor dq, Tensor dk, Tensor dv)
     {
         using var scratch = Alloc(s.QHeads * s.Seq, s.Seq);
+        if (Bf16)
+        {
+            using var work = AttentionWorkspace(s);
+            Check(TrainNative.amqt_attn_bwd_bf16(s.Batch, s.Seq, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap,
+                q.Device, k.Device, v.Device, probs.Device, P(capped), dOut.Device, dq.Device, dk.Device, dv.Device, scratch.Device, work.Device), "attention backward");
+            return;
+        }
         Check(TrainNative.amqt_attn_bwd(s.Batch, s.Seq, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap,
             q.Device, k.Device, v.Device, probs.Device, P(capped), dOut.Device, dq.Device, dk.Device, dv.Device, scratch.Device), "attention backward");
     }

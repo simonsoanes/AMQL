@@ -44,7 +44,19 @@ public sealed class Tensor : IDisposable
     public long Length => (long)Rows * Cols;
 
     internal float[]? Host { get; set; }
-    internal IntPtr Device { get; set; }
+    internal Tensor Storage => _owner ?? this;
+    private Tensor? _owner;
+    internal IntPtr Packed;
+    internal IntPtr Wide;
+    internal IntPtr Device
+    {
+        get
+        {
+            var t = Storage;
+            return t.Wide != IntPtr.Zero || t.Packed == IntPtr.Zero ? t.Wide : ((CudaBackend)Backend).Expand(t);
+        }
+        set => Wide = value;
+    }
     public bool Disposed { get; private set; }
 
     /// <summary>The same storage seen as another shape of the same length.</summary>
@@ -54,7 +66,7 @@ public sealed class Tensor : IDisposable
         {
             throw new ArgumentException($"a view of {rows}x{cols} over {Rows}x{Cols}");
         }
-        return new Tensor(Backend, rows, cols, Host, Device) { IsView = true };
+        return new Tensor(Backend, rows, cols, Host, IntPtr.Zero) { IsView = true, _owner = Storage };
     }
 
     internal bool IsView { get; init; }

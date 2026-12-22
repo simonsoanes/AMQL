@@ -23,9 +23,14 @@ internal static class TrainNativeExtra
     [DllImport(Lib)] public static extern int amqt_sroot_bwd(long n, float floor, IntPtr x, IntPtr dy, IntPtr dx);
     [DllImport(Lib)] public static extern int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
         int causal, int window, IntPtr q, IntPtr k, IntPtr v, IntPtr o, IntPtr probs, IntPtr capped, IntPtr profile, int extent, IntPtr sinks);
+    [DllImport(Lib)] public static extern int amqt_attnx_fwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+        int causal, int window, IntPtr q, IntPtr k, IntPtr v, IntPtr o, IntPtr probs, IntPtr capped, IntPtr profile, int extent, IntPtr sinks, IntPtr work);
     [DllImport(Lib)] public static extern int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
         IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch,
         IntPtr dProfile, int extent, IntPtr dSinks);
+    [DllImport(Lib)] public static extern int amqt_attnx_bwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+        IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch,
+        IntPtr dProfile, int extent, IntPtr dSinks, IntPtr work);
     [DllImport(Lib)] public static extern int amqt_nvfp4_round(long n, IntPtr master, IntPtr scales, float global, IntPtr value);
     [DllImport(Lib)] public static extern int amqt_kv_round(long heads, int headDim, int format, IntPtr x, IntPtr y);
 }
@@ -92,14 +97,31 @@ public sealed partial class CudaBackend
         Check(TrainNativeExtra.amqt_sroot_bwd(x.Length, floor, x.Device, dy.Device, dx.Device), "signed root backward");
 
     public void AttentionExForward(AttentionShape s, Tensor q, Tensor k, Tensor v, Tensor o, Tensor probs, Tensor? capped,
-        Tensor? profile, int extent, Tensor? sinks) =>
+        Tensor? profile, int extent, Tensor? sinks)
+    {
+        if (Bf16)
+        {
+            using var work = AttentionWorkspace(s);
+            Check(TrainNativeExtra.amqt_attnx_fwd_bf16(s.Batch, s.Seq, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap, s.Causal ? 1 : 0, s.Window,
+                q.Device, k.Device, v.Device, o.Device, probs.Device, P(capped), P(profile), extent, P(sinks), work.Device), "attention (biased)");
+            return;
+        }
         Check(TrainNativeExtra.amqt_attnx_fwd(s.Batch, s.Seq, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap, s.Causal ? 1 : 0, s.Window,
             q.Device, k.Device, v.Device, o.Device, probs.Device, P(capped), P(profile), extent, P(sinks)), "attention (biased)");
+    }
 
     public void AttentionExBackward(AttentionShape s, Tensor q, Tensor k, Tensor v, Tensor probs, Tensor? capped, Tensor dOut,
         Tensor dq, Tensor dk, Tensor dv, Tensor? dProfile, int extent, Tensor? dSinks)
     {
         using var scratch = Alloc(s.QHeads * s.Seq, s.Seq);
+        if (Bf16)
+        {
+            using var work = AttentionWorkspace(s);
+            Check(TrainNativeExtra.amqt_attnx_bwd_bf16(s.Batch, s.Seq, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap,
+                q.Device, k.Device, v.Device, probs.Device, P(capped), dOut.Device, dq.Device, dk.Device, dv.Device, scratch.Device,
+                P(dProfile), extent, P(dSinks), work.Device), "attention (biased) backward");
+            return;
+        }
         Check(TrainNativeExtra.amqt_attnx_bwd(s.Batch, s.Seq, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap,
             q.Device, k.Device, v.Device, probs.Device, P(capped), dOut.Device, dq.Device, dk.Device, dv.Device, scratch.Device,
             P(dProfile), extent, P(dSinks)), "attention (biased) backward");
