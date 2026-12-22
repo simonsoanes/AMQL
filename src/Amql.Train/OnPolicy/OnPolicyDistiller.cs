@@ -36,19 +36,11 @@ public sealed record RolloutRecord(int Step, int Sequences, int Tokens, double R
 /// </summary>
 public sealed class OnPolicyDistiller : IDisposable
 {
-    private readonly TrainableModel _student;
-    private readonly TokenPolicy _sampler;
+    private readonly PolicySampler _sampler;
     private readonly TokenPolicy _teacher;
     private readonly IReadOnlyList<TrainSequence> _prompts;
-    private readonly IReadOnlySet<int> _stop;
-    private readonly int _seqLen;
     private readonly int _seed;
     private readonly Action<string, object> _log;
-    private readonly List<(Parameter Param, float[] Base, float[] Delta)> _trained = new();
-    private readonly List<WeightPatchEntry> _fixed = new();
-    // The step whose rollouts last had the trainer's weights put into the sampler; null: the sampler holds the
-    // trainer's current weights already (just built, or just evaluated).
-    private int? _syncedAt;
 
     /// <summary>
     /// The distiller for <paramref name="student"/> (built over <paramref name="studentPlan"/> and
@@ -60,75 +52,28 @@ public sealed class OnPolicyDistiller : IDisposable
         TokenPolicy teacher, IReadOnlyList<TrainSequence> prompts, IReadOnlySet<int> stop, int seqLen, int seed, bool gpu,
         OnPolicyOptions options, Action<string, object> log)
     {
-        if (student.Cluster is not null)
-        {
-            throw new NotSupportedException("on-policy distillation trains on one node");
-        }
-        if (options.Samples < 1 || options.MaxNewTokens < 1 || options.SyncEvery < 1)
-        {
-            throw new ArgumentException("samples, new tokens and the sync interval must each be at least 1");
-        }
         if (teacher.Vocab < studentPlan.Output!.VocabSize)
         {
             throw new ArgumentException($"the teacher scores {teacher.Vocab} tokens, fewer than the student's {studentPlan.Output.VocabSize}: " +
                                         "it cannot grade every token the student can draw");
         }
-        _student = student;
         _teacher = teacher;
         _prompts = prompts;
-        _stop = stop;
-        _seqLen = seqLen;
         _seed = seed;
         _log = log;
         Options = options;
-        var trainedKeys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var p in student.Parameters.Trainable)
-        {
-            if (p.Slice is not null)
-            {
-                throw new NotSupportedException("on-policy distillation trains on one node");
-            }
-            var baseValues = studentStore.ResolveWidened(p.Ref, SegmentRead.Once).Values;
-            _trained.Add((p, baseValues, new float[baseValues.Length]));
-            trainedKeys.Add(p.Key);
-        }
-        // A starting patch on a weight that is not trained stays as it is.
-        foreach (var entry in startPatch?.Entries ?? [])
-        {
-            if (!trainedKeys.Contains(entry.Key))
-            {
-                _fixed.Add(entry);
-            }
-        }
-        _sampler = TokenPolicy.Open(studentPlan, studentStore, CurrentPatch(), gpu);
+        _sampler = new PolicySampler(student, studentPlan, studentStore, startPatch, stop, seqLen, gpu, options, "on-policy distillation");
     }
 
     public OnPolicyOptions Options { get; }
 
     /// <summary>Where the student's samples are drawn ("gpu" or "cpu").</summary>
-    public string SamplerDevice => _sampler.Device;
+    public string SamplerDevice => _sampler.Policy.Device;
 
-    public string? SamplerRefusal => _sampler.Refusal;
+    public string? SamplerRefusal => _sampler.Policy.Refusal;
 
     /// <summary>The student's sampler (for tests: that it holds the trainer's weights).</summary>
-    internal TokenPolicy Sampler => _sampler;
-
-    /// <summary>The trainer's weights as a patch over the container: what the forward pass reads, minus the stored
-    /// values (and any starting patch on weights not trained).</summary>
-    private WeightPatch CurrentPatch()
-    {
-        var entries = new List<WeightPatchEntry>(_fixed);
-        foreach (var (p, baseValues, delta) in _trained)
-        {
-            _student.Backend.Download(p.Value, delta);
-            for (long i = 0; i < delta.LongLength; i++)
-            {
-                delta[i] -= baseValues[i];
-            }
-            entries.Add(new WeightPatchEntry(p.Ref.ObjectId, p.Ref.TensorName, p.Shape, delta));
-        }
-        return WeightPatch.FromEntries(entries);
-    }
+    internal TokenPolicy Sampler => _sampler.Policy;
 
     /// <summary>
     /// One step's micro-batches: for each prompt of each micro-batch, <see cref="OnPolicyOptions.Samples"/>
@@ -137,18 +82,7 @@ public sealed class OnPolicyDistiller : IDisposable
     /// </summary>
     public List<TokenBatch> Rollout(int step, IReadOnlyList<List<int>> micro)
     {
-        double syncSeconds = 0;
-        if (_syncedAt is null)
-        {
-            _syncedAt = step;
-        }
-        else if (step - _syncedAt >= Options.SyncEvery)
-        {
-            var sw = Stopwatch.StartNew();
-            _sampler.Update(CurrentPatch());
-            _syncedAt = step;
-            syncSeconds = sw.Elapsed.TotalSeconds;
-        }
+        double syncSeconds = _sampler.SyncFor(step);
         var random = new Random(unchecked(_seed * 1_000_003 + step));
         var batches = new List<TokenBatch>();
         double kl = 0, sampleSeconds = 0, scoreSeconds = 0;
@@ -175,8 +109,7 @@ public sealed class OnPolicyDistiller : IDisposable
     /// <paramref name="samples"/> per prompt, by default <see cref="OnPolicyOptions.Samples"/>.</summary>
     public double Evaluate(IReadOnlyList<TrainSequence> prompts, int? samples = null)
     {
-        _sampler.Update(CurrentPatch());
-        _syncedAt = null;   // the weights do not change before the next rollout
+        _sampler.SyncNow();
         var (_, stats) = Graded(prompts.Select(p => p.Tokens).ToList(), new Random(unchecked(_seed * 7_919 + 17)), samples ?? Options.Samples);
         return stats.Tokens == 0 ? double.NaN : stats.KlSum / stats.Tokens;
     }
@@ -185,26 +118,8 @@ public sealed class OnPolicyDistiller : IDisposable
 
     private (TokenBatch Batch, GradeStats Stats) Graded(List<int[]> prompts, Random random, int samplesEach)
     {
-        var inputs = new List<int[]>();
-        var limits = new List<int>();
-        foreach (var prompt in prompts)
-        {
-            // The prompt and its continuation fit one training sequence (seqLen inputs, so seqLen + 1 tokens).
-            int room = _seqLen + 1 - prompt.Length;
-            if (room < 1)
-            {
-                throw new ArgumentException($"a prompt of {prompt.Length} tokens leaves no room in a {_seqLen}-token sequence");
-            }
-            for (int s = 0; s < samplesEach; s++)
-            {
-                inputs.Add(prompt);
-                limits.Add(Math.Min(Options.MaxNewTokens, room));
-            }
-        }
+        var (inputs, samples, sampleSeconds) = _sampler.Draw(prompts, samplesEach, random);
         var sw = Stopwatch.StartNew();
-        var samples = _sampler.Sample(inputs, limits, _stop, random);
-        double sampleSeconds = sw.Elapsed.TotalSeconds;
-        sw.Restart();
         var teacher = _teacher.Score(inputs.Zip(samples, (p, s) => (p, s.Tokens)).ToList());
         double scoreSeconds = sw.Elapsed.TotalSeconds;
 

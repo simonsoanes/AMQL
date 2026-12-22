@@ -3651,6 +3651,20 @@ internal static partial class Program
                               (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher
                               grades every token, and the student learns from the per-token reverse KL; --batch counts
                               prompts, each giving --samples sequences)
+              amql-cli train <container> --dpo --data <pairs.jsonl> --out <run-dir> (--steps N | --epochs N)
+                              [--dpo-beta 0.1] [--eval <pairs.jsonl>] and the options above
+                              (preference training: each line is {"prompt", "chosen", "rejected"}; the model learns to
+                              prefer the chosen completion, held near the weights it starts from; --batch counts pairs,
+                              each two sequences; one node only; docs/training.md, "Preference training (DPO)")
+              amql-cli train <container> --reward expect|command --data <prompts.jsonl> --out <run-dir> (--steps N | --epochs N)
+                              [--samples 8] [--max-new 256] [--sync-every 1] [--grpo-clip 0.2] [--grpo-kl 0]
+                              [--reward-length-penalty 0] [--reward-command "<command line>" [--reward-timeout 300]]
+                              [--eval <prompts.jsonl>] and the options above
+                              (reward training: the model samples a group of --samples continuations of each {"prompt"} and
+                              learns from how each one's reward compares with its group's. expect: 1 when the completion
+                              is the line's "expect" or matches its "expect_regex", else 0; command: a program that reads
+                              {"prompt", "completion"} lines and writes a number for each; --grpo-kl above 0 holds a second
+                              model; one node only; docs/training.md, "Reward training (GRPO)")
               amql-cli train <container> --data <file> --out <run-dir> --persona <spec.persona.json> (--steps N | --epochs N)
                               [--persona-mode pin|counter|data|teacher] [--persona-share 0.25] [--persona-lambda 1] [--persona-mu 1]
                               [--persona-data <steered.jsonl>] (mode data: persona generate's output)

@@ -27,6 +27,10 @@ public sealed class TokenBatch
     /// policy); required with <see cref="Advantages"/>.</summary>
     public float[]? SampleLogprobs { get; init; }
 
+    /// <summary>The loss over the target tokens' log-probabilities taken together (preference and reward training), in
+    /// place of cross-entropy; it has its own normaliser. Null: none. Not with <see cref="Advantages"/>.</summary>
+    public IRowObjective? Objective { get; init; }
+
     public int TargetCount => Targets.Count(t => t >= 0);
 
     /// <summary>Every sequence is a chat exchange (<see cref="TrainSequence.Chat"/>).</summary>
@@ -616,6 +620,10 @@ public sealed partial class TrainableModel : IDisposable
         {
             throw new ArgumentException("advantages and sample log-probabilities come together, one per position");
         }
+        if (batch.Objective is not null && batch.Advantages is not null)
+        {
+            throw new ArgumentException("a batch has advantages or an objective of its own, not both");
+        }
         for (int i = 0; i < batch.Targets.Length; i++)
         {
             if (batch.Targets[i] >= 0)
@@ -642,7 +650,7 @@ public sealed partial class TrainableModel : IDisposable
         var selected = Ops.Rows(tape, hidden, pick);
         var head = Wd(o.Projection, o.StoredRows, o.HiddenSize);
         var (loss, dSelected) = HeadLoss(selected.Value, head, o, targets.ToArray(), rowWeight, backward && (selected.RequiresGrad || head.RequiresGrad),
-            advantages, sampled);
+            advantages, sampled, batch.Objective);
         Stream?.HeadDone(Parameters.Find(o.Projection.ObjectId + "/" + o.Projection.TensorName)!, loss);
         if (backward && dSelected is not null && selected.RequiresGrad)
         {
@@ -658,7 +666,7 @@ public sealed partial class TrainableModel : IDisposable
     /// gradient is added here and the gradient on the hidden rows is returned.
     /// </summary>
     private (double Loss, Tensor? DHidden) HeadLoss(Tensor hidden, Var head, OutputOp o, int[] targets, float rowWeight, bool grad,
-        float[]? advantages = null, float[]? sampled = null)
+        float[]? advantages = null, float[]? sampled = null, IRowObjective? objective = null)
     {
         int n = hidden.Rows;
         int d = hidden.Cols;
@@ -667,6 +675,17 @@ public sealed partial class TrainableModel : IDisposable
         Tensor? dHidden = grad ? _b.Zeros(n, d) : null;
         double total = 0;
         float multiplier = (float)(o.Multiplier ?? 1.0);
+        float[]? rowWeights = null;
+        if (objective is not null)
+        {
+            // Every row's log-probability before any row's gradient (TrainableModel.Objective.cs): one more pass of the head.
+            rowWeights = new float[n];
+            total = objective.Weigh(TargetNll(hidden, head, o, targets, chunk), rowWeights);
+            if (!grad)
+            {
+                return (total, null);
+            }
+        }
         for (int r0 = 0; r0 < n; r0 += chunk)
         {
             int cn = Math.Min(chunk, n - r0);
@@ -682,7 +701,12 @@ public sealed partial class TrainableModel : IDisposable
             using var t = _b.Indices(targets.AsSpan(r0, cn));
             using var w = _b.Alloc(cn, 1);
             using var loss = _b.Alloc(cn, 1);
-            if (advantages is null)
+            if (rowWeights is not null)
+            {
+                _b.Upload(w, rowWeights.AsSpan(r0, cn).ToArray());
+                _b.CrossEntropy(logits, t, w, loss);
+            }
+            else if (advantages is null)
             {
                 _b.Fill(w, rowWeight);
                 _b.CrossEntropy(logits, t, w, loss);

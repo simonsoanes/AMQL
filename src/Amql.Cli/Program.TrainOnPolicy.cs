@@ -15,6 +15,10 @@ internal static partial class Program
     /// <c>--sync-every</c>), or of a resumed one, where only the sync interval may change.</summary>
     private static void OnPolicyOptionsFrom(string[] args, TrainOptions o, bool resumed)
     {
+        if (o.Grpo is not null && !HasOption(args, "--teacher"))
+        {
+            return;     // --reward samples too, and has read these options (Program.TrainReward.cs)
+        }
         string[] fixedOptions = ["--teacher", "--samples", "--max-new"];
         if (resumed)
         {
@@ -40,7 +44,7 @@ internal static partial class Program
         {
             foreach (var name in new[] { "--samples", "--max-new", "--sync-every" }.Where(n => HasOption(args, n)))
             {
-                throw new CliException($"{name} is for on-policy distillation: name the teacher with --teacher <container>");
+                throw new CliException($"{name} is for on-policy distillation: name the teacher with --teacher <container> (or for reward training: --reward expect|command)");
             }
             return;
         }
