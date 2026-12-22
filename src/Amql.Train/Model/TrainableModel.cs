@@ -107,7 +107,6 @@ public sealed partial class TrainableModel : IDisposable
         {
             var layer = plan.Layers[l];
             if (layer.MixerHyperConnection is not null && plan.FinalMixer is null) why.Add($"layer {l}: hyper-connections without the final read");
-            if (layer.Ngram is not null && layer.MixerHyperConnection is null) why.Add($"layer {l}: n-gram embedding outside a multi-stream stack");
             if (layer.Ffn?.Routed is { } routed && ExpertRefusal(routed, store, nvfp4Native) is { } experts) why.Add($"layer {l}: {experts}");
             if (layer.Attention is { } a)
             {
@@ -384,10 +383,10 @@ public sealed partial class TrainableModel : IDisposable
         for (int l = 0; l < p.Layers.Count; l++)
         {
             int layer = l;
-            x = Stream is not null ? StreamedLayer(tape, x, layer, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq))
+            x = Stream is not null ? StreamedLayer(tape, x, layer, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq, batch.Ids))
                 : RecomputeLayers
-                ? Ops.Recompute(tape, x, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq))
-                : Layer(tape, x, layer, batch.Batch, batch.Seq);
+                ? Ops.Recompute(tape, x, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq, batch.Ids))
+                : Layer(tape, x, layer, batch.Batch, batch.Seq, batch.Ids);
             // Tap l (TrainableModel.Persona.cs): nothing at all unless hooks are set.
             if (Hooks is not null)
             {
@@ -410,10 +409,16 @@ public sealed partial class TrainableModel : IDisposable
     private Var Residual(Tape tape, Var x, Var branch) =>
         Ops.Add(tape, branch, x, (float)_plan.ResidualScale, 1f);
 
-    private Var Layer(Tape tape, Var x, int l, int batch, int seq)
+    private Var Layer(Tape tape, Var x, int l, int batch, int seq, int[]? ids = null)
     {
         var lp = _plan.Layers[l];
         int hidden = _plan.HiddenSize;
+        if (lp.Ngram is { } ngram)
+        {
+            // An n-gram embedding added to a plain residual (TrainableModel.Hyper.cs computes it).
+            x = Ops.Add(tape, x, NgramEmbedding(tape, x, ngram, ids ?? throw new InvalidOperationException(
+                $"layer {l}: the n-gram embedding reads token ids, and this pass has none"), batch, seq));
+        }
         var h = lp.PreAttentionNorm is { } pre ? Norm(tape, x, pre, hidden) : x;
         Var mix = Mixer(tape, h, lp, batch, seq);
         MixerProbe?.Invoke(l, h, mix);

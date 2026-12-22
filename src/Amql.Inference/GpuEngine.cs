@@ -729,10 +729,6 @@ public sealed partial class GpuEngine : IDisposable
         // The visit path's ops (above) run only there.
         foreach (var layer in plan.Layers)
         {
-            if (layer.Ngram is not null && plan.FinalMixer is null)
-            {
-                return "n-gram embedding outside a multi-stream gated residual";
-            }
             if (layer.Attention is { Indexer: { } indexer } indexed && IndexRefusal(indexed, indexer) is { } why)
             {
                 return why;
@@ -3782,13 +3778,13 @@ public sealed partial class GpuEngine : IDisposable
 
         IntPtr hIn = _x;
         (IntPtr, IntPtr, float, float, int)? inNorm = null;
+        // The n-gram embedding joins the residual (every stream of a gated one) before the layer reads it.
+        if (l.Ngram is not null)
+        {
+            NgramEmbed(l, i, seqs, rows, snap);
+        }
         if (l.MixerHc is not null)
         {
-            // The n-gram embedding joins every stream before the gated read.
-            if (l.Ngram is not null)
-            {
-                NgramEmbed(l, i, seqs, rows, snap);
-            }
             // The gated residual's read: the mixer reads its hidden-wide output.
             IntPtr waiting = _hyPending;   // the layer before's last write, left to this read
             _hyPending = IntPtr.Zero;

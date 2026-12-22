@@ -12,6 +12,9 @@ model" says what is not verified. The Studio page is still design.
 `create-model` makes an empty container with random weights and no tokenizer. Before it can be trained it
 needs one. `amql-cli tokenizer` builds a tokenizer from the training data, at any size from the smallest
 possible (bytes and system tokens) up to tokens that span several words, and can find the size by itself.
+`train --new` does all of it in one command — the model from a spec, the tokenizer generated from the same
+data, then the training (docs/training.md, "From scratch"); running `tokenizer generate` on its own is for
+when you want to choose the settings first.
 
 Unlike the usual practice, the tokenizer is not meant to be fixed once training starts: a tokenizer made
 here can be grown, shrunk or edited later, with the embedding re-calculated to match (the re-map, not built
@@ -398,6 +401,8 @@ amql-cli tokenizer adapt <container> --data <file> [--data …] --out-run <run> 
          [--grow n | --shrink n | --vocab n|auto] [--level …] [--stage …]… [--ban <text>]… [--pin <text>]…
          [system token options, as generate] [--retrain auto|1|2|3|none] [--init …] [--keep-removed] [--json]
 amql-cli tokenizer diff <old-dir> <new-dir> [--data <file>]… [--top 20] [--json]
+amql-cli tokenizer apply|generate --apply … --ngram-embed [--ngram-layer 1] [--ngram-n 3] [--ngram-dim 512]
+         [--ngram-rows-per-head n]
 amql-cli create-model --out <container> --tokenizer <dir> [the model's sizes]
 ```
 
@@ -408,6 +413,8 @@ amql-cli create-model --out <container> --tokenizer <dir> [the model's sizes]
   `--vocab` that disagrees is refused) and copies its tokenizer files, `chat_template.jinja` and
   `generation_config.json` into the container. Its closing line names `train` (it used to name
   `fine-tune`, which fits a patch from pairs, not a model).
+- `--ngram-embed` builds a hashed n-gram embedding over the new tokenizer once it is in, from the run's
+  `--data` (docs/ngram-embedding.md). A container that has one already keeps it: the change re-hashed it.
 - `diff` prints kept, new, removed and moved counts and the first `--top` of each; with `--data`, tokens per
   byte under each tokenizer.
 
@@ -505,7 +512,8 @@ the container back file for file.
 
 Refused, all reasons together and before anything is written (a dry run first; tested for each, the
 folder unchanged after): no `--out`/`--in-place` or both; a container with no `tokenizer.json` to match
-against, without `--fresh`; a non-empty `--out`; a hashed n-gram embedding over the vocabulary; a drafter
+against, without `--fresh`; a non-empty `--out`; a hashed n-gram embedding the checkpoint shipped with (one
+added with `ngram embed` is re-hashed instead, and needs `--data`; see below); a drafter
 indexing the same vocabulary, unless `--drop-dependents` (which removes it from the graph and index and
 names it); any other component indexing a vocabulary; an embedding or head tensor not stored as F32, BF16 or
 F16 ("widen it first"); in place, a file that cannot be opened for writing ("a server serving it"); a new
@@ -557,6 +565,20 @@ data's tokens, under the new tokenizer, that are new ids. `level_changed` comes 
 same log and `control.json` as `generate`): `--grow n` targets the current size plus n, `--shrink n` truncates
 to the current size minus n, `--vocab` sets a size or `auto`; the level is kept unless `--level` is given;
 `--ban` and `--pin` act on the replayed trainer; system token options add tokens into reserved slots.
+
+### An n-gram embedding added to the model
+
+A hashed n-gram embedding added with `amql-cli ngram embed build` (docs/ngram-embedding.md) is keyed by hashes
+of token ids, so a new tokenizer would read it at random. The change re-hashes it over `--data` instead of
+refusing: each n-gram of the new tokenizer, at each place it occurs, takes the old table's row (per hash head)
+at the old token that ends at or before the same byte, and a row is the mean of what it took. What the rows
+learned follows the text across the change; a row the data never reaches is zero. The projections, norms and
+conv are kept, and the surface takes the new vocabulary size, the separator's new id and the new
+`tokenizer.json`'s hash. The report (`ngram_embedding`) gives the share of rows reached and the positions
+read. Refused without `--data`, with `--fresh` (nothing to match through), and when the separator token has no
+counterpart in the new tokenizer. Tested: under the same tokenizer every reached row is re-hashed to itself (to
+1e-5); after a grow from 600 to 800 tokens the container plans and runs with the new hash. Not measured: how
+much of a trained table's gain survives a real change of tokenizer.
 
 ### Re-training what changed
 

@@ -184,6 +184,25 @@ public class TrainStreamTests
     }
 
     /// <summary>
+    /// A compact <c>--optimizer-state bf16</c> under Rowan (docs/rowan.md, "Compact moments"): the stream steps the
+    /// packed moment of a matrix weight with the same kernel the resident run does — qwen3 has matrices of 4096
+    /// elements and more — so the two are bit for bit alike, and the stream's checkpoint round-trips the packed
+    /// bytes through its parts unchanged.
+    /// </summary>
+    [Fact]
+    public void Streamed_Equals_Resident_Under_A_Rowan_Bf16_Moment()
+    {
+        using var f = new Fixture("qwen3");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(Optimizer.Rowan, 2, 0.5);
+        o.OptimizerState = StateFormat.Bf16;
+        var resident = Run(f, new CpuBackend(2), o, null, Path.Combine(dir.Path, "resident"), vocab);
+        var streamed = Run(f, new CpuBackend(2), o, Tiny(Path.Combine(dir.Path, "store")), Path.Combine(dir.Path, "streamed"), vocab);
+        AssertSame(resident, streamed);
+    }
+
+    /// <summary>
     /// A packed expert stack read again (every expert's FFN reads its stack) is announced to the stream like any other
     /// weight, so a streamed run makes it resident (and catches it up) before the read. Only a looped plan has packed
     /// stacks today and streaming does not take one, so this checks the contract on the parameters themselves.

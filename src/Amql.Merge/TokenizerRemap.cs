@@ -125,9 +125,46 @@ public static class TokenizerRemap
         var embedObj = objects.FirstOrDefault(o => (string?)o!["component"] == componentId && (string?)o["kind"] == "embedding")
                        ?? throw new MergeException($"component '{componentId}' has no embedding object");
         var headObj = objects.FirstOrDefault(o => (string?)o!["component"] == componentId && (string?)o["kind"] == "output_head");
-        if (primary["execution"]?["ngram_embedding"] is not null)
+        // A hashed n-gram embedding added here (amql-cli ngram embed) is re-hashed over the data; one a
+        // checkpoint ships with (in its stack, hashed by the trainer's own tokenizer) is not.
+        var ngramObj = objects.FirstOrDefault(o => (string?)o!["component"] == componentId && (string?)o["kind"] == "ngram_embedding");
+        NgramEmbeddingSurface? ngramSurface = null;
+        RemapTarget? ngramTarget = null;
+        if (primary["execution"]?["ngram_embedding"] is { } ngramNode)
         {
-            refusals.Add("the model has a hashed n-gram embedding over the same vocabulary: its hashes are of token ids, and re-mapping it is not built");
+            if (ngramObj is null)
+            {
+                refusals.Add("the model ships with a hashed n-gram embedding over the same vocabulary: its hashes are of token ids, and re-mapping a checkpoint's own table is not built");
+            }
+            else if (options.Fresh)
+            {
+                refusals.Add("--fresh matches nothing, and the n-gram embedding is re-hashed through the old tokenizer: remove it ('amql-cli ngram embed remove') and build a new one after");
+            }
+            else if (options.Data.Count == 0)
+            {
+                refusals.Add("the model has an n-gram embedding added here: it is re-hashed for the new tokenizer over text, so give --data <file>");
+            }
+            else
+            {
+                try
+                {
+                    ngramSurface = ngramNode.Deserialize<NgramEmbeddingSurface>(ViJson.Options);
+                }
+                catch (JsonException e)
+                {
+                    throw new MergeException($"the n-gram embedding's surface does not read: {e.Message}");
+                }
+                string ngramId = (string)ngramObj["id"]!;
+                var entry = index["representations"]!.AsObject().FirstOrDefault(r => (string?)r.Value!["object"] == ngramId);
+                if (entry.Value is null)
+                {
+                    refusals.Add($"the n-gram embedding '{ngramId}' has no representation in index.json");
+                }
+                else
+                {
+                    ngramTarget = new RemapTarget("n-gram embedding", ngramId, entry.Key, (string)entry.Value["segment"]!);
+                }
+            }
         }
 
         // What else indexes the vocabulary: another component's head, embedding or output head.
@@ -327,6 +364,16 @@ public static class TokenizerRemap
             stale.Add("chat_template.jinja: written for the old tokenizer's special tokens; the new tokenizer_config.json's template is not used while it is there");
         }
         int? unpadded = (int?)head["unpadded_vocab_size"];
+        int ngramEos = -1;
+        if (ngramTarget is not null && ngramSurface is not null)
+        {
+            // The document separator keeps its token: the new id whose row is copied from the old one.
+            ngramEos = Array.IndexOf(source, ngramSurface.EosTokenId);
+            if (ngramEos < 0)
+            {
+                refusals.Add($"the n-gram embedding's document separator (token {ngramSurface.EosTokenId}) has no counterpart in the new tokenizer");
+            }
+        }
 
         // Level and split.
         bool splitChanged = hasOld && !(JsonNode.DeepEquals(Root(oldTokFile)["pre_tokenizer"], Root(newTokFile)["pre_tokenizer"]) &&
@@ -364,6 +411,9 @@ public static class TokenizerRemap
             NewTokenizer = newTok,
             OldKeys = oldKeys,
             NewKeys = newKeys,
+            NgramTarget = ngramTarget,
+            NgramSurface = ngramSurface,
+            NgramEos = ngramEos,
         };
     }
 
@@ -559,6 +609,15 @@ public sealed class TokenizerRemapPlan
     public Dictionary<int, string>? OldKeys { get; init; }
     public required Dictionary<int, string> NewKeys { get; init; }
 
+    /// <summary>An n-gram embedding added to the model, re-hashed for the new tokenizer over the data.</summary>
+    public RemapTarget? NgramTarget { get; init; }
+    public NgramEmbeddingSurface? NgramSurface { get; init; }
+    public int NgramEos { get; init; } = -1;
+
+    /// <summary>After <see cref="Write"/>: the share of the re-hashed table's rows the data reached, and the positions read.</summary>
+    public double? NgramFilled { get; private set; }
+    public long NgramPositions { get; private set; }
+
     public int Rows => Source.Length;
     public int Kept => Diff?.Kept.Count ?? 0;
     public int Dropped => Diff is null ? 0 : Diff.Removed.Count - KeptRemoved.Count;
@@ -690,6 +749,13 @@ public sealed class TokenizerRemapPlan
             ["recommended"] = Recommendations(),
             ["stale"] = new JsonArray(Stale.Select(s => (JsonNode)s).ToArray()),
             ["dropped_dependents"] = new JsonArray(Dependents.Select(s => (JsonNode)s).ToArray()),
+            ["ngram_embedding"] = NgramTarget is null ? null : new JsonObject
+            {
+                ["rehashed"] = NgramFilled is not null,
+                ["rows_reached"] = NgramFilled,
+                ["positions"] = NgramFilled is null ? null : NgramPositions,
+                ["document_separator"] = NgramEos,
+            },
             ["padding_dropped"] = Unpadded is { } u ? OldRows - u : null,
             ["written"] = written is null ? null : new JsonArray(written.Select(w => (JsonNode)w).ToArray()),
             ["undo"] = undo,
@@ -735,6 +801,21 @@ public sealed class TokenizerRemapPlan
 
         // The graph: the head's vocabulary size; detached drafters.
         var primary = graph["components"]!.AsArray().First(c => (string?)c!["id"] == ComponentId)!;
+        if (NgramTarget is { } ng && NgramSurface is { } ngSurface)
+        {
+            log?.Invoke($"re-hashing the n-gram embedding ({ng.Segment})");
+            var hard = File.Exists(Path.Combine(TokenizerDir, TokenizerSpec.FileName)) ? TokenizerSpec.Load(Path.Combine(TokenizerDir, TokenizerSpec.FileName)).HardSplitters : ["\n"];
+            var (tensors, surface, filled, positions) = NgramEmbed.Rehash(Container, ng.ObjectId, ngSurface, OldTokenizer!, NewTokenizer,
+                TokenizerRemap.HashFile(Path.Combine(TokenizerDir, "tokenizer.json")), Rows, NgramEos, Options.Data, Options.SampleBytes, hard, log);
+            var result = SegmentWriter.Write(Stage(ng.Segment), ng.IndexKey, tensors);
+            var entry = reps[ng.IndexKey]!.AsObject();
+            entry["payload_bytes"] = result.PayloadBytes;
+            entry["payload_sha256"] = result.PayloadSha256Hex;
+            entry["segment_sha256"] = result.SegmentSha256Hex;
+            primary["execution"]!.AsObject()["ngram_embedding"] = JsonSerializer.SerializeToNode(surface, ViJson.Options);
+            NgramFilled = filled;
+            NgramPositions = positions;
+        }
         var head = primary["execution"]!["head"]!.AsObject();
         head["vocab_size"] = Rows;
         head.Remove("unpadded_vocab_size");

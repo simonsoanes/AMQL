@@ -655,12 +655,12 @@ public sealed partial class GpuEngine
         bool parallel = full.ParallelResidual;
 
         IntPtr hIn = _x;
+        if (l.Ngram is not null)
+        {
+            NgramEmbed(l, i, seqs, rows, snap);
+        }
         if (l.MixerHc is not null)
         {
-            if (l.Ngram is not null)
-            {
-                NgramEmbed(l, i, seqs, rows, snap);
-            }
             HyperRead(l.MixerHc, _x, rows, _hn, _hyInj);
             hIn = _hn;
         }

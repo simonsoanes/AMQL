@@ -45,6 +45,11 @@ public enum ObjectKind
     ClassifierHead,
     Denoiser,
     Autoencoder,
+
+    /// <summary>A hashed n-gram embedding added to a model that did not ship with one
+    /// (<c>amql-cli ngram embed</c>): its tensors, named as a stack's own would be
+    /// (<c>{layer}.ple.*</c>), apart from the decoder stack.</summary>
+    NgramEmbedding,
 }
 
 /// <summary>Fidelity of a materialisation: canonical or approximate

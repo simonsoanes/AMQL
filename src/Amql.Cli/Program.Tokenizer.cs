@@ -24,6 +24,8 @@ internal static partial class Program
         "--points", "--max-minutes",
         // apply, adapt, diff
         "--tokenizer", "--init", "--out-run", "--grow", "--shrink", "--ban", "--pin", "--retrain", "--seed",
+        // --ngram-embed's table (Program.NGramEmbed.cs)
+        "--ngram-layer", "--ngram-n", "--ngram-dim", "--ngram-rows-per-head",
     ];
 
     /// <summary>The options that change the system tokens (adapt starts from the container's own list).</summary>

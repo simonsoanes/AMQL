@@ -42,6 +42,125 @@ The choice is recorded in `run.json`, so a resumed run ends as it was started to
 names another. `train export <run>` writes a patch from any checkpoint and, with `--in-place` or
 `--bake <dir>`, bakes it in the same ways (an export keeps the patch alone unless asked).
 
+## From scratch
+
+`train` starts from the weights in a container. `--new <spec.json>` starts from none: the model is
+created, a tokenizer is found for it, and the ordinary training loop runs on the result — one command.
+
+```powershell
+amql-cli train --new spec.json --data corpus.txt --out runs/scratch --epochs 1
+```
+
+The spec is a JSON object whose members are `create-model`'s options, in the same spelling, all
+optional with the same defaults (`hidden 768`, `layers 12`, `heads 12`, `kv-heads 2`, `head-dim 64`,
+`intermediate 2048`, `context 2048`, `norm-eps 1e-5`, a tied head, `full_attention`), plus
+`"tokenizer"` (a directory, relative to the spec file) and `"vocab"`:
+
+```json
+{ "name": "my-model", "hidden": 64, "layers": 4, "heads": 4, "kv-heads": 2, "head-dim": 16,
+  "intermediate": 96, "context": 128, "layer-types": ["full_attention", "linear_attention"] }
+```
+
+`layer-types` is one value or a list, repeated to `layers` (a list longer than the model is refused).
+Unknown members are refused by name. The container is created at `<out>/model`, and the three results
+(`--in-place`, `--bake`, `--patch-only`) work on it as on any container: by default the trained weights
+are baked into `<out>/model`, and `patch.originals.bin` in the run folder holds the random weights they
+replaced. `--bake containers/my-model` writes the trained copy there instead.
+
+### The tokenizer
+
+The one `--tokenizer` (or `--model-dir`) names, the one the spec's `"tokenizer"` names — the two must
+agree when both are given — or, when neither is named, **one is generated from the training data**
+into `<out>/tokenizer` (docs/tokenizer-generator.md: stages, the sweet spot, a run folder of its own
+that can be resumed). The generation uses the generator's defaults, sized for the model the spec
+describes — `vocab` in the spec is its target size; the model is created at the size it really
+reached. To steer the generation, run `tokenizer generate` first and name its folder with
+`--tokenizer`. A generation already finished in `<out>/tokenizer` is used as it is; a partial one is
+resumed.
+
+### The initialisation
+
+One scheme, per tensor kind, deterministic from `--seed` (the same seed that orders the data; default
+1234). It is `create-model`'s, which `--new` shares rather than duplicating:
+
+- **Every matrix**, the embedding (and the untied head) included: Xavier-uniform, U(±√(6/(rows+cols))),
+  whose variance is 2/(rows+cols) (Glorot & Bengio, *Understanding the difficulty of training deep
+  feedforward neural networks*, 2010).
+- **The residual-output projections** — `o_proj` and `down_proj`, whose outputs add back onto the
+  residual stream — scaled by 1/√(2·layers) (GPT-2's residual-output initialisation: Radford et al.,
+  *Language Models are Unsupervised Multitask Learners*, 2019, §2.3), so the residual's variance stays
+  flat as the stack deepens. The untied head is not scaled: it reads the final norm's output, not the
+  residual.
+- **Norms** at 1 (the identity), as RMSNorm starts (Zhang & Sennrich, *Root Mean Square Layer
+  Normalization*, 2019).
+- **Biases and gates**: none exist in the architecture a spec creates — the gated feed-forward's
+  `gate_proj` is an ordinary projection above, there are no bias tensors, and a dense model has no
+  router. A spec cannot ask for them.
+
+The scheme and the seed are recorded in `run.json` (`"created"`), so the initial weights can be
+rebuilt exactly: `ModelInitializer` with that record's spec and seed reproduces them bit for bit
+(checked: `TrainFromScratchTests` against the weights the in-place bake kept).
+
+### From-scratch defaults
+
+Fine-tuning's `--lr 1e-5` with no decay barely moves a model that starts at random. When `--new` is
+given and the command line does not name them, the run uses:
+
+| option | value | reference |
+| --- | --- | --- |
+| `--lr` | 1e-3 | a small-model AdamW rate (nanoGPT's; GPT-3's 0.8B uses 6e-4) |
+| `--min-lr` | `--lr`/10 | cosine to a tenth of the peak (GPT-3) |
+| `--warmup` | 2% of the steps, at least 10, at most 500 | GPT-3 warms up ~2% |
+| `--weight-decay` | 0.1 | GPT-3 |
+| `--beta1`/`--beta2` | 0.9/0.95 — the trainer's own defaults, already the pretraining practice (GPT-3's β₂=0.95) | |
+
+Each applies only when its option is absent, so an explicit `--lr` wins — and an optimiser with its
+own rate still does (Sven's 0.1, SOAP-Muon's betas). A resumed run keeps the options it started with.
+The warm-up is set once the steps are known, so `--epochs` gets its 2% too. The console states them:
+
+```
+scratch:   lr 0.001 (min 0.0001), warmup 10 of 60 steps, weight decay 0.1, betas 0.9/0.95 — from-scratch defaults
+           (docs/training.md, "From scratch"); give --lr and the rest to override them
+```
+
+These are standard practice carried over, not rates tuned for a given size — measure on your own
+model before trusting them.
+
+### Pausing, resuming, and the model's life
+
+A resume works exactly as for any run, and never re-creates: the container is taken from
+`run.json`, the seed and spec are not read again (the console says so), and the run continues from
+its checkpoint. Re-issuing the original command with `--resume` is fine; so is naming the created
+model directly, as the pause hint prints it. A run whose model it did not create refuses `--resume
+--new`. A run that died before its first checkpoint re-uses the model its first attempt created —
+the same spec and seed would write the same weights — and refuses if the spec or seed changed.
+
+### Routed experts
+
+A model created from a spec is dense (attention or linear-attention layers; the spec cannot describe
+experts). A routed-expert container trained from random weights — made some other way — starts with a
+line on the console: the router's choice of experts is not differentiated and there is no
+load-balancing loss, so the experts a token reaches are chosen by the router's random weights alone.
+Some experts may never be chosen. No load-balancing is planned here; from-scratch MoE needs it built
+first.
+
+### What was measured
+
+On the CPU (2 threads, the tiny fixtures of `TrainFromScratchTests`): a 4-layer, 64-hidden, 288-vocab
+model made from a 3.3 KB text (its tokenizer generated from that text, 0.1 s) trains with the
+defaults above to a loss of 2.97 nats a token in 60 steps (first step 5.725) against the uniform
+baseline ln(288) = 5.66 — 1.55 after 200 steps; `--resume` from step 60 was used for the last 140.
+A pause and a resume are bit-identical to an unbroken run, and the weights the in-place bake kept
+match `ModelInitializer`'s rebuild from `run.json`'s record bit for bit. The baked container is
+served by the runtime and matches the trainer's logits (worst difference 6e-7 over 24 positions; its
+cross-entropy over the text 3.45 against the baseline 5.66 at 40 steps).
+
+What was **not** measured: anything larger (losses, rates or stability on real models and GPUs),
+untied heads and `linear_attention` layers beyond creation and the suite's checks, and
+`--tokenizer` directories of the other tokenizers the generator writes. The statistics of the scheme
+itself are checked per kind (variance within 3–15% of the formulas above, means at 0, norms at 1,
+the exact tensor set), deterministically from a fixed seed.
+
 ## Data
 
 One file, chosen by its extension (or plain data sorted by a classifier as the run goes: see
@@ -563,7 +682,7 @@ bytes a value) and has no f32 copy of it between operations:
 - *Scales.* The block and tensor scales are fixed (the container's). A value past its block's range is
   held at the largest code and counted (`nvfp4-step` in the log: codes changed, saturated); a block whose
   scale is zero stays zero.
-- *Optimiser state (`--optimizer-state f32|bf16|8bit`, any AdamW run).* BF16 moments (round to nearest
+- *Optimiser state (`--optimizer-state f32|bf16|8bit`, any AdamW run, and Rowan's moment under BF16).* BF16 moments (round to nearest
   even), or 8 bits a value: blockwise dynamic quantisation in blocks of 256 with a signed map for the
   first moment and an unsigned one for the second, after Dettmers et al., *8-bit Optimizers via
   Block-wise Quantization* (ICLR 2022). As bitsandbytes does, a weight of fewer than 4096 values keeps
@@ -574,7 +693,9 @@ bytes a value) and has no f32 copy of it between operations:
   below it does not read back as 0 while m survives, which would step by m̂/ε. That floor only enlarges v:
   such elements step less than with f32 moments. BF16 moments are refused when 1 − β2 is below 0.01
   (β2 above 0.99): BF16's 8 significant bits round v·β2 back to v, so v would never decay (the default β2,
-  0.95, is fine). The default, f32, writes the same bytes as before this
+  0.95, is fine). Under Rowan the moment is BF16 only (8-bit's blocks misalign with a matrix's rows),
+  the same 1 − β1 floor applies to it, and r and h stay f32 (docs/rowan.md, "Compact moments"). The
+  default, f32, writes the same bytes as before this
   existed (checked by hash).
 - *Checkpoints* hold the codes (U8) with the scales and globals beside them, and residuals and moments
   as their packed bytes, unit after unit; a resume is byte-exact. A patch decodes the codes, so writing it
@@ -1126,7 +1247,7 @@ model and data; bf16's effect on a long run; RDMA links; Studio has no data-para
 |---|---|---|---|---|---|
 | f32 weights, AdamW/Rowan | yes | yes | yes | yes (AdamW tested) | yes |
 | NVFP4-aware masters | yes | yes | yes | yes (not tested streamed + dp) | yes |
-| `--optimizer-state bf16\|8bit` | yes | yes (AdamW) | yes | yes | refused |
+| `--optimizer-state bf16\|8bit` | yes | yes (AdamW; Rowan under bf16) | yes | yes | refused |
 | `--nvfp4 native` (+ residual, compact state) | yes | yes (AdamW) | yes | yes | refused |
 | `--tp` | yes | refused | refused | refused | refused |
 | `--precision bf16` | NVIDIA, AdamW with f32 moments | refused | refused | refused | refused |
@@ -1262,10 +1383,11 @@ backward reached it: a native unit takes no catch-up (resident gives an unreache
 `--optimizer-state bf16|8bit` on f32 weights packs their moments as resident does (a weight under 4096
 values, the tables read by rows and the head keep f32). A streamed checkpoint records the form (state
 format, native and its residual) and a resume in another form is refused; `train export` decodes the
-codes under the container's scales. Native and compact state stream with AdamW only.
+codes under the container's scales. Native NVFP4 streams with AdamW only; a compact state streams with
+AdamW (f32, BF16 or 8-bit) and Rowan (BF16).
 
 **Refused:** `--tp`, `--teacher`, Sven and SOAP-Muon (AdamW and Rowan only), `--train-rows`,
-`--no-recompute`, models that run by visit, Rowan with `--nvfp4 native` or a compact `--optimizer-state`, `--dp-sync every:K`
+`--no-recompute`, models that run by visit, Rowan with `--nvfp4 native` or 8-bit moments, `--dp-sync every:K`
 (data-parallel in step mode runs: "What runs together"). Packed expert stacks stay one weight of their layer's unit.
 
 ### Across machines: the head streams to the workers
@@ -1407,7 +1529,8 @@ best weights; not the moments) so the export runs locally. See
 [AMQL Studio ▸ Train](amql-studio.md#train). **On-policy distillation (teacher)** names a teacher container
 (`--teacher`, above) with the continuations per prompt, new tokens and sync interval; the data files are then
 prompts, and the progress line shows the latest rollout's reverse KL. It is for runs on this computer: a server
-does not take a teacher yet.
+does not take a teacher yet. The page trains an existing model: it has no "from scratch" form yet — `--new`
+(above) runs from the terminal until its page is built.
 
 ## Checking a model
 

@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Amql.Inference;
 using Amql.Safetensors;
@@ -930,7 +931,322 @@ public class TrainRowanTests
         Assert.True(losses[^1] < losses[0] / 4, $"the loss barely moved: {losses[0]:F3} → {losses[^1]:F3}");
     }
 
-    // ── 11. the quadratic A/B against AdamW ──────────────────────────────
+    // ── 11. compact moments: BF16 M (docs/rowan.md, "Compact moments") ──
+
+    /// <summary>A packed moment made from doubles: each element rounded to BF16, the halves in an f32 tensor.</summary>
+    private static Tensor PackedUp(IBackend b, double[] v)
+    {
+        var halves = new ushort[(v.Length + 1) / 2 * 2];
+        for (int i = 0; i < v.Length; i++)
+        {
+            halves[i] = Nvfp4Codec.EncodeBf16((float)v[i]);
+        }
+        var t = b.Alloc(1, (v.Length + 1) / 2);
+        b.Upload(t, MemoryMarshal.Cast<ushort, float>(halves).ToArray());
+        return t;
+    }
+
+    /// <summary>The packed moment's decoded values.</summary>
+    private static double[] PackedDown(Tensor t, int n)
+    {
+        var halves = MemoryMarshal.Cast<float, ushort>(t.ToArray()).ToArray();
+        return Array.ConvertAll(halves[..n], h => (double)Nvfp4Codec.DecodeBf16(h));
+    }
+
+    /// <summary>
+    /// The BF16 form's step, in double with the quantisation modelled, sharing no code with the backends: M is
+    /// rounded to storage as it is written and read back through it, and U is evaluated at the stored value — the
+    /// state is what is quantised, the look-ahead and the trust cap see what was stored. r and h are as f32's.
+    /// </summary>
+    private static double[] HostStepBf16(HostRowan h, double[] g, double[] before, Rp p, double[]? lambdas = null)
+    {
+        int m = h.M, n = h.N;
+        var u = new double[m * n];
+        for (int j = 0; j < m; j++)
+        {
+            double q = 0;
+            for (int c = 0; c < n; c++)
+            {
+                q += g[j * n + c] * g[j * n + c];
+            }
+            h.R[j] = p.B2 * h.R[j] + (1 - p.B2) * q / n;
+            double su = 0;
+            for (int c = 0; c < n; c++)
+            {
+                int e = j * n + c;
+                double mi = p.B1 * h.Mo[e] + (1 - p.B1) * g[e];
+                h.Mo[e] = Nvfp4Codec.DecodeBf16(Nvfp4Codec.EncodeBf16((float)mi));
+                u[e] = (p.B1 * h.Mo[e] + (1 - p.B1) * g[e]) / p.Bias1;
+                su += u[e] * u[e];
+            }
+            double denom = Math.Sqrt(h.R[j] / p.Bias2) + p.Eps;
+            double unorm = Math.Sqrt(su);
+            double lambda = 1;
+            if (p.Trust > 0 && unorm > 0)
+            {
+                lambda = Math.Min(1, p.Trust * (Math.Sqrt(h.H[j]) + p.Floor * Math.Sqrt(n)) / (p.Lr * unorm / denom));
+            }
+            if (lambdas is not null)
+            {
+                lambdas[j] = lambda;
+            }
+            double s = denom > 0 ? p.Lr * lambda / denom : 0;
+            double hn = 0;
+            for (int c = 0; c < n; c++)
+            {
+                int e = j * n + c;
+                hn += before[e] * before[e];
+                u[e] = p.Decay * before[e] - s * u[e];
+            }
+            h.H[j] = hn;
+        }
+        return u;
+    }
+
+    /// <summary>
+    /// The BF16 kernel against the formulas in double: the f32 arithmetic and the quantisation's rounding boundary
+    /// can put one element on the far side of a BF16 step, so M is allowed to differ by one step of its own value
+    /// (still asserted within 1% of the largest) and the weights by the rate's worth of such a flip — a formula
+    /// error moves them by the rate itself.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 7)]
+    [InlineData(6, 8)]
+    public void The_Bf16_Kernel_Computes_Its_Formulas(int rows, int cols)
+    {
+        using var b = new CpuBackend(2);
+        var rng = new Random(131 + rows * 31 + cols);
+        var g0 = Random(rng, rows * cols, 0.3);
+        var m0 = Random(rng, rows * cols, 0.1);
+        var p0 = Random(rng, rows * cols, 0.5);
+        var rv0 = Random(rng, rows, 0.05).Select(Math.Abs).ToArray();
+        var hw0 = Random(rng, rows, 2).Select(Math.Abs).ToArray();
+        var q = Params(lr: 0.05, step: 4, trust: 0.01, wd: 0.1);
+        var host = HostRowan.Of(rows, cols, p0);
+        host.R = (double[])rv0.Clone();
+        host.H = (double[])hw0.Clone();
+        host.Mo = Array.ConvertAll(m0, x => (double)Nvfp4Codec.DecodeBf16(Nvfp4Codec.EncodeBf16((float)x)));
+        var lambdas = new double[rows];
+        var expected = HostStepBf16(host, g0, p0, q, lambdas);
+        Assert.Contains(lambdas, l => l < 1);     // the fixture must exercise the cap
+
+        using var p = Up(b, p0, rows, cols);
+        using var g = Up(b, g0, rows, cols);
+        using var m = PackedUp(b, m0);
+        using var rv = Up(b, rv0, 1, rows);
+        using var hw = Up(b, hw0, 1, rows);
+        b.RowanStepBf16(p, g, m, rv, hw, (float)q.Lr, (float)q.B1, (float)q.B2, (float)q.Bias1, (float)q.Bias2,
+            (float)q.Eps, (float)q.Trust, (float)q.Floor, (float)q.Decay);
+        double floor = Math.Max(Unit(m0), Unit(g0));
+        var gotM = PackedDown(m, rows * cols);
+        int flips = 0;
+        for (int i = 0; i < gotM.Length; i++)
+        {
+            flips += gotM[i] != host.Mo[i] ? 1 : 0;
+        }
+        _output.WriteLine($"M: {flips} of {gotM.Length} elements on the far side of a rounding boundary");
+        Assert.True(flips * 100.0 / gotM.Length <= 1, "more than 1% of M differs from the host's");
+        Assert.True(Err(gotM, host.Mo, floor) <= 1e-2, "the momentum differs from the host's by more than one BF16 step");
+        Assert.True(Err(Down(p), expected, Math.Max(Unit(p0), 0.05)) <= 1e-2, "the applied weights differ from the host's");
+        Assert.True(Err(Down(rv), host.R, Unit(host.R)) <= 2e-6, "r differs from the host's");
+        Assert.True(Err(Down(hw), host.H, Unit(host.H)) <= 2e-6, "h differs from the host's");
+        Assert.Equal(F(g0), g.ToArray());          // the gradient is read only
+    }
+
+    /// <summary>The BF16 kernel on the device against the CPU's, including the wide-row recompute path: the same
+    /// quantised arithmetic, so M agrees element for element except at a rounding boundary an f32 rounding of the
+    /// momentum can cross (at most one BF16 step of its own value, and rare).</summary>
+    [Theory]
+    [InlineData(6, 9)]
+    [InlineData(300, 17)]
+    [InlineData(2, 13000)]      // wider than the shared-memory keep: the recompute path
+    public void The_Bf16_Device_Kernel_Matches_The_Cpu(int rows, int cols)
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            _output.WriteLine("skipped: no CUDA device");
+            return;
+        }
+        using var cpu = new CpuBackend(2);
+        var rng = new Random(79 + rows);
+        var g0 = Random(rng, rows * cols, 0.3);
+        var m0 = Random(rng, rows * cols, 0.1);
+        var p0 = Random(rng, rows * cols, 0.5);
+        var rv0 = Random(rng, rows, 0.05).Select(Math.Abs).ToArray();
+        var hw0 = Random(rng, rows, 2).Select(Math.Abs).ToArray();
+        var q = Params(lr: 0.05, step: 4, trust: 0.01, wd: 0.1);
+        (Tensor P, Tensor G, Tensor M, Tensor Rv, Tensor Hw) Run(IBackend b)
+        {
+            var p = Up(b, p0, rows, cols);
+            var g = Up(b, g0, rows, cols);
+            var m = PackedUp(b, m0);
+            var rv = Up(b, rv0, 1, rows);
+            var hw = Up(b, hw0, 1, rows);
+            b.RowanStepBf16(p, g, m, rv, hw, (float)q.Lr, (float)q.B1, (float)q.B2, (float)q.Bias1, (float)q.Bias2,
+                (float)q.Eps, (float)q.Trust, (float)q.Floor, (float)q.Decay);
+            b.Synchronize();
+            return (p, g, m, rv, hw);
+        }
+        var c = Run(cpu);
+        var d = Run(gpu);
+        var cm = PackedDown(c.M, rows * cols);
+        var dm = PackedDown(d.M, rows * cols);
+        int flips = 0;
+        for (int i = 0; i < cm.Length; i++)
+        {
+            flips += cm[i] != dm[i] ? 1 : 0;
+        }
+        _output.WriteLine($"{rows}x{cols} M: {flips} of {cm.Length} elements on the far side of a rounding boundary; " +
+                          $"p {Err(Down(d.P), Down(c.P), Unit(Down(c.P))):G3}, r {Err(Down(d.Rv), Down(c.Rv), Unit(Down(c.Rv))):G3}, " +
+                          $"h {Err(Down(d.Hw), Down(c.Hw), Unit(Down(c.Hw))):G3} of their largest");
+        Assert.True(flips * 100.0 / cm.Length <= 1, $"M: {flips} of {cm.Length} elements differ across the backends");
+        for (int i = 0; i < cm.Length; i++)
+        {
+            Assert.True(Math.Abs(cm[i] - dm[i]) <= Math.Pow(2, -7) * Math.Max(Math.Abs(cm[i]), Math.Abs(dm[i])),
+                $"M[{i}]: {dm[i]:R} against {cm[i]:R}, more than one BF16 step apart");
+        }
+        Assert.True(Err(Down(d.P), Down(c.P), Unit(Down(c.P))) <= 5e-3, "the applied weights differ across the backends");
+        Assert.True(Err(Down(d.Rv), Down(c.Rv), Unit(Down(c.Rv))) <= 3e-5, "r differs across the backends");
+        Assert.True(Err(Down(d.Hw), Down(c.Hw), Unit(Down(c.Hw))) <= 3e-5, "h differs across the backends");
+        foreach (var t in new[] { (Tensor)c.P, c.G, c.M, c.Rv, c.Hw, d.P, d.G, d.M, d.Rv, d.Hw })
+        {
+            t.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A run under <c>--optimizer-state bf16</c>: the matrices the rule packs hold their M as halves (no V), the
+    /// small weights and the tables read by rows keep f32, the checkpoint writes the packed bytes under a
+    /// <c>state_format</c> key, and a pause and resume is bit-identical with the unbroken run — the state round-trips
+    /// exactly through its packed form.
+    /// </summary>
+    [Fact]
+    public void The_Trainer_Packs_Bf16_Moments_Checkpoints_Them_And_Resumes_Bit_Identically()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        string straight = Path.Combine(dir.Path, "straight");
+        string broken = Path.Combine(dir.Path, "broken");
+        TrainOptions Options()
+        {
+            var o = RowanOptions(steps: 7, lr: 5e-3, trust: 0.001);
+            (o.WeightDecay, o.EvalEvery, o.Schedule, o.WarmupSteps, o.MinLearningRate, o.OptimizerState) =
+                (0.01, 2, LrSchedule.Cosine, 1, 1e-4, StateFormat.Bf16);
+            return o;
+        }
+        float[][]? a = null, b = null;
+        var s1 = RunTrainer(container, straight, Options(), 99, l => a = l.Model.Parameters.Trainable.Select(p => p.Value.ToArray()).ToArray());
+        Assert.True(s1.Finished);
+        void CheckPacked(TrainableModel model)
+        {
+            int packed = 0;
+            foreach (var p in model.Parameters.Trainable)
+            {
+                bool matrix = Matrix(p);
+                bool pack = matrix && p.Elements >= ParameterSet.CompactMinimum && !p.FullMoments;
+                if (pack)
+                {
+                    packed++;
+                    Assert.Equal(StateFormat.Bf16, p.MomentFormat);
+                    Assert.Equal((1, (int)((p.Elements + 1) / 2)), (p.M!.Rows, p.M.Cols));
+                    Assert.Null(p.V);
+                }
+                else
+                {
+                    Assert.Equal(StateFormat.F32, p.MomentFormat);
+                    Assert.Equal((p.Value.Rows, p.Value.Cols), (p.M!.Rows, p.M.Cols));
+                }
+            }
+            Assert.True(packed > 0, "the fixture packed nothing: the rule needs a matrix of 4096 elements or more");
+        }
+        var p1 = RunTrainer(container, broken, Options(), 2, l => CheckPacked(l.Model));
+        Assert.Equal(2, p1.Step);
+
+        string checkpoint = Trainer.LatestCheckpoint(broken)!;
+        using (var file = SafetensorsFile.Open(Path.Combine(checkpoint, Trainer.OptimizerFile)))
+        {
+            Assert.Equal(Rowan.Format, file.Metadata!["format"]);
+            Assert.Equal(nameof(StateFormat.Bf16), file.Metadata["state_format"]);
+            using var loaded = Load(container);
+            foreach (var p in loaded.Model.Parameters.Trainable)
+            {
+                var info = file.Tensors["m:" + p.Key];
+                bool matrix = Matrix(p);
+                bool pack = matrix && p.Elements >= ParameterSet.CompactMinimum && !p.FullMoments;
+                Assert.Equal(pack ? Dtype.U8 : Dtype.F32, info.Dtype);
+                Assert.Equal(!matrix, file.TensorNames.Contains("v:" + p.Key));
+                if (matrix)
+                {
+                    Assert.Equal(Dtype.F32, file.Tensors["rv:" + p.Key].Dtype);
+                    Assert.Equal(Dtype.F32, file.Tensors["wn:" + p.Key].Dtype);
+                }
+            }
+        }
+
+        var p2 = RunTrainer(container, broken, null, 99, l =>
+        {
+            CheckPacked(l.Model);
+            b = l.Model.Parameters.Trainable.Select(p => p.Value.ToArray()).ToArray();
+        });
+        Assert.True(p2.Finished);
+        Assert.Equal(Optimizer.Rowan, p2.Options.Optimizer);
+        Assert.Equal(StateFormat.Bf16, p2.Options.OptimizerState);
+        Assert.Equal(s1.History.Select(h => h.Loss), p2.History.Select(h => h.Loss));
+        Assert.Equal(s1.History.Select(h => h.GradNorm), p2.History.Select(h => h.GradNorm));
+        Assert.Equal(s1.BestEval, p2.BestEval);
+        Assert.Equal(a!.Length, b!.Length);
+        for (int i = 0; i < a.Length; i++)
+        {
+            Assert.True(a[i].AsSpan().SequenceEqual(b[i]), $"weight {i} differs between the unbroken and the resumed run");
+        }
+    }
+
+    /// <summary>What a compact state refuses under Rowan: 8-bit blockwise (the next rung, not built), a β₁ whose
+    /// momentum would not decay in BF16 (as AdamW's β₂ check refuses v's), and another optimiser altogether. The
+    /// defaults (β₁ 0.9, β₂ 0.95) pass.</summary>
+    [Theory]
+    [InlineData(0.9, 0.95, StateFormat.Bf16, false)]
+    [InlineData(0.999, 0.95, StateFormat.Bf16, true)]
+    [InlineData(0.9, 0.95, StateFormat.Blockwise8, true)]
+    [InlineData(0.9, 0.95, StateFormat.F32, false)]
+    public void Compact_Moments_Are_Refused_Where_The_State_Would_Not_Decay(double beta1, double beta2, StateFormat state, bool refused)
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        using var loaded = Load(container);
+        var o = RowanOptions(steps: 1, lr: 2e-3);
+        (o.Beta1, o.Beta2, o.OptimizerState) = (beta1, beta2, state);
+        var stateFile = new TrainState { Model = "synth-hybrid", Options = o };
+        Trainer Make() => new(loaded.Model, stateFile, Sequences(), [], Path.Combine(dir.Path, "out"), (_, _) => { });
+        if (refused)
+        {
+            var e = Assert.Throws<NotSupportedException>(Make);
+            _output.WriteLine(e.Message);
+            Assert.Contains(state == StateFormat.Blockwise8 ? "8-bit" : "beta1", e.Message);
+        }
+        else
+        {
+            Assert.True(Make().Run(new PauseControl()).Finished);
+        }
+    }
+
+    /// <summary>The gate on the other optimisers keeps its meaning: a compact state is AdamW's and Rowan's.</summary>
+    [Fact]
+    public void A_Compact_State_Is_Refused_For_The_Other_Optimisers()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        using var loaded = Load(container);
+        var o = RowanOptions(steps: 1, lr: 2e-3);
+        o.Optimizer = Optimizer.Sven;
+        o.OptimizerState = StateFormat.Bf16;
+        var stateFile = new TrainState { Model = "synth-hybrid", Options = o };
+        var e = Assert.Throws<NotSupportedException>(() => new Trainer(loaded.Model, stateFile, Sequences(), [], Path.Combine(dir.Path, "out"), (_, _) => { }));
+        Assert.Contains("sven", e.Message);
+    }
+
+    // ── 12. the quadratic A/B against AdamW ──────────────────────────────
 
     /// <summary>
     /// Ill-conditioned quadratics whose curvature varies across rows (the structure the row moment captures) and,
@@ -1071,7 +1387,7 @@ public class TrainRowanTests
         }
     }
 
-    // ── 12. the optimizer kernel's own speed ─────────────────────────────
+    // ── 13. the optimizer kernel's own speed ─────────────────────────────
 
     /// <summary>
     /// One AdamW kernel against Rowan's fused one on the same weight, both backends, three shapes (a square

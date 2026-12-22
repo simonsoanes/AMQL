@@ -107,6 +107,15 @@ public sealed partial class GenericRuntime
             return RunHyperLayer(x, layer, layerPlan, queryPositions, kvPositions, appendKv, positionStreams);
         }
 
+        // An n-gram embedding added to a plain residual joins it before the layer reads it.
+        if (layerPlan.Ngram is { } ngram)
+        {
+            long tn = TraceStart;
+            var ple = RunNgramEmbedding(x, layer, ngram);
+            AddInPlace(x, ple);
+            Report(layer, "ngram_embedding", ngram.KeyProj, ple, tn);
+        }
+
         // Pre-attention norm (shared by both operator families).
         Tensor2D h = x;
         if (layerPlan.PreAttentionNorm is { } preAttnNorm)

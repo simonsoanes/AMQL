@@ -723,7 +723,7 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         string temp = Path.Combine(Path.GetTempPath(), $"amql-replica-{Environment.ProcessId}-{_node}-{Guid.NewGuid():N}.safetensors");
         try
         {
-            TensorFileWriter.Write(temp, entries.Entries, new Dictionary<string, string> { ["format"] = entries.Format });
+            TensorFileWriter.Write(temp, entries.Entries, entries.Metadata);
             return File.ReadAllBytes(temp);
         }
         finally

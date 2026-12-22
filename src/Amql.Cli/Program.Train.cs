@@ -236,6 +236,16 @@ internal static partial class Program
             throw new CliException($"--precision cannot change on resume (started with {saved.Precision})");
         o.Precision = precision;
         if (HasOption(args, "--no-recompute")) o.Recompute = false;
+        // --new (docs/training.md, "From scratch"): a model starting from random weights needs pretraining
+        // defaults, not fine-tuning's; each applies only when the command line gave nothing (and an optimiser
+        // with its own rate, Sven, still overrides the learning rate below). The betas are already the
+        // pretraining practice (0.9/0.95), and the warm-up is set once the steps are known (TrainCore).
+        if (saved is null && HasOption(args, "--new"))
+        {
+            if (OptionValue(args, "--lr") is null) o.LearningRate = 1e-3;
+            if (OptionValue(args, "--min-lr") is null) o.MinLearningRate = o.LearningRate / 10;
+            if (OptionValue(args, "--weight-decay") is null) o.WeightDecay = 0.1;
+        }
         if (saved is null && OptionValue(args, "--optimizer") is { } optimizer)
         {
             o.Optimizer = optimizer.ToLowerInvariant() switch
@@ -410,8 +420,47 @@ internal static partial class Program
 
     private static int TrainRun(string[] args)
     {
-        string containerDir = Arg(args, 0) ?? throw new CliException("train requires a container directory (or: train export | status | check)");
         string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
+        // --new <spec.json> (Program.TrainNew.cs): the model is created at <out>/model and trained from random
+        // weights. A resume takes the container from run.json and never creates again.
+        JsonObject? created = null;
+        string containerDir;
+        if (HasOption(args, "--new"))
+        {
+            string specPath = OptionValue(args, "--new")
+                ?? throw new CliException("--new needs the architecture's spec file: --new <spec.json> (docs/training.md, \"From scratch\")");
+            if (Arg(args, 0) is { } first && !first.StartsWith("--", StringComparison.Ordinal))
+            {
+                throw new CliException("--new creates the model: give a spec file, not a container directory");
+            }
+            string? latest = Trainer.LatestCheckpoint(outDir);
+            if (latest is not null && !HasOption(args, "--resume"))
+            {
+                throw new CliException($"{outDir} already holds a run (at {Path.GetFileName(latest)}): add --resume to continue it, or choose another --out");
+            }
+            if (latest is not null)
+            {
+                var savedRun = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!;
+                if (savedRun["created"] is not JsonObject)
+                {
+                    throw new CliException("--resume: this run started from an existing container, not --new; name the container instead");
+                }
+                containerDir = (string)savedRun["container"]!;
+                Console.WriteLine($"created:  {containerDir}, when this run started (seed {(int)savedRun["created"]!["seed"]!}); not created again");
+            }
+            else if (HasOption(args, "--resume"))
+            {
+                throw new CliException($"--resume: {outDir} has no checkpoint");
+            }
+            else
+            {
+                (containerDir, created) = TrainNewModel(args, specPath, outDir);
+            }
+        }
+        else
+        {
+            containerDir = Arg(args, 0) ?? throw new CliException("train requires a container directory, or --new <spec.json> (or: train export | status | check)");
+        }
         // Where the finished weights go: into this container (the default), a new one (--bake), or only the patch.
         // Across machines (--tp) each node trains from its own copy, which an in-place bake here would leave behind:
         // there the default is the patch alone.
@@ -439,11 +488,12 @@ internal static partial class Program
             ["bake"] = bakeDir is null ? null : Path.GetFullPath(bakeDir),
         };
         // The run holds the container open while it trains; its result is written once it has let go.
-        int rc = TrainCore(args, containerDir, outDir, record, out string? patchPath);
+        int rc = TrainCore(args, containerDir, outDir, record, created, out string? patchPath);
         return rc != 0 || patchPath is null ? rc : FinishTrained(result, containerDir, patchPath, bakeDir, outDir);
     }
 
-    private static int TrainCore(string[] args, string containerDir, string outDir, JsonObject resultRecord, out string? finishedPatch)
+    private static int TrainCore(string[] args, string containerDir, string outDir, JsonObject resultRecord, JsonObject? createdRecord,
+        out string? finishedPatch)
     {
         finishedPatch = null;
         if (OptionValue(args, "--lora-out") is not null && !HasOption(args, "--patch-only"))
@@ -583,6 +633,12 @@ internal static partial class Program
             double e = double.Parse(epochs, System.Globalization.CultureInfo.InvariantCulture);
             o.Steps = Math.Max(1, (int)Math.Ceiling(e * train.Count / (o.Batch * (double)o.Accumulate)));
         }
+        // --new without --warmup: 2% of the steps (the steps are final here, --epochs included), at least
+        // 10 (the trainer's default), at most 500. Fine-tuning's 10 is short for a model starting at random.
+        if (!resume && HasOption(args, "--new") && OptionValue(args, "--warmup") is null)
+        {
+            o.WarmupSteps = Math.Clamp(o.Steps / 50, 10, 500);
+        }
 
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
@@ -636,6 +692,9 @@ internal static partial class Program
                 ["dataParallel"] = o.DataParallel is not null,
                 // What becomes of the finished weights (in-place, bake, patch-only): a resume keeps it.
                 ["result"] = resultRecord,
+                // With --new: the model this run created — its spec and seed, so the initialisation is a
+                // function of the seed recorded here and a resume never creates again.
+                ["created"] = createdRecord?.DeepClone(),
                 ["started"] = DateTime.UtcNow.ToString("o"),
             };
             if (o.Persona is { } po)
@@ -664,6 +723,17 @@ internal static partial class Program
         Console.WriteLine($"container: {containerDir} ({container.Index.Model})");
         Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} {(objectiveData is not null ? ObjectiveNoun(o) : onPolicy ? "prompts" : "sequences")}" : "")}");
         Console.WriteLine($"device:    {backend.Describe()}");
+        if (!resume && HasOption(args, "--new"))
+        {
+            Console.WriteLine($"scratch:   lr {o.LearningRate:G3} (min {o.MinLearningRate:G3}), warmup {o.WarmupSteps} of {o.Steps} steps, " +
+                              $"weight decay {o.WeightDecay:G3}, betas {o.Beta1:G3}/{o.Beta2:G3} — from-scratch defaults (docs/training.md, \"From scratch\"); " +
+                              "give --lr and the rest to override them");
+            if (HasRoutedExperts(plan))
+            {
+                Console.WriteLine("note:      routed experts from scratch: the router's choice of experts is not differentiated and there is no " +
+                                  "load-balancing loss, so the experts a token reaches are chosen by the router's random weights alone");
+            }
+        }
         if (o.Optimizer == Optimizer.Sven)
         {
             Console.WriteLine($"optimiser: sven, one condition a micro-batch ({o.Accumulate} a step), rank {(o.SvenRank == 0 ? "all" : o.SvenRank)}, " +
@@ -801,7 +871,8 @@ internal static partial class Program
                     {
                         Console.WriteLine($"optimiser: rowan on {node["matrices"]} matrix weights, AdamW on {node["adamw"]} others; " +
                                           $"trust {(double)node["trust"]!:G3}, look-ahead {(node["unitGain"]?.GetValue<bool>() == true ? "unit-gain" : "standard")}, " +
-                                          $"betas {o.Beta1:G3}/{o.Beta2:G3}, {(long)node["stateBytes"]! / (1024.0 * 1024):F1} MiB of optimiser state");
+                                          $"moments {node["state"]?.GetValue<string>() ?? "f32"}, betas {o.Beta1:G3}/{o.Beta2:G3}, " +
+                                          $"{(long)node["stateBytes"]! / (1024.0 * 1024):F1} MiB of optimiser state");
                     }
                     else if (node["optimizer"]?.GetValue<string>() == "adamw")
                     {

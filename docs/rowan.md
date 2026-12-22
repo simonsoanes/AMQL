@@ -145,8 +145,44 @@ embedding-frozen 498M-weight runs, *moments alone* are 3.98 GB under AdamW and 1
 the trained tensors all together (weight, gradient, moments) 7.97 → 5.98 GB. Full-parameter 800M:
 12.8 → 9.6 GB. The whole-device reduction is smaller than 25%: frozen weights, activations and
 workspace do not shrink. At n = 2 a matrix's saving is zero (4mn + 8m = 8mn); real matrices are wide.
-Compressed momentum (BF16 M first, blockwise INT8 only after it) is a phase-4 candidate, not built;
+Compressed momentum is built for its first rung — BF16 M (below); blockwise INT8 only after it;
 r and h are not worth compressing (0.002 B a parameter at width 4096).
+
+## Compact moments — BF16 M (`--optimizer rowan --optimizer-state bf16`)
+
+The first rung of the compressed-momentum ladder (8-bit blockwise and FP4 M are the later, gated
+rungs): Rowan's M rides the trainer's existing compact-state machinery, by AdamW's own rule — packed
+**iff** the weight has ≥ `CompactMinimum` (4096) elements and is not `FullMoments`, so embeddings and
+small weights keep f32 exactly as under AdamW. The AdamW-stepped weights' M and V pack the same way
+and step through the unchanged `AdamWCompact` — on those weights a Rowan run is bit-identical to an
+AdamW compact run. r and h stay f32 (8 B a row: nothing to gain, and r's decay would need BF16's
+floor).
+
+**Semantics.** The state *is* the quantised M: the kernel computes `mi = β₁·Q(M) + (1−β₁)·G` in f32,
+stores `Q(mi)`, and evaluates U at the **stored** value — `U = (β₁·Q(mi) + (1−β₁)·G)/bias1`. That one
+rule makes the shared-memory path, the wide-row recompute (cols > 12288) and the CPU's rented buffer
+the same arithmetic, and keeps the trust cap's `‖U‖` the norm of the update actually applied. Per
+element the step costs a decode and an encode (a shift and a round — `Nvfp4Codec`'s BF16,
+bit-identical on both backends) and the moments' device bytes halve where the rule packs: for the
+498M frozen run ~1.0 GB of moments, the optimizer file likewise, and the kernel's M traffic 4 → 2 B
+a read and a write. No maps are read (BF16 does not use them).
+
+**Gates.** BF16 only — 8-bit blockwise is refused with its own message (its Dettmers blocks of 256
+misalign with rows: the absmax reduction would need a second grouping inside the row kernel; the
+next rung, not built). Beside AdamW's `1 − β₂ ≥ Bf16StateMinimumDecay` (V of the AdamW-stepped
+weights still exists under Rowan), a matrix M needs `1 − β₁` above the same floor: below it an idle
+row's `M·β₁` rounds back to M and the momentum tail stops decaying. Still refused as before: native
+NVFP4, tensor-parallel, `--train-rows`, and compact under local-SGD data-parallel (step mode only,
+AdamW's rule).
+
+**Checkpoint.** `amql-train-rowan-v1` gains the same `state_format` metadata key AdamW's file uses; a
+packed `m:` (and `v:`, for the AdamW-stepped ones) is written as its packed bytes (U8), `rv:`/`wn:`
+as f32 rows. A checkpoint saved before the key exists restores as f32 — a run keeps the format it
+started with, resumed or not.
+
+**The stream.** The same rule: a matrix weight's M slot holds the packed bytes (V only for the
+AdamW-stepped weights), stepped by the BF16 kernel per unit; the stream's checkpoint stores parts as
+raw bytes already, so nothing changes there beyond the gate.
 
 ## Trainer integration
 
@@ -176,6 +212,7 @@ r and h are not worth compressing (0.002 B a parameter at width 4096).
 | 2 | CUDA kernel; CPU/device parity (incl. the wide-row fallback) | built |
 | 3 | measurements: kernel microbenchmark, quadratics A/B, the real-model protocol below | done — numbers below and in `docs/training.md` |
 | 4 | iterate on what phase 3 shows (candidates: a factored column moment if within-row outliers hurt; BF16 M; τ/ω defaults; the unit-gain look-ahead — now `--rowan-unit-gain`, motivated by the raised-rate screen) | in progress |
+| 5 | compact moments: BF16 M through `--optimizer-state` (the ladder's first rung; 8-bit blockwise and FP4 M later, gated on the screen) | built |
 
 ## Measurements so far (synthetic, CPU, `TrainRowanTests`)
 

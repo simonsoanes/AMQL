@@ -717,6 +717,12 @@ public sealed class NgramEmbeddingSurface
     /// <summary>Row-shards the table is stored in; 1 is one unsharded tensor.</summary>
     public required int Shards { get; init; }
 
+    /// <summary>SHA-256 of the <c>tokenizer.json</c> the table's hashes are of, when it was
+    /// built here (<c>amql-cli ngram embed</c>); the planner refuses a container whose
+    /// tokenizer no longer matches. Null for a table a checkpoint shipped with.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TokenizerSha256 { get; init; }
+
     public int NgramHeads => (NgramSize - 1) * HeadsPerNgram;
 }
 

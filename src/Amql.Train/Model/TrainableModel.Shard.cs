@@ -127,8 +127,8 @@ public sealed partial class TrainableModel
         {
             int layer = l;
             x = RecomputeLayers
-                ? Ops.Recompute(tape, x, (t, input) => ShardLayer(t, input, layer, batch.Batch, batch.Seq))
-                : ShardLayer(tape, x, layer, batch.Batch, batch.Seq);
+                ? Ops.Recompute(tape, x, (t, input) => ShardLayer(t, input, layer, batch.Batch, batch.Seq, batch.Ids))
+                : ShardLayer(tape, x, layer, batch.Batch, batch.Seq, batch.Ids);
         }
         return Norm(tape, x, p.FinalNorm!, p.HiddenSize);
     }
@@ -165,11 +165,16 @@ public sealed partial class TrainableModel
     /// coordinator's (its plan has every norm); which operators the layer has is read from
     /// the full plan, since the coordinator may hold none of one.
     /// </summary>
-    private Var ShardLayer(Tape tape, Var x, int l, int batch, int seq)
+    private Var ShardLayer(Tape tape, Var x, int l, int batch, int seq, int[] ids)
     {
         var lp = _plan.Layers[l];
         var full = _shard!.Full.Layers[l];
         int hidden = _plan.HiddenSize;
+        if (lp.Ngram is { } ngram)
+        {
+            // The coordinator's, as under the gated residual.
+            x = Ops.Add(tape, x, NgramEmbedding(tape, x, ngram, ids, batch, seq));
+        }
         var h = lp.PreAttentionNorm is { } pre ? Norm(tape, x, pre, hidden) : x;
         Var mix = Exchange(tape, l, false, [h], batch, seq, () => Operator(tape, lp, false, [h], batch, seq));
         if (lp.PostAttentionNorm is { } post)

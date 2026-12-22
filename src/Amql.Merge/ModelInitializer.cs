@@ -41,6 +41,13 @@ public sealed record ModelSpec(
 /// Creates a new VINDEX3 container from scratch with randomly initialised
 /// weights and a user-defined architecture. The resulting container is ready
 /// for training (<c>train</c>, once it has a tokenizer: <c>tokenizer generate --apply</c>) and all other AMQL commands.
+///
+/// The initialisation, per tensor kind (docs/training.md, "From scratch"): every matrix Xavier-uniform
+/// (Glorot &amp; Bengio, <i>Understanding the difficulty of training deep feedforward neural networks</i>, 2010),
+/// the two projections that write back onto the residual — <c>o_proj</c> and <c>down_proj</c> — scaled by
+/// 1/√(2·layers) (GPT-2's residual-output scaling: Radford et al., <i>Language Models are Unsupervised
+/// Multitask Learners</i>, 2019, §2.3), norm weights 1 (the identity), and no bias or gate tensors exist in
+/// the architecture this writes. The whole of it is a function of <paramref name="seed"/>.
 /// </summary>
 public static class ModelInitializer
 {
@@ -70,9 +77,12 @@ public static class ModelInitializer
 
         // ── 1. Create the weight tensors ────────────────────────────────
         var decoderTensors = new List<NamedTensorData>();
-        void Matrix(List<NamedTensorData> list, string name, int rows, int cols)
+        // Xavier-uniform by default; the residual-output projections take 1/√(2·layers) on top (GPT-2 §2.3),
+        // so the residual stream's variance stays flat as the stack deepens.
+        double residualScale = 1.0 / Math.Sqrt(2.0 * layers);
+        void Matrix(List<NamedTensorData> list, string name, int rows, int cols, double scale = 1.0)
         {
-            var data = XavierInit(rng, rows, cols);
+            var data = XavierInit(rng, rows, cols, scale);
             list.Add(new NamedTensorData
             {
                 Name = name, Dtype = Dtype.F32,
@@ -109,12 +119,12 @@ public static class ModelInitializer
             Matrix(decoderTensors, $"{prefix}self_attn.q_proj.weight", qDim, hidden);
             Matrix(decoderTensors, $"{prefix}self_attn.k_proj.weight", kvDim, hidden);
             Matrix(decoderTensors, $"{prefix}self_attn.v_proj.weight", kvDim, hidden);
-            Matrix(decoderTensors, $"{prefix}self_attn.o_proj.weight", hidden, qDim);
+            Matrix(decoderTensors, $"{prefix}self_attn.o_proj.weight", hidden, qDim, residualScale);
             Vector(decoderTensors, $"{prefix}input_layernorm.weight", hidden);
             Vector(decoderTensors, $"{prefix}post_attention_layernorm.weight", hidden);
             Matrix(decoderTensors, $"{prefix}mlp.gate_proj.weight", intermediate, hidden);
             Matrix(decoderTensors, $"{prefix}mlp.up_proj.weight", intermediate, hidden);
-            Matrix(decoderTensors, $"{prefix}mlp.down_proj.weight", hidden, intermediate);
+            Matrix(decoderTensors, $"{prefix}mlp.down_proj.weight", hidden, intermediate, residualScale);
         }
 
         // Final norm
@@ -368,7 +378,7 @@ public static class ModelInitializer
         notes.Add($"model: {spec.ModelName} ({spec.Family})");
         notes.Add($"architecture: {layers} layers × {hidden} hidden, {spec.NumQHeads}/{spec.NumKvHeads} heads × {spec.HeadDim} dim");
         notes.Add($"vocab: {vocab}, context: {spec.ContextLength}, tied: {spec.TieEmbeddings}");
-        notes.Add($"weights: Xavier-uniform init, norm weights = 1.0, seed {seed}");
+        notes.Add($"weights: Xavier-uniform init (residual-output projections x 1/sqrt(2*{layers})), norm weights = 1.0, seed {seed}");
         notes.Add("the container is ready for training with 'amql-cli train' once it has a tokenizer");
 
         return outDir;
@@ -376,13 +386,14 @@ public static class ModelInitializer
 
     // ── helpers ──────────────────────────────────────────────────────────
 
-    private static float[] XavierInit(Random rng, int rows, int cols)
+    /// <summary>Xavier-uniform (Glorot &amp; Bengio 2010) scaled by <paramref name="scale"/>: U(±scale·√(6/(rows+cols))).</summary>
+    private static float[] XavierInit(Random rng, int rows, int cols, double scale = 1.0)
     {
-        float scale = MathF.Sqrt(6.0f / (rows + cols)); // Xavier uniform
+        double limit = Math.Sqrt(6.0 / (rows + cols)) * scale;
         var data = new float[rows * cols];
         for (int i = 0; i < data.Length; i++)
         {
-            data[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * scale);
+            data[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * limit);
         }
         return data;
     }

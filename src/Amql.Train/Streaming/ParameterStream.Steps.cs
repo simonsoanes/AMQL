@@ -354,8 +354,26 @@ public sealed partial class ParameterStream
         }
         if (p.MomentFormat != StateFormat.F32)
         {
-            _b.AdamWCompact(p.Updated, grad, p.M!, p.V!, p.MomentFormat, Maps!, (float)lr, (float)o.Beta1, (float)o.Beta2, (float)o.Epsilon,
-                (float)o.WeightDecay, bias1, bias2);
+            if (sp.RowanMatrix)
+            {
+                // A Rowan matrix weight's packed moment: the BF16 kernel, the state it is (docs/rowan.md).
+                int m = (int)p.Shape[0], n = (int)p.Shape[1];
+                var w = As(p.Updated, m, n);
+                if (!sp.RowWReady)
+                {
+                    _b.RowSquares(w, p.RowW!);
+                    sp.RowWReady = true;
+                }
+                float rowanBias1 = o.RowanUnitGain ? (float)(1 - Math.Pow(o.Beta1, step + 1)) : bias1;
+                float decay = (float)(1 - lr * o.WeightDecay);
+                _b.RowanStepBf16(w, As(grad, m, n), p.M!, p.RowV!, p.RowW!, (float)lr, (float)o.Beta1, (float)o.Beta2, rowanBias1, bias2,
+                    (float)o.Epsilon, (float)o.RowanTrust, Rowan.RmsFloor, decay);
+            }
+            else
+            {
+                _b.AdamWCompact(p.Updated, grad, p.M!, p.V!, p.MomentFormat, Maps!, (float)lr, (float)o.Beta1, (float)o.Beta2, (float)o.Epsilon,
+                    (float)o.WeightDecay, bias1, bias2);
+            }
             p.Round(_b);
             return;
         }

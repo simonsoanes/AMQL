@@ -67,9 +67,18 @@ public sealed partial class ParameterStream : IDisposable
         {
             throw new NotSupportedException("streamed training does not take --train-rows");
         }
-        if ((model.Parameters.NativeSettings is not null || train.OptimizerState != StateFormat.F32) && train.Optimizer != Optimizer.AdamW)
+        if (model.Parameters.NativeSettings is not null && train.Optimizer != Optimizer.AdamW)
         {
-            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state stream with AdamW only");
+            throw new NotSupportedException($"--nvfp4 native streams with AdamW only, not --optimizer {train.Optimizer.ToString().ToLowerInvariant()}");
+        }
+        if (train.OptimizerState == StateFormat.Blockwise8 && train.Optimizer == Optimizer.Rowan)
+        {
+            throw new NotSupportedException("--optimizer rowan streams a compact moment as bf16 (--optimizer-state bf16); " +
+                                            "8-bit blockwise is not built for it");
+        }
+        if (train.OptimizerState != StateFormat.F32 && train.Optimizer is not (Optimizer.AdamW or Optimizer.Rowan))
+        {
+            throw new NotSupportedException($"a compact --optimizer-state streams with AdamW and Rowan, not --optimizer {train.Optimizer.ToString().ToLowerInvariant()}");
         }
         _model = model;
         _b = model.Backend;
@@ -168,14 +177,18 @@ public sealed partial class ParameterStream : IDisposable
                 // for the weights it steps with AdamW, and two rows of a matrix weight.
                 bool matrix = _t.Optimizer == Optimizer.Rowan && Rowan.IsMatrix(p);
                 sp.RowanMatrix = matrix;
-                if (_t.OptimizerState != StateFormat.F32 && !(p.Elements < ParameterSet.CompactMinimum || p.FullMoments))
+                bool compact = _t.OptimizerState != StateFormat.F32 && !(p.Elements < ParameterSet.CompactMinimum || p.FullMoments);
+                if (compact)
                 {
                     // A compact --optimizer-state, by ParameterSet.AllocateMoments' rule: packed, unless the weight is small
-                    // or a table read by rows.
+                    // or a table read by rows. A Rowan matrix weight keeps no V: its moment alone packs.
                     p.MomentFormat = _t.OptimizerState;
                     int packed = checked((int)Nvfp4Codec.PackedFloats(_t.OptimizerState, p.Elements));
                     p.M ??= _set.Shell(1, packed);
-                    p.V ??= _set.Shell(1, packed);
+                    if (!matrix)
+                    {
+                        p.V ??= _set.Shell(1, packed);
+                    }
                 }
                 p.M ??= _set.Shell(p.Value.Rows, p.Value.Cols);
                 sp.M = Slot(unit, p, StreamPart.M, p.M, SlotOrigin.Zero);

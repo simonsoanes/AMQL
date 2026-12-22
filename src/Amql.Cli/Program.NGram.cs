@@ -11,13 +11,14 @@ internal static partial class Program
 {
     private static int NGramCommand(string[] args)
     {
-        string sub = Arg(args, 0) ?? throw new CliException("ngram needs a subcommand: build, info or eval");
+        string sub = Arg(args, 0) ?? throw new CliException("ngram needs a subcommand: build, info, eval or embed");
         return sub switch
         {
             "build" => NGramBuild(args[1..]),
             "info" => NGramInfo(args[1..]),
             "eval" => NGramEval(args[1..]),
-            _ => throw new CliException($"unknown ngram subcommand '{sub}' (build, info, eval)"),
+            "embed" => NGramEmbed(args[1..]),
+            _ => throw new CliException($"unknown ngram subcommand '{sub}' (build, info, eval, embed)"),
         };
     }
 

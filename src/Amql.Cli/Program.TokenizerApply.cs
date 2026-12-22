@@ -94,6 +94,12 @@ internal static partial class Program
         {
             CliProgress.Phase("re-mapping");
             report = plan.Write(json ? null : line => Console.WriteLine($"apply:  {line}"));
+            if (HasOption(args, "--ngram-embed"))
+            {
+                // A hashed n-gram embedding over the new tokenizer, from the same data (Program.NGramEmbed.cs).
+                CliProgress.Phase("n-gram embedding");
+                report["ngram_embedding_built"] = TokenizerNgramEmbed(plan.Target, args, json);
+            }
         }
         if (json)
         {
@@ -135,6 +141,13 @@ internal static partial class Program
         foreach (var s in r["dropped_dependents"]?.AsArray() ?? [])
         {
             Console.WriteLine($"detached: {s}");
+        }
+        if (r["ngram_embedding"] is JsonObject ng)
+        {
+            Console.WriteLine((bool?)ng["rehashed"] == true
+                ? $"n-gram embedding: re-hashed for the new ids; the data reached {Fixed((double?)ng["rows_reached"] * 100, "0.0")}% of its rows " +
+                  $"({Num(AsLong(ng["positions"]))} positions); document separator {ng["document_separator"]}"
+                : "n-gram embedding: will be re-hashed for the new ids over the data");
         }
         foreach (var s in r["notes"]?.AsArray() ?? [])
         {

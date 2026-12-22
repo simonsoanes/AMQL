@@ -21,4 +21,14 @@ public partial interface IBackend
     /// </summary>
     void RowanStep(Tensor p, Tensor g, Tensor m, Tensor rowV, Tensor rowW2, float lr, float beta1, float beta2,
         float bias1, float bias2, float eps, float trust, float floor, float decay);
+
+    /// <summary>
+    /// <see cref="RowanStep"/> with the moment held packed BF16 (a 1 × ⌈elements/2⌉ f32 tensor of halves,
+    /// <see cref="PackedBytes"/>): the state is the quantised M — m is updated in f32 and rounded to storage, and u
+    /// is evaluated at the stored value, so the look-ahead, the trust cap's ‖u‖ and the applied update all see the
+    /// same quantised arithmetic on every path (shared memory, the wide-row recompute, the rented buffer). All the
+    /// other tensors and scalars are <see cref="RowanStep"/>'s.
+    /// </summary>
+    void RowanStepBf16(Tensor p, Tensor g, Tensor m, Tensor rowV, Tensor rowW2, float lr, float beta1, float beta2,
+        float bias1, float bias2, float eps, float trust, float floor, float decay);
 }

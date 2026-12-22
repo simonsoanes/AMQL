@@ -151,10 +151,30 @@ public static partial class Planner
         // the segment's own names — the same rules either way.
         var roles = surface.Roles ?? TensorRoles.Judge(store.TensorNames(stack.Id));
 
+        // An n-gram embedding added to the model (amql-cli ngram embed) keeps its tensors in
+        // an object of its own, named as the stack's own would be; a checkpoint's is in the stack.
+        var ngramObj = objects.FirstOrDefault(o => o.Kind == ObjectKind.NgramEmbedding);
+        if (ngramObj is not null && surface.NgramEmbedding is null)
+        {
+            throw new ContainerException($"component '{componentId}' owns an ngram_embedding object but its surface declares no n-gram embedding");
+        }
+        if (surface.NgramEmbedding?.TokenizerSha256 is { } builtFor)
+        {
+            string tokenizerFile = Path.Combine(container.Root, "tokenizer.json");
+            string? now = File.Exists(tokenizerFile) ? NgramTokenizerHash(tokenizerFile) : null;
+            if (now != builtFor)
+            {
+                throw new ContainerException(
+                    $"component '{componentId}': the n-gram embedding was built for another tokenizer ({builtFor[..12]}, the container's is " +
+                    $"{(now is null ? "missing" : now[..12])}); its rows are hashed from token ids. Rebuild it ('amql-cli ngram embed build') or remove it");
+            }
+        }
+        string ngramOwner = ngramObj?.Id ?? stack.Id;
+
         var layers = new List<LayerPlan>(component.NumLayers);
         for (int l = 0; l < component.NumLayers; l++)
         {
-            var built = BuildLayer(store, stack.Id, l, policies[l], surface, ffnSurface, normSurface, roles, component.HiddenSize);
+            var built = BuildLayer(store, stack.Id, l, policies[l], surface, ffnSurface, normSurface, roles, component.HiddenSize, ngramOwner);
             layers.Add(DecorateDepth(store, stack.Id, l, built, surface, normSurface, roles, component.HiddenSize, component.NumLayers));
         }
         var (depthLoop, visits) = DepthSchedule(surface, component.NumLayers, layers);
@@ -163,14 +183,8 @@ public static partial class Planner
         {
             throw new ContainerException($"component '{componentId}': the n-gram embedding names layers outside the stack");
         }
-        // Block-sparse attention is a softmax attention's own operator (its indexer reads the
-        // attention's input and selects its keys), so it stands under any residual; the n-gram
-        // embedding writes into the residual streams and is judged only inside them.
-        if (surface.NgramEmbedding is not null && surface.HyperConnections is null)
-        {
-            throw new UnsupportedOperatorException(
-                $"component '{componentId}': the n-gram embedding is judged only inside a multi-stream gated residual");
-        }
+        // The n-gram embedding adds into the residual before a layer's first read: every stream
+        // of a gated residual, or the one residual of a plain stack (one key, one gate).
 
         // Under a gated residual, its final mixer stands where the final norm does.
         HyperConnectionOp? finalMixer = surface.HyperConnections is { } hc
@@ -209,7 +223,8 @@ public static partial class Planner
         FfnSurface ffnSurface,
         NormSurface normSurface,
         LayerRoleMap roles,
-        int hiddenSize)
+        int hiddenSize,
+        string ngramOwner)
     {
         bool linear = policy.Operator == LayerOperators.LinearAttention;
         bool softmax = policy.Operator == LayerOperators.Softmax;
@@ -237,7 +252,7 @@ public static partial class Planner
         if (surface.HyperConnections is { } hyper)
         {
             return BuildHyperLayer(store, stackId, layer, policy, surface, ffnSurface, normSurface, roles, hiddenSize, hyper,
-                softmax, linear, conv);
+                softmax, linear, conv, ngramOwner);
         }
 
         // ── norm sites, by role: which exist is the block's shape ─────────
@@ -270,7 +285,17 @@ public static partial class Planner
             Ffn = BuildFfn(store, stackId, layer, ffnSurface, roles, hiddenSize, normSurface),
             OutputScale = RoleOperand(store, stackId, layer, roles, TensorRoles.LayerScale),
             ParallelResidual = surface.ParallelResidual,
+            Ngram = surface.NgramEmbedding is { } ng && ng.Layers.ToList().IndexOf(layer) is var pleIndex and >= 0
+                ? BindNgram(store, ngramOwner, layer, ng, pleIndex, streams: 1, normSurface.Pre, hiddenSize)
+                : null,
         };
+    }
+
+    /// <summary>SHA-256 of a tokenizer file, lower-case hex: what an n-gram embedding built here records.</summary>
+    public static string NgramTokenizerHash(string tokenizerFile)
+    {
+        using var s = File.OpenRead(tokenizerFile);
+        return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(s));
     }
 
     /// <summary>The layer-qualified tensor for a role, when this layer has it.</summary>
@@ -778,7 +803,7 @@ public static partial class Planner
     private static LayerPlan BuildHyperLayer(
         OperandStore store, string stackId, int layer, AttentionLayerPolicy policy, ExecutionSurface surface,
         FfnSurface ffnSurface, NormSurface normSurface, LayerRoleMap roles, int hiddenSize, HyperConnectionSurface hyper,
-        bool softmax, bool linear, bool conv)
+        bool softmax, bool linear, bool conv, string ngramOwner)
     {
         if (conv)
         {
@@ -801,7 +826,7 @@ public static partial class Planner
         NgramEmbeddingOp? ngram = null;
         if (surface.NgramEmbedding is { } ng && ng.Layers.ToList().IndexOf(layer) is var pleIndex and >= 0)
         {
-            ngram = BindNgram(store, stackId, layer, ng, pleIndex, hyper, normSurface.Pre, hiddenSize);
+            ngram = BindNgram(store, ngramOwner, layer, ng, pleIndex, hyper.Streams, normSurface.Pre, hiddenSize);
         }
 
         return new LayerPlan
@@ -918,7 +943,7 @@ public static partial class Planner
     }
 
     private static NgramEmbeddingOp BindNgram(OperandStore store, string stackId, int layer, NgramEmbeddingSurface surface,
-        int pleIndex, HyperConnectionSurface hyper, NormSpec spec, int hiddenSize)
+        int pleIndex, int streams, NormSpec spec, int hiddenSize)
     {
         string prefix = $"{layer}.ple.";
         foreach (var stem in new[] { "key_proj.weight", "value_proj.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight", "conv1d.weight" })
@@ -963,7 +988,7 @@ public static partial class Planner
             NormQuery = new OperandRef(stackId, prefix + "norm_query.weight"),
             NormConv = new OperandRef(stackId, prefix + "norm_conv.weight"),
             Conv = new OperandRef(stackId, prefix + "conv1d.weight"),
-            Streams = hyper.Streams,
+            Streams = streams,
             HiddenSize = hiddenSize,
             Eps = spec.Eps,
             NormWeightOffset = spec.WeightOffset,

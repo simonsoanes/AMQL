@@ -1746,7 +1746,11 @@ AMQT_EXPORT int amqt_div_sqrt(i64 n, float eps, const float* x, const float* v, 
 // ══ Rowan (src/Amql.Train/Backend/IBackend.Rowan.cs) ═════════════════════════
 // Row-wise adaptive Nesterov (docs/rowan.md): a block a row, the row sums in
 // double as the CPU reference accumulates them. The elementwise arithmetic is
-// f32, as k_adamw's.
+// f32, as k_adamw's. The BF16 pack/unpack of the compact form is the NVFP4
+// section's (below, bit for bit Nvfp4Codec); declared here so the step's kernel
+// can sit with its own.
+__device__ __forceinline__ float nv_bf16(unsigned short h);
+__device__ __forceinline__ unsigned short nv_bf16_encode(float x);
 
 __global__ void k_row_squares(int cols, const float* x, float* row) {
     i64 r = blockIdx.x;
@@ -1820,6 +1824,67 @@ AMQT_EXPORT int amqt_rowan_step(int rows, int cols, float* p, const float* g, fl
     if (rows <= 0) return 0;
     size_t shared = cols <= 12288 ? (size_t)cols * sizeof(float) : 0;
     k_rowan_step<<<rows, 256, shared>>>(cols, p, g, m, rowV, rowW2, lr, b1, b2, bc1, bc2, eps, trust, floor, decay);
+    return Status();
+}
+
+// The same step with the moment held packed BF16 (an unsigned short an element, Nvfp4Codec's
+// round-to-nearest-even, bit for bit the CPU backend's): the state is the quantised M — mi is
+// computed in f32, stored rounded, and U is evaluated at the stored value, so the shared-memory
+// path, the wide-row recompute (cols > 12288) and the CPU's rented buffer are the same arithmetic,
+// and the trust cap's ‖U‖ is the norm of the update actually applied.
+__global__ void k_rowan_step_bf16(int cols, float* p, const float* g, unsigned short* m, float* rowV, float* rowW2,
+        float lr, float b1, float b2, float bc1, float bc2, float eps, float trust, float floor, float decay) {
+    extern __shared__ float su[];
+    i64 r = blockIdx.x;
+    const float* gr = g + r * cols;
+    unsigned short* mr = m + r * cols;
+    float* pr = p + r * cols;
+    bool keep = cols <= 12288;
+    double g2 = 0, u2 = 0;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float gi = gr[c];
+        float mi = b1 * nv_bf16(mr[c]) + (1.f - b1) * gi;
+        mr[c] = nv_bf16_encode(mi);
+        float mq = nv_bf16(mr[c]);
+        float ui = (b1 * mq + (1.f - b1) * gi) / bc1;
+        if (keep) su[c] = ui;
+        g2 += (double)gi * gi;
+        u2 += (double)ui * ui;
+    }
+    g2 = block_sum(g2);
+    u2 = block_sum(u2);
+    __shared__ float srow;
+    if (threadIdx.x == 0) {
+        float rv = (float)(b2 * (double)rowV[r] + (1. - b2) * g2 / cols);
+        rowV[r] = rv;
+        float denom = sqrtf(rv / bc2) + eps;
+        float unorm = sqrtf((float)u2);
+        float lambda = 1.f;
+        if (trust > 0.f && unorm > 0.f) {
+            float allowed = trust * (sqrtf(rowW2[r]) + floor * sqrtf((float)cols));
+            lambda = fminf(1.f, allowed / (lr * unorm / denom));
+        }
+        srow = denom > 0.f ? lr * lambda / denom : 0.f;
+    }
+    __syncthreads();
+    float s = srow;
+    double acc = 0;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float ui = keep ? su[c] : (b1 * nv_bf16(mr[c]) + (1.f - b1) * gr[c]) / bc1;
+        float old = pr[c];
+        acc += (double)old * old;
+        pr[c] = decay * old - s * ui;
+    }
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) rowW2[r] = (float)acc;
+}
+
+AMQT_EXPORT int amqt_rowan_step_bf16(int rows, int cols, float* p, const float* g, void* m, float* rowV, float* rowW2,
+        float lr, float b1, float b2, float bc1, float bc2, float eps, float trust, float floor, float decay) {
+    AMQL_BIND_DEVICE();
+    if (rows <= 0) return 0;
+    size_t shared = cols <= 12288 ? (size_t)cols * sizeof(float) : 0;
+    k_rowan_step_bf16<<<rows, 256, shared>>>(cols, p, g, (unsigned short*)m, rowV, rowW2, lr, b1, b2, bc1, bc2, eps, trust, floor, decay);
     return Status();
 }
 

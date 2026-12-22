@@ -3273,11 +3273,11 @@ internal static partial class Program
         Console.WriteLine($"model:  {spec.ModelName}");
         Console.WriteLine($"arch:   {spec.NumLayers}L × {spec.HiddenSize}H, {spec.NumQHeads}Q/{spec.NumKvHeads}KV heads × {spec.HeadDim}D");
         Console.WriteLine($"vocab:  {spec.VocabSize}{(tokenizerDir is null ? "" : $" (from {tokenizerDir})")}, context: {spec.ContextLength}, tied: {spec.TieEmbeddings}");
-        Console.WriteLine($"init:   Xavier-uniform weights, norm weights = 1.0");
+        Console.WriteLine($"init:   Xavier-uniform weights (o_proj and down_proj scaled by 1/sqrt(2×{numLayers})), norm weights = 1.0");
         Console.WriteLine($"out:    {outDir}");
         Console.WriteLine(tokenizerDir is not null
             ? $"the container is ready for training: amql-cli train {outDir} --data <file> --out <run> --epochs 1"
-            : $"the container has no tokenizer yet: amql-cli tokenizer generate {outDir} --data <file> --out <run> --apply makes one from the data and puts it in, then amql-cli train {outDir} --data <file> --out <run> --epochs 1");
+            : $"the container has no tokenizer yet: amql-cli tokenizer generate {outDir} --data <file> --out <run> --apply makes one from the data and puts it in, then amql-cli train {outDir} --data <file> --out <run> --epochs 1 (or one command from the start: train --new <spec.json>, docs/training.md, \"From scratch\")");
         return 0;
     }
 
@@ -3606,7 +3606,8 @@ internal static partial class Program
                               [--heads 12] [--kv-heads 2] [--head-dim 64] [--intermediate 2048] [--context 2048]
                               [--norm-eps 1e-5] [--untied] [--layer-types full_attention,…] [--name …]
                               (a new container with random weights, for train; --tokenizer takes the vocabulary size from
-                              the folder and puts its tokenizer files in the container)
+                              the folder and puts its tokenizer files in the container; the same options as a spec file
+                              with train --new, which creates and trains in one command)
               amql-cli train <container-dir> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
@@ -3646,6 +3647,15 @@ internal static partial class Program
                               --dp-capacity (the head first); step: the head sums the gradients and steps (as one node would);
                               every:K: local SGD, each replica K steps with its own optimiser, the head moves the base by the
                               mean delta; not with --tp, --teacher or --patch; Sven only with every:K; docs/training.md)
+              amql-cli train --new <spec.json> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
+                              [every train option above; the model is created at <run-dir>/model from the spec and
+                              trained from random weights (Xavier-uniform, residual-output projections scaled
+                              by 1/sqrt(2·layers), norms 1), a function of --seed recorded in run.json; the
+                              three results work on it as on any container; without --tokenizer (or a "tokenizer"
+                              in the spec) a tokenizer is generated from the data into <run-dir>/tokenizer;
+                              from-scratch defaults when not given: lr 1e-3, min-lr lr/10, warmup 2% of the
+                              steps (10–500), weight decay 0.1, betas 0.9/0.95; a resume takes the container
+                              from run.json and never creates again; docs/training.md, "From scratch")
               amql-cli train <student-container> --teacher <teacher-container> --data <prompts.jsonl> --out <run-dir> (--steps N | --epochs N)
                               [--samples 4] [--max-new 256] [--sync-every 1] [--eval <prompts.jsonl>] and the options above
                               (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher

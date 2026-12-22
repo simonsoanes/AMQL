@@ -99,6 +99,49 @@ What broke, in order of discovery:
    less: after `line.` it offers the members that follow `line.` in other codebases (`.Groups`, `.Key`), which a
    string does not have. Lower λ removes the effect along with the harm; higher λ breaks syntax.
 
+## On Qwen4-35B-A3B (2026-12-22)
+
+Qwen 3.5's and Qwen4's base vocabularies are the same (248,044 tokens, same ids and merges), so a pack counted for
+one has the other's fingerprint and loads unchanged. This is separate from Qwen4's own hashed n-gram embedding
+table, which holds trained vectors, not counts: a pack does not go in there. The cleaned corpus was rebuilt with no
+keywords, so that the pack is loaded from the container but silent until a request names it, and the compile
+benchmark was run on the NVFP4 container, no thinking:
+
+| Blend | Greedy, 24 | Invented | Sampled 0.6/0.95/20, 72 | Invented |
+|---|---|---|---|---|
+| none | 23 built | 1 | **67 built** | 2 |
+| code, λ 0.2 | 23 | 0 | 62 | 2 |
+| code, λ 0.4 | | | 21 | 13 |
+| member names only, λ 0.5 | 23 | 0 | 57 | 7 |
+
+Greedy cannot tell the settings apart. Sampled, no setting beat the model alone; λ 0.2's five fewer builds are
+within what 72 draws can show by chance, λ 0.4 is plainly harmful. The model already knows the base class library,
+so these tasks leave a pack little to add.
+
+### A library the model has never seen
+
+The case a pack is for: 22 small tasks against AMQL's own public API, each naming the classes and namespaces to use
+but not their members, compiled against AMQL's assemblies (a reference solution to each compiles). The pack held
+only AMQL: its source, its tests and a listing of its API written as calls (3.1M tokens, 469k contexts). Qwen4-35B-A3B
+NVFP4, no thinking, sampled 0.6/0.95/20, three draws per task. "Gated" is model < 0.6, pack >= 0.4, context >= 2.
+
+| Setting | Built, 66 | Unknown-name errors |
+|---|---|---|
+| nothing | 1 | 82 |
+| pack, code, λ 0.2 / 0.4 | 1 / 1 | 80 / 55 |
+| pack, member names only, λ 0.5 / 0.8 | 0 / 0 | 75 / 62 |
+| pack, gated, λ 0.5 / 0.8 | 3 / 2 | 73 / 60 |
+| pack, gated, member names only, λ 0.8 / 0.95 | 0 / 0 | 80 / 79 |
+| **the named classes' signatures in the prompt** | **58** | 1 |
+| signatures and the pack at λ 0.2 | 51 | 6 |
+
+The counts do hold some of the answer. At the 212 AMQL member names in the answers that compiled, the pack's first
+choice was right 80 times and its eight held the right one 138 times: 40 of 61 first choices after a type name, but
+only 40 of 151 after a variable, whose type it cannot see. The blend cannot use even that much. The model is often
+sure of a name it has made up (`HfTokenizer.Load` in 12 of 12 answers, really `FromModelDir`), so a gate on the
+model's confidence keeps the pack silent where it is needed, and a λ large enough to overrule the model breaks the
+syntax elsewhere. Signatures in the prompt do the whole job; the pack on top of them did not help.
+
 ## Where this leaves it
 
 The mechanism (packs, blending, gates, scope, per-request choice) works and is cheap, and invented APIs do respond

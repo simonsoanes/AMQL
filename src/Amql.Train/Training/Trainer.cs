@@ -147,10 +147,21 @@ public sealed partial class Trainer
         {
             throw new ArgumentException("the model's native NVFP4 settings are not the run's");
         }
-        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.Optimizer != Optimizer.AdamW)
+        if (o.Nvfp4Native && o.Optimizer != Optimizer.AdamW)
         {
-            throw new NotSupportedException($"--nvfp4 native and --optimizer-state {o.OptimizerState.ToString().ToLowerInvariant()} are built " +
-                                            $"for AdamW, not --optimizer {o.Optimizer.ToString().ToLowerInvariant()}");
+            throw new NotSupportedException($"--nvfp4 native is built for AdamW, not --optimizer {o.Optimizer.ToString().ToLowerInvariant()}");
+        }
+        if (o.Optimizer == Optimizer.Rowan && o.OptimizerState == StateFormat.Blockwise8)
+        {
+            // BF16 rides the existing compact machinery; 8-bit blockwise needs its absmax reduction of 256-element
+            // blocks, which do not align with a matrix's rows — the next rung, not built (docs/rowan.md).
+            throw new NotSupportedException("--optimizer rowan keeps a compact moment as bf16 (--optimizer-state bf16); " +
+                                            "8-bit blockwise is not built for it");
+        }
+        if (o.OptimizerState != StateFormat.F32 && o.Optimizer is not (Optimizer.AdamW or Optimizer.Rowan))
+        {
+            throw new NotSupportedException($"--optimizer-state {o.OptimizerState.ToString().ToLowerInvariant()} is built " +
+                                            $"for AdamW and Rowan, not --optimizer {o.Optimizer.ToString().ToLowerInvariant()}");
         }
         if (o.Nvfp4Native && o.Teacher is not null)
         {
@@ -163,6 +174,13 @@ public sealed partial class Trainer
             // (2⁻⁹), so the second moment stops decaying and small gradients stop reaching it.
             throw new NotSupportedException($"--optimizer-state bf16 needs 1 - beta2 of at least {Bf16StateMinimumDecay} (beta2 {o.Beta2}): " +
                                             "below that BF16 cannot hold v's decay; use f32 or 8bit");
+        }
+        if (o.Optimizer == Optimizer.Rowan && o.OptimizerState == StateFormat.Bf16 && 1 - o.Beta1 < Bf16StateMinimumDecay)
+        {
+            // The same floor for Rowan's M (the only per-element state of a matrix weight): an idle row's M·β₁ must
+            // still move in BF16, or the momentum tail stops decaying.
+            throw new NotSupportedException($"--optimizer rowan --optimizer-state bf16 needs 1 - beta1 of at least {Bf16StateMinimumDecay} " +
+                                            $"(beta1 {o.Beta1}): below that BF16 cannot hold M's decay; use f32");
         }
         if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.TrainRows is not null)
         {
@@ -515,7 +533,7 @@ public sealed partial class Trainer
         var rowan = O.Optimizer == Optimizer.Rowan && _model.Stream is null ? new Rowan(_b, trainable, O) : null;
         if (rowan is not null)
         {
-            _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, unitGain = O.RowanUnitGain, stateBytes = rowan.StateBytes });
+            _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, unitGain = O.RowanUnitGain, state = O.OptimizerState.ToString().ToLowerInvariant(), stateBytes = rowan.StateBytes });
         }
         var maps = Maps();
         var nvfp4Stats = _model.Parameters.NativeSettings is not null ? _b.Zeros(1, 4) : null;
@@ -530,8 +548,9 @@ public sealed partial class Trainer
                 values = natives.Sum(p => p.Native!.Elements), bytes = natives.Sum(p => p.Native!.DeviceBytes),
             });
         }
-        if (O.OptimizerState != StateFormat.F32)
+        if (O.OptimizerState != StateFormat.F32 && O.Optimizer != Optimizer.Rowan)
         {
+            // Rowan's own line above carries its state.
             _log("optimiser", new { optimizer = "adamw", state = O.OptimizerState.ToString().ToLowerInvariant() });
         }
         return new StepParts { Sven = sven, Soap = soap, Rowan = rowan, Maps = maps, Nvfp4Stats = nvfp4Stats };
@@ -941,7 +960,7 @@ public sealed partial class Trainer
         else if (parts.Rowan is { } rowan)
         {
             // AdamW on the weights that are not matrices; Rowan on the rest (docs/rowan.md).
-            rowan.Step(O, step, lr, bias1, bias2);
+            rowan.Step(O, step, lr, bias1, bias2, parts.Maps);
         }
         else if (O.Optimizer == Optimizer.Sgd)
         {
@@ -1252,8 +1271,7 @@ public sealed partial class Trainer
         }
         else if (OptimizerEntries(O.Optimizer, trainable) is { } optimizer)
         {
-            TensorFileWriter.Write(Path.Combine(partial, OptimizerFile), optimizer.Entries,
-                new Dictionary<string, string> { ["format"] = optimizer.Format });
+            TensorFileWriter.Write(Path.Combine(partial, OptimizerFile), optimizer.Entries, optimizer.Metadata);
         }
         if (cluster is not null)
         {
@@ -1277,12 +1295,14 @@ public sealed partial class Trainer
     }
 
     /// <summary>
-    /// The optimizer file of one node's trained weights and its format; null when the optimiser keeps nothing between
+    /// The optimizer file of one node's trained weights and its metadata; null when the optimiser keeps nothing between
     /// steps (Sven, SGD). AdamW: both moments. SOAP-Muon: both moments of every trained weight, and GG and Q (once
     /// made) of each matrix weight. Rowan: the one moment of every trained weight, the second of the AdamW-stepped ones,
-    /// and r and h of each matrix weight (docs/rowan.md).
+    /// and r and h of each matrix weight (docs/rowan.md); a packed moment is saved as its packed bytes under the same
+    /// <see cref="StateFormatKey"/> AdamW's file uses.
     /// </summary>
-    internal static (List<TensorFileWriter.Entry> Entries, string Format)? OptimizerEntries(Optimizer optimizer, List<Parameter> trainable)
+    internal static (List<TensorFileWriter.Entry> Entries, Dictionary<string, string> Metadata, string Format)? OptimizerEntries(
+        Optimizer optimizer, List<Parameter> trainable)
     {
         static TensorFileWriter.Entry Of(string key, Tensor t) => new(key, new long[] { t.Rows, t.Cols }, t.ToArray);
         return optimizer switch
@@ -1291,16 +1311,56 @@ public sealed partial class Trainer
             {
                 new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()),
                 new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.V!.ToArray()),
-            }).ToList(), "amql-train-adamw-v1"),
+            }).ToList(), new Dictionary<string, string> { ["format"] = "amql-train-adamw-v1" }, "amql-train-adamw-v1"),
             Optimizer.SoapMuon => (trainable.SelectMany(p => new[] { Of("m:" + p.Key, p.M!), Of("v:" + p.Key, p.V!) }
                 .Concat(p.Gram is { } gg ? [Of("gg:" + p.Key, gg)] : [])
-                .Concat(p.Basis is { } q ? [Of("q:" + p.Key, q)] : [])).ToList(), SoapMuon.Format),
-            Optimizer.Rowan => (trainable.SelectMany(p => new[] { Of("m:" + p.Key, p.M!) }
-                .Concat(p.V is { } v ? [Of("v:" + p.Key, v)] : [])
-                .Concat(p.RowV is { } rv ? [Of("rv:" + p.Key, rv)] : [])
-                .Concat(p.RowW is { } wn ? [Of("wn:" + p.Key, wn)] : [])).ToList(), Rowan.Format),
+                .Concat(p.Basis is { } q ? [Of("q:" + p.Key, q)] : [])).ToList(),
+                new Dictionary<string, string> { ["format"] = SoapMuon.Format }, SoapMuon.Format),
+            Optimizer.Rowan => RowanEntries(trainable),
             _ => null,
         };
+    }
+
+    private static (List<TensorFileWriter.Entry> Entries, Dictionary<string, string> Metadata, string Format) RowanEntries(
+        List<Parameter> trainable)
+    {
+        var entries = new List<TensorFileWriter.Entry>();
+        StateFormat packed = trainable.FirstOrDefault(p => p.MomentFormat != StateFormat.F32)?.MomentFormat ?? StateFormat.F32;
+        foreach (var p in trainable)
+        {
+            if (p.MomentFormat != StateFormat.F32)
+            {
+                // As AdamW's compact entries: the packed bytes as U8, the format in the file's metadata.
+                long bytes = 4 * Nvfp4Codec.PackedFloats(p.MomentFormat, p.Elements);
+                entries.Add(TensorFileWriter.Entry.U8("m:" + p.Key, bytes, () => PackedBytes.Download(p.M!, bytes)));
+                if (p.V is { })
+                {
+                    entries.Add(TensorFileWriter.Entry.U8("v:" + p.Key, bytes, () => PackedBytes.Download(p.V!, bytes)));
+                }
+            }
+            else
+            {
+                entries.Add(new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()));
+                if (p.V is { } v)
+                {
+                    entries.Add(new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => v.ToArray()));
+                }
+            }
+            if (p.RowV is { } rv)
+            {
+                entries.Add(new TensorFileWriter.Entry("rv:" + p.Key, new long[] { rv.Rows, rv.Cols }, rv.ToArray));
+            }
+            if (p.RowW is { } wn)
+            {
+                entries.Add(new TensorFileWriter.Entry("wn:" + p.Key, new long[] { wn.Rows, wn.Cols }, wn.ToArray));
+            }
+        }
+        var meta = new Dictionary<string, string> { ["format"] = Rowan.Format };
+        if (packed != StateFormat.F32)
+        {
+            meta[StateFormatKey] = packed.ToString();
+        }
+        return (entries, meta, Rowan.Format);
     }
 
     private void Prune(string root, string keep)
@@ -1465,14 +1525,35 @@ public sealed partial class Trainer
         // Rowan: one moment a weight, a second only for the AdamW-stepped ones, r and h of each matrix weight.
         if (file.Metadata is { } meta && meta.TryGetValue("format", out var format) && format == Rowan.Format)
         {
+            // A compact state keeps the format it was saved with (StateFormatKey, as AdamW's file): the run's
+            // --optimizer-state shaped a fresh run's allocation only.
+            var savedFormat = StateFormatOf(file);
             foreach (var p in model.Parameters.Trainable)
             {
-                p.M ??= b.Zeros(p.Value.Rows, p.Value.Cols);
-                b.Upload(p.M, file.DecodeF32(file.Tensors["m:" + p.Key]));
+                bool packed = savedFormat != StateFormat.F32 && p.Elements >= ParameterSet.CompactMinimum && !p.FullMoments;
+                if (packed)
+                {
+                    p.MomentFormat = savedFormat;
+                    p.M ??= b.Zeros(1, checked((int)Nvfp4Codec.PackedFloats(savedFormat, p.Elements)));
+                    PackedBytes.Upload(p.M, file.ReadBytes(file.Tensors["m:" + p.Key]));
+                }
+                else
+                {
+                    p.M ??= b.Zeros(p.Value.Rows, p.Value.Cols);
+                    b.Upload(p.M, file.DecodeF32(file.Tensors["m:" + p.Key]));
+                }
                 if (file.Tensors.TryGetValue("v:" + p.Key, out var vi))
                 {
-                    p.V ??= b.Zeros(p.Value.Rows, p.Value.Cols);
-                    b.Upload(p.V, file.DecodeF32(vi));
+                    if (packed)
+                    {
+                        p.V ??= b.Zeros(1, checked((int)Nvfp4Codec.PackedFloats(savedFormat, p.Elements)));
+                        PackedBytes.Upload(p.V, file.ReadBytes(vi));
+                    }
+                    else
+                    {
+                        p.V ??= b.Zeros(p.Value.Rows, p.Value.Cols);
+                        b.Upload(p.V, file.DecodeF32(vi));
+                    }
                 }
                 foreach (var (prefix, assign) in new (string, Action<Tensor>)[] {
                              ("rv:", t => { p.RowV?.Dispose(); p.RowV = t; }), ("wn:", t => { p.RowW?.Dispose(); p.RowW = t; }) })
