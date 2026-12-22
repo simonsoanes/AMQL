@@ -655,6 +655,193 @@ The sampler's log-probabilities agree with the trainer's token by token when syn
 model; the evaluation moves by about its own noise. Not yet measured: whether a long run improves a task
 benchmark.
 
+## Preference training (DPO)
+
+`--dpo` trains on pairs of answers, one preferred to the other: direct preference optimisation, Rafailov et al.
+2023, [Direct Preference Optimization](https://arxiv.org/abs/2305.18290) (arXiv:2305.18290).
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --dpo --data pairs.jsonl --eval held-out.jsonl --out runs/dpo --steps 200 --batch 2 --accumulate 4 --lr 1e-6 --patch-only
+```
+
+The data are JSONL of `{"prompt", "chosen", "rejected"}`, the prompt rendered with the chat template as for any
+training data. `--eos` ends both completions. A prompt that does not fit `--seq-len` loses its start, the same
+tokens for both completions; a completion longer than a sequence is refused; a pair whose completions are the
+same tokens is left out and counted. `--batch` counts pairs, each two sequences of a forward pass.
+
+**The loss** (the paper's Eq. 7), averaged over the step's pairs, with log π(y|x) the sum over the completion's
+tokens:
+
+    m = [log π_θ(chosen|x) − log π_ref(chosen|x)] − [log π_θ(rejected|x) − log π_ref(rejected|x)]
+    loss = −log σ(β·m)
+
+`--dpo-beta` is β (default 0.1, the paper's). **The reference** π_ref is the weights the run starts from (with
+`--patch`, the patch included). Only its log-probability of each whole completion is needed, and that never
+changes, so no second model is held: the training forward pass runs once over every pair of `--data` and `--eval`
+before the first step, and the sums are kept in `<run>/dpo-reference.json` with a hash of the pairs' tokens. A
+resume reads that file. If it is missing, or the pairs of either file differ from it, the resume is refused, with
+`--force` too: the trained weights cannot give the reference again. A new run always computes it.
+
+**The gradient.** ∂loss/∂m = −β·σ(−β·m), so each token of a pair's chosen completion weighs +β·σ(−β·m) on
+cross-entropy's gradient and each token of its rejected one −β·σ(−β·m), over the number of pairs. That scalar
+needs the current log-probabilities of both sequences, so a pair is always in one micro-batch, and the scalar is
+made inside it: the layers run forward once; the head runs over every target row for the log-probabilities
+(`TokenBatch.Objective`, `TrainableModel.TargetNll`); the margins and weights are computed; the head runs again
+with those weights and the backward pass follows as usual, layers recomputed or not. No new kernel.
+
+**Cost.** Against supervised training on the same two sequences a pair: one more product of the target rows with
+the head, and no more passes of the layers. Before the first step: one forward pass, without gradients, over every
+pair of both files. An interruption during that is not resumed; it starts again.
+
+**The log.** A `dpo` line a step (`step`, `pairs`, `loss`, `margin`, `accuracy`, `chosenShift`, `rejectedShift`):
+the mean loss, the mean m, the share of pairs with m > 0, and the mean log π_θ − log π_ref of the chosen and of the
+rejected completions. `--eval` is a pairs file, scored by the mean loss (lower is better), with the same fields in
+a `dpo-eval` line. `dpo-reference` says how many pairs were scored and whether they were computed or read back.
+The loss starts at ln 2 = 0.693, where every margin is 0. An accuracy of 0 at step 0 means that no pair has a
+margin yet, not that all are wrong (and rounding can put a pair either side of 0 there); compare later values with
+50%. Both shifts may fall while the margin rises: DPO asks only for the difference.
+
+**What differs from the paper:** the optimiser and schedule are the trainer's (AdamW, `--clip`; the paper used
+RMSprop, 1e-6 and 150 warm-up steps), and `--lr` keeps the trainer's default of 1e-5, which is not tuned for this.
+Where there is no supervised model to start from, the paper first trains one on the chosen completions; here that is a
+separate run before.
+
+Checked on the CPU, on the small hybrid model (`TrainDpoTests`, `TrainObjectiveCliTests`): the loss against the
+formula computed in double from the logits (0.80794804 against 0.80794800, margins 1, −4 and 5; the head in one
+chunk and in chunks of three rows); the gradient against central differences at β = 1, recomputed and not (the
+largest element of five weights within 0.03%); against cross-entropy's own path, half its chosen-minus-rejected
+gradient times β at margin 0 (within 1.2e-6 of each weight's largest value) and in the limit β → 0 at other margins
+(6e-4 at β = 1e-4, 0.6 at β = 0.1); three pairs in one micro-batch against three (3e-7); and a run paused at step 3
+and resumed to 6, whose losses and patch are byte-identical to the unbroken run's. End to end: the chosen
+completions sampled from a perturbed copy of the model and the rejected ones from the model itself, 512 pairs seen
+once in 64 steps at β = 0.1, 128 pairs from other prompts held out:
+
+| step | held-out loss | margin | accuracy |
+|---|---|---|---|
+| 0 | 0.693 | 0 | none (no margin) |
+| 16 | 0.597 | 2.5 | 65.6% |
+| 32 | 0.514 | 5.4 | 78.9% |
+| 48 | 0.456 | 8.7 | 83.6% |
+| 64 | 0.408 | 12.5 | 78.9% |
+
+The true log-ratio of the two models orders 93.8% of those pairs, so that is the most to expect. On 48 pairs seen
+ten times, the same run memorised them (98% on those, 62.5% held out): use `--eval`.
+
+**Not verified:** no device run and no real model: nothing here has run on CUDA, at a real size, or been measured
+on a task. NVFP4-aware weights, a compact `--optimizer-state` and the optimisers other than AdamW take the
+gradient as they take any other and are allowed, but were not run with `--dpo`.
+
+## Reward training (GRPO)
+
+`--reward` trains the model on its own answers, scored: group relative policy optimisation, Shao et al. 2024,
+[DeepSeekMath](https://arxiv.org/abs/2402.03300) (arXiv:2402.03300, §4.1).
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --reward expect --data prompts.jsonl --eval held-out.jsonl --out runs/reward --steps 200 --batch 1 --accumulate 4 --samples 8 --max-new 256 --lr 1e-6 --patch-only
+```
+
+Each step, for each of its prompts (`--batch` a forward pass, `--accumulate` passes), the model samples a group of
+`--samples` continuations (default 8, one full pass of the device engine; the paper's is 64) of at most `--max-new`
+tokens (256) at temperature 1. Sampling, putting the weights into the sampler (`--sync-every`, default 1) and the
+importance ratio are on-policy distillation's (above). Each continuation gets a reward R; the advantage of all its
+tokens is A = (R − mean)/(std + 1e-6) over its group (population standard deviation).
+
+**The loss** is the paper's Eq. 3, negated. With r = exp(log π_θ − log π_sampler) for each token:
+
+    loss = −mean over prompts, over the group, over the continuation's tokens, of
+             min(r·A, clip(r, 1 − ε, 1 + ε)·A) − β·KL
+    KL   = exp(log π_ref − log π_θ) − (log π_ref − log π_θ) − 1        (Eq. 4)
+
+ε is `--grpo-clip` (0.2, PPO's usual value; the paper gives none that we found) and β `--grpo-kl`. A token's gradient
+is cross-entropy's at row weight A·r (0 where the clipped branch is the smaller) − β·(1 − exp(log π_ref − log π_θ)),
+over prompts × group × length, through the same `TokenBatch.Objective` as DPO, so also at one more pass of the head.
+
+**`--grpo-kl` defaults to 0**, not the paper's 0.04. The penalty needs the log-probability the starting weights give
+every sampled token, so it holds a second model for the whole run and runs it over each step's samples; without it
+the run holds what `--teacher` holds less the teacher. Nothing then keeps the model near where it began but the
+learning rate and the length of the run: watch `--eval`, and give `--grpo-kl 0.04` when the memory is there. The
+reference is the container and any `--patch`, as they were when the run started; a resume with a KL weight is refused
+if the container's weights have changed.
+
+**With `--sync-every 1`, the clip never acts**: every step draws new samples from the weights being trained and takes
+one update on them, so r = 1 (the paper too updates once a batch of samples). It bounds the update when the sampler
+is stale. Unlike PPO's epochs, a larger `--sync-every` still draws new samples each step, from older weights.
+
+**A group whose rewards are all equal** says nothing about which answer was better: its advantages are exactly 0 and
+it contributes nothing (with a KL weight, only the penalty). Such groups are counted in the log, and stay in the
+mean over prompts. When every group of a step is one, the gradient is 0 and AdamW still moves the weights by its
+momentum. A reward that the model almost never, or almost always, earns gives little else: choose prompts it
+sometimes gets right.
+
+### Rewards
+
+- **`--reward expect`** reads the data line: one of `"expect"`, equal to the completion after trimming, folding white
+  space and ignoring case, or `"expect_regex"`, a .NET regular expression (culture-invariant, case-sensitive) found
+  anywhere in it. 1 or 0. The completion is the decoded text without its final stop token, other special tokens
+  included, so for a model that thinks before it answers use a pattern. `--reward-length-penalty p` takes off p times
+  the share of `--max-new` used. Advantages are standardised, so in a group with no right answer, or only right ones,
+  any penalty above 0 is all that differs and the group learns to be short at full strength.
+- **`--reward command --reward-command "<command line>"`** scores outside the process. The command line is run by the
+  system's shell (`cmd` or `/bin/sh`) in the current folder, once for all of a step's completions and once an
+  evaluation. It reads one JSON object a line on standard input, `{"prompt": "…", "completion": "…"}` in UTF-8 (the
+  prompt as the data has it), to the end of the input, and writes one finite number a line, `.` for the decimal
+  point, in the same order; blank lines are passed over. It then exits 0. Diagnostics go to standard error.
+
+**When a scorer fails** (another exit code, another number of lines, something that is not a finite number, or no end
+within `--reward-timeout` seconds, 300, after which it and its children are killed) it is not tried again. Nothing of
+the step is kept: the run pauses at the last finished step with a checkpoint and the reason, including the end of what
+the scorer wrote to standard error, and exits 1. `--resume` draws the same samples and asks again. A failure in an
+evaluation pauses the same way and that evaluation is not recorded; if it was the last step's, the run is finished
+and a note says so. A pattern that takes over 5 s on one completion counts as a failure too.
+
+**Data** is JSONL with a `"prompt"` a line; a prompt too long to leave `--max-new` tokens loses its start. **The log**
+has a `rollout` line a step as `--teacher` has, without `reverseKl` (`scoreSeconds` is the rewards and the reference),
+a `ratios` line, and a `grpo` line: `meanReward`, `minReward`, `maxReward`, `groups`, `zeroGroups`, `zeroShare`,
+`clippedShare` and `kl` (the mean per-token estimate; null without a KL weight). The step's `loss` is near 0 whatever
+happens, because a group's advantages sum to 0 and r is near 1: read the reward. `--eval` is a prompts file; its
+score is the mean reward over `--samples` continuations a prompt with a fixed seed, in a `grpo-eval` line
+(`meanReward`, `sequences`, `meanLength`). **Higher is better there**, so the `eval` line's `loss`, the step's `eval`
+and `best eval` are a reward, and `best/` holds the weights with the highest.
+
+**What differs from the paper:** β's default (above); the group size; no reward model of our own (a scorer may be
+one); one reward a whole answer, not a reward a step of reasoning; 1e-6 in the advantage's denominator; and the
+optimiser, clip and schedule are the trainer's.
+
+Checked on the CPU, on the small hybrid model (`TrainGrpoTests`, `TrainObjectiveCliTests`): the loss against the
+formula computed in double from the logits, with ratios from 0.55 to 1.65 and 3 of 14 tokens clipped, without KL
+(0.22398840 against 0.22398834) and with β = 0.5 (0.24674870 against 0.24674862); the gradients of both against central
+differences (the largest element of five weights within 0.1%); at A = 1, r = 1 and equal lengths, the gradient equals
+cross-entropy's; clipped tokens and equal rewards give exactly 0; the scorer's contract, its three kinds of bad answer
+and its time-out; and runs paused and resumed, byte-identical to unbroken ones, without KL, with KL 0.04, and after a
+scorer's failure at step 4. End to end, 60 steps of 8 prompts, groups of 8, 6 new tokens, reward 1 for a completion
+that holds the letter `a` (two of the 40 tokens), over 512 continuations of 16 held-out prompts:
+
+| | mean reward before | after 60 steps | groups without a difference |
+|---|---|---|---|
+| `--grpo-kl 0`, `--sync-every 1` | 0.086 | 0.750 | 364 of 480 |
+| `--grpo-kl 0.1`, `--sync-every 1` | 0.086 | 0.475 | 316 of 480 |
+| `--grpo-kl 0`, `--sync-every 3` | 0.086 | 0.779 | 349 of 480 |
+
+One seed each. With the sampler synced every step the largest |log r| was 1.5e-5; synced every third, 6.0, with up to
+7.3% of a step's tokens clipped.
+
+**Not verified:** no device run and no real model. The sampler's device path is the one `--teacher` was checked on by
+hand, but nothing of `--reward` has run on CUDA, been timed, or improved a real task; the memory of the KL reference
+is not measured. The `sh` side of the scorer was not run (the tests ran on Windows). As for DPO, NVFP4-aware weights,
+compact optimiser states and the other optimisers are allowed and were not run with it.
+
+### Both: options, resuming and refusals
+
+`--dpo-beta`, `--reward`, `--reward-command`, `--reward-length-penalty`, `--grpo-clip`, `--grpo-kl`, `--samples` and
+`--max-new` are fixed when a run starts; `--sync-every` and `--reward-timeout` may change on a resume. A resumed run
+computes what an unbroken one does for `--dpo`, and for `--reward` with `--sync-every 1` and a scorer that gives the
+same completions the same numbers. With `--sync-every` above 1 it does not: the resumed sampler starts from the
+checkpoint's weights, where an unbroken run would still be on its last sync's (as with `--teacher`).
+
+One objective a run, on one node: `--dpo` and `--reward` refuse each other, `--teacher`, `--persona`, `--classify`,
+`--tp`, `--dp`, `--stream`, `--nvfp4 native`, `--optimizer sven` and `--train-rows`, by name, in the command line and
+again in the trainer (`Trainer.ObjectiveRefusal`).
+
 ## Classifying plain data as the run trains
 
 ```powershell
@@ -885,6 +1072,7 @@ model and data; bf16's effect on a long run; RDMA links; Studio has no data-para
 | `--nvfp4 native` (+ residual, compact state) | yes | yes (AdamW) | yes | yes | refused |
 | `--tp` | yes | refused | refused | refused | refused |
 | `--persona` (all modes) | yes (NVFP4-aware tested; `--nvfp4 native` refused) | refused | refused | refused | refused |
+| `--dpo`, `--reward` | yes (f32 AdamW tested; `--nvfp4 native` refused) | refused | refused | refused | refused |
 
 `--persona` is also refused with `--tp`, `--classify`, `--teacher` and `--optimizer sven`; see docs/persona-vectors.md, "The trainer side".
 
