@@ -2090,7 +2090,6 @@ __global__ void k_state_bf16(i64 n, const float* x, unsigned short* h, float* y,
 AMQT_EXPORT int amqt_state_code(i64 n, float* x, void* packed, int format, const float* maps, int isSigned, int encode) {
     AMQL_BIND_DEVICE();
     if (n <= 0) return 0;
-    const float* map = maps + (isSigned ? 0 : 256);
     if (format == 1) {
         k_state_bf16<<<Blocks(n), 256>>>(n, x, (unsigned short*)packed, x, encode);
     } else if (format == 2) {
@@ -2100,3 +2099,4 @@ AMQT_EXPORT int amqt_state_code(i64 n, float* x, void* packed, int format, const
     } else return -1001;
     return Status();
 }
+        const float* map = maps + (isSigned ? 0 : 256);
