@@ -123,7 +123,7 @@ internal sealed partial class BatchScheduler
         try
         {
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            var seq = _engine.RestoreMark(f.State, ExactFor(prompt));
+            var seq = _engine.RestoreMark(f.State, ExactFor(prompt), orSaved: true);
             if (seq.MarkedAt != f.Mark || seq.Extended != _engine.Extends(plannedLength))
             {
                 _engine.Release(seq);

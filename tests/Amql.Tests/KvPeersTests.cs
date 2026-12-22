@@ -364,6 +364,41 @@ public sealed class KvPeersServerTests : IDisposable
         Assert.Equal(ReadWhole(c, Talk(77)), other.Tokens);
     }
 
+    /// <summary>A conversation whose first server took up a shorter one's sequence, which keeps fewer exact rows than
+    /// this prompt would be given: the peer goes on in the layout it was saved in, and holds the same bytes.</summary>
+    [Fact]
+    public async Task A_Conversation_Begun_In_A_Shorter_Ones_Sequence_Goes_On_At_A_Peer()
+    {
+        if (!_run)
+        {
+            return;
+        }
+        GpuEngine.RequestedKvFormat = "nvfp4";
+        await using var a = await Start();
+        await using var b = await Start("secret", a.Url);
+        Say(a, [new("system", "Be brief."), new("user", "Hello.")]);
+        List<ChatMessage> talk = [new("system", "Be brief."), new("user", Words(200, 3))];
+        Assert.True(Say(a, talk).CachedTokens > 0);
+        Next(talk, 10);
+        var prompt = a.Host.Generator!.EncodePrompt(talk, false);
+        var offer = a.Batch.Offer(prompt, false);
+        var sent = await a.Batch.ExportAsync(a.Batch.PeerKey, prompt[..offer.Mark], false, CancellationToken.None);
+        var r = Say(b, talk);
+        _output.WriteLine($"{r.CachedTokens} of {r.PromptTokens} tokens");
+        Assert.Equal(offer.Mark, r.CachedTokens);
+        Assert.Equal(Say(a, talk).Tokens, r.Tokens);
+        // Kept there under the earlier mark now.
+        var held = await b.Batch.ExportAsync(b.Batch.PeerKey, prompt[..offer.Mark], false, CancellationToken.None);
+        Assert.Equal(Bytes(sent!), Bytes(held!));
+    }
+
+    private static byte[] Bytes(Stream state)
+    {
+        var copy = new MemoryStream();
+        state.CopyTo(copy);
+        return copy.ToArray();
+    }
+
     [Fact]
     public async Task State_Made_Otherwise_Is_Not_Offered()
     {

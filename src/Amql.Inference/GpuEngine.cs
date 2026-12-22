@@ -1886,8 +1886,9 @@ public sealed partial class GpuEngine : IDisposable
     /// <para><paramref name="exactRows"/>: the exact rows the new sequence keeps in an NVFP4 cache, in place of
     /// the saved sequence's, for a later prompt that shares only the saved rows (its first message differs). The
     /// saved rows must lie in the same format under both (both counts at or past the mark, or equal), or it is
-    /// refused (<see cref="InvalidDataException"/>). Not on a distributed engine.</para>
-    public GpuSequence RestoreMark(Stream from, int? exactRows = null)
+    /// refused (<see cref="InvalidDataException"/>), or with <paramref name="orSaved"/> restored in the saved
+    /// layout, as a kept sequence that is taken up again stays in its own. Not on a distributed engine.</para>
+    public GpuSequence RestoreMark(Stream from, int? exactRows = null, bool orSaved = false)
     {
         if (_shard is not null)
         {
@@ -1897,10 +1898,10 @@ public sealed partial class GpuEngine : IDisposable
             }
             return ShardRestoreMark(from);
         }
-        return RestoreMarkCore(from, exactRows);
+        return RestoreMarkCore(from, exactRows, orSaved);
     }
 
-    private GpuSequence RestoreMarkCore(Stream from, int? exactRows = null)
+    private GpuSequence RestoreMarkCore(Stream from, int? exactRows = null, bool orSaved = false)
     {
         if (_visits is not null)
         {
@@ -1918,11 +1919,12 @@ public sealed partial class GpuEngine : IDisposable
         {
             // The saved rows' bytes are laid out by the exact count: the same under both only when
             // the mark falls inside (or past) the exact rows of each alike.
-            if (Math.Min(at, Math.Clamp(want, 0, AllRows)) != Math.Min(at, rows))
+            bool same = Math.Min(at, Math.Clamp(want, 0, AllRows)) == Math.Min(at, rows);
+            if (!same && !orSaved)
             {
                 throw new InvalidDataException($"a mark saved with {rows} exact rows cannot be restored with {want} at position {at}");
             }
-            rows = want;
+            rows = same ? want : rows;
         }
         var seq = NewSequence();
         try
