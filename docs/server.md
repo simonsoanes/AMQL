@@ -968,6 +968,17 @@ prefills only the rest.
   though the turn needs the same memory either way. A kept sequence also drops its verify snapshots (several copies of
   every Gated DeltaNet layer's state, most of a hybrid model's sequence) until it generates again.
 
+  **Outdated copies.** A conversation taken up again takes its kept sequence with it, so one server holds one
+  copy. A copy is left behind when the conversation goes on at a [peer](#conversations-on-every-peer), or its history
+  is rewritten (an agent that compacts it). Such a copy leaves once it has been unused for two minutes, and first when
+  memory is needed. Two things mark one as outdated: a newer copy that holds all of it, or, when the client names its
+  conversation, two newer copies of the same one. The name is the `X-Session-Affinity` header, else `X-Session-Id`, else
+  `X-Conversation-Id`; only a hash of it is kept or sent to a peer. The newest two copies of a named conversation stay, for
+  branches that run side by side, and a newer copy under a quarter of the length of an older one does not count
+  against it, so short helper calls never cost the long conversation. A copy that alone holds a system prompt's mark,
+  which other conversations start from, stays. After each reply a server tells its peers how far that conversation has come
+  (its tokens and the hash), so they let go of theirs. A copy dropped too soon costs a read, never a wrong reply.
+
   **A limit on the whole machine's memory.** Where the GPU shares the system's memory (a DGX Spark), no more than
   95% of it is to be in use, by this server or anything else on the machine (`--memory-limit`, in percent). Past
   that, kept conversations leave, least recently used first, whether or not a reply is running. Active work comes
@@ -1070,6 +1081,10 @@ network instead of being read again, so requests can be spread round robin, or o
   they keep, and fetches the longest that saves at least that many. The sender copies the state off its device
   between two steps, or two slices of a prompt it is reading, and keeps its own. The fetch runs on the request's own
   thread; other replies go on meanwhile.
+- **Only what is new:** when this server has an earlier copy of the conversation, the peer sends the rows after it and
+  the state at the end, and the copy is extended where it lies: no second copy, and a fraction of the bytes. It is sent
+  whole when the two store their first rows differently (NVFP4 caches with other exact rows), by a build from before
+  this, and for models with a sliding window or an indexed sparse attention.
 - **Only when it is quicker:** nothing is configured. A fetch may take half the time the tokens would take to read, at
   the speed this server last read at, and is given up after that. The transfer's speed is remembered for ten minutes, and a
   state that would take too long at that speed is not fetched.
@@ -1077,7 +1092,7 @@ network instead of being read again, so requests can be spread round robin, or o
   seconds, doubling each time in a row up to 10 minutes. The prompt is then read as usual. So is an older build without
   the feature, or one that refuses the API key.
 - **Updates:** a server that updates itself, once drained, leaves its conversations with a peer that has room beside
-  its own (at most 15 s, the most recent first), which keeps them as its own. The peer can go on from them at once,
+  its own (at most 15 s, the most recent first), which keeps them as its own. A peer that has the start of one gets the rest alone. The peer can go on from them at once,
   and the successor fetches them back when they are next used. What a peer has is not written to disk; with
   `--kv-restart` or `--kv-disk` what no peer took is. While it drains, peers can still fetch from it. A plain stop hands nothing over.
 - **The same model only:** a state is used only under the same container, adapters, KV format and engine geometry. A
@@ -1089,7 +1104,8 @@ network instead of being read again, so requests can be spread round robin, or o
 Measured: two DGX Sparks over their 100 Gbit/s link moved 900 MiB of random bytes with this code in 0.4-0.5 s (1.8-2.3
 GB/s, one stream). Between them, Qwen4-35B-A3B took up a conversation of 35,265 tokens (708 MiB) 2.0 s after the
 request, where reading it had taken 16.9 s. Two servers of Qwen3.5-4B on one RTX 5090: 52,394 tokens (992 MiB) took 7.7 s to read and 1.8 s to
-fetch and restore; the copy off the sending device, for which its replies wait, took 0.2 s.
+fetch and restore; the copy off the sending device, for which its replies wait, took 0.2 s. A conversation of 32,592 to
+44,598 tokens that took turns between those two servers moved 791 MiB the first time and 74-76 MiB each turn after it.
 
 **Frequent prefixes on disk** (on by default). The cache above forgets everything at a restart or a model
 reload, and a new conversation reuses a kept sequence only when it agrees with that sequence up to its mark, so

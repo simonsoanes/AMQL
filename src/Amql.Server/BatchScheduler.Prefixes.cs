@@ -70,7 +70,8 @@ internal sealed partial class BatchScheduler
         public PrefixPlan? Prefix;
     }
 
-    private readonly record struct KeptView(int[] Held, int MarkedAt, bool Extended, long Bytes, DateTime UsedAt);
+    private readonly record struct KeptView(int[] Held, int MarkedAt, bool Extended, long Bytes, DateTime UsedAt,
+        long Fixed, int Layout, string? Session, bool Passed);
 
     private PrefixStore? _prefixes;
     private volatile KeptView[] _keptView = [];
@@ -156,7 +157,8 @@ internal sealed partial class BatchScheduler
         }
         _keptView = _free.Where(s => _held.ContainsKey(s) && GpuEngine.LoraOf(s) is null)
             .SelectMany(s => new[] { s.EarlierMarkedAt, s.MarkedAt }.Where(at => at > 0).Select(at => new KeptView(_held[s], at, s.Extended,
-                _peers is null ? 0 : _engine.MarkBytes(s, earlier: at != s.MarkedAt), _usedAt.GetValueOrDefault(s)))).ToArray();
+                _peers is null ? 0 : _engine.MarkBytes(s, earlier: at != s.MarkedAt), _usedAt.GetValueOrDefault(s),
+                _peers is null ? 0 : _engine.MarkFixedBytes(s, earlier: at != s.MarkedAt), GpuEngine.LayoutOf(s), TagOf(s).Session, TagOf(s).Passed))).ToArray();
     }
 
     /// <summary>On the batch thread, in Prepare: a new sequence from the stored state read for the reply, when

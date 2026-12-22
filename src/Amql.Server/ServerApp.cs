@@ -919,7 +919,7 @@ public static partial class ServerApp
         }
 
         var tools = ChatTools(body, model);
-        var turn = Turn(model, body, settings, messages, tools, maxTokens, ChatEffort(body), format, ctx.Request.Headers["X-Session-Affinity"].ToString());
+        var turn = Turn(model, body, settings, messages, tools, maxTokens, ChatEffort(body), format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
 
         string id = "chatcmpl-" + Guid.NewGuid().ToString("N");
@@ -1145,7 +1145,7 @@ public static partial class ServerApp
         var tools = ResponseTools(body);
         string? effort = body.TryGetProperty("reasoning", out var reasoningOpt) && reasoningOpt.ValueKind == JsonValueKind.Object
             && reasoningOpt.TryGetProperty("effort", out var eff) && eff.ValueKind == JsonValueKind.String ? eff.GetString() : null;
-        var turn = Turn(model, body, settings, conversation, tools, maxTokens, effort, format, ctx.Request.Headers["X-Session-Affinity"].ToString());
+        var turn = Turn(model, body, settings, conversation, tools, maxTokens, effort, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
         bool keep = !(body.TryGetProperty("store", out var st) && st.ValueKind == JsonValueKind.False);
 
@@ -1677,7 +1677,7 @@ public static partial class ServerApp
     }
 
     private static ChatTurn Turn(ModelHost model, JsonElement body, ServerSettings settings, List<ChatMessage> messages,
-        List<JsonElement>? tools, int maxTokens, string? effort, JsonFormat? format, string? affinity)
+        List<JsonElement>? tools, int maxTokens, string? effort, JsonFormat? format, string? affinity, string? session = null)
     {
         var generator = model.Generator!;
         long preparationStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1877,7 +1877,7 @@ public static partial class ServerApp
                 Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
                     without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),
                 Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
-                Lora = dynamic?.Lora,
+                Lora = dynamic?.Lora, Session = session,
             };
             if (ServerStats.Current is { } trace)
             {

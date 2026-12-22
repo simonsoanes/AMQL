@@ -8,6 +8,14 @@ using Amql.Inference;
 
 namespace Amql.Server;
 
+/// <summary>A state a server keeps: where its mark is, its bytes, those that do not grow with its rows, and how its
+/// first rows are laid out.</summary>
+internal readonly record struct KvOffer(int Mark, long Bytes, long Fixed, int Layout)
+{
+    /// <summary>About what is sent when the first <paramref name="from"/> tokens' rows are left out.</summary>
+    public long BytesFrom(int from) => from <= 0 || from >= Mark ? Bytes : Fixed + (long)((Bytes - Fixed) * ((double)(Mark - from) / Mark));
+}
+
 /// <summary>
 /// Conversations between the memories of a cluster's servers (docs/server.md, "Conversations on every peer"): a
 /// prompt whose state another peer (<c>--peers</c>) keeps is given it over the network instead of being read again,
@@ -87,9 +95,10 @@ public sealed class KvPeers : IDisposable
 
     /// <summary>The state of the longest start of <paramref name="prompt"/> a peer keeps, when that goes far enough
     /// past the <paramref name="have"/> tokens this server has and comes quickly enough; else null, and the prompt is
-    /// read. <paramref name="rowsPerSecond"/> is how fast this server reads (0: not known yet).</summary>
-    public async Task<(int Mark, ChunkedBuffer State, string Peer)?> FetchAsync(string key, int[] prompt, int have, bool extended,
-        double rowsPerSecond, Action<string>? log, CancellationToken cancel)
+    /// read. <paramref name="rowsPerSecond"/> is how fast this server reads (0: not known yet).
+    /// <paramref name="part"/> is this server's own copy of the prompt's start, when a peer may leave its rows out.</summary>
+    internal async Task<(int Mark, ChunkedBuffer State, string Peer)?> FetchAsync(string key, int[] prompt, int have, bool extended,
+        double rowsPerSecond, Action<string>? log, CancellationToken cancel, KvOffer? part = null)
     {
         if (!Enabled || prompt.Length - have <= LeastGain || Ready() is not { Count: > 0 } peers)
         {
@@ -98,8 +107,12 @@ public sealed class KvPeers : IDisposable
         double speed = rowsPerSecond > 0 ? rowsPerSecond : AssumedRowsPerSecond;
         double patience = Math.Clamp((prompt.Length - have) / speed * 0.1, 0.3, 1.0);
         var offers = await AskAsync(peers, key, prompt, extended, TimeSpan.FromSeconds(patience), log, cancel).ConfigureAwait(false);
-        foreach (var (peer, mark, bytes) in offers.Where(o => o.Mark - have >= LeastGain).OrderByDescending(o => o.Mark))
+        foreach (var (peer, offer) in offers.Where(o => o.Offer.Mark - have >= LeastGain).OrderByDescending(o => o.Offer.Mark))
         {
+            int mark = offer.Mark;
+            // Rows laid out otherwise than this server's own, or by an older build, come whole.
+            var rest = part is { } p && p.Layout == offer.Layout ? part : null;
+            long bytes = rest is { } r ? offer.BytesFrom(r.Mark) : offer.Bytes;
             double limit = Math.Clamp((mark - have) / speed * WorthShare, 0.2, 60);
             if (Speed(peer) is > 0 and var rate && bytes / rate > limit)
             {
@@ -112,7 +125,7 @@ public sealed class KvPeers : IDisposable
                 log?.Invoke($"kv: {mark} tokens kept by {peer} are read again: no memory to receive {Mb(bytes)}");
                 continue;
             }
-            if (await StateAsync(peer, key, prompt, mark, bytes, extended, TimeSpan.FromSeconds(limit), log, cancel).ConfigureAwait(false) is { } state)
+            if (await StateAsync(peer, key, prompt, mark, offer.Bytes, extended, TimeSpan.FromSeconds(limit), log, cancel, rest).ConfigureAwait(false) is { } state)
             {
                 return (mark, state, peer);
             }
@@ -121,7 +134,7 @@ public sealed class KvPeers : IDisposable
     }
 
     /// <summary>What each peer keeps of the prompt, those with nothing or no answer left out.</summary>
-    private async Task<List<(string Peer, int Mark, long Bytes)>> AskAsync(IReadOnlyList<string> peers, string key, int[] tokens, bool extended,
+    private async Task<List<(string Peer, KvOffer Offer)>> AskAsync(IReadOnlyList<string> peers, string key, int[] tokens, bool extended,
         TimeSpan patience, Action<string>? log, CancellationToken cancel)
     {
         Interlocked.Increment(ref _asked);
@@ -137,12 +150,17 @@ public sealed class KvPeers : IDisposable
                 if (!resp.IsSuccessStatusCode)
                 {
                     Failed(peer, Refusal(resp.StatusCode), log);
-                    return (peer, 0, 0L);
+                    return (peer, default(KvOffer));
                 }
                 using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(limit.Token).ConfigureAwait(false));
                 Answered(peer);
-                int mark = doc.RootElement.GetProperty("mark").GetInt32();
-                return mark > 0 && mark < tokens.Length ? (peer, mark, doc.RootElement.GetProperty("bytes").GetInt64()) : (peer, 0, 0L);
+                var o = doc.RootElement;
+                int mark = o.GetProperty("mark").GetInt32();
+                // An older build says neither of the last two, and sends whole states whatever it is asked.
+                return mark > 0 && mark < tokens.Length
+                    ? (peer, new KvOffer(mark, o.GetProperty("bytes").GetInt64(), o.TryGetProperty("fixed", out var f) ? f.GetInt64() : 0,
+                        o.TryGetProperty("layout", out var l) ? l.GetInt32() : -1))
+                    : (peer, default(KvOffer));
             }
             catch (Exception e) when (Expected(e))
             {
@@ -150,14 +168,14 @@ public sealed class KvPeers : IDisposable
                 {
                     Failed(peer, e is OperationCanceledException ? $"no answer within {patience.TotalMilliseconds:F0} ms" : e.Message, log);
                 }
-                return (peer, 0, 0L);
+                return (peer, default(KvOffer));
             }
         })).ConfigureAwait(false);
-        return answers.Where(a => a.Item2 > 0).Select(a => (a.peer, a.Item2, a.Item3)).ToList();
+        return answers.Where(a => a.Item2.Mark > 0).Select(a => (a.peer, a.Item2)).ToList();
     }
 
     private async Task<ChunkedBuffer?> StateAsync(string peer, string key, int[] prompt, int mark, long expected, bool extended, TimeSpan within,
-        Action<string>? log, CancellationToken cancel)
+        Action<string>? log, CancellationToken cancel, KvOffer? part = null)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         limit.CancelAfter(within);
@@ -168,7 +186,8 @@ public sealed class KvPeers : IDisposable
         {
             await _transfers.WaitAsync(limit.Token).ConfigureAwait(false);
             entered = true;
-            using var ask = new HttpRequestMessage(HttpMethod.Post, Url(peer, "state", key, extended) + $"&mark={mark}")
+            using var ask = new HttpRequestMessage(HttpMethod.Post, Url(peer, "state", key, extended) + $"&mark={mark}" +
+                (part is { } p ? $"&from={p.Mark}&layout={p.Layout}" : ""))
             {
                 Content = new ByteArrayContent(Bytes(prompt.AsSpan(0, mark))),
             };
@@ -221,26 +240,46 @@ public sealed class KvPeers : IDisposable
         }
     }
 
-    /// <summary>Whether a peer keeps the first <paramref name="mark"/> of these tokens already.</summary>
-    internal async Task<string?> HolderAsync(string key, int[] tokens, int mark, bool extended, Action<string>? log, CancellationToken cancel)
+    /// <summary>What each peer keeps of these tokens already.</summary>
+    internal async Task<List<(string Peer, KvOffer Offer)>> KeptThereAsync(string key, int[] tokens, bool extended, Action<string>? log, CancellationToken cancel)
     {
         var peers = Ready();
-        return peers.Count == 0 ? null
-            : (await AskAsync(peers, key, tokens, extended, TimeSpan.FromSeconds(1), log, cancel).ConfigureAwait(false))
-                .Where(o => o.Mark >= mark).Select(o => o.Peer).FirstOrDefault();
+        return peers.Count == 0 ? [] : await AskAsync(peers, key, tokens, extended, TimeSpan.FromSeconds(1), log, cancel).ConfigureAwait(false);
     }
 
-    /// <summary>Leaves a state with the first peer that takes it; that peer, or null when none does.</summary>
-    internal async Task<string?> HandAsync(string key, int[] tokens, ChunkedBuffer state, TimeSpan age, bool extended, Action<string>? log,
-        CancellationToken cancel)
+    /// <summary>Tells every peer how far a conversation has come here: its tokens, which conversation it is (a hash, or
+    /// null) and its newest branches here. A peer that does not hear it, or is too old to know the call, keeps its copies
+    /// until they are idle: no failure.</summary>
+    internal async Task PassedAsync(string key, int[] tokens, string? session, IReadOnlyList<(int Mark, TimeSpan Age)> newest, bool extended)
     {
-        foreach (string peer in Ready())
+        string query = (session is null ? "" : $"&session={session}") +
+            (newest.Count == 0 ? "" : "&newest=" + string.Join(',', newest.Select(n => string.Create(CultureInfo.InvariantCulture, $"{n.Mark}:{n.Age.TotalSeconds:F0}"))));
+        var body = Bytes(tokens);
+        await Task.WhenAll(Ready().Select(async peer =>
+        {
+            try
+            {
+                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                using var content = new ByteArrayContent(body);
+                using var resp = await _http.PostAsync(Url(peer, "passed", key, extended) + query, content, limit.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (Expected(e))
+            {
+            }
+        })).ConfigureAwait(false);
+    }
+
+    /// <summary>Leaves a state with the first peer that takes it, or with <paramref name="only"/>; that peer, or null when none does.</summary>
+    internal async Task<string?> HandAsync(string key, int[] tokens, ChunkedBuffer state, TimeSpan age, bool extended, Action<string>? log,
+        CancellationToken cancel, string? session = null, string? only = null)
+    {
+        foreach (string peer in Ready().Where(p => only is null || p == only))
         {
             try
             {
                 using var content = new HandedState(tokens, state);
                 using var resp = await _http.PostAsync(Url(peer, "hold", key, extended) +
-                    $"&age={age.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture)}", content, cancel).ConfigureAwait(false);
+                    $"&age={age.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture)}" + (session is null ? "" : $"&session={session}"), content, cancel).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                 {
                     Answered(peer);

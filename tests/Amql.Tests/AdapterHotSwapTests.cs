@@ -879,7 +879,7 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.Null((string?)weights["not_patched"]);
 
         string rest = await reader.ReadToEndAsync();
-        Assert.Contains("[DONE]", rest);   // the reply in flight went on to its end
+        Assert.True(rest.Contains("[DONE]"), "the reply in flight did not go on to its end: " + rest[^Math.Min(rest.Length, 600)..]);
         Assert.NotEqual(f0, await Fingerprint(s, "eng"));
 
         using (var del = await s.Http.DeleteAsync("/v1/models/eng/adapters/facts"))

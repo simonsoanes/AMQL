@@ -8,7 +8,8 @@ namespace Amql.Server;
 
 /// <summary>
 /// What a peer's <see cref="KvPeers"/> calls (docs/server.md, "Conversations on every peer"): <c>POST /amql/kv/find</c>
-/// (how much of these tokens is kept here), <c>/state</c> (that state) and <c>/hold</c> (keep this one). Tokens go in the
+/// (how much of these tokens is kept here), <c>/state</c> (that state, or the rows after a start the peer has),
+/// <c>/hold</c> (keep this one) and <c>/passed</c> (a conversation has come this far there). Tokens go in the
 /// body, so no log line holds them. Management routes: the API key, or with none set a caller on this machine. They
 /// stay open while the server drains for an update, which is when its peers need them.
 /// </summary>
@@ -25,8 +26,31 @@ internal static class KvPeerRoutes
         {
             ManagementRoutes.Manager(ctx, settings);
             var tokens = await TokensAsync(ctx, null);
-            var (mark, bytes) = Batch(ctx, registry)?.Offer(tokens, Extended(ctx)) ?? default;
-            return Results.Json(new JsonObject { ["mark"] = mark, ["bytes"] = bytes });
+            var o = Batch(ctx, registry)?.Offer(tokens, Extended(ctx)) ?? default;
+            return Results.Json(new JsonObject { ["mark"] = o.Mark, ["bytes"] = o.Bytes, ["fixed"] = o.Fixed, ["layout"] = o.Layout });
+        }));
+
+        app.MapPost("/amql/kv/passed", (Delegate)(async (HttpContext ctx) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var tokens = await TokensAsync(ctx, null);
+            if (Batch(ctx, registry) is not { } batch)
+            {
+                return Results.StatusCode(204);
+            }
+            var newest = new List<(int, TimeSpan)>();
+            foreach (string item in ctx.Request.Query["newest"].ToString().Split(',', StringSplitOptions.RemoveEmptyEntries).Take(8))
+            {
+                var parts = item.Split(':');
+                if (parts.Length != 2 || !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out int mark) ||
+                    !double.TryParse(parts[1], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double seconds))
+                {
+                    throw new ApiException(400, "'newest' is mark:seconds, separated by commas");
+                }
+                newest.Add((mark, TimeSpan.FromSeconds(Math.Min(seconds, 1e6))));
+            }
+            await batch.PassedAtPeerAsync(Key(ctx), tokens, Session(ctx), newest, Extended(ctx), ctx.RequestAborted);
+            return Results.StatusCode(204);
         }));
 
         app.MapPost("/amql/kv/state", (Delegate)(async (HttpContext ctx) =>
@@ -41,7 +65,10 @@ internal static class KvPeerRoutes
             {
                 return Results.StatusCode(503);
             }
-            var state = await batch.ExportAsync(Key(ctx), tokens, Extended(ctx), ctx.RequestAborted);
+            KvOffer? part = int.TryParse(ctx.Request.Query["from"], NumberStyles.None, CultureInfo.InvariantCulture, out int from) && from > 0 &&
+                int.TryParse(ctx.Request.Query["layout"], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int layout)
+                ? new KvOffer(from, 0, 0, layout) : null;
+            var state = await batch.ExportAsync(Key(ctx), tokens, Extended(ctx), ctx.RequestAborted, part);
             if (state is null)
             {
                 return Results.StatusCode(204);
@@ -81,7 +108,7 @@ internal static class KvPeerRoutes
             var state = new ChunkedBuffer();
             await state.ReceiveAsync(ctx.Request.Body, bytes, ctx.RequestAborted);
             double age = double.TryParse(ctx.Request.Query["age"], NumberStyles.Float, CultureInfo.InvariantCulture, out double a) ? Math.Max(0, a) : 0;
-            if (!await batch.HoldAsync(Key(ctx), tokens, state, Extended(ctx), DateTime.UtcNow - TimeSpan.FromSeconds(Math.Min(age, 1e6)), ctx.RequestAborted))
+            if (!await batch.HoldAsync(Key(ctx), tokens, state, Extended(ctx), DateTime.UtcNow - TimeSpan.FromSeconds(Math.Min(age, 1e6)), ctx.RequestAborted, Session(ctx)))
             {
                 return Results.StatusCode(503);
             }
@@ -93,6 +120,8 @@ internal static class KvPeerRoutes
     private const int MostTokens = 16 << 20;
 
     private static string Key(HttpContext ctx) => ctx.Request.Query["key"].ToString();
+
+    private static string? Session(HttpContext ctx) => ctx.Request.Query["session"].ToString() is var s && KvSession.IsHash(s) ? s : null;
 
     private static bool Extended(HttpContext ctx) => ctx.Request.Query["extended"] == "1";
 

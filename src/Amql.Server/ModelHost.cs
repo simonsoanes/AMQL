@@ -836,6 +836,10 @@ public sealed record GenerationParams(
     int Seed,
     IReadOnlyList<string> Stop)
 {
+    /// <summary>Which conversation the request belongs to, when it says (<see cref="KvSession"/>): what is kept for it
+    /// is dropped once the conversation has gone on without it.</summary>
+    public string? Session { get; init; }
+
     /// <summary>Keep only the k most probable tokens before sampling (0: all).</summary>
     public int TopK { get; init; }
 
@@ -1810,6 +1814,9 @@ internal sealed partial class GenerationRun
 
     /// <summary>The LoRA beside the weights this reply runs, or null (see <see cref="GenerationParams.Lora"/>).</summary>
     public DeviceLora? Lora => _p.Lora;
+
+    /// <summary>The conversation the request says it belongs to (hashed), if it does.</summary>
+    public string? Session => _p.Session;
 
     /// <summary>How many of <see cref="Prompt"/>'s tokens were reused rather than prefilled.</summary>
     public int CachedTokens { get; set; }
@@ -3758,11 +3765,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     }
                     else
                     {
-                        _free.Remove(seq);
-                        _usedAt.Remove(seq);
-                        PublishKept();
-                        _copyIndexes.Remove(seq, out job.PreviousContext);
-                        _engine.Rewind(seq, earlier: seqAt != seq.MarkedAt);
+                        TakeKept(seq, seqAt, out job.PreviousContext);
                     }
                     reused = seq.Position;
                 }
@@ -4018,9 +4021,10 @@ internal sealed partial class BatchScheduler : IDisposable
             long free = GpuEngine.DeviceMemoryAvailable() - _engine.GrowthBytes(seq, positions), kept = _free.Sum(_engine.DeviceBytes);
             while (_free.Count > 0 && bounds.Leaves(free, kept, working: 1))
             {
-                long bytes = _engine.DeviceBytes(_free[0]);
+                var next = NextOut();
+                long bytes = _engine.DeviceBytes(next);
                 (free, kept) = (free + bytes, kept - bytes);
-                Evict(_free[0], "making room under the memory limit");
+                Evict(next, "making room under the memory limit");
             }
         }
         while (true)
@@ -4037,7 +4041,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             catch (InvalidOperationException) when (_free.Count > 0)
             {
-                Evict(_free[0], "making room for a longer prompt");
+                Evict(NextOut(), "making room for a longer prompt");
             }
         }
     }
@@ -4131,7 +4135,12 @@ internal sealed partial class BatchScheduler : IDisposable
 
     private void Complete(Job job)
     {
+        var kept = job.Seq;
         Release(job);
+        if (kept is not null)
+        {
+            TellPeers(kept, job.Run.Session);
+        }
         job.Done.TrySetResult(job.Run.Result!);
     }
 
@@ -4160,7 +4169,7 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 job.Run.Trace?.Training(_trainingTicks - trainingStart);
             }
-            Return(seq, job.Context);
+            Return(seq, job.Context, job.Run.Session);
         }
         ReturnWithout(job);
     }
@@ -4171,7 +4180,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private const int ReuseMissWorthLogging = 2048;
 
     /// <summary>A finished reply's sequence: kept for the next requests, or released.</summary>
-    private void Return(GpuSequence seq, CopyDraftIndex? context = null)
+    private void Return(GpuSequence seq, CopyDraftIndex? context = null, string? session = null)
     {
         if (PrefixReuse && _held.ContainsKey(seq) && seq.MarkedAt > 0)
         {
@@ -4188,6 +4197,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             _free.Add(seq);
             _usedAt[seq] = DateTime.UtcNow;
+            Tag(seq, session);
             TrimToBudget();
             PublishKept();
         }
@@ -4216,6 +4226,7 @@ internal sealed partial class BatchScheduler : IDisposable
         }
         _lastHousekeep = now;
         TrimToBudget();   // give cached prefixes back as active work takes the device memory
+        DropPassed();
         double idle = _paging.IdleFor(_store is not null && _paging.Pages(closing: false));
         if (idle <= 0)
         {
@@ -4250,7 +4261,7 @@ internal sealed partial class BatchScheduler : IDisposable
         int working = Volatile.Read(ref s_working);
         while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && bounds.Leaves(free, total, working))))
         {
-            var oldest = _free[0];
+            var oldest = NextOut();
             long bytes = _engine.DeviceBytes(oldest);
             bool overCap = cap > 0 && total > cap;
             total -= bytes;

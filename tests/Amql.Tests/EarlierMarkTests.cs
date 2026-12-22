@@ -120,6 +120,113 @@ public class EarlierMarkTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>A copy that stands behind another is taken on with the rows between them, and is then the same.</summary>
+    [Theory]
+    [InlineData("qwen3", false, "f32", 0)]
+    [InlineData("qwen3_5-gdn", false, "fp16", 0)]
+    [InlineData("qwen3_5-gdn", true, "f32", 0)]
+    [InlineData("qwen3_5-gdn", true, "nvfp4", 0)]
+    [InlineData("qwen3_5-gdn", true, "nvfp4", 100)]
+    [InlineData("qwen3_5-gdn", true, "nvfp4", 450)]   // the exact rows end between the marks
+    public void A_Copy_Behind_Is_Extended_In_Place(string family, bool mtp, string kv, int exact)
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            output.WriteLine("skipped: no CUDA device");
+            return;
+        }
+        const int early = 300, late = 1200, length = 1300;
+        string saved = GpuEngine.RequestedKvFormat;
+        GpuEngine.RequestedKvFormat = kv;
+        try
+        {
+            using var dir = new TempDir();
+            using var container = Vindex3Container.Open(Encode(dir, family, mtp));
+            using var store = container.CreateOperandStore();
+            var plan = Planner.Plan(container, "target", store);
+            var (ids, _) = ArchZooTests.Golden(family);
+            int[] text = Enumerable.Range(0, length).Select(i => ids[(i * 7 + i / 50) % ids.Length]).ToArray();
+            using var host = new DecodeSession(plan, store);
+            host.Prefill(new[] { ids[0] });
+            var engine = host.DeviceEngine()!;
+            engine.ExactPrefill = true;
+            Assert.True(engine.ExtendsMarks);
+            GpuSequence At(int position, int rows)
+            {
+                var s = engine.NewSequence();
+                engine.SetExactRows(s, rows, f16: true);
+                engine.Prefill(s, text.AsSpan(0, early));
+                engine.Mark(s);
+                if (position > early)
+                {
+                    engine.Prefill(s, text.AsSpan(early, position - early));
+                    engine.Mark(s, keepEarlier: true);
+                }
+                return s;
+            }
+            float[] Rest(GpuSequence s)
+            {
+                engine.Prefill(s, text.AsSpan(s.Position));
+                return engine.Step(new[] { s }, new[] { text[5] })[0];
+            }
+            static byte[] All(MemoryStream s) => s.ToArray();
+
+            var ahead = At(late, exact);
+            MemoryStream part = new(), whole = new();
+            engine.SaveMark(ahead, part, from: early);
+            engine.SaveMark(ahead, whole);
+            Assert.Equal((early, 0), (GpuEngine.MarkFrom(part), GpuEngine.MarkFrom(whole)));
+            output.WriteLine($"{part.Length} of {whole.Length} bytes");
+            Assert.True(part.Length < whole.Length);
+            Assert.Equal(whole.Length, engine.MarkBytes(ahead));
+            var expected = Rest(ahead);
+
+            var behind = At(early, exact);
+            engine.ExtendMark(behind, part);
+            Assert.Equal((early, late, late), (behind.EarlierMarkedAt, behind.MarkedAt, behind.Position));
+            var again = new MemoryStream();
+            engine.SaveMark(behind, again);
+            if (kv != "nvfp4")   // whose rows have padding no one writes
+            {
+                Assert.Equal(All(whole), All(again));
+            }
+            Assert.Equal(expected, Rest(behind));
+            engine.Rewind(behind);
+            Assert.Equal(expected, Rest(behind));
+            // And back at the mark it stood on.
+            engine.Rewind(behind, earlier: true);
+            Assert.Equal(early, behind.Position);
+            Assert.Equal(expected, Restart(behind));
+            float[] Restart(GpuSequence s)
+            {
+                engine.Prefill(s, text.AsSpan(early, late - early));
+                return Rest(s);
+            }
+
+            // Cut short on the way, or for another place: refused, and the copy is as it was.
+            engine.Rewind(behind);
+            Assert.Throws<EndOfStreamException>(() => engine.ExtendMark(behind, new MemoryStream(All(part)[..(int)(part.Length * 2 / 3)])));
+            Assert.Equal(early, behind.Position);
+            Assert.Equal(expected, Restart(behind));
+            Assert.Throws<InvalidOperationException>(() => engine.ExtendMark(behind, part));   // not at its mark
+            var elsewhere = engine.NewSequence();
+            engine.SetExactRows(elsewhere, exact, f16: true);
+            engine.Prefill(elsewhere, text.AsSpan(0, early - 1));
+            engine.Mark(elsewhere);
+            Assert.Throws<InvalidDataException>(() => engine.ExtendMark(elsewhere, part));
+            Assert.Throws<InvalidDataException>(() => engine.RestoreMark(part));
+            if (kv == "nvfp4")
+            {
+                Assert.Throws<InvalidDataException>(() => engine.ExtendMark(At(early, exact + 37), part));
+            }
+        }
+        finally
+        {
+            GpuEngine.RequestedKvFormat = saved;
+        }
+    }
+
     [Fact]
     public void The_Late_Mark_Is_After_The_Newest_Message()
     {

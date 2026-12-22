@@ -1722,6 +1722,7 @@ public sealed partial class GpuEngine : IDisposable
     }
 
     // A saved mark's header: its position, whether the drafter kept up, the exact rows.
+    // Byte 7 is 1 for a part (SaveMark's from): the first row it holds follows the header, in four bytes.
     private const int MarkHeader = 16;
 
     // The windowed rows a mark needs, however far the caches have slid since.
@@ -1791,8 +1792,14 @@ public sealed partial class GpuEngine : IDisposable
     /// written to <paramref name="to"/> is the record of where (see GpuEngine.Paging.cs).</para>
     /// <para>With <paramref name="earlier"/>, the mark kept beside the last one. The sequence is left as it was either
     /// way, both its marks included. Not on a distributed engine.</para>
-    public void SaveMark(GpuSequence seq, Stream to, bool earlier = false)
+    /// <para><paramref name="from"/>: leave out the cache rows before that position, for a sequence elsewhere that
+    /// stands there after the same tokens (<see cref="ExtendMark"/>); only where <see cref="ExtendsMarks"/>.</para>
+    public void SaveMark(GpuSequence seq, Stream to, bool earlier = false, int from = 0)
     {
+        if (from > 0 && !ExtendsMarks)
+        {
+            throw new InvalidOperationException("this engine saves whole marks only");
+        }
         if (earlier)
         {
             RefuseDistributed("saving the earlier of two marks");
@@ -1803,7 +1810,7 @@ public sealed partial class GpuEngine : IDisposable
             seq.SwapMarks();
             try
             {
-                SaveMarkCore(seq, to);
+                SaveMarkCore(seq, to, from);
             }
             finally
             {
@@ -1816,10 +1823,156 @@ public sealed partial class GpuEngine : IDisposable
             ShardSaveMark(seq, to);
             return;
         }
-        SaveMarkCore(seq, to);
+        SaveMarkCore(seq, to, from);
     }
 
-    private void SaveMarkCore(GpuSequence seq, Stream to)
+    /// <summary>Whether a saved mark can be a part, put on a sequence that has the rows before it: not where the
+    /// caches slide, are spread over nodes or have an indexer's rows beside them.</summary>
+    public bool ExtendsMarks => _visits is null && _shard is null && _window == 0 && !HasIndex;
+
+    /// <summary>How a sequence's first rows are kept, for <see cref="SameLayout"/>.</summary>
+    public static int LayoutOf(GpuSequence seq) => ExactSpec(seq);
+
+    /// <summary>Whether two sequences' rows before <paramref name="at"/> are stored alike.</summary>
+    public bool SameLayout(int a, int b, int at)
+    {
+        if (!_kvFp4 || _kvAllF16)
+        {
+            return true;
+        }
+        const int F16 = 1 << 30;
+        int x = Math.Min(at, a & ~F16), y = Math.Min(at, b & ~F16);
+        return x == y && (x == 0 || (a & F16) == (b & F16));
+    }
+
+    /// <summary>The bytes of a saved mark that do not grow with its rows: the recurrent state and the drafter's.</summary>
+    public long MarkFixedBytes(GpuSequence seq, bool earlier = false) =>
+        MarkBytes(seq, earlier) - CacheRowBytes(seq, Math.Max(0, earlier ? seq.EarlierMarkedAt : seq.MarkedAt));
+
+    // The drafter's row of a mark's last position is written with the token after it: a copy that stands at a mark
+    // does not have it, so a part from there brings it.
+    private static int MtpRowsAt(int mark) => Math.Max(0, mark - 1);
+
+    private long CacheRowBytes(GpuSequence seq, long rows)
+    {
+        long bytes = _mtp is null ? 0 : 2 * MtpKvBytes(rows, seq);
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            bytes += _layers[i].Plan.Attention is not null && !Windowed(i) ? 2 * KvBytes(i, rows, seq) : 0;
+        }
+        return bytes;
+    }
+
+    /// <summary>The position a saved mark's rows begin at (0: a whole one). The stream is left at its start.</summary>
+    public static int MarkFrom(Stream state)
+    {
+        var head = new byte[MarkHeader + 4];
+        state.Position = 0;
+        int read = state.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
+        state.Position = 0;
+        return read == head.Length && head[7] == 1 ? BitConverter.ToInt32(head, MarkHeader) : 0;
+    }
+
+    /// <summary>Takes a sequence that stands at its mark on to a later one, from the part <see cref="SaveMark"/>
+    /// wrote after the same tokens: the rows between the two and the state at the later, which becomes its mark, with
+    /// the one it had beside it. Refused (<see cref="InvalidDataException"/>) when the part begins elsewhere or its
+    /// rows are laid out otherwise; on any failure the sequence is left at the mark it had.</summary>
+    public void ExtendMark(GpuSequence seq, Stream part)
+    {
+        if (!ExtendsMarks)
+        {
+            throw new InvalidOperationException("this engine restores whole marks only");
+        }
+        Live(seq);
+        if (seq.Position <= 0 || seq.Position != seq.MarkedAt || seq.RopeDelta != 0)
+        {
+            throw new InvalidOperationException("the sequence is not at a mark that can be extended");
+        }
+        int from = MarkFrom(part), here = seq.Position;
+        var head = new byte[MarkHeader + 4];
+        part.ReadExactly(head);
+        int at = BitConverter.ToInt32(head, 0);
+        int layout = BitConverter.ToInt32(head, 8) | (head[5] != 0 ? 1 << 30 : 0);
+        if (from != here || at <= from || head[6] != 0 != seq.Extended || !SameLayout(layout, ExactSpec(seq), at))
+        {
+            throw new InvalidDataException($"the part from {from} to {at} does not go on from this sequence at {here}");
+        }
+        try
+        {
+            if (EnsureKv(seq, at + 1))
+            {
+                _graphReady = false;
+            }
+            Check(Native.amqe_sync(_engine), "extend mark");
+            var buffer = new byte[16 << 20];
+            var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+            try
+            {
+                void In(IntPtr device, long bytes)
+                {
+                    for (long done = 0; done < bytes;)
+                    {
+                        int n = (int)Math.Min(buffer.Length, bytes - done);
+                        part.ReadExactly(buffer, 0, n);
+                        Check(Native.amqe_upload(_engine, device + (nint)done, handle.AddrOfPinnedObject(), (nuint)n), "extend mark");
+                        done += n;
+                    }
+                }
+                for (int i = 0; i < _layers.Length; i++)
+                {
+                    if (_layers[i].Plan.Attention is not null)
+                    {
+                        long skip = KvBytes(i, from, seq), rows = KvBytes(i, at, seq) - skip;
+                        In(seq.K[i] + (nint)skip, rows);
+                        In(seq.V[i] + (nint)skip, rows);
+                    }
+                    if (seq.State[i] != IntPtr.Zero)
+                    {
+                        In(seq.State[i], _layers[i].StateBytes);
+                        if (_layers[i].ConvHistoryBytes > 0)
+                        {
+                            In(seq.Conv[i], _layers[i].ConvHistoryBytes);
+                        }
+                    }
+                    if (seq.NgramTok[i] != IntPtr.Zero)
+                    {
+                        var ng = _layers[i].Ngram!;
+                        In(seq.NgramTok[i], ng.TokBytes);
+                        In(seq.NgramConv[i], ng.ConvBytes);
+                    }
+                }
+                if (_mtp is not null)
+                {
+                    long skip = MtpKvBytes(MtpRowsAt(from), seq), rows = MtpKvBytes(at, seq) - skip;
+                    In(seq.MtpK + (nint)skip, rows);
+                    In(seq.MtpV + (nint)skip, rows);
+                    In(seq.MtpPending, MtpWidth * 4L);
+                }
+            }
+            finally
+            {
+                handle.Free();
+            }
+            seq.MtpValid = _mtp is not null && head[4] != 0;   // a block drafter's caches do not travel
+            if (_block is not null)
+            {
+                seq.BlockBase = at;   // and begin again here: they were never given the rows between the marks
+            }
+            seq.VerifyRows = 0;
+            UploadPos(seq.Pos, at, ExactSpec(seq), ropeDelta: seq.RopeDelta);
+            UploadWinPos(seq, at);
+            Check(Native.amqe_sync(_engine), "extend mark");
+            seq.Position = at;
+            Mark(seq, keepEarlier: true);
+        }
+        catch when (seq.Position == here)
+        {
+            Rewind(seq);
+            throw;
+        }
+    }
+
+    private void SaveMarkCore(GpuSequence seq, Stream to, int from = 0)
     {
         if (_visits is not null)
         {
@@ -1832,7 +1985,16 @@ public sealed partial class GpuEngine : IDisposable
         }
         Check(Native.amqe_sync(_engine), "save mark");
         int at = seq.MarkedAt;
-        var head = new byte[MarkHeader];
+        if (from < 0 || from >= at)
+        {
+            throw new ArgumentOutOfRangeException(nameof(from), $"a part of a mark at {at} cannot begin at {from}");
+        }
+        var head = new byte[MarkHeader + (from > 0 ? 4 : 0)];
+        if (from > 0)
+        {
+            head[7] = 1;
+            BitConverter.TryWriteBytes(head.AsSpan(MarkHeader, 4), from);
+        }
         BitConverter.TryWriteBytes(head.AsSpan(0, 4), at);
         head[4] = (byte)(seq.MarkMtpValid ? 1 : 0);
         BitConverter.TryWriteBytes(head.AsSpan(8, 4), seq.ExactRows);
@@ -1865,8 +2027,9 @@ public sealed partial class GpuEngine : IDisposable
                 }
                 else if (_layers[i].Plan.Attention is { } attn)
                 {
-                    Out(seq.K[i], KvBytes(i, at, seq));
-                    Out(seq.V[i], KvBytes(i, at, seq));
+                    long skip = KvBytes(i, from, seq), rows = KvBytes(i, at, seq) - skip;
+                    Out(seq.K[i] + (nint)skip, rows);
+                    Out(seq.V[i] + (nint)skip, rows);
                 }
                 IndexMarkRows(seq, i, at, Out);   // a block-sparse indexer's rows; nothing without one
                 if (seq.State[i] != IntPtr.Zero)
@@ -1886,8 +2049,9 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (_mtp is not null)
             {
-                Out(seq.MtpK, MtpKvBytes(at, seq));
-                Out(seq.MtpV, MtpKvBytes(at, seq));
+                long skip = MtpKvBytes(MtpRowsAt(from), seq), rows = MtpKvBytes(at, seq) - skip;
+                Out(seq.MtpK + (nint)skip, rows);
+                Out(seq.MtpV + (nint)skip, rows);
                 if (seq.MarkMtpPending != IntPtr.Zero)
                 {
                     Out(seq.MarkMtpPending, MtpWidth * 4L);
@@ -1940,6 +2104,10 @@ public sealed partial class GpuEngine : IDisposable
         if (at <= 0)
         {
             throw new InvalidDataException("a saved mark at position 0");
+        }
+        if (head[7] != 0)
+        {
+            throw new InvalidDataException("a part of a saved mark, for a sequence that has the rows before it");
         }
         int rows = BitConverter.ToInt32(head, 8);
         if (exactRows is { } want && _kvFp4 && !_kvAllF16)

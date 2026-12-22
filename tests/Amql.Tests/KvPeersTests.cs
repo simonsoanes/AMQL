@@ -392,6 +392,168 @@ public sealed class KvPeersServerTests : IDisposable
         Assert.Equal(Bytes(sent!), Bytes(held!));
     }
 
+    private static readonly string Session = KvSession.Hash("one"), Other = KvSession.Hash("two");
+
+    private static GenerationResult Say(Node node, List<ChatMessage> talk, string? session) =>
+        node.Host.Generator!.Generate(node.Host.Generator.EncodePrompt(talk, false), Greedy with { Session = session }, null, CancellationToken.None);
+
+    private static async Task Until(Func<bool> done, string what)
+    {
+        for (int i = 0; i < 500 && !done(); i++)
+        {
+            await Task.Delay(20);
+        }
+        Assert.True(done(), what);
+    }
+
+    private static string Show(Node node) => string.Join(", ", node.Batch.KeptCopies.Select(k => $"{k.MarkedAt}{(k.Passed ? " passed" : "")}"));
+
+    /// <summary>Taking turns at two servers: each has its own copy extended with the other's rows alone, and lets it go when
+    /// the conversation stays with the other.</summary>
+    [Theory]
+    [InlineData("f32")]
+    [InlineData("nvfp4")]
+    public async Task Each_Server_Extends_Its_Copy_And_Lets_Go_Of_It(string kv)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        GpuEngine.RequestedKvFormat = kv;
+        await using var a = await Start();
+        await using var b = await Start("secret", a.Url);
+        a.Settings.PeerList.Set([b.Url]);
+        using (var http = new HttpClient())   // see A_Peer_With_The_Start_Is_Handed_The_Rest
+        {
+            await http.GetAsync(a.Url + "/health");
+        }
+        var nodes = new[] { a, b };
+        List<ChatMessage> talk = [new("system", Words(30, 1)), new("user", Words(60, 2))];
+        Say(a, talk, Session);
+        for (int turn = 1; turn <= 2; turn++)
+        {
+            talk.Add(new("assistant", "It is noted."));
+            talk.Add(new("user", Words(90, 100 * turn)));
+            var node = nodes[turn % 2];
+            long whole = nodes[(turn + 1) % 2].Batch.Offer(node.Host.Generator!.EncodePrompt(talk, false), false).Bytes;
+            long before = (long)node.Status["fetched_bytes"]!;
+            var r = Say(node, talk, Session);
+            long came = (long)node.Status["fetched_bytes"]! - before;
+            _output.WriteLine($"{kv} turn {turn}: {r.CachedTokens} of {r.PromptTokens} tokens, {came} of {whole} bytes; a: {Show(a)}; b: {Show(b)}");
+            Assert.True(turn == 1 ? came == whole : came > 0 && came < whole * 0.8, $"{came} of {whole}");
+            Assert.Single(node.Batch.KeptCopies);   // extended, not beside the old one
+            Assert.Equal(ReadWhole(node, talk), r.Tokens);
+        }
+        var saved = BatchScheduler.PassedAfter;
+        try
+        {
+            await Until(() => b.Batch.KeptCopies.Any(k => k.Passed), "b does not hear that a went on");
+            Assert.All(a.Batch.KeptCopies, k => Assert.False(k.Passed));
+            BatchScheduler.PassedAfter = TimeSpan.Zero;
+            await Until(() => b.Batch.KeptCopies.Length == 0, "b keeps a copy the conversation left");
+            Assert.Single(a.Batch.KeptCopies);
+        }
+        finally
+        {
+            BatchScheduler.PassedAfter = saved;
+        }
+    }
+
+    /// <summary>An update hands the peer the rows it does not have, when it has the start.</summary>
+    [Fact]
+    public async Task A_Peer_With_The_Start_Is_Handed_The_Rest()
+    {
+        if (!_run)
+        {
+            return;
+        }
+        await using var b = await Start();
+        await using var a = await Start("secret", b.Url);
+        // The first request a test process makes can take longer than a peer is given to answer.
+        using (var http = new HttpClient())
+        {
+            await http.GetAsync(b.Url + "/health");
+        }
+        a.Settings.PeerList.Set([]);
+        var talk = Talk(2);
+        Say(b, talk);
+        Say(a, talk);
+        a.Settings.PeerList.Set([b.Url]);
+        for (int turn = 0; turn < 2; turn++)
+        {
+            Next(talk, turn + 20);
+            Say(a, talk, Session);
+        }
+        Assert.Single(b.Batch.KeptCopies);
+        var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        a.Batch.Configure(KvPaging.Defaults, null, log.Enqueue);
+        Assert.Equal(1, await a.Registry.HandConversationsToPeersAsync(TimeSpan.FromSeconds(10)));
+        _output.WriteLine(string.Join("\n", log));
+        Assert.Contains(log, l => l.Contains(" to ") && l.Contains("for a peer"));
+        Assert.Single(b.Batch.KeptCopies);
+        Next(talk, 90);
+        int length = a.Host.Generator!.EncodePrompt(talk, false).Length;
+        var r = Say(b, talk, Session);
+        Assert.True(r.CachedTokens > length - 600, $"{r.CachedTokens} of {length}");
+        Assert.Equal(ReadWhole(b, talk), r.Tokens);
+    }
+
+    [Fact]
+    public async Task What_A_Conversation_Left_Is_Dropped_And_Its_Branches_Stay()
+    {
+        if (!_run)
+        {
+            return;
+        }
+        await using var a = await Start();
+        List<ChatMessage> Open(int words, int salt) => [new("system", "Be brief."), new("user", Words(words, salt))];
+        var main = Open(230, 1);
+        Say(a, main, Session);
+        // Short calls under the same conversation, and another conversation: the long one stays.
+        for (int i = 0; i < 4; i++)
+        {
+            Say(a, Open(40, 50 + i), Session);
+            Say(a, Open(240, 70 + i), Other);
+        }
+        _output.WriteLine(Show(a));
+        int Length(List<ChatMessage> t) => a.Host.Generator!.EncodePrompt(t, false).Length;
+        bool Has(List<ChatMessage> t, bool passed) => a.Batch.KeptCopies.Any(k => k.Passed == passed && Math.Abs(k.MarkedAt - Length(t)) < 24);
+        Assert.True(Has(main, passed: false));
+        // Its history rewritten once: the old one is its second branch still. Twice: it has been left.
+        var second = Open(180, 2);
+        Say(a, second, Session);
+        Assert.True(Has(main, passed: false), Show(a));
+        var third = Open(170, 3);
+        Say(a, third, Session);
+        _output.WriteLine(Show(a));
+        Assert.True(Has(main, passed: true), Show(a));
+        Assert.True(Has(second, passed: false) && Has(third, passed: false), Show(a));
+        // Used again before it goes, it is one of the branches again.
+        Next(main, 9);
+        Assert.True(Say(a, main, Session).CachedTokens > 0);
+        Assert.True(Has(main, passed: false), Show(a));
+        // The same requests without a name: nothing is told apart, nothing is dropped.
+        await using var plain = await Start();
+        Say(plain, Open(300, 1));
+        Say(plain, Open(200, 2));
+        Say(plain, Open(190, 3));
+        Assert.Equal(3, plain.Batch.KeptCopies.Length);
+        Assert.DoesNotContain(plain.Batch.KeptCopies, k => k.Passed);
+    }
+
+    [Fact]
+    public void A_Conversation_Is_Named_By_Its_Header()
+    {
+        var headers = new Microsoft.AspNetCore.Http.HeaderDictionary();
+        Assert.Null(KvSession.Of(headers));
+        headers["X-Conversation-Id"] = "c";
+        Assert.Equal(KvSession.Hash("c"), KvSession.Of(headers));
+        headers["X-Session-Affinity"] = " s ";
+        Assert.Equal(KvSession.Hash("s"), KvSession.Of(headers));
+        Assert.True(KvSession.IsHash(KvSession.Hash("s")));
+        Assert.False(KvSession.IsHash("s"));
+    }
+
     private static byte[] Bytes(Stream state)
     {
         var copy = new MemoryStream();
@@ -428,7 +590,7 @@ public sealed class KvPeersServerTests : IDisposable
         Assert.Equal(0, Say(b, Talk(2)).CachedTokens);
         Assert.False(b.Registry.KvPeers!.Any);
         using var http = new HttpClient();
-        foreach (string what in new[] { "find", "state", "hold" })
+        foreach (string what in new[] { "find", "state", "hold", "passed" })
         {
             using var resp = await http.PostAsync($"{a.Url}/amql/kv/{what}?key={a.Batch.PeerKey}", new ByteArrayContent(new byte[8]));
             Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
