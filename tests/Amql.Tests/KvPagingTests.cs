@@ -302,6 +302,52 @@ public class KvPagingTests
         }
     }
 
+    [Fact]
+    public void Kept_For_Restarts_Only_Writes_When_The_Model_Closes()
+    {
+        var saved = (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled);
+        try
+        {
+            (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled) = (null, false, true);
+            var restart = KvPaging.For("a", "/models/a", null);
+            Assert.Equal(Path.GetFullPath("/models/a/kv-cache"), restart.DiskDir);
+            Assert.True(restart.RestartOnly);
+            Assert.False(restart.Pages(closing: false));
+            Assert.True(restart.Pages(closing: true));
+            Assert.Equal(16L << 30, restart.DiskBudget);
+            Assert.Equal(5, (restart with { DiskBudgetBytes = 5 }).DiskBudget);
+            // A disk tier writes at any time, whatever the restart setting says.
+            Assert.False(KvPaging.For("a", "/models/a", "/own").RestartOnly);
+            KvPaging.DiskEnabled = true;
+            var tier = KvPaging.For("a", "/models/a", null);
+            Assert.True(tier.Pages(closing: false));
+            Assert.Equal(1L << 30, tier.DiskBudget);
+            (KvPaging.DiskEnabled, KvPaging.RestartEnabled) = (false, false);
+            Assert.False(KvPaging.For("a", "/models/a", null).Pages(closing: true));
+        }
+        finally
+        {
+            (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled) = saved;
+        }
+    }
+
+    /// <summary>A state is only good under the LoRAs that were in the weights when it was made.</summary>
+    [Fact]
+    public void A_State_Names_The_Loras_It_Was_Made_Under()
+    {
+        using var dir = new TempDir();
+        string a = Directory.CreateDirectory(Path.Combine(dir.Path, "a")).FullName, b = Directory.CreateDirectory(Path.Combine(dir.Path, "b")).FullName;
+        File.WriteAllText(Path.Combine(a, "w"), "1");
+        File.WriteAllText(Path.Combine(b, "w"), "22");
+        Assert.Equal("", ModelHost.LoraKey(null));
+        Assert.Equal("", ModelHost.LoraKey([]));
+        string one = ModelHost.LoraKey([new LoraSpec(a, 1f)]);
+        Assert.Equal(one, ModelHost.LoraKey([new LoraSpec(a, 1f)]));
+        Assert.NotEqual(one, ModelHost.LoraKey([new LoraSpec(a, 0.5f)]));
+        Assert.NotEqual(one, ModelHost.LoraKey([new LoraSpec(b, 1f)]));
+        Assert.NotEqual(ModelHost.LoraKey([new LoraSpec(a, 1f), new LoraSpec(b, 1f)]), one);
+    }
+
     /// <summary>The reserve is for replies that are running: with none, a kept conversation that fills the
     /// device stays for its next turn instead of being read again from its first token.</summary>
     [Fact]

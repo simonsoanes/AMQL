@@ -188,7 +188,7 @@ public sealed partial class ModelHost : IDisposable
             // own disk (docs/tensor-parallel.md, "KV paging across nodes"); its geometry names the
             // cluster's formation, so records of an earlier formation are deleted as stale at load.
             var store = paging.DiskDir is { } dir
-                ? new KvPageStore(dir, KvPageStore.Fingerprint(path, batch.MarkGeometry), paging.DiskBudgetBytes, paging.ExpireSeconds, Log)
+                ? new KvPageStore(dir, KvPageStore.Fingerprint(path, batch.MarkGeometry + LoraKey(loras)), paging.DiskBudget, paging.ExpireSeconds, Log)
                 : null;
             batch.Configure(paging, store, Log);
             if (host.Notes is List<string> kvNotes && (batch.KvFormat.Format != "f32" || batch.KvFormat.Refusal is not null))
@@ -203,10 +203,11 @@ public sealed partial class ModelHost : IDisposable
             }
             if (store is not null && host.Notes is List<string> notes)
             {
-                notes.Add($"prompt state pages out to {store.Folder} after {paging.IdleFor(disk: true):F0} s idle " +
-                               $"(up to {paging.DiskBudgetBytes / (1024.0 * 1024 * 1024):F1} GiB, deleted after {paging.ExpireSeconds:F0} s)");
+                notes.Add((paging.RestartOnly ? $"kept prompt state goes to {store.Folder} when the model closes, for after a restart "
+                               : $"prompt state pages out to {store.Folder} after {paging.IdleFor(disk: true):F0} s idle ") +
+                               $"(up to {paging.DiskBudget / (1024.0 * 1024 * 1024):F1} GiB, deleted after {paging.ExpireSeconds:F0} s)");
             }
-            if (OpenPrefixStore(id, path, batch, adapters, paging, distributed, Log) is { } prefixNote && host.Notes is List<string> prefixNotes)
+            if (OpenPrefixStore(id, path, batch, adapters, paging, LoraKey(loras), distributed, Log) is { } prefixNote && host.Notes is List<string> prefixNotes)
             {
                 prefixNotes.Add(prefixNote);
             }
@@ -223,6 +224,20 @@ public sealed partial class ModelHost : IDisposable
         loaded.Refingerprint();
         return loaded;
     }
+
+    /// <summary>What a saved state depends on from the LoRAs added to the weights at load ("" without any, so states
+    /// saved before this was recorded still restore): each one's files and weight, in order.</summary>
+    internal static string LoraKey(IReadOnlyList<LoraSpec>? loras) => loras is not { Count: > 0 } ? "" : ";lora-" + string.Join("+", loras.Select(l =>
+    {
+        string full = System.IO.Path.GetFullPath(l.Path);
+        string folder = Directory.Exists(full) ? full : System.IO.Path.GetDirectoryName(full)!;
+        return KvPageStore.Fingerprint(folder, System.IO.Path.GetFileName(full)) + "x" + l.Weight.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+    }));
+
+    /// <summary>Writes the conversations kept in GPU memory to disk for the process that takes over, when the model keeps
+    /// them (<c>--kv-restart</c> or the disk tier). They leave GPU memory; a prompt that comes back here meanwhile
+    /// loads them as one after the restart does. Returns how many were written.</summary>
+    public int SaveKept() => Generator?.Batch?.SaveKept() ?? 0;
 
     /// <summary>
     /// The patch a model spread across nodes is formed under for its LoRA adapters (null for none): each read, checked
@@ -4165,7 +4180,7 @@ internal sealed partial class BatchScheduler : IDisposable
         }
         _lastHousekeep = now;
         TrimToBudget();   // give cached prefixes back as active work takes the device memory
-        double idle = _paging.IdleFor(_store is not null);
+        double idle = _paging.IdleFor(_store is not null && _paging.Pages(closing: false));
         if (idle <= 0)
         {
             return;
@@ -4209,8 +4224,9 @@ internal sealed partial class BatchScheduler : IDisposable
     }
 
     /// <summary>Takes a kept sequence out of GPU memory: to disk first when
-    /// the model has a disk tier and the state is worth loading back.</summary>
-    private void Evict(GpuSequence seq, string why, bool page = true)
+    /// the model has a disk tier (or keeps its state across restarts and is
+    /// <paramref name="closing"/>) and the state is worth loading back.</summary>
+    private void Evict(GpuSequence seq, string why, bool page = true, bool closing = false)
     {
         _free.Remove(seq);
         var usedAt = _usedAt.Remove(seq, out var t) ? t : DateTime.UtcNow;
@@ -4222,7 +4238,7 @@ internal sealed partial class BatchScheduler : IDisposable
         try
         {
             // A sequence that ran a LoRA beside the weights is released, never paged: stored states are the weights' alone.
-            if (page && _store is { } store && held is not null && GpuEngine.LoraOf(seq) is null &&
+            if (page && _paging.Pages(closing) && _store is { } store && held is not null && GpuEngine.LoraOf(seq) is null &&
                 seq.MarkedAt >= _paging.MinPageTokens && held.Length >= seq.MarkedAt)
             {
                 var state = new ChunkedBuffer();
@@ -4280,6 +4296,32 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>Whether the batch thread has stopped (after <see cref="Dispose"/>): only then may the engine be freed.</summary>
     public bool Stopped => !_thread.IsAlive;
 
+    /// <summary>Every kept conversation to disk now, between two of the batch's iterations, each on the disk before the
+    /// next is read from the device (so they are never all in host memory). Returns how many the store holds of them.
+    /// None for a distributed model: its pages go with the cluster's memberships.</summary>
+    internal int SaveKept()
+    {
+        if (_store is not { } store || _engine.IsDistributed)
+        {
+            return 0;
+        }
+        int saved = 0;
+        Guest(() => saved = SaveKeptNow(store, "handed to the successor"), share: 1.0);
+        return saved;
+    }
+
+    private int SaveKeptNow(KvPageStore store, string why)
+    {
+        long before = store.PagedOut;
+        // Oldest first: past the disk budget it is the newest that stay.
+        foreach (var seq in _free.OrderBy(s => _usedAt[s]).ToList())
+        {
+            Evict(seq, why, closing: true);
+            store.Flush();
+        }
+        return (int)(store.PagedOut - before);
+    }
+
     public void Dispose()
     {
         _waiting.CompleteAdding();
@@ -4287,9 +4329,13 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             // The batch thread has stopped: what is kept goes to disk, for after a restart. Not a
             // distributed model's: its pages go with the cluster's memberships when it is released.
+            if (_store is { } store && !_engine.IsDistributed)
+            {
+                SaveKeptNow(store, "shutting down");
+            }
             foreach (var seq in _free.ToList())
             {
-                Evict(seq, "shutting down", page: !_engine.IsDistributed);
+                Evict(seq, "shutting down", page: false);
             }
         }
         _store?.Dispose();

@@ -296,6 +296,7 @@ for (int i = 0; i < args.Length; i++)
             break;
         }
         case "--kv-disk": KvPaging.DiskEnabled = true; break;
+        case "--kv-restart": KvPaging.RestartEnabled = true; break;
         case "--kv-exact-format":
         {
             string v = Next().ToLowerInvariant();
@@ -745,9 +746,13 @@ for (int i = 0; i < args.Length; i++)
                   --kv-gpu-budget GB  GPU memory unused kept state may hold (default 4); oldest leave first
                   --kv-disk     page released state out to disk (default off), each model to kv-cache in its
                                 container; a later prompt that starts the same way loads it instead of prefilling
+                  --kv-restart  keep conversations across a restart (default off): what is in GPU memory is written
+                                to kv-cache in each model's container when the server stops or hands over to an
+                                update, and loaded back instead of prefilling; nothing is written while it serves
                   --kv-dir DIR  page out under DIR/<model id> instead (turns --kv-disk on; "kv_dir" per model
                                 in --config names a model's own folder)
-                  --kv-disk-budget GB  disk each model's paged-out state may take (default 1); oldest deleted first
+                  --kv-disk-budget GB  disk each model's paged-out state may take (default 1; 16 with --kv-restart
+                                alone); oldest deleted first
                   --kv-expire S seconds after its last use paged-out state is deleted (default 1800; 0 never)
                   --prefix-disk on|off  keep a few frequent system blocks (system prompt and tools, 1,024+ tokens)
                                 on disk as engine state, written only once the same block has come 3 times, and

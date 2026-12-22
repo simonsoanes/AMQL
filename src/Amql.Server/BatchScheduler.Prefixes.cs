@@ -16,7 +16,7 @@ public sealed partial class ModelHost
     /// <summary>Opens a batching model's frequent-prefix store, when the server has a folder for it; the
     /// load note to show, or null. Never inside the container, never for a distributed model.</summary>
     private static string? OpenPrefixStore(string id, string path, BatchScheduler batch, IReadOnlyList<string>? adapters, KvPaging paging,
-        bool distributed, Action<string> log)
+        string loraKey, bool distributed, Action<string> log)
     {
         var settings = PrefixDisk.Defaults;
         if (settings.FolderFor(id) is not { } dir)
@@ -34,7 +34,7 @@ public sealed partial class ModelHost
         }
         try
         {
-            string key = PrefixStore.KeyOf(KvPageStore.Fingerprint(path, batch.MarkGeometry),
+            string key = PrefixStore.KeyOf(KvPageStore.Fingerprint(path, batch.MarkGeometry + loraKey),
                 (adapters ?? []).Select(a => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(a).TrimEnd('/', '\\'))),
                 paging.ExactF16, paging.ExactPrefix);
             var store = new PrefixStore(dir, key, settings, log);

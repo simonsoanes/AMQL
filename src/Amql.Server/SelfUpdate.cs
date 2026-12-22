@@ -226,6 +226,12 @@ internal static class SelfUpdate
             {
                 run.Say($"{micro} micromodel(s) checkpointed and closed for the successor");
             }
+            // conversations kept in GPU memory reach the disk before the successor looks for them
+            var saving = System.Diagnostics.Stopwatch.StartNew();
+            if (await Task.Run(registry.SaveConversationsForHandover) is var kept and > 0)
+            {
+                run.Say($"{kept} conversation(s) saved for the successor in {saving.Elapsed.TotalSeconds:F1} s");
+            }
             SpawnSuccessor(run, runFrom, registry, app);
             // Let the successor bind the port we are about to release.
             await Task.Delay(500);

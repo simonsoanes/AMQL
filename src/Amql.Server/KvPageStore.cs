@@ -54,8 +54,22 @@ public sealed record KvPaging
     /// <summary>The disk tier's folder for this model, or null with the disk tier off.</summary>
     public string? DiskDir { get; init; }
 
-    /// <summary>Bytes the disk tier may hold; past it the oldest files are deleted.</summary>
-    public long DiskBudgetBytes { get; init; } = 1L << 30;
+    /// <summary>Whether <see cref="DiskDir"/> is only for restarts (<c>--kv-restart</c>): what is kept in GPU memory is
+    /// written when the model is closed or handed to a successor, and read back by the prompts that go on from it. A
+    /// sequence released for any other reason (idle, over a budget) is dropped, as without a disk tier.</summary>
+    public bool RestartOnly { get; init; }
+
+    /// <summary>Bytes the disk tier may hold; past it the oldest files are deleted. -1 (the default) is
+    /// <see cref="DiskBudget"/>'s choice.</summary>
+    public long DiskBudgetBytes { get; init; } = -1;
+
+    /// <summary>The disk budget in force. Unset: 1 GiB for the disk tier, which writes all day, and 16 GiB when only a
+    /// restart writes, where everything kept in memory goes at once and is read back or expires soon after.</summary>
+    public long DiskBudget => DiskBudgetBytes >= 0 ? DiskBudgetBytes : RestartOnly ? 16L << 30 : 1L << 30;
+
+    /// <summary>Whether a sequence that leaves GPU memory is written to disk: always with the disk tier, only when the
+    /// model is closing with <see cref="RestartOnly"/>.</summary>
+    public bool Pages(bool closing) => DiskDir is not null && (closing || !RestartOnly);
 
     /// <summary>Seconds after its last use a paged-out state is deleted; 0 never.</summary>
     public double ExpireSeconds { get; init; } = 1800;
@@ -84,13 +98,19 @@ public sealed record KvPaging
     /// <summary>Whether the disk tier is on for models that name no folder of their own (<c>--kv-disk</c>).</summary>
     public static bool DiskEnabled { get; set; }
 
+    /// <summary>Whether models without the disk tier keep their prompt state across a restart (<c>--kv-restart</c>).</summary>
+    public static bool RestartEnabled { get; set; }
+
     /// <summary>The paging for one model: its own folder when it names one,
-    /// else <c>&lt;--kv-dir&gt;/&lt;id&gt;</c>, else <c>kv-cache</c> under its container.</summary>
+    /// else <c>&lt;--kv-dir&gt;/&lt;id&gt;</c>, else <c>kv-cache</c> under its container (with <c>--kv-restart</c>
+    /// alone, that folder for restarts only).</summary>
     public static KvPaging For(string id, string containerPath, string? ownDir)
     {
         string? dir = ownDir ?? (DiskRoot is { } root ? Path.Combine(root, id)
             : DiskEnabled ? Path.Combine(containerPath, "kv-cache") : null);
-        return Defaults with { DiskDir = dir is null ? null : Path.GetFullPath(dir) };
+        bool restartOnly = dir is null && RestartEnabled;
+        dir ??= restartOnly ? Path.Combine(containerPath, "kv-cache") : null;
+        return Defaults with { DiskDir = dir is null ? null : Path.GetFullPath(dir), RestartOnly = restartOnly };
     }
 }
 
@@ -461,6 +481,17 @@ public sealed class KvPageStore : IDisposable
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
         }
+    }
+
+    /// <summary>Waits until every state put so far is on disk (or its write has failed).</summary>
+    public void Flush()
+    {
+        Task writes;
+        lock (_lock)
+        {
+            writes = _writes;
+        }
+        writes.Wait();
     }
 
     private static string Mb(long bytes) => $"{bytes / (1024.0 * 1024):F0} MiB";

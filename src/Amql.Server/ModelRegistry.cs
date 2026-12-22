@@ -291,6 +291,33 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         return closed;
     }
 
+    /// <summary>
+    /// Writes every loaded model's kept conversations to disk for the process that takes over (models that keep them:
+    /// <c>--kv-restart</c>, <c>--kv-disk</c>), before it starts, so it finds them when it loads. A model whose state
+    /// cannot be written is logged and left: its prompts are read again. Returns how many conversations were written.
+    /// </summary>
+    public int SaveConversationsForHandover()
+    {
+        int saved = 0;
+        foreach (var m in Models)
+        {
+            ModelHost? host;
+            lock (m.Sync)
+            {
+                host = m.State == ModelState.Loaded ? m.Host : null;
+            }
+            try
+            {
+                saved += host?.SaveKept() ?? 0;
+            }
+            catch (Exception e)
+            {
+                Log($"{m.Id}: its kept conversations could not be saved for the successor: {e.Message}");
+            }
+        }
+        return saved;
+    }
+
     /// <summary>Holds a loaded micromodel's container still for a copy (checkpointed first); null for anything else.</summary>
     public IDisposable? HoldMicromodel(string path) =>
         _microHost.IsValueCreated && MicroModelContainer.Is(path) ? _microHost.Value.HoldContainer(path) : null;

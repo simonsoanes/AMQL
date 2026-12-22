@@ -216,4 +216,79 @@ public class EarlierMarkTests(ITestOutputHelper output)
             PrefixDisk.Defaults = savedDisk;
         }
     }
+
+    /// <summary>With <c>--kv-restart</c>, a conversation goes on after a restart without being read again: over an
+    /// update, whose successor loads while the old process still has the model, and over a plain stop.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_Conversation_Outlives_A_Restart(bool update)
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled || !TextGenerator.BatchingEnabled)
+        {
+            output.WriteLine("skipped: no CUDA device or batching off");
+            return;
+        }
+        string saved = GpuEngine.RequestedKvFormat;
+        var savedDisk = PrefixDisk.Defaults;
+        var savedPaging = (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled, KvPaging.Defaults);
+        using var model = new ServerClusterTests.ChatModel();
+        GpuEngine.RequestedKvFormat = "f32";
+        PrefixDisk.Defaults = new PrefixDisk { Enabled = false };
+        (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled, KvPaging.Defaults) = (null, false, true, new KvPaging());
+        ModelHost? old = null, next = null;
+        try
+        {
+            string folder = Path.Combine(model.Lm, "kv-cache");
+            int Files() => Directory.Exists(folder) ? Directory.GetFiles(folder, "*.kvpage").Length : 0;
+            var p = new GenerationParams(8, 0f, 1f, 0, Array.Empty<string>());
+            GenerationResult Ask(ModelHost host, List<ChatMessage> talk) =>
+                host.Generator!.Generate(host.Generator.EncodePrompt(talk, false), p, null, CancellationToken.None);
+
+            var talk = new List<ChatMessage> { new("system", Words(120, 1)), new("user", Words(70, 2)) };
+            old = ModelHost.Load("lm", model.Lm);
+            Ask(old, talk);
+            Assert.Equal(0, Files());   // nothing is written while it serves
+            if (update)
+            {
+                Assert.Equal(1, old.SaveKept());
+                Assert.Equal(1, Files());
+                Assert.Equal(0, old.SaveKept());   // it is not kept here any more
+            }
+            else
+            {
+                old.Dispose();
+                old = null;
+                Assert.Equal(1, Files());
+            }
+
+            next = ModelHost.Load("lm", model.Lm);
+            old?.Dispose();
+            old = null;
+            talk.Add(new("assistant", "It is noted."));
+            talk.Add(new("user", Words(70, 9)));
+            var after = Ask(next, talk);
+            output.WriteLine($"{after.CachedTokens} tokens carried over");
+            Assert.True(after.CachedTokens >= 512, $"{after.CachedTokens} tokens carried over");
+            Assert.Equal(0, Files());   // taken: its file is gone
+            BatchScheduler.PrefixReuse = false;
+            try
+            {
+                Assert.Equal(Ask(next, talk).Tokens, after.Tokens);
+            }
+            finally
+            {
+                BatchScheduler.PrefixReuse = true;
+            }
+        }
+        finally
+        {
+            old?.Dispose();
+            next?.Dispose();
+            GpuEngine.RequestedKvFormat = saved;
+            PrefixDisk.Defaults = savedDisk;
+            (KvPaging.DiskRoot, KvPaging.DiskEnabled, KvPaging.RestartEnabled, KvPaging.Defaults) = savedPaging;
+        }
+    }
 }

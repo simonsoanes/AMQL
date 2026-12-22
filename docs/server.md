@@ -1031,6 +1031,23 @@ carries on bit for bit as the one saved, drafter included (`KvPagingTests`).
 
 The log (stderr) names each page-out, restore, expiry and release.
 
+**Keeping conversations across a restart** (off by default). `--kv-restart` writes to disk only when the model closes:
+the conversations in GPU memory go to `kv-cache` in its container when the server stops, when the model is unloaded,
+or when a self-update hands over, and a prompt that goes on from one loads it instead of being read again. Nothing is
+written while the server runs, and a conversation released for being idle or for its memory is dropped, as without the
+option.
+
+- **An update** saves them once the server has drained and before the successor starts, which finds them as it loads
+  (the update's log says how many and how long it took). It adds that time to the outage.
+- **Limits:** `--kv-disk-budget` per model (default 16 GiB with this option alone), the most recent kept;
+  `--kv-expire` (default 1800 seconds after the last use) counts the time the server was down. A conversation is
+  stored up to before its newest message, so that message is read again, as with `--kv-disk`.
+- **Not kept:** a distributed model's conversations, those that ran a LoRA beside the weights, those of a model whose
+  weights were changed while it served, and anything after a crash or a kill. State is restored only under the same
+  container files, engine geometry and LoRAs merged at load.
+- With `--kv-disk` or `--kv-dir` on, the option adds nothing: that tier saves on closing and on an update too. The
+  privacy note above applies to both.
+
 **Frequent prefixes on disk** (on by default). The cache above forgets everything at a restart or a model
 reload, and a new conversation reuses a kept sequence only when it agrees with that sequence up to its mark, so
 the system prompt and tools that open every conversation are read again. The server now keeps a few such

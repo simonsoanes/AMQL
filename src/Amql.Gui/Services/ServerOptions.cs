@@ -16,6 +16,7 @@ public static class ServerOptions
         ("One request at a time", "--no-batch: no continuous batching, even on the GPU", p => p.NoBatch, (p, v) => p.NoBatch = v),
         ("No prefix reuse", "--no-prefix-reuse: prefill every prompt whole", p => p.NoPrefixReuse, (p, v) => p.NoPrefixReuse = v),
         ("Page prompt state to disk", "--kv-disk: idle prompt state goes to kv-cache in the model's container (1 GiB, deleted after 30 min) and loads back instead of prefilling", p => p.KvDisk, (p, v) => p.KvDisk = v),
+        ("Keep conversations across restarts", "--kv-restart: what is kept in GPU memory is written to kv-cache in the model's container when the server stops or updates (up to 16 GiB), and loads back instead of prefilling; nothing is written while it serves", p => p.KvRestart, (p, v) => p.KvRestart = v),
         ("BF16 batches (faster)", "--batch-bf16: batches of 4+ on tensor cores, ~1.6x throughput; replies depend slightly on their batch", p => p.BatchBf16, (p, v) => p.BatchBf16 = v),
         ("No loop guard", "--no-loop-guard: let a reply repeat itself to its token limit", p => p.NoLoopGuard, (p, v) => p.NoLoopGuard = v),
         ("Free tool calls", "--free-tool-calls: do not hold calls to the request's declared tools", p => p.FreeToolCalls, (p, v) => p.FreeToolCalls = v),

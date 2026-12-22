@@ -54,7 +54,7 @@ public sealed class ServerProfile
     /// <summary>--kv-idle seconds: a kept sequence is released after this long unused; null keeps the server's default (300 with the disk tier, the expiry without).</summary>
     public double? KvIdleSeconds { get; set; }
 
-    /// <summary>--kv-disk-budget GiB: the disk tier's size (with --kv-disk); null keeps 1.</summary>
+    /// <summary>--kv-disk-budget GiB: what --kv-disk or --kv-restart may write; null keeps 1 (16 with --kv-restart alone).</summary>
     public double? KvDiskBudgetGb { get; set; }
 
     /// <summary>--kv-expire seconds: a paged-out state is deleted after this long unused; null keeps 1800.</summary>
@@ -78,6 +78,9 @@ public sealed class ServerProfile
     public bool NoBatch { get; set; }
     public bool NoPrefixReuse { get; set; }
     public bool KvDisk { get; set; }
+
+    /// <summary>--kv-restart: conversations in GPU memory are written when the server stops and loaded back after.</summary>
+    public bool KvRestart { get; set; }
     public bool BatchBf16 { get; set; }
     public bool NoLoopGuard { get; set; }
     public bool FreeToolCalls { get; set; }
