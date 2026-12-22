@@ -1076,7 +1076,8 @@ network instead of being read again, so requests can be spread round robin, or o
 - `GET /amql/status` has the counts, and each peer's speed, last error and remaining rest, in `kv_peers`.
 
 Measured: two DGX Sparks over their 100 Gbit/s link moved 900 MiB of random bytes with this code in 0.4-0.5 s (1.8-2.3
-GB/s, one stream). Two servers of Qwen3.5-4B on one RTX 5090: 52,394 tokens (992 MiB) took 7.7 s to read and 1.8 s to
+GB/s, one stream). Between them, Qwen4-35B-A3B took up a conversation of 35,265 tokens (708 MiB) 2.0 s after the
+request, where reading it had taken 16.9 s. Two servers of Qwen3.5-4B on one RTX 5090: 52,394 tokens (992 MiB) took 7.7 s to read and 1.8 s to
 fetch and restore; the copy off the sending device, for which its replies wait, took 0.2 s.
 
 **Frequent prefixes on disk** (on by default). The cache above forgets everything at a restart or a model
