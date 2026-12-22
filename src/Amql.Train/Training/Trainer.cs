@@ -337,13 +337,15 @@ public sealed partial class Trainer
     /// Makes each step's micro-batches from the sequence indices the step picked (one list per micro-batch), in
     /// place of <see cref="BatchOf"/>: on-policy distillation (<see cref="OnPolicyDistiller.Rollout"/>), where the
     /// sequences are prompts and the batches are the student's graded continuations of them. Given the step number.
-    /// Null: the sequences are trained as they are.
+    /// Null: the sequences are trained as they are. A maker that returns null could not make them and has asked for a
+    /// pause (reward training, whose scorer failed): the run stops at the last finished step, with a checkpoint.
     /// </summary>
-    public Func<int, IReadOnlyList<List<int>>, List<TokenBatch>>? Batches { get; init; }
+    public Func<int, IReadOnlyList<List<int>>, List<TokenBatch>?>? Batches { get; init; }
 
     /// <summary>The evaluation score in place of the mean cross-entropy over the evaluation sequences (lower is
-    /// better; on-policy distillation: the reverse KL to the teacher on continuations of the evaluation prompts).</summary>
-    public Func<double>? Evaluation { get; init; }
+    /// better, unless <see cref="EvalHigherIsBetter"/>; on-policy distillation: the reverse KL to the teacher on
+    /// continuations of the evaluation prompts). Null: it could not be measured, and a pause was asked for.</summary>
+    public Func<double?>? Evaluation { get; init; }
 
     /// <summary><c>train --persona</c> (docs/persona-vectors.md, section 5): its micro-batches in every step, its
     /// offsets on the run's chat-shaped data, its measurement and gate. Null: none, and nothing of it runs.</summary>
@@ -537,6 +539,7 @@ public sealed partial class Trainer
 
     public TrainState Run(PauseControl pause)
     {
+        CheckObjective();   // --dpo, --reward (Trainer.Objective.cs)
         if (DataParallel is { LocalSteps: > 0 } && _model.Stream is not null)
         {
             // Each replica would keep (and stream) its own optimiser state, and the outer step a base of every weight.
@@ -593,9 +596,8 @@ public sealed partial class Trainer
         dp?.Begin(_model, State);   // the replicas given the head's weights (and, with --dp-data local, their data positions)
         // The persona's base projections (taken at the weights the run starts from, or read back on a resume).
         Persona?.Begin(_model, State, _log);
-        if (State.Step == 0 && _eval.Count > 0)
+        if (State.Step == 0 && _eval.Count > 0 && Measure() is { } e0)
         {
-            double e0 = Evaluate();
             // --persona-gate: the base is the best so far only when it is itself inside every trait's band.
             bool gated = false;
             if (O.Persona is { Gate: true } && Persona is not null)
@@ -645,7 +647,13 @@ public sealed partial class Trainer
                 {
                     micro.Add(Take(O.Batch, ref epoch, ref cursor));
                 }
-                batches = Batches is { } make ? make(step, micro) : micro.Select(ix => BatchOf(_train, ix, O.SeqLen)).ToList();
+                var made = Batches is { } make ? make(step, micro) : micro.Select(ix => BatchOf(_train, ix, O.SeqLen)).ToList();
+                if (made is null)
+                {
+                    pause.Request("the step's batches could not be made");   // the maker gave its own reason first
+                    break;
+                }
+                batches = made;
                 targets = batches.Sum(b => b.TargetCount);
             }
             if (targets == 0 && Persona is null)
@@ -760,14 +768,14 @@ public sealed partial class Trainer
             }
             if (evalDue)
             {
-                eval = Evaluate();
+                eval = Measure();
                 // --persona-gate: only a checkpoint inside every trait's accepted band may become best/.
                 bool gated = O.Persona is { Gate: true } && Persona is not null && !Persona.Inside;
                 if (gated)
                 {
                     _log("persona-gate", new { step, eval, note = "not eligible for best/: a trait is outside its accepted band" });
                 }
-                if (!gated && (State.BestEval is null || eval < State.BestEval))
+                if (!gated && eval is not null && (State.BestEval is null || (EvalHigherIsBetter ? eval > State.BestEval : eval < State.BestEval)))
                 {
                     State.BestEval = eval;
                     State.BestStep = step;
@@ -779,6 +787,7 @@ public sealed partial class Trainer
                 // On-policy: how far the sampler's log-probabilities were from the trainer's, token by token.
                 _log("ratios", new { step, meanAbsLogRatio = ratios.SumAbs / ratios.Count, maxAbsLogRatio = ratios.MaxAbs, tokens = ratios.Count });
             }
+            StepDone?.Invoke(step);   // --dpo, --reward: what the step measured
             var record = new StepRecord(step, loss, lr, norm, seconds, targets, eval);
             State.History.Add(record);
             if (State.History.Count > 10000)
@@ -1175,7 +1184,7 @@ public sealed partial class Trainer
         }
         if (Evaluation is { } score)
         {
-            return score();
+            return score() ?? double.NaN;
         }
         double loss = 0;
         int counted = 0;

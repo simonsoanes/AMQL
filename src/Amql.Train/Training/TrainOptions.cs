@@ -154,6 +154,16 @@ public sealed class TrainOptions
     /// <summary>How on-policy distillation samples (with <see cref="Teacher"/>).</summary>
     public OnPolicyOptions? OnPolicy { get; set; }
 
+    /// <summary>Preference training (<c>--dpo</c>, <see cref="DpoTrainer"/>). Null (and not written) without it. Fixed
+    /// when a run starts.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public DpoOptions? Dpo { get; set; }
+
+    /// <summary>Reward training (<c>--reward</c>, <see cref="GrpoTrainer"/>). Null (and not written) without it. Fixed
+    /// when a run starts, but for the sync interval and the scorer's time-out.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public GrpoOptions? Grpo { get; set; }
+
     /// <summary>Data-parallel training (<c>--dp</c>, <c>--dp-local</c>; docs/training.md, "Data-parallel"): how the
     /// replicas share the steps and how the head collates them. Null: one node (or tensor-parallel).</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
