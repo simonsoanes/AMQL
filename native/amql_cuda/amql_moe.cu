@@ -80,18 +80,19 @@ struct MoeRouteArgs
     const float* inNormW; float inNormOff; float inNormEps; float* normed;
 };
 
-// A row's topK experts and weights from its scores p[experts] (shared, published to the
-// block): softmax, then the picks. One warp does it all and the block's other threads
-// return: a block-wide argmax a round (two barriers and a serial pass over the warps,
-// topK times) cost more than the scores themselves (13 us against 5 on an RTX 5090).
+// A row's topK experts and weights from its scores p[experts] (shared or scratch, published
+// to the caller): softmax, then the picks. `lane` is the calling warp's lane: the
+// one-block kernels pass threadIdx.x of warp 0, the tiled kernel a warp a row. One warp
+// does it all and the block's other threads return (the caller's guard): a block-wide
+// argmax a round (two barriers and a serial pass over the warps, topK times) cost more
+// than the scores themselves (13 us against 5 on an RTX 5090).
 // Max, exponentials and argmax are the same in any order, so the picks and, with the
 // weights renormalised over the picks, the weights are the same bits as before; only the
 // softmax's sum over every expert (the weights' scale without renormalising) is summed in
 // another order.
-__device__ __forceinline__ void moe_route_pick(const MoeRouteArgs& a, int r, float* p)
+__device__ __forceinline__ void moe_route_pick(const MoeRouteArgs& a, int r, float* p, int lane)
 {
-    if (threadIdx.x >= 32) return;
-    const int E = a.experts, lane = threadIdx.x;
+    const int E = a.experts;
     float m = -INFINITY;
     for (int e = lane; e < E; e += 32) m = fmaxf(m, p[e]);
     #pragma unroll
@@ -211,7 +212,7 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(MoeRouteArgs a)
         }
     }
     __syncthreads();
-    moe_route_pick(a, r, p);
+    if (threadIdx.x < 32) moe_route_pick(a, r, p, threadIdx.x);
 }
 
 // A step's few rows, split: one block a row leaves one SM streaming the whole router
@@ -304,7 +305,7 @@ __global__ void __launch_bounds__(1024) moe_route_scores_kernel(MoeRouteArgs a, 
     for (int e = threadIdx.x; e < E; e += blockDim.x) p[e] = __ldcg(out + e);
     if (threadIdx.x == 0) tickets[r] = 0;
     __syncthreads();
-    moe_route_pick(a, r, p);
+    if (threadIdx.x < 32) moe_route_pick(a, r, p, threadIdx.x);
 }
 
 // The split router's scores: [kRouteRows x kRouteExperts] floats an engine, then a ticket
@@ -354,6 +355,184 @@ static int route_split()
     return per;
 }
 
+// ── the prompt rows' router, rows tiled with the weight read once a block ───
+//
+// One block a row re-reads the whole router (256 experts x 2048 BF16 is 1 MB) from L2 for
+// every row: a 1,024-row chunk moves ~1 GB through L2 a routed layer, most of the ~200 us
+// the call measures. Here a block takes kRouteRG rows and every warp an expert-quad, so
+// the quad's weights stream from L2 into L1 once for all the block's rows. Each score
+// keeps the one-block kernel's arithmetic exactly — the same lane-strided chunks of K,
+// the same fma sequence a lane, the same tail loop, the same warp_sum butterfly — so the
+// scores, the picks and the weights are the same bits, and the softmax's order-free max
+// and argmax stay so too. The block's rows then make their picks from the scores in
+// shared memory (the same moe_route_pick) with no second launch. It needs the router to
+// read x as it lies (no input norm, scale or expert input norm to write); anything else
+// keeps the one-block kernel. A cuBLAS SGEMM over the widened weight was tried first and
+// measured 3x faster still, but its summation order flipped near-tie picks on the real
+// model's clustered scores (+2% perplexity at 4,096 on Qwen4-35B); this kernel is the
+// speed without that cost.
+
+constexpr int kRouteRG = 8;      // rows a block routes together
+constexpr int kRouteWarps = 8;   // warps a block, an expert-quad each
+constexpr int kRouteKT = 256;    // values of K a warp stages in shared at a time
+
+template <typename WT>
+__global__ void __launch_bounds__(kRouteWarps * 32) moe_route_tiled_kernel(MoeRouteArgs a, int rows)
+{
+    pdl_trigger();
+    {
+        // The router never changes: into L2 while the kernel before is finishing.
+        const char* wc = static_cast<const char*>(a.w);
+        const long long bytes = (long long)a.experts * a.hidden * sizeof(WT);
+        for (long long off = (long long)threadIdx.x * 128; blockIdx.x == 0 && off < bytes; off += 128LL * blockDim.x)
+            AMQL_PREFETCH_L2(wc + off);
+    }
+    pdl_wait();
+    // The block's scores, then each warp's staged tile (an expert-quad x kRouteKT weights, the
+    // quad the warp owns this iteration), then the rows' staged x tile. W and x cross warps
+    // within a tile (x is every warp's input), so a __syncthreads fences each tile; the picks
+    // take the block-wide barrier at the end.
+    extern __shared__ float routeSm[];         // kRouteRG x experts scores
+    const int rows0 = blockIdx.x * kRouteRG;
+    const int myRows = min(kRouteRG, rows - rows0);
+    const int H = a.hidden, E = a.experts;
+    WT* wtile = reinterpret_cast<WT*>(routeSm + (size_t)kRouteRG * E);
+    float* xs = reinterpret_cast<float*>(wtile + (size_t)kRouteWarps * 4 * kRouteKT);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    constexpr int RW = 4;
+    const int quads = (E + RW - 1) / RW;
+    const WT* W = static_cast<const WT*>(a.w);
+    const int kv = H & ~7;
+    const int tiles = (kv + kRouteKT - 1) / kRouteKT;
+    for (int qi = warp; qi < quads; qi += kRouteWarps)
+    {
+        const int e0 = qi * RW;
+        float t[kRouteRG][RW];
+        #pragma unroll
+        for (int r = 0; r < kRouteRG; r++)
+        {
+            #pragma unroll
+            for (int q = 0; q < RW; q++) t[r][q] = 0.f;
+        }
+        for (int tile = 0; tile < tiles; tile++)
+        {
+            const int c0 = tile * kRouteKT;
+            const int width = min(kRouteKT, kv - c0);       // 8-aligned: kv and kRouteKT are
+            // Stage the quad's W tile, sixteen bytes a lane, and the rows' x tile, a float a
+            // thread (shared: plain loads, no __ldg).
+            const int per4 = 16 / (int)sizeof(WT);          // elements a 16-byte chunk
+            const int chunks = width / per4;
+            for (int ch = lane; ch < RW * chunks; ch += 32)
+            {
+                const int q = ch / chunks, c16 = (ch % chunks) * per4;
+                *reinterpret_cast<uint4*>(wtile + ((size_t)warp * RW + q) * kRouteKT + c16) =
+                    *reinterpret_cast<const uint4*>(W + (long long)min(e0 + q, E - 1) * H + c0 + c16);
+            }
+            for (int idx = threadIdx.x; idx < myRows * width; idx += blockDim.x)
+            {
+                const int r = idx / width, cc = idx % width;
+                xs[r * kRouteKT + cc] = a.x[(long long)(rows0 + r) * a.ldx + c0 + cc];
+            }
+            __syncthreads();
+            // One chunk of K a lane a tile (kRouteKT = 256): the one-block kernel's sequence.
+            const int c = lane * 8;
+            if (c < width)
+            {
+                float wv[RW][8];
+                #pragma unroll
+                for (int q = 0; q < RW; q++)
+                {
+                    const WT* wq = wtile + ((size_t)warp * RW + q) * kRouteKT + c;
+                    if constexpr (sizeof(WT) == 2)
+                    {
+                        const uint4 v = *reinterpret_cast<const uint4*>(wq);
+                        wv[q][0] = bf16_lo(v.x); wv[q][1] = bf16_hi(v.x);
+                        wv[q][2] = bf16_lo(v.y); wv[q][3] = bf16_hi(v.y);
+                        wv[q][4] = bf16_lo(v.z); wv[q][5] = bf16_hi(v.z);
+                        wv[q][6] = bf16_lo(v.w); wv[q][7] = bf16_hi(v.w);
+                    }
+                    else
+                    {
+                        const float4 a4 = *reinterpret_cast<const float4*>(wq);
+                        const float4 b4 = *reinterpret_cast<const float4*>(wq + 4);
+                        wv[q][0] = a4.x; wv[q][1] = a4.y; wv[q][2] = a4.z; wv[q][3] = a4.w;
+                        wv[q][4] = b4.x; wv[q][5] = b4.y; wv[q][6] = b4.z; wv[q][7] = b4.w;
+                    }
+                }
+                for (int r = 0; r < myRows; r++)
+                {
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++)
+                    {
+                        const float v = xs[r * kRouteKT + c + i];
+                        #pragma unroll
+                        for (int q = 0; q < RW; q++) t[r][q] = fmaf(wv[q][i], v, t[r][q]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        for (int r = 0; r < myRows; r++)
+        {
+            const float* xr = a.x + (long long)(rows0 + r) * a.ldx;
+            for (int c = kv + lane; c < H; c += 32)
+                #pragma unroll
+                for (int q = 0; q < RW; q++) t[r][q] = fmaf(load1(W, (long long)min(e0 + q, E - 1) * H + c), xr[c], t[r][q]);
+        }
+        #pragma unroll
+        for (int r = 0; r < kRouteRG; r++)
+        {
+            if (r >= myRows) break;
+            #pragma unroll
+            for (int q = 0; q < RW; q++)
+            {
+                const float v = warp_sum(t[r][q]);
+                if (lane == 0 && e0 + q < E) routeSm[r * E + e0 + q] = v;
+            }
+        }
+        __syncthreads();
+    }
+    __syncthreads();
+    // The picks: a warp a row over the shared scores, the same moe_route_pick.
+    if (warp < myRows)
+    {
+        moe_route_pick(a, rows0 + warp, routeSm + (long long)warp * E, lane);
+    }
+}
+
+static int gRouteTile = -1;   // -1: AMQE_MOE_ROUTE_TILE decides (off unless 1)
+static int gRouteTileFromOverride = -1;
+static int route_tile_from()
+{
+    if (gRouteTile < 0) { const char* v = getenv("AMQE_MOE_ROUTE_TILE"); gRouteTile = v && v[0] == '1' ? 1 : 0; }
+    if (gRouteTile != 1) return 0;
+    if (gRouteTileFromOverride >= 1) return gRouteTileFromOverride;
+    static int from = -1;
+    if (from < 0) { const char* v = getenv("AMQE_MOE_ROUTE_TILE_FROM"); from = v ? atoi(v) : 9; if (from < 1) from = 9; }
+    return from;
+}
+
+/// Sets whether the prompt rows' router tiles rows a block (1) or runs one block a row
+/// (0), for every engine of the process; -1 leaves it. Returns what it was. For A/B
+/// tests: the tiled kernel is the one-block kernel's arithmetic, the same bits.
+AMQE_EXPORT int amqe_route_tile(int on)
+{
+    const int was = route_tile_from() > 0 ? 1 : 0;
+    if (on >= 0) gRouteTile = on;
+    return was;
+}
+
+/// Sets the row count the tiled router engages from, for A/B tests; -1 restores the
+/// AMQE_MOE_ROUTE_TILE_FROM default (9: past the split decode path's rows). Returns
+/// what it was.
+AMQE_EXPORT int amqe_route_tile_from(int from)
+{
+    const int was = route_tile_from();
+    if (from >= 1) gRouteTileFromOverride = from;
+    else if (from < 0) gRouteTileFromOverride = -1;
+    return was;
+}
+
 /// Each row's topK experts and their weights. With inNormW, normed[r] = x[r]
 /// normalised by it (what the experts read, when the router reads x itself).
 AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
@@ -367,6 +546,22 @@ AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts,
     if (smem > 44 * 1024) return -101;
     const int threads = experts > 64 ? 1024 : experts > 32 ? 512 : 256;
     const int per = route_split();
+    // The prompt rows' tiled kernel: the router reads x as it lies (no input norm, scale
+    // or expert input norm to fold in), and there are rows enough for a block to tile.
+    if (const int tileFrom = route_tile_from(); tileFrom > 0 && rows >= tileFrom && (wType == 0 || wType == 1) &&
+        a.normEps == 0.f && !a.inScale && !a.inNormW && (hidden & 7) == 0)
+    {
+        const size_t tileBytes = (size_t)kRouteWarps * 4 * kRouteKT * (wType == 0 ? sizeof(__nv_bfloat16) : sizeof(float));
+        const size_t sm = (size_t)kRouteRG * experts * sizeof(float) + tileBytes +
+            (size_t)kRouteRG * kRouteKT * sizeof(float);
+        if (sm <= 44 * 1024)
+        {
+            const unsigned blocks = (unsigned)((rows + kRouteRG - 1) / kRouteRG);
+            if (wType == 0) launch(moe_route_tiled_kernel<__nv_bfloat16>, blocks, kRouteWarps * 32, sm, e->stream, a, rows);
+            else launch(moe_route_tiled_kernel<float>, blocks, kRouteWarps * 32, sm, e->stream, a, rows);
+            return ok(cudaGetLastError());
+        }
+    }
     // Made on the first routed pass of any size (a prompt, before any step is captured).
     if (per > 0 && experts > per && experts <= kRouteExperts) route_scores(e);
     if (per > 0 && rows <= kRouteRows && experts > per && experts <= kRouteExperts && (wType == 0 || wType == 1))

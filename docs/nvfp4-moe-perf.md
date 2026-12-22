@@ -554,6 +554,71 @@ shared expert ~5.2. At 1,024 rows an expert holds ~32 pairs, so its weights
 (~18 GB a chunk over 40 layers, ~10 ms at full bandwidth) bound the experts;
 longer chunks would spread that read over more rows.
 
+### The quality gate: W4A4 stays opt-in (2026-12-22)
+
+The check above was one text. The wider gate — perplexity at two context
+lengths on three domains (literary prose `corpus.txt`, real code
+`src/Amql.Inference` as a directory, this repo's `docs` as a directory), the
+current defaults (the NVFP4 n-gram table) both sides, plus greedy generation
+(128 steps) on four fixed prompts:
+
+| Text | A16 ppl, 4,096 | W4A4 | A16, 24,576 | W4A4 |
+|---|---|---|---|---|
+| prose | 3.617 | 3.700 (+2.3%) | 3.636 | 3.668 (+0.9%) |
+| code | 2.229 | 2.238 (+0.4%) | 1.766 | 1.788 (+1.2%) |
+| docs | 16.479 | 16.684 (+1.2%) | 7.817 | 7.829 (+0.15%) |
+
+The four greedy generations (a code answer, a factual completion, a JSON
+completion, a two-sentence explanation) came out **byte-identical** under both.
+So the +12% prompt speed costs 0.4–2.3% perplexity, worst at short context on
+prose: a real, consistent cost — the single-text measurement that had W4A4
+*ahead* at 4,096 was one-text noise (and an older n-gram table form). The
+default stays A16; `AMQE_MOE_W4A4=1` remains the documented opt-in for the
+speed, with this table as its price label. The same gate applies to the dense
+W4A4 variant below, whose cost was larger.
+
+## The prompt rows' router, tiled — three ways (2026-12-22)
+
+One block a row re-reads the whole router from L2 for every row: a 1,024-row
+chunk moves ~1 GB through L2 a routed layer, and the profiled route call
+measured **7.9–10.1 ms a chunk** (~8% of it). Three ways to read the router
+once instead were built and measured; none is a default yet.
+
+**1. One SGEMM over the widened weight (cuBLAS, not shipped).** The router
+widened to f32, the score product as one `cublasGemmEx` (the same FFMA pairs in
+cuBLAS's own summation order), the picks from the scores by the same
+`moe_route_pick`. Route a chunk **10.1 → 3.4 ms** and pp4096
+**8,830 → 9,362 tok/s (+6%)** — but the summation order flips near-tie picks on
+the real model's clustered scores: perplexity 3.617 → 3.695 (+2.1%) at 4,096 on
+corpus.txt, a cost the W4A4 table above pays for a bigger gain. Not kept in the
+code; the numbers are the record.
+
+**2. Rows tiled a block, the weight through L1 (shipped, opt-in).** A block
+takes 8 rows and every warp an expert-quad, each score keeping the one-block
+kernel's arithmetic exactly — the same lane-strided chunks of K, the same fma
+sequence, the same `warp_sum` butterfly, the picks from shared — so the picks
+and weights are **the same bits** (`RouteTileTests`, bit for bit at the model's
+own shape; perplexity 3.617 with the tile on and off, every digit). But 32
+warps' distinct quads stream 512 KB through L1 at once and evict each other:
+the weight is re-read from L2 much as before, and the route measured 7.8 ms —
+parity, not a win.
+
+**3. The quads' tiles and the rows' x staged in shared (the shipped
+kernel's form).** The weight tiles (16 KB) and the x tile (8 KB) stage per
+256-value slice of K with a barrier each: no L1 thrash, but the 128 blocks
+leave the GPU at an eighth of a block an SM and the staging latency is
+barrier-serialised — the route measured **8.7 ms, slower than one block a
+row**. `AMQE_MOE_ROUTE_TILE=1` (from `AMQE_MOE_ROUTE_TILE_FROM` rows, 9) takes
+it; it is off by default.
+
+**What would make the tiled kernel win:** the arithmetic is right and its bits
+are the one-block kernel's; the structure needs a real GEMM's pipelining —
+`cp.async` double-buffered tile stages, more blocks an SM (smaller row groups),
+a warp per (row-slice, quad) rather than the barrier per tile. That is a tuning
+pass on a correct base, not a redesign; until it lands, the router stays as it
+was and the SGEMM's numbers above are the speed that is on the table for a
+2% quality price.
+
 ## Dense prompt projections at W4A4, and int8-row weights (2026-12-17)
 
 **What.** `AMQE_DENSE_W4A4=1` runs a prompt chunk's NVFP4 dense projections
