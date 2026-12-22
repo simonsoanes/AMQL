@@ -55,6 +55,14 @@ What each adds, in the order they were built (each against the arm before it, me
   ([nvfp4-moe-perf.md](nvfp4-moe-perf.md)). Over three texts it is no further from the f32 products than the
   one-block kernel. The bit-exact tiled router (`AMQE_MOE_ROUTE_TILE=1`) was 7 ms slower on 8K, and stays off.
 
+On the DGX nodes (GB10), through the server's API, four fresh prompts a length, the build before (`a87fefe`)
+against `b049b22`, median tok/s:
+
+| Prompt | DGX-01 | DGX-02 |
+|---|---|---|
+| 8,000-9,000 tokens | 1,597 to **2,123** (+33%) | 1,583 to **2,172** (+37%) |
+| 32,300-33,700 tokens | 1,543 to **2,147** (+39%) | 1,551 to **2,169** (+40%) |
+
 ### Quality
 
 Contexts of 3,072 tokens read by each set of paths, then 128 tokens scored; 3,840 positions of prose, notes
