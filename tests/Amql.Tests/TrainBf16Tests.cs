@@ -46,7 +46,20 @@ public partial class TrainAutogradTests
         using var gpu = PrecisionGpu();
         if (gpu is null) return;
         gpu.Bf16 = true;
-        foreach (var c in Cases())
+        // Exercise both workspace bounds (sequence longer and shorter than a
+        // head) and repeated expert rows with overlapping weight gradients.
+        var longAttention = new Case("long-attention", [(34, 32), (34, 16), (34, 16)], (t, v) =>
+            Ops.Attention(t, v[0], v[1], v[2], new AttentionShape(2, 17, 4, 2, 8, 0.35f, 0, true, 0)));
+        var experts = new Case("expert-replay", [(6, 8), (12, 8)], (t, v) =>
+            Ops.Recompute(t, v[0], (inner, x) =>
+            {
+                var rows = inner.Own(inner.Backend.Indices([1, 4, 1]));
+                var picked = Ops.Rows(inner, x, rows);
+                var a = Ops.LinearSlice(inner, picked, v[1], 4, 4);
+                var b = Ops.LinearSlice(inner, picked, v[1], 4, 4);
+                return Ops.ScatterRows(inner, [(Ops.Add(inner, a, b), rows)], 6, 4);
+            }));
+        foreach (var c in Cases().Append(longAttention).Append(experts))
         {
             var inputs = Inputs(c, 23);
             var reference = Run(Cpu, c, inputs, null, true);
@@ -68,7 +81,7 @@ public partial class TrainAutogradTests
     }
 
     [Fact]
-    public void Bf16_Storage_Views_Range_And_Replay()
+    public void Bf16_Storage_Views_And_Range()
     {
         using var gpu = PrecisionGpu();
         if (gpu is null) return;
