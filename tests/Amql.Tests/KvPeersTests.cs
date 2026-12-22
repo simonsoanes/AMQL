@@ -533,6 +533,42 @@ public sealed class KvPeersServerTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(1L << 30)]
+    public async Task Over_The_Memory_Limit_Requests_Take_Turns_And_The_Minimum_Stays(long minimum)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        List<ChatMessage>[] talks = [.. Enumerable.Range(1, 6).Select(i => Talk(i * 3, system: i))];
+        int[][] expected;
+        await using (var plain = await Start())
+        {
+            expected = [.. talks.Select(t => ReadWhole(plain, t))];
+        }
+        long total = GpuEngine.DeviceMemoryTotal();
+        if (GpuEngine.DeviceMemoryAvailable() is var free && (free < total / 4 || free > total * 0.995))
+        {
+            return;   // something else holds the device, or nothing is measured
+        }
+        // A floor just above what is free now: over the limit, with more than half the margin left.
+        KvPaging.Defaults = new KvPaging { MemoryLimit = 1 - Math.Min(0.999, 1.3 * free / total), GpuMinimumBytes = minimum };
+        await using var node = await Start();
+        var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        node.Batch.Configure(KvPaging.Defaults, null, log.Enqueue);
+        var got = new int[talks.Length][];
+        await Task.WhenAll(talks.Select((t, i) => Task.Factory.StartNew(() => got[i] = Say(node, t).Tokens.ToArray(), TaskCreationOptions.LongRunning)))
+            .WaitAsync(TimeSpan.FromSeconds(60));
+        _output.WriteLine($"{free >> 20} of {total >> 20} MiB free\n" + string.Join("\n", log));
+        Assert.Equal(expected, got);
+        Assert.Contains(log, l => l.Contains("waits for the running ones"));
+        Assert.Equal(minimum == 0, log.Any(l => l.Contains("the memory limit;")));
+        Next(talks[5], 5);
+        Assert.Equal(minimum > 0, Say(node, talks[5]).CachedTokens > 0);
+    }
+
     [Fact]
     public async Task A_Peer_Without_Room_Is_Left_As_It_Is()
     {

@@ -1358,8 +1358,35 @@ public sealed partial class GpuEngine : IDisposable
     // Bytes of a layer's first `rows` cache rows when the first `exact` stay f32.
     private long KvBytes(int layer, long rows, GpuSequence seq) => MixedBytes(rows, seq, _kvRow[layer], _kvRowF32[layer]);
     private long MtpKvBytes(long rows, GpuSequence seq) => MixedBytes(rows, seq, _mtpKvRow, _mtpKvRowF32);
-    private long MixedBytes(long rows, GpuSequence seq, long row, long rowF32) =>
-        _kvFp4 ? Math.Min(rows, seq.ExactRows) * (seq.ExactF16 ? rowF32 / 2 : rowF32) + Math.Max(0, rows - seq.ExactRows) * row : rows * row;
+    private long MixedBytes(long rows, GpuSequence seq, long row, long rowF32) => MixedBytes(rows, seq.ExactRows, seq.ExactF16, row, rowF32);
+    private long MixedBytes(long rows, int exact, bool f16, long row, long rowF32) =>
+        _kvFp4 ? Math.Min(rows, exact) * (f16 ? rowF32 / 2 : rowF32) + Math.Max(0, rows - exact) * row : rows * row;
+
+    /// <summary>What the caches of a sequence reserved for <paramref name="positions"/> positions take on this
+    /// engine's device, the first <paramref name="exact"/> kept out of NVFP4. An estimate made before there is a
+    /// sequence: its recurrent state is not in it. 0 for an engine whose sequences hold full slots.</summary>
+    public long CacheBytes(int positions, int exact, bool f16) => CapacityBytes(GrownCapacity(0, positions), exact, f16);
+
+    /// <summary>What <see cref="Reserve"/> would add to a sequence's caches.</summary>
+    public long GrowthBytes(GpuSequence seq, int positions) => positions <= seq.KvCapacity ? 0
+        : CapacityBytes(GrownCapacity(seq.KvCapacity, positions), seq.ExactRows, seq.ExactF16) - CapacityBytes(seq.KvCapacity, seq.ExactRows, seq.ExactF16);
+
+    private long CapacityBytes(long rows, int exact, bool f16)
+    {
+        if (_visits is not null)
+        {
+            return 0;
+        }
+        long bytes = _mtp is null ? 0 : 2L * MixedBytes(rows, exact, f16, _mtpKvRow, _mtpKvRowF32);
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (_layers[i].Plan.Attention is not null)
+            {
+                bytes += 2L * (Windowed(i) ? WinBytes(i, Math.Min(rows, WinRows)) : MixedBytes(rows, exact, f16, _kvRow[i], _kvRowF32[i]));
+            }
+        }
+        return bytes;
+    }
 
     // The exact rows as the kernels read them: the count, and bit 30 for FP16.
     private static int ExactSpec(GpuSequence seq) => seq.ExactRows | (seq.ExactF16 ? 1 << 30 : 0);

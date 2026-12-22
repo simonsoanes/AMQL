@@ -171,7 +171,7 @@ internal sealed partial class BatchScheduler
     /// server's own, nor from active work.</summary>
     internal bool RoomToHold(long bytes)
     {
-        if (_peers is null || (CudaShim.Enabled && GpuEngine.DeviceMemoryAvailable() - bytes < _paging.ReserveFor(_freeAfterLoad)))
+        if (_peers is null || (CudaShim.Enabled && GpuEngine.DeviceMemoryAvailable() - bytes < Bounds.Floor))
         {
             return false;
         }

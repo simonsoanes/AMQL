@@ -370,8 +370,43 @@ public class KvPagingTests
     public void Kept_Sequences_Leave_For_The_Reserve_Only_While_A_Reply_Runs()
     {
         const long GiB = 1L << 30;
-        Assert.False(KvPaging.GivesBack(free: GiB / 2, reserve: GiB, working: 0));
-        Assert.True(KvPaging.GivesBack(free: GiB / 2, reserve: GiB, working: 1));
-        Assert.False(KvPaging.GivesBack(free: 2 * GiB, reserve: GiB, working: 3));
+        var card = new KvPaging().BoundsFor(total: 32 * GiB, unified: false, freeAfterLoad: 2 * GiB);
+        Assert.Equal(new KvBounds(GiB, 0, false), card);
+        Assert.False(card.Leaves(free: GiB / 2, kept: GiB, working: 0));
+        Assert.True(card.Leaves(free: GiB / 2, kept: GiB, working: 1));
+        Assert.False(card.Leaves(free: 2 * GiB, kept: GiB, working: 3));
+        Assert.True(card.Fits(need: 100 * GiB, free: 0, kept: 0));   // the card itself says when it is full
+    }
+
+    [Fact]
+    public void A_Machine_That_Shares_Its_Memory_Keeps_A_Twentieth_Free()
+    {
+        const long GiB = 1L << 30;
+        var b = new KvPaging().BoundsFor(total: 128 * GiB, unified: true, freeAfterLoad: 60 * GiB);
+        Assert.InRange(b.Floor / (double)GiB, 6.39, 6.41);
+        Assert.Equal((4 * GiB, true), (b.Minimum, b.Limited));
+
+        // Over the limit the oldest leave, whether or not a reply runs, down to the minimum.
+        Assert.False(b.Leaves(free: 7 * GiB, kept: 40 * GiB, working: 1));
+        Assert.True(b.Leaves(free: 6 * GiB, kept: 40 * GiB, working: 0));
+        Assert.False(b.Leaves(free: 6 * GiB, kept: 4 * GiB, working: 1));
+        // With half the margin gone too, the machine comes before the minimum.
+        Assert.True(b.Leaves(free: 3 * GiB, kept: 4 * GiB, working: 0));
+        Assert.False(b.Leaves(free: 3 * GiB, kept: 0, working: 1));
+
+        // A request takes what is kept above the minimum before it waits.
+        Assert.True(b.Fits(need: 20 * GiB, free: 7 * GiB, kept: 24 * GiB));
+        Assert.False(b.Fits(need: 21 * GiB, free: 7 * GiB, kept: 24 * GiB));
+        Assert.False(b.Fits(need: 2 * GiB, free: 7 * GiB, kept: 3 * GiB));
+    }
+
+    [Fact]
+    public void The_Memory_Limit_And_The_Minimum_Can_Be_Set()
+    {
+        const long GiB = 1L << 30;
+        var set = new KvPaging { MemoryLimit = 0.75, GpuMinimumBytes = GiB };
+        Assert.Equal(new KvBounds(8 * GiB, GiB, true), set.BoundsFor(32 * GiB, unified: false, freeAfterLoad: 2 * GiB));   // on a card too
+        Assert.Equal(12 * GiB, (set with { GpuReserveBytes = 12 * GiB }).BoundsFor(32 * GiB, false, 2 * GiB).Floor);
+        Assert.False(set.BoundsFor(0, unified: false, freeAfterLoad: long.MaxValue).Limited);   // no device
     }
 }

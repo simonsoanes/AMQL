@@ -46,10 +46,27 @@ public sealed record KvPaging
     public long ReserveFor(long freeAfterLoad) =>
         GpuReserveBytes >= 0 ? GpuReserveBytes : Math.Clamp(Math.Max(0, freeAfterLoad) / 4, 1L << 30, 4L << 30);
 
-    /// <summary>Whether kept sequences leave for the reserve: free memory is below it and a reply is
-    /// running (on any model of the process). With none running nothing needs the memory, and the
-    /// next turn of a kept conversation needs no more with its sequence than without.</summary>
-    public static bool GivesBack(long free, long reserve, int working) => working > 0 && free < reserve;
+    /// <summary>The share of all memory that may be in use, whoever uses it (<c>--memory-limit</c>). -1 (the
+    /// default) is <see cref="DefaultLimit"/> on a machine whose device memory is the host's, where the system and
+    /// other programs need some of it, and none on a card of its own, where <see cref="GpuReserveBytes"/> is the rule.</summary>
+    public double MemoryLimit { get; init; } = -1;
+
+    public const double DefaultLimit = 0.95;
+
+    /// <summary>Kept sequences a model holds on to while others compete for the memory (<c>--kv-gpu-min</c>): above
+    /// it they leave for active work, below it new requests wait their turn instead. -1 (the default) is a 32nd of
+    /// all memory with a memory limit in force and none without.</summary>
+    public long GpuMinimumBytes { get; init; } = -1;
+
+    /// <summary>The bounds in force on a device with this much memory in all.</summary>
+    public KvBounds BoundsFor(long total, bool unified, long freeAfterLoad)
+    {
+        bool limited = total > 0 && (MemoryLimit >= 0 || unified);
+        long margin = limited ? (long)(total * (1 - (MemoryLimit >= 0 ? MemoryLimit : DefaultLimit))) : 0;
+        // A limit that was asked for is not tightened by the automatic reserve.
+        long floor = MemoryLimit >= 0 && limited && GpuReserveBytes < 0 ? margin : Math.Max(margin, ReserveFor(freeAfterLoad));
+        return new KvBounds(floor, GpuMinimumBytes >= 0 ? GpuMinimumBytes : limited ? total / 32 : 0, limited);
+    }
 
     /// <summary>The disk tier's folder for this model, or null with the disk tier off.</summary>
     public string? DiskDir { get; init; }
@@ -112,6 +129,22 @@ public sealed record KvPaging
         dir ??= restartOnly ? Path.Combine(containerPath, "kv-cache") : null;
         return Defaults with { DiskDir = dir is null ? null : Path.GetFullPath(dir), RestartOnly = restartOnly };
     }
+}
+
+/// <summary>How much memory kept sequences leave alone. <paramref name="Floor"/> is what stays free;
+/// <paramref name="Minimum"/> what they may hold on to while active work competes with them; <paramref name="Limited"/>
+/// whether the floor is a limit on the whole machine's memory, which holds with no reply running too.</summary>
+public readonly record struct KvBounds(long Floor, long Minimum, bool Limited)
+{
+    /// <summary>Whether the oldest kept sequence leaves. Without a limit only a running reply (on any model of the
+    /// process) needs the memory: the next turn of a kept conversation takes no more with its sequence than without.
+    /// The minimum stays until half the floor is gone too: by then the machine is what is at risk.</summary>
+    public bool Leaves(long free, long kept, int working) =>
+        kept > 0 && free < Floor && (Limited || working > 0) && (kept > Minimum || free < Floor / 2);
+
+    /// <summary>Whether a request that needs this much can join the running ones: what is kept above the minimum
+    /// makes room for it. Always without a limit, where the device itself says when it is full.</summary>
+    public bool Fits(long need, long free, long kept) => !Limited || free + Math.Max(0, kept - Minimum) - need >= Floor;
 }
 
 /// <summary>

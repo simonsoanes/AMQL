@@ -968,6 +968,17 @@ prefills only the rest.
   though the turn needs the same memory either way. A kept sequence also drops its verify snapshots (several copies of
   every Gated DeltaNet layer's state, most of a hybrid model's sequence) until it generates again.
 
+  **A limit on the whole machine's memory.** Where the GPU shares the system's memory (a DGX Spark), no more than
+  95% of it is to be in use, by this server or anything else on the machine (`--memory-limit`, in percent). Past
+  that, kept conversations leave, least recently used first, whether or not a reply is running. Active work comes
+  before them: a prompt's room is made before it is taken. Each model holds on to a minimum of them, though
+  (`--kv-gpu-min` GiB; a 32nd of all memory, 3.8 GiB on a DGX Spark, unless set). When a request would need that too, it
+  waits for the running replies to finish, in turn, and a running reply keeps its speculation meanwhile. Two things
+  the limit does not do: a request with no other running on its model never waits, since nothing would end to let it
+  in, and a running reply that grows is not stopped. When half of the 5% is gone as well, the minimum leaves too. On
+  a card with memory of its own there is no such limit and no minimum unless either is given, and the reserve above
+  is the rule. A model split across servers follows the limit for what it keeps, but its requests do not wait.
+
   Time to first token for Qwen4-35B-A3B (NVFP4 GPTQ) on an RTX 5090, streaming, before and after that change:
 
   | Request | Before | After |

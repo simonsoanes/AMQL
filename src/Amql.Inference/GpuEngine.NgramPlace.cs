@@ -318,6 +318,12 @@ public sealed partial class GpuEngine
         return NgramNative.amqe_device_integrated() != 0 ? Math.Max(free, HostMemory().Available) : free;
     }
 
+    /// <summary>Whether device memory is the host's (unified memory).</summary>
+    public static bool DeviceMemoryIsHost => NgramNative.amqe_device_integrated() != 0;
+
+    /// <summary>All the memory <see cref="DeviceMemoryAvailable"/> is a part of.</summary>
+    public static long DeviceMemoryTotal() => DeviceMemoryIsHost ? HostMemory().Total : DeviceMemory().Total;
+
     /// <summary>The host's available physical memory in bytes; 0 when it cannot be told.</summary>
     public static long HostMemoryAvailable() => HostMemory().Available;
 

@@ -277,12 +277,12 @@ for (int i = 0; i < args.Length; i++)
             }
             break;
         }
-        case "--kv-idle" or "--kv-expire" or "--kv-gpu-budget" or "--kv-gpu-reserve" or "--kv-disk-budget":
+        case "--kv-idle" or "--kv-expire" or "--kv-gpu-budget" or "--kv-gpu-reserve" or "--kv-gpu-min" or "--memory-limit" or "--kv-disk-budget":
         {
             string flag = args[i];
-            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || v < 0)
+            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || v < 0 || (flag == "--memory-limit" && v is 0 or > 100))
             {
-                Console.Error.WriteLine($"{flag} needs a number ({(flag.EndsWith("budget") || flag.EndsWith("reserve") ? "GiB" : "seconds, 0 for never")})");
+                Console.Error.WriteLine($"{flag} needs a number ({(flag == "--memory-limit" ? "percent, up to 100" : flag.Contains("-idle") || flag.Contains("-expire") ? "seconds, 0 for never" : "GiB")})");
                 return 2;
             }
             KvPaging.Defaults = flag switch
@@ -291,6 +291,8 @@ for (int i = 0; i < args.Length; i++)
                 "--kv-expire" => KvPaging.Defaults with { ExpireSeconds = v },
                 "--kv-gpu-budget" => KvPaging.Defaults with { GpuBudgetBytes = (long)(v * (1L << 30)) },
                 "--kv-gpu-reserve" => KvPaging.Defaults with { GpuReserveBytes = (long)(v * (1L << 30)) },
+                "--kv-gpu-min" => KvPaging.Defaults with { GpuMinimumBytes = (long)(v * (1L << 30)) },
+                "--memory-limit" => KvPaging.Defaults with { MemoryLimit = v / 100 },
                 _ => KvPaging.Defaults with { DiskBudgetBytes = (long)(v * (1L << 30)) },
             };
             break;
@@ -584,7 +586,7 @@ for (int i = 0; i < args.Length; i++)
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
                             [--vote K] [--vote-temperature T]
-                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--no-kv-peers] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
+                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-gpu-min GB] [--memory-limit PCT] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--no-kv-peers] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
 
                 Serves each container on the endpoints it can answer:
                   Von decision model          POST /v1/decisions, /v1/systemone, /api/v1/decisions (jevai envelope)
@@ -744,7 +746,12 @@ for (int i = 0; i < args.Length; i++)
                   --kv-idle S   seconds a finished conversation's state stays in GPU memory unused (default 300
                                 with --kv-disk, where it is then paged out; without, --kv-expire's 1800, after
                                 which it is released; 0 keeps it until the budget needs the room)
-                  --kv-gpu-budget GB  GPU memory unused kept state may hold (default 4); oldest leave first
+                  --memory-limit PCT  how much of all memory may be in use, by any program (default 95 where the GPU
+                                shares the system's memory; off on a card of its own, unless given): past it kept
+                                state leaves, oldest first, and new requests wait for running ones to finish
+                  --kv-gpu-min GB  kept state a model holds on to while active work competes for the memory
+                                (default a 32nd of all memory with a memory limit, else 0)
+                  --kv-gpu-budget GB  a hard cap on the GPU memory unused kept state may hold (default 0: none)
                   --kv-disk     page released state out to disk (default off), each model to kv-cache in its
                                 container; a later prompt that starts the same way loads it instead of prefilling
                   --kv-restart  keep conversations across a restart (default off): what is in GPU memory is written

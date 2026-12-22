@@ -31,7 +31,28 @@ internal sealed partial class BatchScheduler
         ? (job.Run.Contrast is null ? 1 : 2)
         : (job.Without is null ? 1 : 2);
 
-    private bool Waiting => _waiting.Count > 0 || _deferred is not null;
+    // A reply that waits for memory does not wait for the next step: the running one goes on speculating.
+    private bool Waiting => _deferred is not null ? !_forMemory : _waiting.Count > 0;
+
+    /// <summary>Whether <see cref="_deferred"/> waits for memory rather than rows, and when that is looked at next.</summary>
+    private bool _forMemory;
+    private long _memoryLookAt;
+
+    /// <summary>Whether the reply's prompt fits under the memory limit beside the running ones and those joining with
+    /// it. What it would go on from is counted twice over, as kept and as needed, so a long conversation that is
+    /// here already is not held back for its length. Alone, a reply never waits: nothing would end to let it in.</summary>
+    private bool MemoryFor(Job job, List<Job> active)
+    {
+        if (!CudaShim.Enabled || _engine.IsDistributed || Bounds is not { Limited: true } bounds)
+        {
+            return true;
+        }
+        long need = active.Where(j => j.Seq is null).Append(job).Sum(j =>
+            PromptBytes(j.Run.Prompt) + (j.Run.Contrast is { } c ? PromptBytes(c.Without) : 0));
+        return bounds.Fits(need, GpuEngine.DeviceMemoryAvailable(), _free.Sum(_engine.DeviceBytes));
+    }
+
+    private long PromptBytes(int[] prompt) => _engine.CacheBytes(prompt.Length + 1, ExactFor(prompt), _paging.ExactF16);
 
     /// <summary>The next reply that fits the rows the batch has free, in the order they came.</summary>
     private bool TakeWaiting(List<Job> active, out Job job)
@@ -44,6 +65,20 @@ internal sealed partial class BatchScheduler
             {
                 return false;
             }
+            if (_forMemory && !deferred.Run.Cancelled)
+            {
+                long now = Environment.TickCount64;
+                if (now < _memoryLookAt)
+                {
+                    return false;
+                }
+                _memoryLookAt = now + 100;
+                if (!MemoryFor(deferred, active))
+                {
+                    return false;
+                }
+            }
+            _forMemory = false;
             _deferred = null;
             job = deferred;
             return true;
@@ -52,9 +87,15 @@ internal sealed partial class BatchScheduler
         {
             return false;
         }
-        if (RowsFor(next) > free)
+        bool rows = RowsFor(next) <= free;
+        if (!rows || !MemoryFor(next, active))
         {
             _deferred = next;
+            _forMemory = rows;
+            if (rows)
+            {
+                _log?.Invoke($"a request of {next.Run.Prompt.Length} prompt tokens waits for the running ones: with it the memory in use would pass the limit");
+            }
             return false;
         }
         job = next;

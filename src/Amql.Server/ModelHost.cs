@@ -2728,6 +2728,9 @@ internal sealed partial class BatchScheduler : IDisposable
     private GpuSequence? _priorSeq;
     private KvPaging _paging = KvPaging.Defaults;
     private readonly long _freeAfterLoad;   // device memory free once the model was on it (auto reserve)
+    private readonly long _memoryTotal;
+    private readonly bool _unifiedMemory;
+    private KvBounds Bounds => _paging.BoundsFor(_memoryTotal, _unifiedMemory, _freeAfterLoad);
     // Replies holding a sequence, over every model of the process: the active work the reserve is kept for.
     private static int s_working;
     private KvPageStore? _store;
@@ -2820,6 +2823,8 @@ internal sealed partial class BatchScheduler : IDisposable
     {
         _engine = engine;
         _freeAfterLoad = CudaShim.Enabled ? GpuEngine.DeviceMemoryAvailable() : long.MaxValue;
+        _memoryTotal = CudaShim.Enabled ? GpuEngine.DeviceMemoryTotal() : 0;
+        _unifiedMemory = CudaShim.Enabled && GpuEngine.DeviceMemoryIsHost;
         _g = g;
         _adapters = adapters;
         _priorPrompt = priorPrompt;
@@ -2886,7 +2891,7 @@ internal sealed partial class BatchScheduler : IDisposable
         string? why = null;
         long need = _engine.WeightBytes, free = GpuEngine.DeviceMemory().Free;
         // Room for a second copy beside what active work needs: built beside, put in place in one short turn.
-        if (free - need > Math.Max(512L << 20, _paging.ReserveFor(_freeAfterLoad)))
+        if (free - need > Math.Max(512L << 20, Bounds.Floor))
         {
             try
             {
@@ -4007,6 +4012,17 @@ internal sealed partial class BatchScheduler : IDisposable
     /// recently used first, before the request fails.</summary>
     private void Reserve(GpuSequence seq, int positions, long planned)
     {
+        if (Bounds is { Limited: true } bounds && _free.Count > 0 && !_engine.IsDistributed)
+        {
+            // Room under the limit is made before the memory is taken, not after.
+            long free = GpuEngine.DeviceMemoryAvailable() - _engine.GrowthBytes(seq, positions), kept = _free.Sum(_engine.DeviceBytes);
+            while (_free.Count > 0 && bounds.Leaves(free, kept, working: 1))
+            {
+                long bytes = _engine.DeviceBytes(_free[0]);
+                (free, kept) = (free + bytes, kept - bytes);
+                Evict(_free[0], "making room under the memory limit");
+            }
+        }
         while (true)
         {
             try
@@ -4214,9 +4230,9 @@ internal sealed partial class BatchScheduler : IDisposable
 
     /// <summary>Releases the least recently used kept sequences until the rest fit the budget:
     /// a hard cap when one is set, and — dynamically — while the device's free memory is below
-    /// the reserve active work needs. With no hard cap the cache grows into free memory (a
+    /// the reserve active work needs, or the machine's use is over its limit (<see cref="KvBounds"/>). With no hard cap the cache grows into free memory (a
     /// server with room keeps more prompts warm) and gives it back as active work takes it.
-    /// The reserve is for active work, so with no reply running on any model nothing leaves for
+    /// The reserve is for active work, so without a limit and with no reply running on any model nothing leaves for
     /// it: a long conversation that fills the device stays for its next turn, which takes the
     /// same memory whether it finds the sequence or reads the conversation again.</summary>
     private void TrimToBudget()
@@ -4226,20 +4242,20 @@ internal sealed partial class BatchScheduler : IDisposable
             return;
         }
         long cap = _paging.GpuBudgetBytes;
-        long total = cap > 0 ? _free.Sum(_engine.DeviceBytes) : 0;
+        long total = _free.Sum(_engine.DeviceBytes);
         // The dynamic free-memory check is a GPU one; a CPU server keeps to the hard cap and idle.
         bool gpu = CudaShim.Enabled;
         long free = gpu ? GpuEngine.DeviceMemoryAvailable() : long.MaxValue;
-        long reserve = _paging.ReserveFor(_freeAfterLoad);
+        var bounds = Bounds;
         int working = Volatile.Read(ref s_working);
-        while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && KvPaging.GivesBack(free, reserve, working))))
+        while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && bounds.Leaves(free, total, working))))
         {
             var oldest = _free[0];
             long bytes = _engine.DeviceBytes(oldest);
             bool overCap = cap > 0 && total > cap;
             total -= bytes;
             free += bytes;   // released back to the device
-            Evict(oldest, overCap ? "over the GPU budget" : "device memory needed for active work");
+            Evict(oldest, overCap ? "over the GPU budget" : bounds.Limited ? "over the memory limit" : "device memory needed for active work");
         }
     }
 

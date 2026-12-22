@@ -4,6 +4,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Inference;
 
 namespace Amql.Server;
 
@@ -299,7 +300,12 @@ public sealed class KvPeers : IDisposable
     internal void Took() => Interlocked.Increment(ref _taken);
 
     /// <summary>Whether this host can hold a state in transit and its copy on the device (one memory on some machines).</summary>
-    internal static bool HasRoom(long bytes) => Amql.Inference.GpuEngine.HostMemoryAvailable() is var free && (free <= 0 || free > 2 * bytes + (2L << 30));
+    internal static bool HasRoom(long bytes) => Amql.Inference.GpuEngine.HostMemoryAvailable() is var free && (free <= 0 || free > 2 * bytes + Margin);
+
+    private static readonly Lazy<long> s_total = new(() => CudaShim.Enabled && GpuEngine.DeviceMemoryIsHost ? GpuEngine.DeviceMemoryTotal() : 0);
+
+    // Left free beside them: 2 GiB, or the memory limit's where the device's memory is this one.
+    private static long Margin => s_total.Value is > 0 and var total ? KvPaging.Defaults.BoundsFor(total, true, 0).Floor : 2L << 30;
 
     private double Speed(string peer)
     {
