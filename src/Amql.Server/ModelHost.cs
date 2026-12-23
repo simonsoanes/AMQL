@@ -3136,7 +3136,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     continue;
                 }
 
-                StepAll(active);
+                StepAllPaced(active);
             }
             catch (InvalidOperationException) when (_waiting.IsAddingCompleted)
             {
@@ -3354,25 +3354,7 @@ internal sealed partial class BatchScheduler : IDisposable
         // Those past the last kept row are taken back afterwards. An adapter
         // that cannot rewind that far is stepped row by row after the verify.
         IReadOnlyList<IEntailAdapter> adapters = job.Adapters;
-        bool ahead = adapters.Count > 0 && adapters.All(a => a.CanRewind(rows.Length - 1));
-        Task<EntailVerdict[]>? ruling = ahead
-            ? Task.Run(() =>
-            {
-                var perAdapter = new EntailVerdict[adapters.Count][];
-                Parallel.For(0, adapters.Count, a =>
-                {
-                    var verdicts = new EntailVerdict[rows.Length];
-                    for (int r = 0; r < rows.Length; r++)
-                    {
-                        verdicts[r] = adapters[a].Step(rows[r]);
-                    }
-                    perAdapter[a] = verdicts;
-                });
-                return Enumerable.Range(0, rows.Length)
-                    .Select(r => EntailVerdict.Merge(perAdapter.Select(v => v[r]).ToList()))
-                    .ToArray();
-            })
-            : null;
+        var ruling = RuleAhead(adapters, rows);
         long verifyTicks = Device(() =>
         {
             long verifyStart = System.Diagnostics.Stopwatch.GetTimestamp();

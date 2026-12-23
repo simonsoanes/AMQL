@@ -31,6 +31,9 @@ embedding or head of its own: it reads the model's.
 
 Every draft is verified, so a draft only changes speed, never output.
 
+Replies running together are drafted for in one pass, and the drafter keeps up through plain steps
+([batched-speculation.md](batched-speculation.md#drafting-together-with-a-block-drafter-2026-12-23)).
+
 ## Containers
 
 ```

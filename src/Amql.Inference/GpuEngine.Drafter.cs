@@ -125,7 +125,7 @@ public sealed partial class GpuEngine
         // Outside any capture: a changed image list rebuilds its axis table here (it syncs and allocates,
         // which a capture refuses: "rope axes failed", status -900, on a verify after the images changed),
         // and the passes captured with the old table's address are not replayed.
-        if (PrepareRopeAxes(seq) && ReferenceEquals(_passesFor, seq))
+        if (PrepareRopeAxes(seq) && PassesHold(seq))
         {
             DropPasses();
         }
@@ -136,7 +136,7 @@ public sealed partial class GpuEngine
         }
         if (!ReferenceEquals(_passesFor, seq))
         {
-            DropPasses();
+            DropLonePasses();   // those of several sequences stay: they hold nothing of the lone ones
             _passesFor = seq;
         }
         if (!_passes.TryGetValue(key, out var pass))
@@ -146,24 +146,107 @@ public sealed partial class GpuEngine
                 launch();
                 return;
             }
-            Check(Native.amqe_pass_begin(_engine), "capture");
-            try
-            {
-                launch();
-            }
-            catch
-            {
-                Native.amqe_pass_end(_engine, out var broken);
-                Native.amqe_pass_free(broken);
-                throw;
-            }
-            Check(Native.amqe_pass_end(_engine, out pass), "capture");
-            _passes[key] = pass;
+            _passes[key] = pass = Record(launch);
         }
         Check(Native.amqe_pass_run(_engine, pass), "pass");
     }
 
+    private IntPtr Record(Action launch)
+    {
+        Check(Native.amqe_pass_begin(_engine), "capture");
+        try
+        {
+            launch();
+        }
+        catch
+        {
+            Native.amqe_pass_end(_engine, out var broken);
+            Native.amqe_pass_free(broken);
+            throw;
+        }
+        Check(Native.amqe_pass_end(_engine, out var pass), "capture");
+        return pass;
+    }
+
+    // Verifies of several sequences together (VerifyMany), recorded for one set of sequences in order, by how many
+    // rows each has: the rows are the only thing that changes from step to step, and few shapes come round often.
+    private readonly Dictionary<ulong, IntPtr> _manyPasses = new();
+    private readonly Queue<ulong> _manyOrder = new();
+    private GpuSequence[]? _manyFor;
+
+    // Recorded shapes kept at once: two replies have 28, more have many that hardly recur.
+    private const int ManyPassesMost = 32;
+
+    /// <summary>Whether the last batch step or batched verify was a replay of a recorded pass, so that its time is what
+    /// such a pass costs from now on.</summary>
+    public bool LastPassReplayed { get; private set; }
+
+    /// <summary>For tests: how many batched verifies are recorded now.</summary>
+    internal int RecordedManyPasses => _manyPasses.Count;
+
+    /// <summary>Whether a recorded pass holds addresses of the sequence's buffers.</summary>
+    private bool PassesHold(GpuSequence seq) => ReferenceEquals(_passesFor, seq) || (_manyFor is not null && _manyFor.Contains(seq));
+
+    /// <summary><see cref="Pass"/> for a verify of several sequences: recorded the first time a shape comes (which takes
+    /// no longer than running it unrecorded), replayed after.</summary>
+    private void PassMany(GpuSequence[] seqs, int[] segRows, Action launch)
+    {
+        foreach (var seq in seqs)
+        {
+            if (PrepareRopeAxes(seq) && PassesHold(seq))
+            {
+                DropPasses();   // outside any capture, as in Pass
+            }
+        }
+        if (_manyFor is null || !_manyFor.SequenceEqual(seqs))
+        {
+            DropManyPasses();
+            _manyFor = seqs;
+        }
+        ulong key = 0;
+        foreach (int r in segRows)
+        {
+            key = key << 4 | (uint)r;   // at most MaxBatch sequences of at most MaxBatch rows
+        }
+        if (!_manyPasses.TryGetValue(key, out var pass))
+        {
+            if (_manyPasses.Count == ManyPassesMost)
+            {
+                Check(Native.amqe_sync(_engine), "passes");
+                ulong oldest = _manyOrder.Dequeue();
+                Native.amqe_pass_free(_manyPasses[oldest]);
+                _manyPasses.Remove(oldest);
+            }
+            LastPassReplayed = false;
+            _manyPasses[key] = pass = Record(launch);
+            _manyOrder.Enqueue(key);
+        }
+        Check(Native.amqe_pass_run(_engine, pass), "pass");
+    }
+
+    private void DropManyPasses()
+    {
+        _manyFor = null;
+        _manyOrder?.Clear();
+        if (_manyPasses is not { Count: > 0 })
+        {
+            return;
+        }
+        Native.amqe_sync(_engine);
+        foreach (var pass in _manyPasses.Values)
+        {
+            Native.amqe_pass_free(pass);
+        }
+        _manyPasses.Clear();
+    }
+
     private void DropPasses()
+    {
+        DropLonePasses();
+        DropManyPasses();
+    }
+
+    private void DropLonePasses()
     {
         _passesFor = null;
         _passesSeen?.Clear();

@@ -219,9 +219,40 @@ is what the server runs, gains 4-5% at both lengths. A reply too short to repay 
 is the case `AMQL_DRAFT_GRAPHS=0` is for; why the two-draft run pays more than the one- and
 three-draft runs was not found.
 
+## Drafting together with a block drafter (2026-12-23)
+
+What kept replies that ran together from drafting with a [block drafter](block-drafter.md), and what made it slow:
+
+- **Adapters.** Any reply with an Entail adapter sent the whole batch to plain steps. Now each adapter reads its reply's
+  drafts while the device verifies them, and takes back those not kept, as for a lone reply.
+- **Plain steps and shared prompts** passed the drafter by. A reply drafted again once it ran alone, but over a gap in
+  what the drafter had read, which cost little: a long code reply joined for 24 tokens by another ran at 379-390 tok/s
+  before and 365-391 now, a prose one at 226-239 and 246-248. Plain steps now keep their taps (up to 64 rows a sequence, 2.6 MB on Qwen4), which the drafter reads in one go; shared prompts are read as
+  single ones are.
+- **One pass drafts for every reply** (`GpuEngine.DraftMany`): the drafter's weights and the head are read once, and each
+  block attends over its own sequence. 2.2 ms for two replies and 2.6 for four, where one alone takes 1.3 (RTX 5090).
+- **The batched verify is recorded** by its rows a reply and replayed, as a lone one is: 8.7 to 4.7 ms for two replies
+  without drafts, 14.4 to 11.5 at 4+4 rows. A reply checks 0, 1, 3 or 5 drafts, to keep the mixes few.
+
+The verify's rows (8 at most, for the reason above) go to the likeliest drafts of any reply.
+
+**Whether to draft at all is measured** (`BatchPace`). For each number of replies the server times plain steps, verifies
+by their rows and what a drafted step takes besides, and drafts only when that brings 10% more tokens a second; it tries
+the slower kind again now and then. On an RTX 5090 it mostly settles on plain steps, since eight rows take twice a
+four-reply plain step:
+
+| Replies (256 tokens each) | Before | Drafting always, unrecorded | Now |
+|---|---|---|---|
+| 2, code and prose | 387-395 tok/s | 299 | 361-382 |
+| 4, two of each | 579-593 | 315 | 570-574 |
+
+So on this card there is no gain, and a new server loses a few percent while it learns. A DGX Spark's steps are bound by
+memory, where extra rows cost less beside a plain step. By its times for a lone reply, two replies should gain about 15%
+and four nothing; that has not been measured. `AMQL_BATCH_SPEC=0` keeps plain batched steps.
+
 ## Risks / limits
 
 - Segmented verify with snapshots is a new combination; the n-gram snapshot fix and
   the all-rows head are the load-bearing parts. Losslessness tests gate it.
 - Distributed (shard) and looped (visits) models keep the plain path.
-- Contrast and non-rewindable adapters fall back to plain batched steps.
+- Contrast falls back to plain batched steps. An adapter that cannot rewind is stepped row by row after the verify.

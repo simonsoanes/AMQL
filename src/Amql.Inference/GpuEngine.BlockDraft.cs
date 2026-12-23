@@ -38,6 +38,10 @@ public sealed partial class GpuEngine
         public IntPtr TapRows, U, Kv, X, H, Hc, Dyn, Qkv, Q, Gate, Ctx, Tmp, Ffn, Logits, TopV, TopI, TopScratch, Sel, Part;
         public int TapCapacity, CommitRows;
 
+        // Blocks for several sequences in one pass (DraftMany): their tokens, and each one's drafts and shares,
+        // on the device and on the host.
+        public IntPtr ManyTokens, ManyDrafts, HostManyDrafts;
+
         public int QDim => Heads * HeadDim;
 
         /// <summary>The query projection's width: the queries, and a gate beside each head's when gated.</summary>
@@ -137,7 +141,7 @@ public sealed partial class GpuEngine
         /// <summary>The scratch of its passes, for passes of up to <paramref name="rows"/> rows.</summary>
         public void Allocate(GpuEngine e, int rows)
         {
-            int b = Block, w = Width;
+            int b = Math.Max(Block, ManyBlockRows), w = Width;
             HeadRows = e._head.Type == INT8ROWS && Environment.GetEnvironmentVariable("AMQL_BLOCK_HEAD_PAD") is not "0" ? 9 : 1;
             TapCapacity = Math.Max(rows, MaxBatch * (MaxDrafts + 1));
             CommitRows = Math.Min(TapCapacity, Window);
@@ -159,6 +163,9 @@ public sealed partial class GpuEngine
             TopI = e.Alloc((long)(b - 1) * TopK * 4);
             TopScratch = e.Alloc(Native.amqe_row_topk_scratch(b - 1, TopK) * 4);
             Sel = Rank > 0 ? e.Alloc((long)(b - 1) * Rank * 4) : IntPtr.Zero;
+            ManyTokens = e.Alloc(b * 4L);
+            ManyDrafts = e.Alloc(2L * MaxBatch * MaxDrafts * 4);
+            HostManyDrafts = HostAlloc(2L * MaxBatch * MaxDrafts * 4);
             Part = e.Alloc(8L * Heads * Native.amqe_attention_part_slots(Splits) * (HeadDim + 2) * 4);
         }
     }
@@ -271,29 +278,92 @@ public sealed partial class GpuEngine
     private void BlockCatchUp(GpuSequence seq, int tapRow, int from, int rows, bool capture = false)
     {
         var d = _block!;
+        CommitWaitingTaps(seq, from);
         int take = Math.Min(rows, d.CommitRows);
         tapRow += rows - take;
         from += rows - take;
-        EnsureBlockRing(seq);
-        BlockRoom(seq, from, take + d.Block);
-        Check(Native.amqe_set_int(_engine, seq.BlockPos, from - seq.BlockBase), "block position");
-        Check(Native.amqe_set_int(_engine, seq.BlockPos + 8, seq.BlockBase), "block position");
+        BlockPlace(seq, from, take);
         if (capture && tapRow == 0 && take <= MaxDrafts + 1)
         {
-            Pass(seq, BlockCatchUpKeys + take, () => BlockCommit(seq, 0, take), onRepeat: true);
+            Pass(seq, BlockCatchUpKeys + take, () => BlockCommit(seq, d.TapRows, take), onRepeat: true);
         }
         else
         {
-            BlockCommit(seq, tapRow, take);
+            BlockCommit(seq, d.TapRows + (nint)((long)tapRow * d.TapWidth * 4), take);
         }
         seq.MtpValid = true;
     }
 
-    private void BlockCommit(GpuSequence seq, int tapRow, int rows)
+    /// <summary>Makes ready for the drafter's rows at <paramref name="from"/>..: room in its caches, and its
+    /// position there. Caches that missed the rows before begin again at these.</summary>
+    private void BlockPlace(GpuSequence seq, int from, int rows)
+    {
+        EnsureBlockRing(seq);
+        if (!seq.MtpValid)
+        {
+            seq.BlockBase = from;
+        }
+        BlockRoom(seq, from, rows + _block!.Block);
+        Check(Native.amqe_set_int(_engine, seq.BlockPos, from - seq.BlockBase), "block position");
+        Check(Native.amqe_set_int(_engine, seq.BlockPos + 8, seq.BlockBase), "block position");
+    }
+
+    // Plain steps' taps a sequence keeps before its drafter reads them: together they cost little more than one row
+    // does, and replies that never draft together should hardly pay for being ready to. 2.6 MB a sequence on five
+    // taps of 2,048.
+    private int WaitingTaps => Math.Min(64, _block!.CommitRows);
+
+    /// <summary>Keeps the taps of a plain step just run (row i is <paramref name="batch"/>[i]'s), so that each
+    /// sequence's drafter reads them later, several at a time, and can draft whenever it is next asked.</summary>
+    private void KeepStepTaps(GpuSequence[] batch)
+    {
+        var d = _block!;
+        long row = (long)d.TapWidth * 4;
+        var to = new IntPtr[batch.Length];
+        var from = new IntPtr[batch.Length];
+        for (int i = 0; i < batch.Length; i++)
+        {
+            var seq = batch[i];
+            int at = seq.Position - 1;   // the row's position: the step has moved the sequence on
+            if (seq.BlockTaps == IntPtr.Zero)
+            {
+                seq.BlockTaps = Alloc(WaitingTaps * row);
+            }
+            if (seq.BlockTapRows == WaitingTaps || (seq.BlockTapRows > 0 && seq.BlockTapFrom + seq.BlockTapRows != at))
+            {
+                CommitWaitingTaps(seq, at);
+            }
+            if (seq.BlockTapRows == 0)
+            {
+                seq.BlockTapFrom = at;
+            }
+            to[i] = seq.BlockTaps + (nint)(seq.BlockTapRows * row);
+            from[i] = d.TapRows + (nint)(i * row);
+            seq.BlockTapRows++;
+        }
+        Check(Native.amqe_copy_many(_engine, to, from, Enumerable.Repeat((nuint)row, batch.Length).ToArray(), batch.Length), "step taps");
+    }
+
+    /// <summary>The drafter's caches over the taps kept from plain steps, when they end at <paramref name="end"/>;
+    /// taps the sequence has since gone back past are dropped.</summary>
+    private void CommitWaitingTaps(GpuSequence seq, int end)
+    {
+        int rows = seq.BlockTapRows;
+        seq.BlockTapRows = 0;
+        if (rows == 0 || seq.BlockTapFrom + rows != end)
+        {
+            return;
+        }
+        BlockPlace(seq, seq.BlockTapFrom, rows);
+        BlockCommit(seq, seq.BlockTaps, rows);
+        seq.MtpValid = true;
+    }
+
+    private void BlockCommit(GpuSequence seq, IntPtr taps, int rows)
     {
         var d = _block!;
         int w = d.Width, kv = 2 * d.KvDim;
-        Linear(d.Fc, d.TapRows + (nint)((long)tapRow * d.TapWidth * 4), d.TapWidth, rows, d.U, w, IntPtr.Zero, what: "block fc");
+        Linear(d.Fc, taps, d.TapWidth, rows, d.U, w, IntPtr.Zero, what: "block fc");
         ApplyNorm(d.HiddenNorm, d.U, d.U, rows);
         for (int i = 0; i < d.Layers.Length; i++)
         {
@@ -321,36 +391,55 @@ public sealed partial class GpuEngine
     private void BlockDraftRun(GpuSequence seq)
     {
         var d = _block!;
-        int b = d.Block, w = d.Width, g = d.Groups, qkv = d.QProj + 2 * d.KvDim;
         Check(Native.amqe_copy_async(_engine, d.Tokens, _hostDrafts + DraftTokenAt, 4, 1), "block anchor");
-        Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, d.Tokens, b, _hidden,
+        BlockDraftRows([seq], d.Block, d.Tokens, _drafts, _drafts + MaxDrafts * 4);
+    }
+
+    /// <summary>A block of <paramref name="b"/> rows for each sequence, one after another in
+    /// <paramref name="tokens"/>, in one pass: sequence s's drafts to <paramref name="drafts"/> and their shares
+    /// to <paramref name="shares"/>, at s · <see cref="MaxDrafts"/>.</summary>
+    private void BlockDraftRows(GpuSequence[] seqs, int b, IntPtr tokens, IntPtr drafts, IntPtr shares)
+    {
+        var d = _block!;
+        int w = d.Width, g = d.Groups, qkv = d.QProj + 2 * d.KvDim, rows = seqs.Length * b;
+        Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, tokens, rows, _hidden,
             _embedScale, _hasEmbedScale ? 1 : 0, d.X), "block embed");
         for (int i = 0; i < d.Layers.Length; i++)
         {
             var l = d.Layers[i];
             // The attention, between the two halves of its convolution.
-            ApplyNorm(l.InNorm, d.X, d.H, b);
-            Linear(l.AttnDyn, d.H, w, b, d.Dyn, 4 * g, IntPtr.Zero, what: "block conv taps");
-            Check(Native.amqe_dyn_conv2(_engine, d.H, w, d.Hc, w, b, w, l.AttnBase, d.Dyn, 4 * g, w / g, b, 0), "block conv");
-            Linear(l.Qkv, d.Hc, w, b, d.Qkv, qkv, IntPtr.Zero, what: "block qkv");
-            Check(Native.amqe_attn_prep(_engine, d.Qkv, qkv, b, d.Heads, d.KvHeads, d.HeadDim, d.Gated ? 1 : 0, d.Q, d.Gate,
-                seq.BlockK![i], seq.BlockV![i], seq.BlockPos, l.QNorm.W, l.QNorm.Off, l.QNorm.Eps, l.KNorm.W, l.KNorm.Off, l.KNorm.Eps,
-                d.InvFreq, d.Pairs, 1.0, d.Interleaved ? 1 : 0, 1, 0f), "block prep");
-            Check(Native.amqe_attention(_engine, d.Q, seq.BlockK[i], seq.BlockV[i], d.Gate, d.Ctx, seq.BlockPos, b,
-                d.Heads, d.KvHeads, d.HeadDim, d.ScoreScale, 0f, d.Window, d.Part, d.Splits), "block attention");
-            Linear(l.O, d.Ctx, d.QDim, b, d.Tmp, w, IntPtr.Zero, what: "block o");
-            Check(Native.amqe_dyn_conv2(_engine, d.Tmp, w, d.X, w, b, w, l.AttnBase + 2 * w * 4, d.Dyn + 2 * g * 4, 4 * g, w / g, b, 1), "block conv");
+            ApplyNorm(l.InNorm, d.X, d.H, rows);
+            Linear(l.AttnDyn, d.H, w, rows, d.Dyn, 4 * g, IntPtr.Zero, what: "block conv taps");
+            Check(Native.amqe_dyn_conv2(_engine, d.H, w, d.Hc, w, rows, w, l.AttnBase, d.Dyn, 4 * g, w / g, b, 0), "block conv");
+            Linear(l.Qkv, d.Hc, w, rows, d.Qkv, qkv, IntPtr.Zero, what: "block qkv");
+            for (int s = 0; s < seqs.Length; s++)
+            {
+                var seq = seqs[s];
+                nint q = (nint)((long)s * b * d.QDim * 4);
+                IntPtr gate = d.Gated ? d.Gate + q : IntPtr.Zero;
+                Check(Native.amqe_attn_prep(_engine, d.Qkv + (nint)((long)s * b * qkv * 4), qkv, b, d.Heads, d.KvHeads, d.HeadDim, d.Gated ? 1 : 0, d.Q + q, gate,
+                    seq.BlockK![i], seq.BlockV![i], seq.BlockPos, l.QNorm.W, l.QNorm.Off, l.QNorm.Eps, l.KNorm.W, l.KNorm.Off, l.KNorm.Eps,
+                    d.InvFreq, d.Pairs, 1.0, d.Interleaved ? 1 : 0, 1, 0f), "block prep");
+                Check(Native.amqe_attention(_engine, d.Q + q, seq.BlockK[i], seq.BlockV[i], gate, d.Ctx + q, seq.BlockPos, b,
+                    d.Heads, d.KvHeads, d.HeadDim, d.ScoreScale, 0f, d.Window, d.Part, d.Splits), "block attention");
+            }
+            Linear(l.O, d.Ctx, d.QDim, rows, d.Tmp, w, IntPtr.Zero, what: "block o");
+            Check(Native.amqe_dyn_conv2(_engine, d.Tmp, w, d.X, w, rows, w, l.AttnBase + 2 * w * 4, d.Dyn + 2 * g * 4, 4 * g, w / g, b, 1), "block conv");
             // The MLP, likewise.
-            ApplyNorm(l.PostNorm, d.X, d.H, b);
-            Linear(l.MlpDyn, d.H, w, b, d.Dyn, 4 * g, IntPtr.Zero, what: "block conv taps");
-            Check(Native.amqe_dyn_conv2(_engine, d.H, w, d.Hc, w, b, w, l.MlpBase, d.Dyn, 4 * g, w / g, b, 0), "block conv");
-            Linear(l.GateUp, d.Hc, w, b, d.Ffn, d.Inter, IntPtr.Zero, act: ActivationCode(Activation.Silu), glu: true, n: d.Inter, what: "block mlp");
-            Linear(l.Down, d.Ffn, d.Inter, b, d.Tmp, w, IntPtr.Zero, what: "block down");
-            Check(Native.amqe_dyn_conv2(_engine, d.Tmp, w, d.X, w, b, w, l.MlpBase + 2 * w * 4, d.Dyn + 2 * g * 4, 4 * g, w / g, b, 1), "block conv");
+            ApplyNorm(l.PostNorm, d.X, d.H, rows);
+            Linear(l.MlpDyn, d.H, w, rows, d.Dyn, 4 * g, IntPtr.Zero, what: "block conv taps");
+            Check(Native.amqe_dyn_conv2(_engine, d.H, w, d.Hc, w, rows, w, l.MlpBase, d.Dyn, 4 * g, w / g, b, 0), "block conv");
+            Linear(l.GateUp, d.Hc, w, rows, d.Ffn, d.Inter, IntPtr.Zero, act: ActivationCode(Activation.Silu), glu: true, n: d.Inter, what: "block mlp");
+            Linear(l.Down, d.Ffn, d.Inter, rows, d.Tmp, w, IntPtr.Zero, what: "block down");
+            Check(Native.amqe_dyn_conv2(_engine, d.Tmp, w, d.X, w, rows, w, l.MlpBase + 2 * w * 4, d.Dyn + 2 * g * 4, 4 * g, w / g, b, 1), "block conv");
         }
-        // Rows after the first: the head's best candidates, the pair table's projection, one path.
-        int n = b - 1;
-        ApplyNorm(d.FinalNorm, d.X + w * 4, d.H, n);
+        // Each block's rows after its first, together: the head's best candidates, the pair table's projection,
+        // and one path a block.
+        int each = b - 1, n = seqs.Length * each;
+        for (int s = 0; s < seqs.Length; s++)
+        {
+            ApplyNorm(d.FinalNorm, d.X + (nint)(((long)s * b + 1) * w * 4), d.H + (nint)((long)s * each * w * 4), each);
+        }
         Linear(_head, d.H, _hidden, Math.Max(n, d.HeadRows), d.Logits, _vocab, IntPtr.Zero, n: _vocab, what: "block head");
         var output = _plan.Output!;
         if (output.Multiplier is not null || output.LogitSoftcapping is not null)
@@ -363,12 +452,93 @@ public sealed partial class GpuEngine
         {
             Linear(selector, d.H, w, n, d.Sel, d.Rank, IntPtr.Zero, what: "block selector");
         }
-        Check(Native.amqe_candidate_walk(_engine, d.TopV, d.TopI, d.TopK, d.TopK, d.Sel, d.Rank, d.Pred?.Ptr ?? IntPtr.Zero, d.Succ?.Ptr ?? IntPtr.Zero,
-            d.Tokens, n, _drafts, _drafts + MaxDrafts * 4), "block path");
+        for (int s = 0; s < seqs.Length; s++)
+        {
+            nint top = (nint)((long)s * each * d.TopK * 4);
+            Check(Native.amqe_candidate_walk(_engine, d.TopV + top, d.TopI + top, d.TopK, d.TopK,
+                d.Rank > 0 ? d.Sel + (nint)((long)s * each * d.Rank * 4) : IntPtr.Zero, d.Rank, d.Pred?.Ptr ?? IntPtr.Zero, d.Succ?.Ptr ?? IntPtr.Zero,
+                tokens + (nint)((long)s * b * 4), each, drafts + s * MaxDrafts * 4, shares + s * MaxDrafts * 4), "block path");
+        }
+    }
+
+    // Rows of the blocks drafted in one pass for several sequences. A batch's drafts are at most MaxBatch rows
+    // less a row a sequence, so a block is that many rows and its token: n · (MaxBatch − n + 1) is at most 20.
+    private const int ManyBlockRows = 20;
+
+    /// <summary>
+    /// Drafts to follow <paramref name="tokens"/>[i] in each of several sequences, from one pass of the block
+    /// drafter: its weights and the head are read once for all of them, while each block attends over its own
+    /// sequence's rows. At most <paramref name="count"/> drafts each, with the drafter's share of each; none for a
+    /// sequence whose drafter has seen nothing. A block is causal, so a shorter one gives the same first drafts.
+    /// </summary>
+    public (int[] Drafts, float[] Shares)[] DraftMany(IReadOnlyList<GpuSequence> seqs, IReadOnlyList<int> tokens, int count)
+    {
+        if (_block is not { } d)
+        {
+            throw new InvalidOperationException("no block drafter to draft for several sequences at once");
+        }
+        var result = Enumerable.Repeat((Drafts: Array.Empty<int>(), Shares: Array.Empty<float>()), seqs.Count).ToArray();
+        var of = new List<int>();
+        for (int i = 0; i < seqs.Count; i++)
+        {
+            Live(seqs[i]);
+            CommitWaitingTaps(seqs[i], seqs[i].Position);
+            if (seqs[i].MtpValid && seqs[i].BlockK is not null && seqs[i].Position > 0)
+            {
+                of.Add(i);
+            }
+        }
+        int n = of.Count;
+        if (n == 0 || count < 1)
+        {
+            return result;
+        }
+        if (n > MaxBatch)
+        {
+            throw new ArgumentException($"at most {MaxBatch} sequences draft together");
+        }
+        int b = Math.Min(Math.Min(d.Block, count + 1), ManyBlockRows / n);
+        if (b < 2)
+        {
+            return result;
+        }
+        var ids = Enumerable.Repeat(d.Plan.Policy.MaskToken, n * b).ToArray();
+        for (int s = 0; s < n; s++)
+        {
+            ids[s * b] = tokens[of[s]];
+            BlockPlace(seqs[of[s]], seqs[of[s]].Position, 0);
+        }
+        var handle = GCHandle.Alloc(ids, GCHandleType.Pinned);
+        try
+        {
+            Check(Native.amqe_upload(_engine, d.ManyTokens, handle.AddrOfPinnedObject(), (nuint)(ids.Length * 4)), "block tokens");
+        }
+        finally
+        {
+            handle.Free();
+        }
+        BlockDraftRows(of.Select(i => seqs[i]).ToArray(), b, d.ManyTokens, d.ManyDrafts, d.ManyDrafts + MaxBatch * MaxDrafts * 4);
+        Check(Native.amqe_copy_async(_engine, d.HostManyDrafts, d.ManyDrafts, 2 * MaxBatch * MaxDrafts * 4, 2), "draft");
+        Check(Native.amqe_sync(_engine), "draft");
+        for (int s = 0; s < n; s++)
+        {
+            var drafts = new int[b - 1];
+            var shares = new float[b - 1];
+            Marshal.Copy(d.HostManyDrafts + s * MaxDrafts * 4, drafts, 0, b - 1);
+            Marshal.Copy(d.HostManyDrafts + (MaxBatch + s) * MaxDrafts * 4, shares, 0, b - 1);
+            result[of[s]] = (drafts, shares);
+        }
+        return result;
     }
 
     private void FreeBlockRing(GpuSequence seq)
     {
+        if (seq.BlockTaps != IntPtr.Zero)
+        {
+            Free(seq.BlockTaps);
+            seq.BlockTaps = IntPtr.Zero;
+        }
+        seq.BlockTapRows = 0;
         foreach (var ptr in (seq.BlockK ?? []).Concat(seq.BlockV ?? []).Append(seq.BlockPos))
         {
             if (ptr != IntPtr.Zero)

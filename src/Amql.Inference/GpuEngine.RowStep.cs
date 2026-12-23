@@ -34,7 +34,7 @@ public sealed partial class GpuEngine
             _graphReady = false;   // the caches moved: every captured pass is dropped with the step's graph
         }
         Slide(seq, 1);
-        if (PrepareRopeAxes(seq) && ReferenceEquals(_passesFor, seq))
+        if (PrepareRopeAxes(seq) && PassesHold(seq))
         {
             DropPasses();
         }

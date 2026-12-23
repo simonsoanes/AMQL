@@ -194,12 +194,18 @@ public sealed partial class GpuEngine
         }
         _segStart = start;
         _segRows = segRows;
+        _tapping = _block is not null;
         try
         {
             Forward(seqs, rows, head, unread: !head);
+            for (int s = 0; _tapping && s < count; s++)
+            {
+                BlockCatchUp(seqs[s], start[s], seqs[s].Position, segRows[s]);
+            }
         }
         finally
         {
+            _tapping = false;
             _segStart = _segRows = null;
         }
         Check(Native.amqe_sync(_engine), "shared prefill");
@@ -217,8 +223,10 @@ public sealed partial class GpuEngine
         {
             var seq = seqs[s];
             seq.Position += segRows[s];
-            // The drafter did not see these rows: it drafts again from the next step.
-            seq.MtpValid = false;
+            if (_block is null)
+            {
+                seq.MtpValid = false;   // the drafter did not see these rows: it drafts again after a reset or rewind
+            }
             seq.VerifyRows = 0;
         }
         SharedPrefillPasses++;

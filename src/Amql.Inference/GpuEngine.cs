@@ -862,7 +862,7 @@ public sealed partial class GpuEngine : IDisposable
         if (seq.Extended != extended)
         {
             seq.Extended = extended;
-            if ((_graphFor is not null && _graphFor.Contains(seq)) || ReferenceEquals(_passesFor, seq))
+            if ((_graphFor is not null && _graphFor.Contains(seq)) || PassesHold(seq))
             {
                 _graphReady = false;   // a captured graph holds the frequencies' address
             }
@@ -992,7 +992,7 @@ public sealed partial class GpuEngine : IDisposable
             return;
         }
         Check(Native.amqe_sync(_engine), "release");
-        if ((_graphFor is not null && _graphFor.Contains(seq)) || ReferenceEquals(_passesFor, seq))
+        if ((_graphFor is not null && _graphFor.Contains(seq)) || PassesHold(seq))
         {
             _graphReady = false;
         }
@@ -1148,6 +1148,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         else if (_block is not null)
         {
+            CommitWaitingTaps(seq, seq.Position);
             seq.MarkMtpValid = seq.MtpValid;   // its caches hold the rows before the mark until they slide
         }
         Check(Native.amqe_sync(_engine), "mark");
@@ -1443,7 +1444,7 @@ public sealed partial class GpuEngine : IDisposable
             Free(seq.MtpV);
             seq.MtpK = seq.MtpV = IntPtr.Zero;
         }
-        if ((_graphFor is not null && _graphFor.Contains(seq)) || ReferenceEquals(_passesFor, seq))
+        if ((_graphFor is not null && _graphFor.Contains(seq)) || PassesHold(seq))
         {
             _graphReady = false;
         }
@@ -2567,29 +2568,54 @@ public sealed partial class GpuEngine : IDisposable
         {
             tokens[s].CopyTo(ids, start[s]);
         }
-        var handle = GCHandle.Alloc(ids, GCHandleType.Pinned);
-        try
+        var batch = seqs.ToArray();
+        bool recorded = rows <= MaxBatch && _steering is null && !NgramOnHost;
+        LastPassReplayed = recorded;   // PassMany says otherwise when it has to record
+        if (recorded)
         {
-            Check(Native.amqe_upload(_engine, _tokens, handle.AddrOfPinnedObject(), (nuint)(rows * 4)), "tokens");
+            Marshal.Copy(ids, 0, _hostToken, rows);
         }
-        finally
+        else
         {
-            handle.Free();
+            var handle = GCHandle.Alloc(ids, GCHandleType.Pinned);
+            try
+            {
+                Check(Native.amqe_upload(_engine, _tokens, handle.AddrOfPinnedObject(), (nuint)(rows * 4)), "tokens");
+            }
+            finally
+            {
+                handle.Free();
+            }
+            _graphReady = false;   // the next plain step re-captures
         }
-        _graphReady = false;   // the pass is not captured; the next plain step re-captures
         _segStart = start;
         _segRows = segRows;
         _tapping = _block is not null;
+        void Run()
+        {
+            Forward(batch, rows, head: true, allRows: true, hidden: drafting, snap: true);
+            Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)rows * _vocab * 4), 2), "logits");
+        }
         try
         {
-            Forward(seqs.ToArray(), rows, head: true, allRows: true, hidden: drafting, snap: true);
+            if (recorded)
+            {
+                PassMany(batch, segRows, () =>
+                {
+                    Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(rows * 4), 1), "tokens");
+                    Run();
+                });
+            }
+            else
+            {
+                Run();
+            }
         }
         finally
         {
             _tapping = false;
             _segStart = _segRows = null;
         }
-        Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)rows * _vocab * 4), 2), "logits");
         Check(Native.amqe_sync(_engine), "verify many");
         for (int s = 0; s < count; s++)
         {
@@ -2608,7 +2634,7 @@ public sealed partial class GpuEngine : IDisposable
     /// <paramref name="token"/> (the token chosen after the sequence's last
     /// position), from the MTP drafter, greedily, each fed back for the next.
     /// Empty without a drafter, or when the drafter has not kept up with the
-    /// sequence (a batch step passed it by). The sequence itself is unchanged.
+    /// sequence (a batch step passes an MTP layer by; a block drafter reads it later). The sequence itself is unchanged.
     /// </summary>
     public int[] Draft(GpuSequence seq, int token, int count)
     {
@@ -2618,6 +2644,10 @@ public sealed partial class GpuEngine : IDisposable
         }
         Live(seq);
         count = Math.Min(count, MaxDrafts);
+        if (_block is not null)
+        {
+            CommitWaitingTaps(seq, seq.Position);
+        }
         if (!HasDrafter || !seq.MtpValid || seq.Position < 1 || count < 1)
         {
             return Array.Empty<int>();
@@ -3034,6 +3064,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
         }
+        LastPassReplayed = _graphReady;
         PrepareSteer(batch, b);   // before a capture or a replay: the graph reads the response table as it stands
         if (SelectionProbe is not null || NgramOnHost)
         {
@@ -3044,7 +3075,15 @@ public sealed partial class GpuEngine : IDisposable
                 UploadBatchTable(batch);
             }
             Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(b * 4), 1), "token");
-            Forward(batch, b, head: true);
+            _tapping = _block is not null;
+            try
+            {
+                Forward(batch, b, head: true);
+            }
+            finally
+            {
+                _tapping = false;
+            }
             Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)b * _vocab * 4), 2), "logits");
             _graphReady = false;
         }
@@ -3056,6 +3095,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             Check(Native.amqe_capture_begin(_engine), "capture");
             _steerCapturing = true;
+            _tapping = _block is not null;   // copied out in the graph, for KeepStepTaps below
             try
             {
                 Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(b * 4), 1), "token");
@@ -3071,6 +3111,7 @@ public sealed partial class GpuEngine : IDisposable
             finally
             {
                 _steerCapturing = false;
+                _tapping = false;
             }
             Check(Native.amqe_capture_end(_engine), "capture");
             _graphReady = true;
@@ -3087,9 +3128,15 @@ public sealed partial class GpuEngine : IDisposable
         foreach (var seq in batch)
         {
             seq.Position++;
-            // The drafter did not see this step: it drafts again after a reset or rewind.
-            seq.MtpValid = false;
+            if (_block is null)
+            {
+                seq.MtpValid = false;   // the drafter did not see this step: it drafts again after a reset or rewind
+            }
             seq.VerifyRows = 0;
+        }
+        if (_block is not null)
+        {
+            KeepStepTaps(batch);
         }
         _lastRows = b;
         Kept(b);
@@ -5574,6 +5621,10 @@ public sealed partial class GpuEngine : IDisposable
         {
             Native.amqe_host_free(_hostToken);
         }
+        if (_block is { HostManyDrafts: not 0 })
+        {
+            HostFree(_block.HostManyDrafts);
+        }
         FreeKeptHidden();
         FreeRowStep();
         FreeNgramPinned();
@@ -5901,7 +5952,21 @@ public sealed class GpuSequence
     // not update it).
     internal IntPtr MtpK, MtpV, MtpPos, MtpPending, MarkMtpPending;
     internal IntPtr MtpIxKeys, MtpIxBlocks;   // the drafter layer's block-sparse indexer rows
-    internal bool MtpValid, MarkMtpValid;
+    internal bool MarkMtpValid;
+
+    internal bool MtpValid
+    {
+        get;
+        set
+        {
+            field = value;
+            BlockTapRows = 0;   // the sequence was moved, or its drafter's caches are level: taps kept before are done with
+        }
+    }
+
+    // A block drafter's taps from plain steps, not yet read into its caches: the rows kept, from position BlockTapFrom.
+    internal IntPtr BlockTaps;
+    internal int BlockTapFrom, BlockTapRows;
 
     // A block drafter's caches (null until it first keeps a row), by drafter layer: a ring of
     // rows whose first stands for position BlockBase; its position block; the bytes of a row.

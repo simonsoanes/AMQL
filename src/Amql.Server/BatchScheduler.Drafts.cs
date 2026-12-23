@@ -307,19 +307,158 @@ internal sealed partial class BatchScheduler
         }
     }
 
+    private readonly BatchPace _batchPace = new();
+    private Job[] _paceFor = [];
+
+    private static double Milliseconds(long ticks) => ticks * 1e3 / System.Diagnostics.Stopwatch.Frequency;
+
+    /// <summary>The pace of replies running together, told when they are not the same as before.</summary>
+    private BatchPace PaceOf(List<Job> active)
+    {
+        if (!_paceFor.AsSpan().SequenceEqual(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(active)))
+        {
+            _paceFor = [.. active];
+            _batchPace.Began(active.Count);
+        }
+        return _batchPace;
+    }
+
+    /// <summary><see cref="StepAll"/> for replies running together that could have drafted, timed for their pace.</summary>
+    private void StepAllPaced(List<Job> active)
+    {
+        int n = active.Count;
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        StepAll(active);
+        if (n > 1 && n == active.Count && _engine.DraftsInBlocks && _engine.LastPassReplayed)
+        {
+            _batchPace.Plain(n, Milliseconds(System.Diagnostics.Stopwatch.GetTimestamp() - start));
+        }
+    }
+
+    /// <summary>The drafts of replies running together from a block drafter: one pass for every reply without a
+    /// copy draft (none when <paramref name="asks"/> is false), then the verify's <paramref name="room"/> rows to the
+    /// likeliest drafts. False when a plain step is better than checking them.</summary>
+    private bool DraftTogether(List<Job> active, IReadOnlyList<int[]>[] copies, int room, int[][] proposals, bool asks)
+    {
+        int n = active.Count;
+        var ask = Enumerable.Range(0, n).Where(i => copies[i].Count == 0).ToList();
+        var chances = new float[n][];
+        for (int i = 0; i < n; i++)
+        {
+            proposals[i] = copies[i].Count > 0 ? copies[i][0] : [];
+            chances[i] = Enumerable.Repeat(CopyChance, proposals[i].Length).ToArray();
+        }
+        if (asks && ask.Count > 0)
+        {
+            var made = _engine.DraftMany(ask.Select(i => active[i].Seq!).ToList(), ask.Select(i => active[i].Token).ToList(), Math.Min(room, Drafts));
+            for (int k = 0; k < ask.Count; k++)
+            {
+                active[ask[k]].Pace ??= _engine.NewPace(Drafts);
+                (proposals[ask[k]], chances[ask[k]]) = made[k];
+            }
+        }
+        var (take, expected) = AllotRows(chances, room, rows => _batchPace.Floor(n, rows));
+        for (int i = 0; i < n; i++)
+        {
+            proposals[i] = proposals[i][..take[i]];
+        }
+        int drafts = take.Sum();
+        return drafts > 0 && _batchPace.Pays(n, n + drafts, n + expected);
+    }
+
+    // What a copy draft's token is taken to be worth beside a drafter's: about seven in ten were kept on live servers,
+    // most of the misses being whole tails after one wrong token.
+    private const float CopyChance = 0.9f;
+
+    /// <summary>
+    /// How many of each reply's drafts a verify of <paramref name="room"/> draft rows checks: one at a time, always the
+    /// likeliest next (its chance times that of every draft before it), while that is at least
+    /// <paramref name="floor"/> of the rows the pass has; then to one of a few counts a reply. And how many should hold.
+    /// </summary>
+    internal static (int[] Take, double Expected) AllotRows(IReadOnlyList<float[]> chances, int room, Func<int, float> floor)
+    {
+        double expected = 0;
+        int n = chances.Count;
+        var take = new int[n];
+        var held = Enumerable.Repeat(1f, n).ToArray();
+        for (int row = 0; row < room; row++)
+        {
+            int best = -1;
+            float top = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (take[i] < chances[i].Length && held[i] * chances[i][take[i]] > top)
+                {
+                    (best, top) = (i, held[i] * chances[i][take[i]]);
+                }
+            }
+            if (best < 0 || top < floor(n + row))
+            {
+                break;
+            }
+            held[best] = top;
+            take[best]++;
+            expected += top;
+        }
+        // Few mixes of rows, since each is recorded once before it runs fast: none, 1, 3 or 5 drafts a reply.
+        int left = room - take.Sum();
+        for (int i = 0; i < n; i++)
+        {
+            if (take[i] is 0 or 1 or 3 or 5)
+            {
+                continue;
+            }
+            bool more = take[i] < 5 && left > 0 && take[i] < chances[i].Length;
+            float share = more ? chances[i][take[i]] : 0;
+            expected += more ? held[i] * share : -held[i];
+            left += more ? -1 : 1;
+            take[i] += more ? 1 : -1;
+        }
+        return (take, expected);
+    }
+
+    /// <summary>An adapted reply's verdicts on every row of its drafts, worked out while the device verifies them: a
+    /// row's verdict depends only on the rows before it, and the rows not kept are taken back afterwards. Null without
+    /// adapters, or when one cannot go back that far (it is then stepped row by row after the verify).</summary>
+    private static Task<EntailVerdict[]>? RuleAhead(IReadOnlyList<IEntailAdapter> adapters, int[] rows)
+    {
+        if (adapters.Count == 0 || !adapters.All(a => a.CanRewind(rows.Length - 1)))
+        {
+            return null;
+        }
+        return Task.Run(() =>
+        {
+            var perAdapter = new EntailVerdict[adapters.Count][];
+            Parallel.For(0, adapters.Count, a =>
+            {
+                var verdicts = new EntailVerdict[rows.Length];
+                for (int r = 0; r < rows.Length; r++)
+                {
+                    verdicts[r] = adapters[a].Step(rows[r]);
+                }
+                perAdapter[a] = verdicts;
+            });
+            return Enumerable.Range(0, rows.Length)
+                .Select(r => EntailVerdict.Merge(perAdapter.Select(v => v[r]).ToList()))
+                .ToArray();
+        });
+    }
+
     /// <summary>
     /// Speculative steps for replies running TOGETHER: each drafts tokens to follow the one chosen
     /// (its copy draft, else the drafter's), all their rows verify in one pass
     /// (<see cref="GpuEngine.VerifyMany"/>: the weights read once for the whole batch), and each
     /// reply takes the prefix it would have chosen anyway, its first other choice becoming the next
     /// step's token. Rows no reply's own draft took may go to draft branches. Exactly what plain
-    /// batched steps give, sampled or greedy. Returns false (the caller runs <see cref="StepAll"/>)
-    /// for a contrasted reply or an adapter, which the lone-reply <see cref="Speculate"/> handles,
+    /// batched steps give, sampled or greedy. A block drafter drafts for all of them in one pass
+    /// (<see cref="GpuEngine.DraftMany"/>) and the verify's rows go to the likeliest drafts of any
+    /// reply (<see cref="AllotRows"/>). Returns false (the caller runs <see cref="StepAll"/>)
+    /// for a contrasted reply, which the lone-reply <see cref="Speculate"/> handles,
     /// and when no reply has a draft on a model without a drafter; finished replies are completed here.
     /// </summary>
     private bool SpeculateAll(List<Job> active)
     {
-        if (active.Any(j => j.Run.WantsContrast || j.Adapters.Length > 0))
+        if (active.Any(j => j.Run.WantsContrast))
         {
             return false;
         }
@@ -336,7 +475,6 @@ internal sealed partial class BatchScheduler
         {
             return false;
         }
-        int perSeq = room / active.Count, extra = room % active.Count;
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var next = new int?[active.Count];
         for (int i = 0; i < active.Count; i++)
@@ -367,6 +505,9 @@ internal sealed partial class BatchScheduler
         try
         {
             int n = active.Count;
+            room = GpuEngine.MaxBatch - n;   // a reply may have ended just now
+            bool blocks = drafter && _engine.DraftsInBlocks, asks = false;
+            int perSeq = blocks ? room : room / n, extra = blocks ? 0 : room % n;
             // Copy drafts first, on the host: what the context says comes next.
             var copies = new IReadOnlyList<int[]>[n];
             for (int i = 0; i < n; i++)
@@ -392,16 +533,31 @@ internal sealed partial class BatchScheduler
                 return false;
             }
             var proposals = new int[n][];
+            var rulings = new Task<EntailVerdict[]>?[n];
             var plans = new int[n][][];
             var starts = new int[n][];
             var seqs = new List<GpuSequence>();
             var rows = new List<int[]>();
+            if (blocks)
+            {
+                asks = PaceOf(active).Draft(n);
+                if (!Device(() => DraftTogether(active, copies, room, proposals, asks)))
+                {
+                    // Plain steps are the faster now, with the tokens already chosen.
+                    foreach (var job in active)
+                    {
+                        job.Context?.Truncate(job.Context.Count - 1);
+                        job.Pending = job.Token;
+                    }
+                    return false;
+                }
+            }
             long verifyTicks = 0;
             long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             Device(() =>
             {
-                int used = 0;
-                for (int i = 0; i < n; i++)
+                int used = blocks ? n + proposals.Sum(p => p.Length) : 0;
+                for (int i = 0; i < n && !blocks; i++)
                 {
                     var job = active[i];
                     int cap = perSeq + (i < extra ? 1 : 0);
@@ -484,6 +640,10 @@ internal sealed partial class BatchScheduler
                         starts[i][b] = rowAt[t++];
                     }
                 }
+                for (int i = 0; i < n; i++)
+                {
+                    rulings[i] = RuleAhead(active[i].Adapters, plans[i][0]);   // an adapted reply has no branches
+                }
                 long verifyStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 _engine.VerifyMany(seqs, rows);
                 verifyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - verifyStart;
@@ -493,17 +653,31 @@ internal sealed partial class BatchScheduler
             _tDraft += t1 - t0;
             _tVerify += t2 - t1;
             var done = new List<Job>();
+            int brought = 0;
+            bool replayed = _engine.LastPassReplayed;
             for (int i = 0; i < n; i++)
             {
                 var job = active[i];
                 var plan = plans[i];
-                int from = job.Seq!.Position - plan[0].Length;
+                int from = job.Seq!.Position - plan[0].Length, first = starts[i][0];
+                var ruled = rulings[i]?.GetAwaiter().GetResult();
                 var walked = DraftBranches.Walk(plan, starts[i], row =>
                 {
                     job.Row = row;
-                    job.Run.Fed(() => _engine.HostLogits(job.Row), EntailVerdict.Merge([]));
+                    var verdict = job.Adapters.Length == 0 ? EntailVerdict.Merge([])
+                        : ruled is not null ? ruled[row - first]
+                        : EntailVerdict.Merge(job.Adapters.Select(a => a.Step(plan[0][row - first])).ToList());
+                    job.Run.Fed(() => _engine.HostLogits(job.Row), verdict);
                     return (job.Run.Next(), false);
                 });
+                if (ruled is not null && walked.Kept < plan[0].Length)
+                {
+                    foreach (var adapter in job.Adapters)
+                    {
+                        adapter.Rewind(plan[0].Length - walked.Kept);
+                    }
+                }
+                brought += walked.Kept;
                 int drafted = plan.Length == 1 ? plan[0].Length - 1 : plan.Sum(p => p.Length - 1);
                 job.Run.Trace?.Verified(drafted, walked.Kept - 1, verifyTicks);
                 var won = plan[walked.Winner];
@@ -554,6 +728,11 @@ internal sealed partial class BatchScheduler
                 }
             }
             _tSpecFeed += System.Diagnostics.Stopwatch.GetTimestamp() - t2;
+            if (blocks && replayed)
+            {
+                _batchPace.Drafted(n, rows.Sum(r => r.Length), Milliseconds(verifyTicks),
+                    Milliseconds(System.Diagnostics.Stopwatch.GetTimestamp() - t0), brought, asks);
+            }
             foreach (var job in done)
             {
                 active.Remove(job);
