@@ -98,7 +98,7 @@ public static class ServerLaunch
         if (p.FreeToolCalls) a.Add("--free-tool-calls");
         if (p.MentionRule) a.Add("--mention-rule");
         if (p.AnnounceRule) a.Add("--announce-rule");
-        if (p.AllowRepeatedCalls) a.Add("--allow-repeated-calls");
+        if (p.RefuseRepeatedCalls) a.Add("--refuse-repeated-calls");
         if (p.HideLineMarks) a.Add("--hide-line-marks");
         if (p.StallRule is { } k && k > 0) { a.Add("--stall-rule"); a.Add(k.ToString(CultureInfo.InvariantCulture)); }
         if (p.LoopIterations is { } passes && passes > 0) { a.Add("--loop-iterations"); a.Add(passes.ToString(CultureInfo.InvariantCulture)); }

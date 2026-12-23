@@ -1553,9 +1553,9 @@ public static partial class ServerApp
     /// rule lets it stand: a call cut off by the limit would come back as text.</summary>
     private const int RedoFloor = 128;
 
-    /// <summary>Set false (<c>--allow-repeated-calls</c>) to let a reply make a call that has already
-    /// returned the same result twice with nothing new tried in between.</summary>
-    internal static bool RefuseStaleCalls = true;
+    /// <summary>Set (<c>--refuse-repeated-calls</c>) to generate a reply again when it makes a call that has already
+    /// returned the same result twice with nothing new tried in between. For a very small model; off by default.</summary>
+    internal static bool RefuseStaleCalls;
 
     /// <summary>Set true (<c>--hide-line-marks</c>) to show the model tool results without the line
     /// decoration they came with (line numbers, hashes). Off by default: an edit tool may take the

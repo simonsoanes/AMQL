@@ -89,7 +89,7 @@ public sealed class ServerProfile
     public bool FreeToolCalls { get; set; }
     public bool MentionRule { get; set; }
     public bool AnnounceRule { get; set; }
-    public bool AllowRepeatedCalls { get; set; }
+    public bool RefuseRepeatedCalls { get; set; }
     public bool HideLineMarks { get; set; }
 
     /// <summary>--thinking-budget N: a reply's thinking is closed after N tokens; null leaves it unlimited.</summary>

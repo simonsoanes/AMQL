@@ -405,7 +405,8 @@ for (int i = 0; i < args.Length; i++)
         case "--announce-rule": GenerationRun.AnnounceRuleEnabled = true; break;
         case "--no-mention-rule": TextGenerator.MentionRuleEnabled = false; break;      // the defaults; kept for existing command lines
         case "--no-announce-rule": GenerationRun.AnnounceRuleEnabled = false; break;
-        case "--allow-repeated-calls": ServerApp.RefuseStaleCalls = false; break;
+        case "--refuse-repeated-calls": ServerApp.RefuseStaleCalls = true; break;
+        case "--allow-repeated-calls": ServerApp.RefuseStaleCalls = false; break;       // the default; kept likewise
         case "--loop-iterations":
         case "--loop-exit":
         {
@@ -794,8 +795,8 @@ for (int i = 0; i < args.Length; i++)
                   --memory-model-confident P  skip the lookup where the model's top token has P (default 0.9)
                   --memory-k K, --memory-probes N, --memory-far R  neighbours read (32), cells scanned (8), and
                                 the distance, in the pack's typical units, at which the memory falls silent (3)
-                  --allow-repeated-calls  let a reply make a call that has already returned the same result twice
-                                with no new call made in between (by default the reply is generated again)
+                  --refuse-repeated-calls  for a very small model: generate the reply again when it makes a call that has
+                                already returned the same result twice with no new call made in between (default off)
                   --loop-iterations N     a model that loops a range of its layers runs the loop N times for every token
                                           instead of its trained count (fewer is faster; more gets cache slots of its own)
                   --cap <cap.json>        clamp the residual's projection on each direction the file names, at its taps, on

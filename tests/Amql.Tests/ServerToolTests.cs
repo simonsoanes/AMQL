@@ -662,7 +662,7 @@ public sealed class ServerToolTests : IClassFixture<ServerToolTests.ToolHost>
         // chance, the call opens, and an opening once begun is finished (this tokenizer writes
         // "<tool_call>" a character at a time).
         // A random model gives "<" little probability, so the floor is lowered here to see the rule act.
-        Assert.False(GenerationRun.AnnounceRuleEnabled || TextGenerator.MentionRuleEnabled);   // for small models, when asked for
+        Assert.False(GenerationRun.AnnounceRuleEnabled || TextGenerator.MentionRuleEnabled || ServerApp.RefuseStaleCalls);   // for small models, when asked for
         double floor = TextGenerator.AnnounceFloor;
         TextGenerator.AnnounceFloor = 1e-9;
         GenerationRun.AnnounceRuleEnabled = true;

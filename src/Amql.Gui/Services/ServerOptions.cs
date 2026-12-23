@@ -23,7 +23,7 @@ public static class ServerOptions
         ("Free tool calls", "--free-tool-calls: do not hold calls to the request's declared tools", p => p.FreeToolCalls, (p, v) => p.FreeToolCalls = v),
         ("Mention rule", "--mention-rule: steer calls to the tools and optional parameters the conversation names, for very small models", p => p.MentionRule, (p, v) => p.MentionRule = v),
         ("Announce rule", "--announce-rule: open a call where a reply would end on \"let me build it:\", for very small models", p => p.AnnounceRule, (p, v) => p.AnnounceRule = v),
-        ("Allow repeated calls", "--allow-repeated-calls: allow a call that already returned the same result twice", p => p.AllowRepeatedCalls, (p, v) => p.AllowRepeatedCalls = v),
+        ("Refuse repeated calls", "--refuse-repeated-calls: do not make a call again that returned the same result twice, for very small models", p => p.RefuseRepeatedCalls, (p, v) => p.RefuseRepeatedCalls = v),
         ("Hide line marks", "--hide-line-marks: show tool results without their line decoration, for very small models", p => p.HideLineMarks, (p, v) => p.HideLineMarks = v),
     };
 

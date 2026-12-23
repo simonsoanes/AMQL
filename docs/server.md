@@ -1388,7 +1388,7 @@ once a call in the conversation has passed a value shaped like one (a learned de
 guessed hash included, or a short line that opens with one, such as `L1:namespace Calendar;`). Hiding was the default
 until December 2026; `--keep-line-marks` is still accepted.
 
-**Repeated calls.** At temperature 0 a small model copies its own previous call from the conversation: it ran the
+**Repeated calls** (off by default; `--refuse-repeated-calls`, for a very small model). At temperature 0 a small model copies its own previous call from the conversation: it ran the
 program, got the output, and ran it again, and again. A call (tool and arguments, key order ignored) that has
 already been made at least twice, with no call in between that the conversation had not seen, whose latest result is
 one it returned before (ids, hashes, dates and durations ignored; other numbers count, so "3 failed" and "1 failed"
@@ -1410,7 +1410,7 @@ way twice are run once more after another edit.
   after an edit, where the build stands. An earlier lead-in, "here is what it showed", led it to paste an old
   version of the file as if the edit had returned it.
 
-`--allow-repeated-calls` turns it off.
+It was on for every model until December 2026.
 
 **Stalls** (off by default). An agent can read, list and search for a whole run and never make the edit: on the
 coding benchmark Kaja-Ink did this on calendar-recurrence. Each call is a little different, so the repeated-call
