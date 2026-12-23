@@ -1339,7 +1339,9 @@ This rule and mentioned parameters, below, were on for every model until Decembe
 and a larger model does not need them: Qwen4-35B-A3B without thinking, told that "the edit_file call was refused" and
 asked to show the file, edited it in 8 replies of 8; asked where a timeout is configured, it passed a `timeout` to the
 search. In all, 27 of 32 first calls were wrong or carried a parameter nobody asked for, and none of 32 with the word
-written so that it does not match. With thinking on there was no clear difference. The log says when a rule acts.
+written so that it does not match; with the rules off, none of 32 either way. With thinking on they matched the
+reasoning's words too: the needless `timeout` came in 15 of 16 replies, and in 4 of 16 with them off. The log says when
+a rule acts.
 
 **Tried and dropped: copying the task.** Given the code to write ("sum new FileInfo(f).Length over
 Directory.EnumerateFiles(folder, …)"), the 0.8B wrote `new FileInfo(folder)` and an invented `.FileList`. A prior
