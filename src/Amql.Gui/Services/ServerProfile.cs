@@ -87,8 +87,8 @@ public sealed class ServerProfile
     public bool BatchBf16 { get; set; }
     public bool NoLoopGuard { get; set; }
     public bool FreeToolCalls { get; set; }
-    public bool NoMentionRule { get; set; }
-    public bool NoAnnounceRule { get; set; }
+    public bool MentionRule { get; set; }
+    public bool AnnounceRule { get; set; }
     public bool AllowRepeatedCalls { get; set; }
     public bool HideLineMarks { get; set; }
 

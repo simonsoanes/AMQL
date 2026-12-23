@@ -1554,7 +1554,7 @@ public static partial class ServerApp
     private const int RedoFloor = 128;
 
     /// <summary>Set false (<c>--allow-repeated-calls</c>) to let a reply make a call that has already
-    /// returned the same result twice.</summary>
+    /// returned the same result twice with nothing new tried in between.</summary>
     internal static bool RefuseStaleCalls = true;
 
     /// <summary>Set true (<c>--hide-line-marks</c>) to show the model tool results without the line

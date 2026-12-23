@@ -54,6 +54,49 @@ public class RepeatedCallsTests
     }
 
     [Fact]
+    public void A_Call_Not_Made_Before_Lets_The_Others_Be_Made_Again()
+    {
+        const string failed = "1 failed: CsvTests.Quotes";
+        ChatMessage Edit(string text) => Call("edit", $$"""{"path":"Csv.cs","text":"{{text}}"}""");
+        var messages = new List<ChatMessage>
+        {
+            new("user", "fix the tests"), Call("run_tests", "{}"), Result(failed), Edit("a"), Result("ok"), Call("run_tests", "{}"), Result(failed),
+        };
+        Assert.Empty(RepeatedCalls.Stale(messages));   // an edit lay between them
+        messages.AddRange([Edit("b"), Result("ok"), Call("run_tests", "{}"), Result(failed)]);
+        Assert.Empty(RepeatedCalls.Stale(messages));
+        // Again with nothing tried in between: it can only say the same.
+        messages.AddRange([Call("run_tests", "{}"), Result(failed)]);
+        Assert.Equal([RepeatedCalls.Key("run_tests", "{}")], RepeatedCalls.Stale(messages));
+        // A call made before is not something new; an edit not made before is.
+        messages.AddRange([Edit("b"), Result("ok")]);
+        Assert.Contains(RepeatedCalls.Key("run_tests", "{}"), RepeatedCalls.Stale(messages));
+        messages.AddRange([Edit("c"), Result("ok")]);
+        Assert.Empty(RepeatedCalls.Stale(messages));
+    }
+
+    [Theory]
+    [InlineData("3 failed, 12 passed", "1 failed, 14 passed", false)]
+    [InlineData("{\"failed\":3}", "{\"failed\":1}", false)]
+    [InlineData("items: 3", "items: 5", false)]
+    [InlineData("Csv.cs(12,5): error CS1002", "Csv.cs(14,5): error CS1002", false)]
+    [InlineData("csv.c:12:34: error", "csv.c:14:34: error", false)]
+    [InlineData("job 40% done", "job 60% done", false)]
+    [InlineData("1 failed (0.42 s)", "1 failed (1.3 s)", true)]
+    [InlineData("1 failed in 812ms", "1 failed in 1204ms", true)]
+    [InlineData("{\"failed\":1,\"durationMs\":1077}", "{\"failed\":1,\"durationMs\":959}", true)]
+    [InlineData("{\"failed\":1,\"elapsed_time\": 1.5}", "{\"failed\":1,\"elapsed_time\": 2.25}", true)]
+    [InlineData("at 2026-12-23T08:14:52.648Z: 1 failed", "at 2026-12-23T08:19:03.101Z: 1 failed", true)]
+    [InlineData("[08:14:52] 1 failed", "[08:19:03] 1 failed", true)]
+    [InlineData("build bg-95c9: 1 failed", "build bg-a17e: 1 failed", true)]
+    [InlineData("run 6f9619ff-8b86-d011-b42d-00c04fc964ff: 1 failed", "run 11111111-2222-3333-4444-555555555555: 1 failed", true)]
+    public void Counts_Are_News_And_Ids_And_Times_Are_Not(string first, string second, bool stale)
+    {
+        var messages = new List<ChatMessage> { new("user", "go"), Call("run_tests", "{}"), Result(first), Call("run_tests", "{}"), Result(second) };
+        Assert.Equal(stale ? 1 : 0, RepeatedCalls.Stale(messages).Count);
+    }
+
+    [Fact]
     public void A_Turn_Begins_At_The_Users_Message_Not_At_Notes_After_It()
     {
         var messages = new List<ChatMessage>

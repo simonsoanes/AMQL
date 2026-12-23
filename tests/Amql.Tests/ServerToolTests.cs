@@ -662,8 +662,10 @@ public sealed class ServerToolTests : IClassFixture<ServerToolTests.ToolHost>
         // chance, the call opens, and an opening once begun is finished (this tokenizer writes
         // "<tool_call>" a character at a time).
         // A random model gives "<" little probability, so the floor is lowered here to see the rule act.
+        Assert.False(GenerationRun.AnnounceRuleEnabled || TextGenerator.MentionRuleEnabled);   // for small models, when asked for
         double floor = TextGenerator.AnnounceFloor;
         TextGenerator.AnnounceFloor = 1e-9;
+        GenerationRun.AnnounceRuleEnabled = true;
         int opened = 0;
         try
         {
@@ -687,11 +689,13 @@ public sealed class ServerToolTests : IClassFixture<ServerToolTests.ToolHost>
         finally
         {
             TextGenerator.AnnounceFloor = floor;
+            GenerationRun.AnnounceRuleEnabled = false;
         }
         Assert.True(opened == 8, $"only {opened} of 8 replies opened the call");
 
         // A colon that introduces a list, not an action: no call is forced, but the reply goes on.
         TextGenerator.AnnounceFloor = 1e-9;
+        GenerationRun.AnnounceRuleEnabled = true;
         try
         {
             for (int seed = 0; seed < 4; seed++)
@@ -711,6 +715,7 @@ public sealed class ServerToolTests : IClassFixture<ServerToolTests.ToolHost>
         finally
         {
             TextGenerator.AnnounceFloor = floor;
+            GenerationRun.AnnounceRuleEnabled = false;
         }
 
         // A colon inside a code block is code, not an announcement.

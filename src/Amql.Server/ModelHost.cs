@@ -1140,9 +1140,10 @@ public sealed class TextGenerator : IDisposable
         return Intent.IsMatch(beforeColon[start..].Replace('’', '\''));
     }
 
-    /// <summary>Set false (<c>--no-mention-rule</c>) to let calls leave out optional parameters the
-    /// reply or the newest messages name.</summary>
-    public static bool MentionRuleEnabled { get; set; } = true;
+    /// <summary>Set (<c>--mention-rule</c>) to steer calls to the tools and optional parameters the reply or the
+    /// newest messages name. For a very small model; off by default, since it acts on the word alone: "find where the
+    /// timeout is set" makes a larger model pass a timeout, and "edit_file was refused" makes it edit.</summary>
+    public static bool MentionRuleEnabled { get; set; }
 
     /// <summary>Set false (<c>--free-tool-calls</c>) to let a reply write calls the tools do not declare.</summary>
     public static bool ToolGrammarEnabled { get; set; } = true;
@@ -2121,8 +2122,20 @@ internal sealed partial class GenerationRun
 
     private string CallOpen => _g.Calls!.Open;
 
-    /// <summary>Set false (<c>--no-announce-rule</c>) to let a reply end on "…let me build it:".</summary>
-    internal static bool AnnounceRuleEnabled = true;
+    /// <summary>Set (<c>--announce-rule</c>) to open a call where a reply ends on "…let me build it:". For a very small
+    /// model; off by default.</summary>
+    internal static bool AnnounceRuleEnabled;
+
+    // The rules that choose for the model say so, once a reply for each thing they chose.
+    private HashSet<string>? _steered;
+
+    private void Steered(string what)
+    {
+        if ((_steered ??= new HashSet<string>(StringComparer.Ordinal)).Add(what))
+        {
+            Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {what}");
+        }
+    }
 
     /// <summary>
     /// The announced-call rule. A reply with tools on offer whose text, outside thinking, ends with
@@ -2191,7 +2204,12 @@ internal sealed partial class GenerationRun
         {
             Console.Error.WriteLine($"announce rule: '{visible[^Math.Min(30, visible.Length)..]}' p(call) = {on / sum:G3}");
         }
-        return on / sum >= TextGenerator.AnnounceFloor ? way : null;
+        if (on / sum < TextGenerator.AnnounceFloor)
+        {
+            return null;
+        }
+        Steered("announce rule: the reply said it would act; opening a call");
+        return way;
     }
 
     /// <summary>Anything but a call's markup, whole or written a piece at a time (a reply that must
@@ -2401,6 +2419,7 @@ internal sealed partial class GenerationRun
             }
             if (on / sum >= MentionFloor)
             {
+                Steered($"mention rule: opening the parameter '{name}', which the conversation names");
                 return OnPath;
             }
         }
@@ -2434,7 +2453,12 @@ internal sealed partial class GenerationRun
             string rest = t.TrimStart(' ', '\n', '\r', '\t');
             return rest.Length == 0 || paths.Any(p => p.StartsWith(rest, StringComparison.Ordinal) || rest.StartsWith(p, StringComparison.Ordinal));
         }
-        return Share(OnPath) >= MentionFloor ? OnPath : null;
+        if (Share(OnPath) < MentionFloor)
+        {
+            return null;
+        }
+        Steered("mention rule: calling a tool the message names");
+        return OnPath;
     }
 
     /// <summary>The share of the model's probability on the tokens (other than stops and

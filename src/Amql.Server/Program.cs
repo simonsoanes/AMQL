@@ -401,7 +401,9 @@ for (int i = 0; i < args.Length; i++)
             break;
         }
         case "--free-tool-calls": TextGenerator.ToolGrammarEnabled = false; break;
-        case "--no-mention-rule": TextGenerator.MentionRuleEnabled = false; break;
+        case "--mention-rule": TextGenerator.MentionRuleEnabled = true; break;
+        case "--announce-rule": GenerationRun.AnnounceRuleEnabled = true; break;
+        case "--no-mention-rule": TextGenerator.MentionRuleEnabled = false; break;      // the defaults; kept for existing command lines
         case "--no-announce-rule": GenerationRun.AnnounceRuleEnabled = false; break;
         case "--allow-repeated-calls": ServerApp.RefuseStaleCalls = false; break;
         case "--loop-iterations":
@@ -777,8 +779,9 @@ for (int i = 0; i < args.Length; i++)
                   --prefix-min-tokens N  shorter blocks are not kept (default 1024)
                   --free-tool-calls  do not hold calls to the request's tools (by default a call names a
                                 declared tool and its parameters, gives the required ones, and typed values parse)
-                  --no-mention-rule  do not open an optional parameter the reply's thinking or the newest
-                                user/tool message names (by default it is opened when the model gives it any chance)
+                  --mention-rule  for a very small model: call the tool the user's message names first, and open an
+                                optional parameter the reply's thinking or the newest user/tool message names,
+                                when the model gives it any chance (default off)
                   --ngram-pack FILE  load an n-gram pack (amql-cli ngram build); a request names packs with
                                 "ngram_packs", a model with "ngram_packs" in --config, else a pack is chosen when
                                 one of its keywords is in the current task
@@ -792,7 +795,7 @@ for (int i = 0; i < args.Length; i++)
                   --memory-k K, --memory-probes N, --memory-far R  neighbours read (32), cells scanned (8), and
                                 the distance, in the pack's typical units, at which the memory falls silent (3)
                   --allow-repeated-calls  let a reply make a call that has already returned the same result twice
-                                (by default it is generated again with calls closed, and answers)
+                                with no new call made in between (by default the reply is generated again)
                   --loop-iterations N     a model that loops a range of its layers runs the loop N times for every token
                                           instead of its trained count (fewer is faster; more gets cache slots of its own)
                   --cap <cap.json>        clamp the residual's projection on each direction the file names, at its taps, on
@@ -825,8 +828,8 @@ for (int i = 0; i < args.Length; i++)
                   --seen-values TOOL:ARG,…  hold these string arguments to a value already in the conversation's user
                                           messages or tool results (a whole word: read_file:path writes only a path in
                                           view); off by default, and a request's "seen_values" overrides it
-                  --no-announce-rule  let a reply with tools end on a colon ("now let me build it:") with no
-                                call (by default the call opens there when the model gives it any chance)
+                  --announce-rule  for a very small model: where a reply with tools would end on a colon ("now let me
+                                build it:"), open the call when the model gives it any chance (default off)
                   --no-loop-guard  let a reply repeat itself to its token limit (by default a reply whose
                                 own tail repeats a stretch 4+ times, 192+ tokens, is stopped, or its thinking closed)
                   --batch-bf16  batches of 4+ on tensor cores, activations rounded to BF16: ~1.6x the

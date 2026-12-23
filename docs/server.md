@@ -1327,13 +1327,19 @@ values ("(replace_text only)", "insert_* only", "only for replace/delete") is of
 of them, and of two properties a description says to set "X or Y, never both", only one may be written.
 Descriptions without such words change nothing.
 
-**Mentioned tools.** Told "write a new version from scratch with create_file (overwrite true), no need to read the
+**Mentioned tools** (off by default; `--mention-rule`, for a very small model). Told "write a new version from scratch with create_file (overwrite true), no need to read the
 old one", the 0.8B read the file and patched it with `edit_file`, whose anchors it cannot write. So the first call
 after the user's message, when the message names tools (as whole words, not in a clause that says not to: "no
 need to", "don't use"), names the first of them, provided the model gives it 1e-4 of its probability. Later calls
 are the model's own: there it is working from results, and a redirect turned a reply that meant to read the file
 it had to fix into another build. Replayed, the step that had begun with `read_file` began with `create_file` and
-a whole program. `--no-mention-rule` turns it off with the parameter rule.
+a whole program.
+
+This rule and mentioned parameters, below, were on for every model until December 2026. They act on the word alone,
+and a larger model does not need them: Qwen4-35B-A3B without thinking, told that "the edit_file call was refused" and
+asked to show the file, edited it in 8 replies of 8; asked where a timeout is configured, it passed a `timeout` to the
+search. In all, 27 of 32 first calls were wrong or carried a parameter nobody asked for, and none of 32 with the word
+written so that it does not match. With thinking on there was no clear difference. The log says when a rule acts.
 
 **Tried and dropped: copying the task.** Given the code to write ("sum new FileInfo(f).Length over
 Directory.EnumerateFiles(folder, …)"), the 0.8B wrote `new FileInfo(folder)` and an invented `.FileList`. A prior
@@ -1344,7 +1350,7 @@ prose into the code (`foreach (…) print the name and bytes / 1048576.0 formatt
 the model's first choice it was safe but sampled programs built 2/8 times with it and 3/8 without. The mistake is
 in the model's plan, not in drifting from text it is copying, so the code was removed.
 
-**Mentioned parameters.** A small model plans in words and then writes the call by habit: asked to replace a file
+**Mentioned parameters** (off by default; `--mention-rule`). A small model plans in words and then writes the call by habit: asked to replace a file
 that exists, Qwen 3.5 0.8B said "I'll overwrite it", the tool answered "Pass overwrite: true", the user said so
 too, and still, measured, it chose `content` over `overwrite` at 0.995 to 0.005, and after `content` closed the
 call at 0.999, so the call failed the same way every time. So where a call can open a parameter, an optional
@@ -1354,15 +1360,14 @@ result since, or the reply's own thinking, is opened next, provided the model gi
 `create_file … overwrite: true` from failing five times in a row to succeeding first time. A tool result counts
 only where it tells the call what to pass ("Pass overwrite: true", "set 'force' to true"): results name many
 fields (`"handle": "bg-95c9"`) and warn about some ("'handle' means poll or stop"), and those are not hints.
-`--no-mention-rule` turns it off.
 
-**Announced calls.** A reply with tools on offer that ends, outside thinking and outside a code block, on a colon
+**Announced calls** (off by default; `--announce-rule`, for a very small model). A reply with tools on offer that ends, outside thinking and outside a code block, on a colon
 after saying it is about to act ("Now let me build it:", "I'll run the tests:") has promised a call; ending the
 turn there leaves the harness nothing to run, and a small model then claims the build succeeded. So there the
 call opens, when the model gives the way to `<tool_call>` at least 1e-4 of its probability. A colon after
 anything else ("Here's what was done:") introduces what follows, so the reply may not end on it but no call is
-forced: forcing one there sent the agent round again, re-running a program it had just run. `--no-announce-rule`
-turns it off.
+forced: forcing one there sent the agent round again, re-running a program it had just run. It was on
+for every model until December 2026.
 
 **Copied line decoration.** A harness may show a file with each line marked (`L42:a3f9c1│code`); a small model that
 reads a file and writes it back copies the marks with the code, and every line fails to build (Hydra's agent did
@@ -1385,12 +1390,15 @@ until December 2026; `--keep-line-marks` is still accepted.
 
 **Repeated calls.** At temperature 0 a small model copies its own previous call from the conversation: it ran the
 program, got the output, and ran it again, and again. A call (tool and arguments, key order ignored) that has
-already been made at least twice, whose latest result is one it returned before (numbers and hashes such as build
-ids and durations ignored; not only the time before, since a harness may answer a re-read with "unchanged since
+already been made at least twice, with no call in between that the conversation had not seen, whose latest result is
+one it returned before (ids, hashes, dates and durations ignored; other numbers count, so "3 failed" and "1 failed"
+are two results; not only the time before, since a harness may answer a re-read with "unchanged since
 your last read", so the file and that note take turns, and the model read one file eight times), is not made
 again. The reply is generated again from what it said before the call, after a lead-in that says why. A harness
 may write a call back with its numbers as strings (`{"test_suite_id":"1"}` for `1`), so a string holding a number
-or a boolean compares as that literal.
+or a boolean compares as that literal. A call not made before may have changed what the others return, and the server
+does not know which tools change things, so any such call lets the others be made again: tests that failed the same
+way twice are run once more after another edit.
 
 - **The request has other tools:** they stay open and only the repeated call's tool is withheld ("That read_file
   call has already returned the same result twice, so I will not make it again: its result is above. Next step:").

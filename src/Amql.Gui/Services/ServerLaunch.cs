@@ -96,8 +96,8 @@ public static class ServerLaunch
         if (p.BatchBf16) a.Add("--batch-bf16");
         if (p.NoLoopGuard) a.Add("--no-loop-guard");
         if (p.FreeToolCalls) a.Add("--free-tool-calls");
-        if (p.NoMentionRule) a.Add("--no-mention-rule");
-        if (p.NoAnnounceRule) a.Add("--no-announce-rule");
+        if (p.MentionRule) a.Add("--mention-rule");
+        if (p.AnnounceRule) a.Add("--announce-rule");
         if (p.AllowRepeatedCalls) a.Add("--allow-repeated-calls");
         if (p.HideLineMarks) a.Add("--hide-line-marks");
         if (p.StallRule is { } k && k > 0) { a.Add("--stall-rule"); a.Add(k.ToString(CultureInfo.InvariantCulture)); }

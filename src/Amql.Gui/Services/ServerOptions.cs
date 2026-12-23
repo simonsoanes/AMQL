@@ -21,8 +21,8 @@ public static class ServerOptions
         ("BF16 batches (faster)", "--batch-bf16: batches of 4+ on tensor cores, ~1.6x throughput; replies depend slightly on their batch", p => p.BatchBf16, (p, v) => p.BatchBf16 = v),
         ("No loop guard", "--no-loop-guard: let a reply repeat itself to its token limit", p => p.NoLoopGuard, (p, v) => p.NoLoopGuard = v),
         ("Free tool calls", "--free-tool-calls: do not hold calls to the request's declared tools", p => p.FreeToolCalls, (p, v) => p.FreeToolCalls = v),
-        ("No mention rule", "--no-mention-rule: do not open optional parameters the conversation names", p => p.NoMentionRule, (p, v) => p.NoMentionRule = v),
-        ("No announce rule", "--no-announce-rule: allow a reply to end on a colon without a call", p => p.NoAnnounceRule, (p, v) => p.NoAnnounceRule = v),
+        ("Mention rule", "--mention-rule: steer calls to the tools and optional parameters the conversation names, for very small models", p => p.MentionRule, (p, v) => p.MentionRule = v),
+        ("Announce rule", "--announce-rule: open a call where a reply would end on \"let me build it:\", for very small models", p => p.AnnounceRule, (p, v) => p.AnnounceRule = v),
         ("Allow repeated calls", "--allow-repeated-calls: allow a call that already returned the same result twice", p => p.AllowRepeatedCalls, (p, v) => p.AllowRepeatedCalls = v),
         ("Hide line marks", "--hide-line-marks: show tool results without their line decoration, for very small models", p => p.HideLineMarks, (p, v) => p.HideLineMarks = v),
     };
