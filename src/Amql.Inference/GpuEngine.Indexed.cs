@@ -278,16 +278,18 @@ public sealed partial class GpuEngine
     private long IndexMarkBytes(int i, long at) =>
         _layers[i].Index is { } ix ? IndexKeyBytes(ix, at) + IndexBlockBytes(ix, at) : 0;
 
-    /// <summary>Layer i's index rows before the mark, through <paramref name="io"/> (a save
-    /// writes them, a restore reads them back), after the layer's KV rows.</summary>
-    private void IndexMarkRows(GpuSequence seq, int i, long at, Action<IntPtr, long> io)
+    /// <summary>Layer i's index rows from <paramref name="from"/> to the mark, through <paramref name="io"/> (a save
+    /// writes them, a restore reads them back), after the layer's KV rows. The block <paramref name="from"/> falls in
+    /// is among them once it is complete: a sequence that stands there does not have it.</summary>
+    private void IndexMarkRows(GpuSequence seq, int i, long from, long at, Action<IntPtr, long> io)
     {
         if (_layers[i].Index is not { } ix)
         {
             return;
         }
-        io(seq.IxKeys![i], IndexKeyBytes(ix, at));
-        io(seq.IxBlocks![i], IndexBlockBytes(ix, at));
+        long keys = IndexKeyBytes(ix, from), blocks = IndexBlockBytes(ix, from);
+        io(seq.IxKeys![i] + (nint)keys, IndexKeyBytes(ix, at) - keys);
+        io(seq.IxBlocks![i] + (nint)blocks, IndexBlockBytes(ix, at) - blocks);
     }
 
     /// <summary>What a saved mark's index rows depend on, for <see cref="MarkGeometry"/> ("" without an indexer).</summary>

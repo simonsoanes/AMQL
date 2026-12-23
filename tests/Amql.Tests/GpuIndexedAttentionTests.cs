@@ -19,7 +19,7 @@ public static class IndexedFixture
     public const int Heads = 2, HeadDim = 16, Budget = 8, Ratio = 4;   // two blocks of four a query, and the tail
 
     public static string Encode(TempDir dir, string name = "c", int heads = Heads, int headDim = HeadDim, int budget = Budget,
-        int ratio = Ratio, float spread = 1f, string family = "qwen3")
+        int ratio = Ratio, float spread = 1f, string family = "qwen3", bool mtp = false)
     {
         string source = Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", family);
         string hf = Path.Combine(dir.Path, name + "-hf");
@@ -59,7 +59,7 @@ public static class IndexedFixture
 
         string containerDir = Path.Combine(dir.Path, name);
         ModelToContainer.Encode(hf, containerDir, family + "-indexed",
-            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = mtp });
         string graphPath = Path.Combine(containerDir, "system_graph.json");
         var graph = JsonNode.Parse(File.ReadAllText(graphPath))!.AsObject();
         var target = graph["components"]!.AsArray().First(c => (string?)c!["id"] == "target")!;

@@ -1084,7 +1084,7 @@ network instead of being read again, so requests can be spread round robin, or o
 - **Only what is new:** when this server has an earlier copy of the conversation, the peer sends the rows after it and
   the state at the end, and the copy is extended where it lies: no second copy, and a fraction of the bytes. It is sent
   whole when the two store their first rows differently (NVFP4 caches with other exact rows), by a build from before
-  this, and for models with a sliding window or an indexed sparse attention.
+  this, and for models with a sliding window.
 - **Only when it is quicker:** nothing is configured. A fetch may take half the time the tokens would take to read, at
   the speed this server last read at, and is given up after that. The transfer's speed is remembered for ten minutes, and a
   state that would take too long at that speed is not fetched.

@@ -29,6 +29,16 @@ public class EarlierMarkTests(ITestOutputHelper output)
         return mtp ? withMtp : plain;
     }
 
+    private static string Indexed(TempDir dir, string family, bool mtp)
+    {
+        string plain = IndexedFixture.Encode(dir, family: family, mtp: mtp), withMtp = Path.Combine(dir.Path, "mtp");
+        if (mtp)
+        {
+            GenerateMtp.Transform(plain, withMtp, Array.Empty<int>());
+        }
+        return mtp ? withMtp : plain;
+    }
+
     // The windowed family runs long enough for its caches to slide between the marks, and after them.
     [Theory]
     [InlineData("qwen3", false, "f32", 300, 600, 700)]
@@ -128,7 +138,12 @@ public class EarlierMarkTests(ITestOutputHelper output)
     [InlineData("qwen3_5-gdn", true, "nvfp4", 0)]
     [InlineData("qwen3_5-gdn", true, "nvfp4", 100)]
     [InlineData("qwen3_5-gdn", true, "nvfp4", 450)]   // the exact rows end between the marks
-    public void A_Copy_Behind_Is_Extended_In_Place(string family, bool mtp, string kv, int exact)
+    // With an indexer, the earlier mark inside one of its blocks: that block's key is among the rows sent.
+    [InlineData("qwen3", false, "f32", 0, 302)]
+    [InlineData("qwen3_5-gdn", false, "f32", 0, 303)]
+    [InlineData("qwen3_5-gdn", false, "nvfp4", 100, 302)]
+    [InlineData("qwen3_5-gdn", true, "nvfp4", 450, 301)]
+    public void A_Copy_Behind_Is_Extended_In_Place(string family, bool mtp, string kv, int exact, int indexedAt = 0)
     {
         CudaShim.Reset();
         if (!CudaShim.Enabled)
@@ -136,13 +151,14 @@ public class EarlierMarkTests(ITestOutputHelper output)
             output.WriteLine("skipped: no CUDA device");
             return;
         }
-        const int early = 300, late = 1200, length = 1300;
+        const int late = 1200, length = 1300;
+        int early = indexedAt > 0 ? indexedAt : 300;
         string saved = GpuEngine.RequestedKvFormat;
         GpuEngine.RequestedKvFormat = kv;
         try
         {
             using var dir = new TempDir();
-            using var container = Vindex3Container.Open(Encode(dir, family, mtp));
+            using var container = Vindex3Container.Open(indexedAt > 0 ? Indexed(dir, family, mtp) : Encode(dir, family, mtp));
             using var store = container.CreateOperandStore();
             var plan = Planner.Plan(container, "target", store);
             var (ids, _) = ArchZooTests.Golden(family);
@@ -152,6 +168,7 @@ public class EarlierMarkTests(ITestOutputHelper output)
             var engine = host.DeviceEngine()!;
             engine.ExactPrefill = true;
             Assert.True(engine.ExtendsMarks);
+            Assert.Equal(indexedAt > 0, plan.Layers.Any(l => l.Attention?.Indexer is not null));
             GpuSequence At(int position, int rows)
             {
                 var s = engine.NewSequence();

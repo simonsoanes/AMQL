@@ -1827,8 +1827,8 @@ public sealed partial class GpuEngine : IDisposable
     }
 
     /// <summary>Whether a saved mark can be a part, put on a sequence that has the rows before it: not where the
-    /// caches slide, are spread over nodes or have an indexer's rows beside them.</summary>
-    public bool ExtendsMarks => _visits is null && _shard is null && _window == 0 && !HasIndex;
+    /// caches slide or are spread over nodes.</summary>
+    public bool ExtendsMarks => _visits is null && _shard is null && _window == 0;
 
     /// <summary>How a sequence's first rows are kept, for <see cref="SameLayout"/>.</summary>
     public static int LayoutOf(GpuSequence seq) => ExactSpec(seq);
@@ -1859,6 +1859,7 @@ public sealed partial class GpuEngine : IDisposable
         for (int i = 0; i < _layers.Length; i++)
         {
             bytes += _layers[i].Plan.Attention is not null && !Windowed(i) ? 2 * KvBytes(i, rows, seq) : 0;
+            bytes += IndexMarkBytes(i, rows);
         }
         return bytes;
     }
@@ -1926,6 +1927,7 @@ public sealed partial class GpuEngine : IDisposable
                         In(seq.K[i] + (nint)skip, rows);
                         In(seq.V[i] + (nint)skip, rows);
                     }
+                    IndexMarkRows(seq, i, from, at, In);
                     if (seq.State[i] != IntPtr.Zero)
                     {
                         In(seq.State[i], _layers[i].StateBytes);
@@ -2031,7 +2033,7 @@ public sealed partial class GpuEngine : IDisposable
                     Out(seq.K[i] + (nint)skip, rows);
                     Out(seq.V[i] + (nint)skip, rows);
                 }
-                IndexMarkRows(seq, i, at, Out);   // a block-sparse indexer's rows; nothing without one
+                IndexMarkRows(seq, i, from, at, Out);   // a block-sparse indexer's rows; nothing without one
                 if (seq.State[i] != IntPtr.Zero)
                 {
                     Out(seq.MarkState[i], _layers[i].StateBytes);
@@ -2158,7 +2160,7 @@ public sealed partial class GpuEngine : IDisposable
                         In(seq.K[i], KvBytes(i, at, seq));
                         In(seq.V[i], KvBytes(i, at, seq));
                     }
-                    IndexMarkRows(seq, i, at, In);
+                    IndexMarkRows(seq, i, 0, at, In);
                     if (seq.State[i] != IntPtr.Zero)
                     {
                         seq.MarkState[i] = Alloc(_layers[i].StateBytes);
