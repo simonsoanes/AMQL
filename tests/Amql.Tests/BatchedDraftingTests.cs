@@ -325,60 +325,93 @@ public sealed class BatchedDraftingTests(ServerClusterTests.ChatModel chat, ITes
     {
         static int[] Take(float[][] chances, int room) =>
             BatchScheduler.AllotRows(chances, room, rows => rows <= 4 ? 0.35f : 0.7f).Take;
-        // Two replies: the sure one takes most of the rows, the unsure one only what is worth a row.
+        // Two replies: an even share each, and none for the unsure one.
         Assert.Equal([3, 0], Take([[0.95f, 0.95f, 0.95f, 0.5f], [0.2f, 0.9f]], 6));
-        Assert.Equal([1, 1], Take([[0.9f, 0.1f], [0.8f, 0.2f]], 6));
-        Assert.Equal([3, 1], Take([[0.99f, 0.99f, 0.99f, 0.99f], [0.98f, 0.9f]], 6));
+        Assert.Equal([2, 2], Take([[0.9f, 0.1f], [0.8f, 0.2f]], 6));
+        Assert.Equal([3, 2], Take([[0.99f, 0.99f, 0.99f, 0.99f], [0.98f, 0.9f]], 6));
+        // All of it for the only one that drafts.
+        Assert.Equal([5, 0], Take([[0.99f, 0.99f, 0.99f, 0.99f, 0.99f], [0.1f]], 6));
         // Never more than there is room for, and none is not an error.
         Assert.Equal([1, 0], Take([[0.99f, 0.99f], [0.9f]], 1));
         Assert.Equal([0, 0], Take([[], []], 6));
-        Assert.Equal(0.9 + 0.9 * 0.9, BatchScheduler.AllotRows([[0.9f, 0.9f, 0.1f]], 2, _ => 0.5f).Expected + 0.9 * 0.9, 4);   // two, cut to one
-        Assert.Equal([3], BatchScheduler.AllotRows([[0.9f, 0.9f, 0.1f]], 6, _ => 0.5f).Take);   // two, made three
+        Assert.Equal(0.9 + 0.9 * 0.9, BatchScheduler.AllotRows([[0.9f, 0.9f, 0.1f]], 2, _ => 0.5f).Expected, 4);
     }
 
-    /// <summary>Runs a pace over steps that cost what the two devices' do, counting the drafted ones.</summary>
-    private static (double Drafted, BatchPace Pace) Paced(int n, double plain, double verifyBase, double row, double besides, double chance, int steps = 2000)
+    /// <summary>Runs a pace over steps that cost what the two devices' do, each reply's drafts holding with its own
+    /// chance; the share of steps that asked each reply's, and all the tokens a ms over plain steps'.</summary>
+    private static (double[] Asked, double Gain, BatchPace Pace) Paced(double plain, double verifyBase, double row, double besides, double[] holds, int steps = 2000)
     {
+        int n = holds.Length;
         var pace = new BatchPace();
+        var replies = holds.Select(_ => new BatchPace.Reply()).ToList();
         var random = new Random(3);
-        int drafted = 0;
-        pace.Began(n);
+        var asks = new int[n];
+        double ms = 0;
+        long tokens = 0;
         for (int i = 0; i < steps; i++)
         {
-            double noise() => 0.95 + 0.1 * random.NextDouble();
-            if (!pace.Draft(n))
+            double Noise() => 0.95 + 0.1 * random.NextDouble();
+            var ask = pace.Ask(replies);
+            if (!ask.Any(a => a))
             {
-                pace.Plain(n, plain * noise());
+                double took = plain * Noise();
+                pace.Plain(n, took);
+                ms += took;
+                tokens += n;
                 continue;
             }
-            int rows = n, kept = n;
-            double held = chance;
-            while (rows < GpuEngine.MaxBatch && held >= pace.Floor(n, rows))
+            // The drafter says 0.9 of every draft, whatever it is worth.
+            var chances = ask.Select((a, r) => a ? new[] { 0.9f * replies[r].Trust, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f } : []).ToArray();
+            var take = BatchScheduler.AllotRows(chances, GpuEngine.MaxBatch - n, rows => pace.Floor(n, rows)).Take;
+            int all = n + take.Sum();
+            double verify = (verifyBase + row * all) * Noise();
+            pace.Drafted(n, all, verify, verify + besides, asked: true);
+            ms += verify + besides;
+            tokens += n;
+            for (int r = 0; r < n; r++)
             {
-                rows++;
-                kept += random.NextDouble() < held ? 1 : 0;
-                held *= rows % n == 0 ? chance : 1;
+                if (ask[r])
+                {
+                    int kept = 0;
+                    while (kept < take[r] && random.NextDouble() < holds[r])
+                    {
+                        kept++;
+                    }
+                    replies[r].Drafted(take[r], Enumerable.Range(1, take[r]).Sum(d => Math.Pow(0.9, d)), kept);
+                    tokens += kept;
+                    asks[r]++;
+                }
             }
-            double verify = (verifyBase + row * rows) * noise();
-            pace.Drafted(n, rows, verify, verify + besides, kept, asked: true);
-            drafted += i >= 100 ? 1 : 0;
         }
-        return ((double)drafted / (steps - 100), pace);
+        return (asks.Select(a => (double)a / steps).ToArray(), tokens / ms / (n / plain), pace);
     }
 
     [Fact]
     public void Replies_together_draft_only_where_it_is_the_faster()
     {
         // An RTX 5090's times: four replies' plain step is cheap beside a full verify, even if every draft held.
-        Assert.True(Paced(4, 5.8, 1.8, 1.29, 3.2, 0.95).Drafted < 0.02);
+        Assert.All(Paced(5.8, 1.8, 1.29, 3.2, [0.95, 0.95, 0.95, 0.95]).Asked, a => Assert.InRange(a, 0, 0.01));
         // A device whose steps are mostly the same reads whatever the rows: drafts pay.
-        Assert.True(Paced(2, 20, 14, 2.6, 7, 0.9).Drafted > 0.9);
-        // The same device with drafts that seldom hold.
-        Assert.True(Paced(2, 20, 14, 2.6, 7, 0.3).Drafted < 0.1);
+        var code = Paced(20, 14, 2.6, 7, [0.9, 0.9]);
+        Assert.All(code.Asked, a => Assert.InRange(a, 0.9, 1));
+        Assert.True(code.Gain > 1.1, $"{code.Gain}");
+        // The same device with drafts that seldom hold: tried now and then, at next to no cost.
+        var prose = Paced(20, 14, 2.6, 7, [0.3, 0.3]);
+        Assert.All(prose.Asked, a => Assert.InRange(a, 0, 0.05));
+        Assert.True(prose.Gain > 0.97, $"{prose.Gain}");
         // A full batch has no row for a draft.
-        Assert.False(new BatchPace().Draft(GpuEngine.MaxBatch));
+        Assert.DoesNotContain(true, new BatchPace().Ask(Enumerable.Range(0, GpuEngine.MaxBatch).Select(_ => new BatchPace.Reply()).ToList()));
         // The dearer a row, the surer a draft must be.
-        Assert.True(Paced(2, 20, 5, 6, 7, 0.9).Pace.Floor(2, 3) > Paced(2, 20, 14, 2.6, 7, 0.9).Pace.Floor(2, 3));
+        Assert.True(Paced(20, 5, 6, 7, [0.9, 0.9]).Pace.Floor(2, 3) > code.Pace.Floor(2, 3));
+    }
+
+    [Fact]
+    public void A_reply_whose_drafts_hold_drafts_beside_one_whose_do_not()
+    {
+        var mixed = Paced(20, 12, 2.0, 4, [0.95, 0.3]);
+        Assert.True(mixed.Asked[0] > 0.9, $"{mixed.Asked[0]}");
+        Assert.True(mixed.Asked[1] < 0.1, $"{mixed.Asked[1]}");
+        Assert.True(mixed.Gain > 1.03, $"{mixed.Gain}");
     }
 
     // ── the server, with adapters ─────────────────────────────────────
@@ -447,6 +480,7 @@ public sealed class BatchedDraftingTests(ServerClusterTests.ChatModel chat, ITes
         string path = Path.Combine(dir.Path, "lm");
         GenerateMtp.Transform(chat.Lm, path, Array.Empty<int>());
         Attach.BlockDrafterFromMtp(path, new BlockFromMtpOptions { Layers = 1, TargetLayers = [0], Block = 4, Window = 32, TopK = 4, MaskToken = 0 });
+        ModelSettings.Change(path, [KeyValuePair.Create("draft_together", (JsonNode?)"all")]);   // on automatic a block drafter leaves them to copying
         BatchScheduler.CopyDraftKey = 2;
 
         BatchScheduler.DraftsSet = 0;

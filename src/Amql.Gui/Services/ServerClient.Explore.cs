@@ -73,6 +73,29 @@ public sealed partial class ServerClient
         return r.Map(n => n as JsonObject ?? new JsonObject());
     }
 
+    /// <summary><c>GET /v1/models/{id}/settings</c> (or <c>/amql/containers/{name}/settings</c>): the settings a model carries.</summary>
+    public async Task<ApiResult<JsonObject>> ModelSettingsAsync(string name, bool container = false, CancellationToken cancel = default)
+    {
+        var r = await SendJsonAsync(HttpMethod.Get, SettingsPath(name, container), null, ExploreTimeout, cancel);
+        return r.Map(n => n as JsonObject ?? new JsonObject());
+    }
+
+    /// <summary><c>PUT …/settings</c>: changes the ones named; null clears one.</summary>
+    public async Task<ApiResult<JsonObject>> ChangeModelSettingsAsync(string name, JsonObject changes, bool reload, bool container = false,
+        CancellationToken cancel = default)
+    {
+        var body = new JsonObject { ["settings"] = changes.DeepClone() };
+        if (!container)
+        {
+            body["reload"] = reload;
+        }
+        var r = await SendJsonAsync(HttpMethod.Put, SettingsPath(name, container), body, ChangeTimeout, cancel);
+        return r.Map(n => n as JsonObject ?? new JsonObject());
+    }
+
+    private static string SettingsPath(string name, bool container) =>
+        (container ? "/amql/containers/" : "/v1/models/") + Uri.EscapeDataString(name) + "/settings";
+
     private static string ExplorePath(string name, bool container) =>
         (container ? "/amql/containers/" : "/amql/models/") + Uri.EscapeDataString(name) + "/explore";
 

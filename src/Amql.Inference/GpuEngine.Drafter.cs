@@ -177,9 +177,12 @@ public sealed partial class GpuEngine
     // Recorded shapes kept at once: two replies have 28, more have many that hardly recur.
     private const int ManyPassesMost = 32;
 
-    /// <summary>Whether the last batch step or batched verify was a replay of a recorded pass, so that its time is what
-    /// such a pass costs from now on.</summary>
+    /// <summary>Whether the last batch step or batched verify took what such a pass takes from now on: a replay of a
+    /// recorded pass, or one that is never recorded (an n-gram table read on the host), not the recording of one.</summary>
     public bool LastPassReplayed { get; private set; }
+
+    /// <summary>How many batched verifies were recorded since the start (each takes about twice a replay).</summary>
+    public long ManyPassesRecorded { get; private set; }
 
     /// <summary>For tests: how many batched verifies are recorded now.</summary>
     internal int RecordedManyPasses => _manyPasses.Count;
@@ -218,6 +221,7 @@ public sealed partial class GpuEngine
                 _manyPasses.Remove(oldest);
             }
             LastPassReplayed = false;
+            ManyPassesRecorded++;
             _manyPasses[key] = pass = Record(launch);
             _manyOrder.Enqueue(key);
         }

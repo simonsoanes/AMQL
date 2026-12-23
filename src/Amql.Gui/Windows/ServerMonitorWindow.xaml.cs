@@ -399,6 +399,15 @@ public partial class ServerMonitorWindow : Window
 
     private void OnExploreModel(object sender, RoutedEventArgs e) => Explore();
 
+    private void OnModelSettings(object sender, RoutedEventArgs e)
+    {
+        if (ModelsGrid.SelectedItem is ModelRow { Id: var id })
+        {
+            new Dialogs.ModelSettingsWindow(new Explorer.ServerModelSource(_remote?.Client ?? ServerClient.ForRunningServer(),
+                _remote?.Label ?? "this machine's server", id)) { Owner = this }.Show();
+        }
+    }
+
     /// <summary>Opens the selected model in the main window's Explorer, described by this server.</summary>
     private void Explore()
     {

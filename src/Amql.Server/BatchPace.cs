@@ -3,30 +3,83 @@ using Amql.Inference;
 namespace Amql.Server;
 
 /// <summary>
-/// Whether replies running together should draft, and which drafts are worth checking, from what steps have cost on
-/// this device with this model. Both kinds of step give the same replies, so only speed is at stake, and which is
-/// faster depends on the device and on how many run: a verify's extra rows cost little beside a lone reply's step and
-/// much beside a full batch's. For each number of replies it keeps the time of a plain step, the time of a verify by
-/// its rows, what a drafted step takes besides, and the tokens it brings; it tries the slower kind again now and then.
+/// Which of the replies running together should draft, and which drafts are worth checking, from what steps have cost
+/// on this device with this model and how each reply's own drafts have held. Both kinds of step give the same replies,
+/// so only speed is at stake, and which is faster depends on the device, on how many run and on what they write: code
+/// drafts well, prose does not. For each number of replies it keeps the time of a plain step, of a verify by its rows,
+/// and of what a drafted step takes besides; for each reply (<see cref="Reply"/>), what asking the drafter brings.
 /// </summary>
 internal sealed class BatchPace
 {
     /// <summary>Steps of each kind timed before they are compared.</summary>
     internal const int Learn = 10;
 
-    private const int TryAgain = 4;   // drafted steps in a trial of the slower kind
-    private const double Fade = 0.95;
+    /// <summary>Drafted steps a reply is judged on.</summary>
+    internal const int Trial = 4;
 
     /// <summary>How much faster drafted steps must be: their times leave out recording each new mix of rows, a
     /// few ms once for each of the dozen or so that a set of replies meets.</summary>
-    internal const double Margin = 1.1;
+    internal const double Margin = 1.08;
+
+    private const double Fade = 0.98;      // of the costs, which are the device's: they move slowly, with the context
+    private const double ReplyFade = 0.9;  // of what a reply's drafts bring, which moves with what it writes
+
+    /// <summary>What drafting has brought one reply while others ran beside it.</summary>
+    internal sealed class Reply
+    {
+        internal int Asked, Wait = FirstWait, Since;
+        internal double Weight, Kept, Rows, Hoped;
+
+        private const int FirstWait = 128, LongestWait = 2048;
+
+        /// <summary>Drafts kept, and rows checked, a step that asked.</summary>
+        internal (double Kept, double Rows) Usual => Weight > 0 ? (Kept / Weight, Rows / Weight) : (0, 0);
+
+        /// <summary>What a draft's chance is to be multiplied by: how often this reply's have held over how often the
+        /// drafter said they would.</summary>
+        public float Trust => (float)Math.Clamp((Kept + 1) / (Hoped + 1), 0.3, 1.2);
+
+        /// <summary>The drafter was asked: <paramref name="rows"/> of its drafts were checked, <paramref name="hoped"/>
+        /// should have held by its own chances, and <paramref name="kept"/> did.</summary>
+        public void Drafted(int rows, double hoped, int kept)
+        {
+            Asked++;
+            Weight = Weight * ReplyFade + 1;
+            Rows = Rows * ReplyFade + rows;
+            Hoped = Hoped * ReplyFade + hoped;
+            Kept = Kept * ReplyFade + kept;
+        }
+
+        /// <summary>Passed over for a step: true when it is time to try it again.</summary>
+        internal bool Again()
+        {
+            if (++Since < Wait)
+            {
+                return false;
+            }
+            Since = 0;
+            Wait = Math.Min(2 * Wait, LongestWait);
+            Asked = Trial - 2;   // two steps more, and what was known half forgotten
+            Weight /= 2;
+            Rows /= 2;
+            Hoped /= 2;
+            Kept /= 2;
+            return true;
+        }
+
+        internal void Pays()
+        {
+            Since = 0;
+            Wait = FirstWait;
+        }
+    }
 
     private sealed class Costs
     {
-        public int PlainSeen, DraftedSeen, Trial, Wait, Since;
-        public double Plain;                       // ms of a plain step
-        public double W, R, V, RR, RV;             // verifies: weight, rows, ms and their products, fading
-        public double Besides, Tokens, Step;       // of a drafted step: ms outside the verify; tokens and ms, fading
+        public int PlainSeen, DraftedSeen, Steps;
+        public double Plain;                 // ms of a plain step
+        public double W, R, V, RR, RV;       // verifies: weight, rows, ms and their products, fading
+        public double Besides;               // ms of a drafted step outside its verify
 
         /// <summary>A verify's ms without rows and for each, or null until enough were seen. When they were all of one
         /// size, a plain step of the <paramref name="n"/> replies stands for a verify without drafts.</summary>
@@ -49,78 +102,79 @@ internal sealed class BatchPace
 
     private readonly Costs[] _by = Enumerable.Range(0, GpuEngine.MaxBatch + 1).Select(_ => new Costs()).ToArray();
 
-    /// <summary>Whether <paramref name="n"/> replies should ask the drafter for this step.</summary>
-    public bool Draft(int n)
+    /// <summary>Which of the <paramref name="replies"/> to ask the drafter for this step: those whose drafts together
+    /// make the step faster than a plain one. None: a plain step is.</summary>
+    public bool[] Ask(IReadOnlyList<Reply> replies)
     {
+        int n = replies.Count;
+        var ask = new bool[n];
         var c = _by[n];
         if (n >= GpuEngine.MaxBatch)
         {
-            return false;   // no row left for a draft
+            return ask;   // no row left for a draft
         }
         if (c.DraftedSeen < Learn)
         {
-            return true;
+            Array.Fill(ask, true);
+            return ask;
         }
-        if (c.PlainSeen < Learn)
+        if (c.PlainSeen < Learn || c.Line(n) is not { } line)
         {
-            return false;
+            return ask;
         }
-        double plain = Margin * n / c.Plain, drafted = c.Tokens / c.Step;
-        if (drafted > plain)
+        double plain = Margin * n / c.Plain;
+        // Not even if every draft of a full verify held.
+        if (GpuEngine.MaxBatch / (line.Base + line.Row * GpuEngine.MaxBatch + c.Besides) < plain)
         {
-            // Now and then a few plain steps, in case they have become the faster (their time moves with the context).
-            c.Wait = 0;
-            c.Since++;
-            return c.Since % 512 >= TryAgain;
+            return ask;
         }
-        if (c.Trial > 0)
+        // Now and then a few plain steps, in case they have become the faster (their time moves with the context).
+        if (++c.Steps % 512 < 3)
         {
-            c.Trial--;
-            return true;
+            return ask;
         }
-        c.Since++;
-        if (c.Wait == 0)
+        // The best first: each goes in while it brings more than its rows take.
+        double tokens = n, ms = line.Base + line.Row * n + c.Besides, best = 0;
+        int taken = 0, counted = 0;
+        var order = Enumerable.Range(0, n).Where(i => replies[i].Asked >= Trial).OrderByDescending(i => replies[i].Usual.Kept).ToList();
+        foreach (int i in order)
         {
-            c.Wait = 256;
-            c.Since = 0;
+            var (kept, rows) = replies[i].Usual;
+            tokens += kept;
+            ms += line.Row * rows;
+            counted++;
+            if (kept > 0 && tokens / ms > best)
+            {
+                (best, taken) = (tokens / ms, counted);
+            }
         }
-        if (c.Since < c.Wait)
+        bool pays = best > plain;
+        for (int k = 0; k < order.Count; k++)
         {
-            return false;
+            var reply = replies[order[k]];
+            if (pays && k < taken)
+            {
+                ask[order[k]] = true;
+                reply.Pays();
+            }
+            else
+            {
+                ask[order[k]] = reply.Again();
+            }
         }
-        c.Since = 0;
-        c.Wait = Hopeless(n) ? 4096 : Math.Min(2 * c.Wait, 4096);
-        c.Trial = TryAgain - 1;
-        return true;
+        for (int i = 0; i < n; i++)
+        {
+            ask[i] |= replies[i].Asked < Trial;   // nothing known of it yet
+        }
+        return ask;
     }
-
-    /// <summary>Other replies run now: how well the last ones' drafts held says little of these.</summary>
-    public void Began(int n)
-    {
-        var c = _by[n];
-        if (c.DraftedSeen < Learn || c.PlainSeen < Learn || c.Trial > 0)
-        {
-            return;
-        }
-        double plain = Margin * n / c.Plain, drafted = c.Tokens / c.Step;
-        if (drafted <= plain && drafted > 0.85 * plain && !Hopeless(n))   // a close call that better drafts would turn
-        {
-            c.Trial = TryAgain;
-            c.Wait = c.Since = 0;
-        }
-    }
-
-    /// <summary>Whether plain steps would win though every draft of a full verify held.</summary>
-    private bool Hopeless(int n) =>
-        _by[n].Line(n) is { } line && GpuEngine.MaxBatch / (line.Base + line.Row * GpuEngine.MaxBatch + _by[n].Besides) < Margin * n / _by[n].Plain;
 
     /// <summary>The least chance of holding that pays for a draft's row in a pass of <paramref name="rows"/> rows before
     /// it: the tokens the row's time would give anyway.</summary>
     public float Floor(int n, int rows)
     {
         var c = _by[n];
-        double rate = Math.Max(c.PlainSeen >= Learn ? n / c.Plain : 0, c.DraftedSeen >= Learn ? c.Tokens / c.Step : 0);
-        return rate > 0 && c.Line(n) is { } line ? (float)Math.Clamp(rate * line.Row, 0.2, 0.95)
+        return c.PlainSeen >= Learn && c.Line(n) is { } line ? (float)Math.Clamp(n / c.Plain * line.Row, 0.2, 0.95)
             : rows <= DraftPace.CheapRows ? DraftPace.WholeFloor : DraftPace.WholeFloorPast;
     }
 
@@ -136,13 +190,13 @@ internal sealed class BatchPace
     public void Plain(int n, double ms)
     {
         var c = _by[n];
-        c.Plain = c.PlainSeen++ == 0 ? ms : c.Plain + (ms - c.Plain) * (1 - Fade);
+        c.Plain = c.PlainSeen++ == 0 ? ms : c.Plain + (ms - c.Plain) * (1 - (c.PlainSeen < 50 ? 0.9 : Fade));
     }
 
-    /// <summary>A drafted step brought <paramref name="tokens"/> tokens in <paramref name="ms"/>, of which its verify of
-    /// <paramref name="rows"/> rows took <paramref name="verifyMs"/>. One that asked no drafter (<paramref name="asked"/>
-    /// false: only copies were checked) says nothing of the drafter's worth.</summary>
-    public void Drafted(int n, int rows, double verifyMs, double ms, int tokens, bool asked)
+    /// <summary>A drafted step took <paramref name="ms"/>, of which its verify of <paramref name="rows"/> rows took
+    /// <paramref name="verifyMs"/>. One that asked no drafter (<paramref name="asked"/> false: only copies were
+    /// checked) says nothing of what drafting takes besides.</summary>
+    public void Drafted(int n, int rows, double verifyMs, double ms, bool asked)
     {
         var c = _by[n];
         c.W = c.W * Fade + 1;
@@ -150,12 +204,32 @@ internal sealed class BatchPace
         c.V = c.V * Fade + verifyMs;
         c.RR = c.RR * Fade + (double)rows * rows;
         c.RV = c.RV * Fade + rows * verifyMs;
-        if (!asked)
+        if (asked)
         {
-            return;
+            c.Besides = c.DraftedSeen++ == 0 ? ms - verifyMs : c.Besides + (ms - verifyMs - c.Besides) * (1 - (c.DraftedSeen < 50 ? 0.9 : Fade));
         }
-        c.Besides = c.DraftedSeen++ == 0 ? ms - verifyMs : c.Besides + (ms - verifyMs - c.Besides) * (1 - Fade);
-        c.Tokens = c.Tokens * Fade + tokens;
-        c.Step = c.Step * Fade + ms;
     }
+
+    private int _firstPlain, _firstDrafted;
+    private double _firstPlainMs, _firstDraftedMs;
+
+    /// <summary>A step whose pass was run for the first time (and recorded), which costs more: for the log.</summary>
+    public void First(bool drafted, double ms)
+    {
+        if (drafted)
+        {
+            _firstDrafted++;
+            _firstDraftedMs += ms;
+        }
+        else
+        {
+            _firstPlain++;
+            _firstPlainMs += ms;
+        }
+    }
+
+    /// <summary>What steps of <paramref name="n"/> replies cost, for a log; null until both kinds are known.</summary>
+    public string? Describe(int n) => _by[n] is { PlainSeen: >= Learn, DraftedSeen: >= Learn } c && c.Line(n) is { } line
+        ? FormattableString.Invariant($"{n} together: plain {c.Plain:F1} ms; drafted {c.Besides:F1} + {line.Base:F1} + {line.Row:F1} a row; {c.PlainSeen} plain, {c.DraftedSeen} drafted; first runs {_firstPlain} plain at {_firstPlainMs / Math.Max(1, _firstPlain):F0} ms, {_firstDrafted} drafted at {_firstDraftedMs / Math.Max(1, _firstDrafted):F0} ms")
+        : null;
 }

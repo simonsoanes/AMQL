@@ -83,6 +83,7 @@
   <ItemGroup>
     <Compile Include="..\..\src\Amql.Gui\Training\TrainingModel.cs" Link="Studio\TrainingModel.cs" />
     <Compile Include="..\..\src\Amql.Gui\Training\TrainingHistory.cs" Link="Studio\TrainingHistory.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ModelSettingsForm.cs" Link="Studio\ModelSettingsForm.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\SettingsHistory.cs" Link="Studio\SettingsHistory.cs" />
     <Compile Include="..\..\src\Amql.Gui\Classify\ClassifyModel.cs" Link="Studio\ClassifyModel.cs" />
     <Compile Include="..\..\src\Amql.Gui\Classify\ClassifySession.cs" Link="Studio\ClassifySession.cs" />

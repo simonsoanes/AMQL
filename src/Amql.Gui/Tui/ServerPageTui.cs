@@ -68,6 +68,7 @@ internal sealed partial class ServerPageTui : ITuiPage
         _modelList.KeyDown += OnModelKey;
         TuiKit.OnLetter(_modelList, 'e', ExploreSelected);
         TuiKit.OnLetter(_modelList, 'c', RunSelectedAcrossServers);
+        TuiKit.OnLetter(_modelList, 's', SettingsOfSelected);
         _modelList.Accepting += (_, e) =>
         {
             e.Handled = true;
@@ -78,13 +79,14 @@ internal sealed partial class ServerPageTui : ITuiPage
         var addModel = TuiKit.Button("Add model", AddContainer, Pos.Right(addFolder) + 1, 0);
         var rescan = TuiKit.Button("Rescan", () => TuiKit.GuardAsync(RescanAsync), Pos.Right(addModel) + 1, 0);
         var options = TuiKit.Button("Options", EditSelectedModel, Pos.Right(rescan) + 1, 0);
-        var explore = TuiKit.Button("Explore", ExploreSelected, Pos.Right(options) + 1, 0);
+        var carried = TuiKit.Button("Settings", SettingsOfSelected, Pos.Right(options) + 1, 0);
+        var explore = TuiKit.Button("Explore", ExploreSelected, Pos.Right(carried) + 1, 0);
         var folders = TuiKit.Button("Folders", ManageFolders, Pos.Right(explore) + 1, 0);
         var rename = TuiKit.Button("Rename", RenameSelected, Pos.Right(folders) + 1, 0);
         var delete = TuiKit.Button("Delete", DeleteSelected, Pos.Right(rename) + 1, 0);
         var across = TuiKit.Button("Across", RunSelectedAcrossServers, Pos.Right(delete) + 1, 0);
-        buttons.Add(addFolder, addModel, rescan, options, explore, folders, rename, delete, across);
-        buttons.Add(new Label { Text = "Space tick · Enter options · e explore · c across servers", X = Pos.Right(across) + 2, Y = 0, Width = Dim.Fill() });
+        buttons.Add(addFolder, addModel, rescan, options, carried, explore, folders, rename, delete, across);
+        buttons.Add(new Label { Text = "Space tick · Enter options · s settings · e explore · c across servers", X = Pos.Right(across) + 2, Y = 0, Width = Dim.Fill() });
         models.Add(_folders, _modelList, _selection, buttons);
 
         // Memory and device
@@ -426,6 +428,21 @@ internal sealed partial class ServerPageTui : ITuiPage
     }
 
     private void UpdateSelection() => _selection.Text = ServerOptions.SelectionSummary(_found, Profile);
+
+    /// <summary>The settings the selected model carries in its container.</summary>
+    private void SettingsOfSelected()
+    {
+        if (SelectedModel is not { } m)
+        {
+            return;
+        }
+        if (!Servable(m) || m.Kind == ModelKind.Micromodel)
+        {
+            TuiKit.Say($"{m.Name} carries no serving settings");
+            return;
+        }
+        TuiKit.GuardAsync(async () => await ModelSettingsTui.OpenAsync(await Amql.Gui.Explorer.ExplorerSource.ForSettingsAsync(Profile, m.Path)));
+    }
 
     private void ExploreSelected()
     {

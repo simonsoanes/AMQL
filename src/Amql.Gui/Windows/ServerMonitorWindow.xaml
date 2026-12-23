@@ -101,6 +101,8 @@
                             <ContextMenu>
                                 <MenuItem Header="🔍 Explore model" FontWeight="Bold" Click="OnExploreModel"
                                           ToolTip="Open the model in the Explorer: what is in its container and the adapters it runs, read by the server"/>
+                                <MenuItem Header="⚙ Model settings…" Click="OnModelSettings"
+                                          ToolTip="Which drafter helps when, how it replies, its memory and tool rules, kept in its container"/>
                             </ContextMenu>
                         </DataGrid.ContextMenu>
                         <DataGrid.Columns>

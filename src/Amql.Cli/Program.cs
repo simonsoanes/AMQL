@@ -301,6 +301,7 @@ internal static partial class Program
                 "quantise" or "quantize" => Quantise(args[1..]),
                 "attach" => AttachPart(args[1..]),
                 "fold" => Fold(args[1..]),
+                "settings" => Settings(args[1..]),
                 "adapter-run" => AdapterRunCommand(args[1..]),
                 "collect-mtp" => CollectMtp(args[1..]),
                 "fit-mtp" => FitMtp(args[1..]),
@@ -3353,6 +3354,7 @@ internal static partial class Program
                               [--dtype Q4_0|Q8_0|FP4|BF16|FP32]   single-encoding slim import
                               [--revision main] [--download-dir <dir>] [--all-files]
                               a Hugging Face URL or owner/name is downloaded first (HF_TOKEN for gated models)
+              amql-cli settings <container-dir> [<key>=<value> …] [--unset <key>,…] [--json]
               amql-cli fold <container-dir> [--lora <dir>,…] [--adapter <dir>,…] --out <new-dir>
                               a new container with the LoRAs (weight 1) added into the stored F32/BF16 weights, rounded as the
                               live merge holds them on the device, and the Entail adapters attached after those it carries;
@@ -3939,6 +3941,9 @@ internal static partial class Program
             delta in a patch file ("--add"/"--scale" compose across runs);
             save-lora factors a patch's 2-D deltas into lora_A/lora_B with
             alpha/r scaling for the ORIGINAL (unpatched) model weights.
+            settings shows and changes how a model is to be served, kept in its container:
+            which drafter helps when, sampling, thinking, context, memory formats, tool rules.
+
             peft-lora writes a Hugging Face PEFT LoRA (adapter_config.json +
             adapter_model.safetensors) as amql-lora-v1 for one container:
             each module is matched to the stored tensor its weight name ends

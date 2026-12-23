@@ -552,6 +552,17 @@ public partial class ServerPage : UserControl
         explore.Click += (_, _) => ((ExplorerPage)_shell.Navigate("explorer")).Open(m.Path);
         DockPanel.SetDock(explore, Dock.Right);
         row.Children.Add(explore);
+        var settings = new Button
+        {
+            Content = new TextBlock { Text = "\uE9E9", Style = (Style)FindResource("Icon") },
+            ToolTip = m.Kind == ModelKind.Micromodel ? "A micromodel carries no serving settings" : "Model settings: drafters, replies, memory and tool rules, kept in its container",
+            IsEnabled = servable && m.Kind != ModelKind.Micromodel,
+            Margin = new Thickness(6, 0, 0, 0),
+        };
+        settings.Click += async (_, _) => new Dialogs.ModelSettingsWindow(await Explorer.ExplorerSource.ForSettingsAsync(Profile, m.Path))
+            { Owner = Window.GetWindow(this) }.Show();
+        DockPanel.SetDock(settings, Dock.Right);
+        row.Children.Add(settings);
         var across = new Button
         {
             Content = new TextBlock { Text = "", Style = (Style)FindResource("Icon") },

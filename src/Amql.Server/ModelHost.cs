@@ -102,7 +102,29 @@ public sealed partial class ModelHost : IDisposable
 
     /// <summary>This model's own defaults for requests that leave a setting
     /// out; what it leaves unset falls back to the server's.</summary>
-    public ModelDefaults Defaults { get; init; } = new();
+    public ModelDefaults Defaults { get; private set; } = new();
+
+    /// <summary>The defaults this server was told for the model, without what the container adds (<see cref="Settings"/>,
+    /// then its makers' <c>generation_config.json</c>).</summary>
+    internal ModelDefaults OwnDefaults { get; private init; } = new();
+
+    /// <summary>The settings the model carries (<see cref="ModelSettings"/>), as they apply now. Those read at load keep
+    /// their old effect until the model loads again (<see cref="LoadedSettings"/>).</summary>
+    public ModelSettings Settings { get; private set; } = ModelSettings.Empty;
+
+    /// <summary>The settings as they were when the model loaded.</summary>
+    internal ModelSettings LoadedSettings { get; private init; } = ModelSettings.Empty;
+
+    /// <summary>Applies changed settings to the running model, from its next step on.</summary>
+    internal void Apply(ModelSettings settings)
+    {
+        Settings = settings;
+        Defaults = GenerationDefaults.Fill(GenerationDefaults.Fill(OwnDefaults, settings), Path);
+        if (Generator is { } g)
+        {
+            g.Settings = settings;
+        }
+    }
 
     /// <summary>The names of the Entail adapters running beside the model (for a batching model, the live set).</summary>
     public IReadOnlyList<string> AdapterNames => Generator?.Live is { } live ? live.Current.Select(a => a.Name).ToArray() : _loadedAdapterNames;
@@ -212,7 +234,7 @@ public sealed partial class ModelHost : IDisposable
                 prefixNotes.Add(prefixNote);
             }
         }
-        var loaded = new ModelHost(host, GenerationDefaults.Fill(defaults ?? new ModelDefaults(), path),
+        var loaded = new ModelHost(host, defaults ?? new ModelDefaults(), ModelSettings.Load(path),
             (adapters ?? Array.Empty<string>()).Select(d => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(d).TrimEnd('/', '\\'))).ToList())
         {
             NGram = library,
@@ -283,11 +305,13 @@ public sealed partial class ModelHost : IDisposable
 
     public ContextExtension? Context { get; private init; }
 
-    private ModelHost(ModelHost loaded, ModelDefaults defaults, IReadOnlyList<string> adapterNames)
+    private ModelHost(ModelHost loaded, ModelDefaults defaults, ModelSettings settings, IReadOnlyList<string> adapterNames)
         : this(loaded.Id, loaded.Path, loaded._container, loaded._store, loaded.Decisions, loaded.Generator, loaded.Embedder,
-            loaded.Classifier, loaded.Notes.ToList())
+            loaded.Classifier, loaded.Notes.Concat(settings.Problems).ToList())
     {
-        Defaults = defaults;
+        OwnDefaults = defaults;
+        LoadedSettings = settings;
+        Apply(settings);
         _loadedAdapterNames = loaded.Generator is null ? Array.Empty<string>() : adapterNames;
         _loras = loaded._loras;
         Recognizer = loaded.Recognizer;
@@ -768,6 +792,17 @@ public static class StopTokens
 /// one out, so a request that names none samples the way the model was tuned and evaluated.</summary>
 public static class GenerationDefaults
 {
+    /// <summary>What <paramref name="defaults"/> leave out, from the settings the container carries.</summary>
+    public static ModelDefaults Fill(ModelDefaults defaults, ModelSettings settings) => defaults with
+    {
+        Think = defaults.Think ?? settings.Flag("think"),
+        ThinkingBudget = defaults.ThinkingBudget ?? settings.Whole("thinking_budget"),
+        MaxTokens = defaults.MaxTokens ?? settings.Whole("max_tokens"),
+        Temperature = defaults.Temperature ?? (float?)settings.Number("temperature"),
+        TopP = defaults.TopP ?? (float?)settings.Number("top_p"),
+        TopK = defaults.TopK ?? settings.Whole("top_k"),
+    };
+
     public static ModelDefaults Fill(ModelDefaults defaults, string dir)
     {
         string file = System.IO.Path.Combine(dir, "generation_config.json");
@@ -1139,6 +1174,9 @@ public sealed class TextGenerator : IDisposable
         int start = beforeColon.LastIndexOfAny(['.', '!', '?', '\n']) + 1;
         return Intent.IsMatch(beforeColon[start..].Replace('’', '\''));
     }
+
+    /// <summary>The settings the model carries, which come before the rules' own switches below.</summary>
+    internal volatile ModelSettings Settings = ModelSettings.Empty;
 
     /// <summary>Set (<c>--mention-rule</c>) to steer calls to the tools and optional parameters the reply or the
     /// newest messages name. For a very small model; off by default, since it acts on the word alone: "find where the
@@ -1860,7 +1898,7 @@ internal sealed partial class GenerationRun
         _logprobs = logprobsTopK is > 0 ? new List<LogprobsResult>() : null;
         _holdBack = p.Stop.Count == 0 ? 0 : p.Stop.Max(s => s.Length) - 1;
         _json = p.Json is null ? null : new JsonConstraint(p.Json);
-        if (p.Tools is { Count: > 0 } tools && TextGenerator.ToolGrammarEnabled && g.Calls is not null)
+        if (p.Tools is { Count: > 0 } tools && (g.Settings.Flag("tool_grammar") ?? TextGenerator.ToolGrammarEnabled) && g.Calls is not null)
         {
             _toolGrammar = ToolGrammar.Compile(tools).WithSeen(p.Seen);
             if (p.Prefill is { Length: > 0 } started && !p.Thinking)
@@ -2070,7 +2108,7 @@ internal sealed partial class GenerationRun
         }
         safe = Math.Max(_emitted.Length, safe - _holdBack);
         Emit(text[..safe]);
-        if (TextGenerator.LoopGuardEnabled && _json is null && _generated.Count % 8 == 0 &&
+        if (_json is null && _generated.Count % 8 == 0 && (_g.Settings.Flag("loop_guard") ?? TextGenerator.LoopGuardEnabled) &&
             (LoopGuard.Find(_generated, _loopFrom) ?? LoopGuard.FindCounting(_loose, _loopFrom)) is { } loop)
         {
             if (_p.Thinking && !_thinkClosed && _g.ThinkClose is not null && _forced.Count == 0)
@@ -2147,7 +2185,7 @@ internal sealed partial class GenerationRun
     /// </summary>
     private ITokenConstraint? AnnouncedCall()
     {
-        if (!AnnounceRuleEnabled || _toolGrammar is null || _g.Calls!.AtStartOnly || _json is not null || (_p.Thinking && !_thinkClosed))
+        if (!(_g.Settings.Flag("announce_rule") ?? AnnounceRuleEnabled) || _toolGrammar is null || _g.Calls!.AtStartOnly || _json is not null || (_p.Thinking && !_thinkClosed))
         {
             return null;
         }
@@ -2375,7 +2413,7 @@ internal sealed partial class GenerationRun
     /// </summary>
     private Func<string, bool>? MentionedPath(ICallConstraint call)
     {
-        if (!TextGenerator.MentionRuleEnabled)
+        if (!(_g.Settings.Flag("mention_rule") ?? TextGenerator.MentionRuleEnabled))
         {
             return null;
         }
@@ -2836,11 +2874,29 @@ internal sealed partial class BatchScheduler : IDisposable
     /// (<c>AMQL_BATCH_SPEC=0</c> turns it off, leaving plain batched steps).</summary>
     internal static bool BatchSpeculation = Environment.GetEnvironmentVariable("AMQL_BATCH_SPEC") != "0";
 
-    private int Drafts => DraftsSet ?? _engine.DraftsThatPay;
+    private int Drafts => _g.Settings.Whole("max_drafts") ?? DraftsSet ?? _engine.DraftsThatPay;
+
+    /// <summary>What may draft for a reply running alone, or for replies running together, as the model's settings say
+    /// (<c>draft_alone</c>, <c>draft_together</c>): the engine's drafter, and copies from the conversation. On automatic a
+    /// block drafter leaves replies together to copying: on an RTX 5090 and a DGX Spark plain steps were as fast or
+    /// faster (docs/batched-speculation.md).</summary>
+    private (bool Drafter, bool Copies) MayDraft(bool together)
+    {
+        string mode = _g.Settings.Choice(together ? "draft_together" : "draft_alone") ?? "auto";
+        if (together && !BatchSpeculation && mode == "auto")
+        {
+            return (false, false);
+        }
+        bool drafter = mode is "all" or "drafter" || mode == "auto" && !(together && _engine.DraftsInBlocks);
+        return (drafter && Drafts > 0 && _engine.HasDrafter, mode is not ("drafter" or "off") && CopyKey > 0 && _engine.CanVerify && !_engine.IsDistributed);
+    }
+
+    /// <summary>Tokens that must match before the text after them is copied.</summary>
+    private int CopyKey => _g.Settings.Whole("copy_match") ?? CopyDraftKey;
 
     /// <summary>Whether a reply running alone speculates: the engine has a drafter (on a distributed
     /// model, run by its coordinator) and drafting is not turned off.</summary>
-    internal bool Speculates => Drafts > 0 && _engine.HasDrafter;
+    internal bool Speculates => MayDraft(together: false).Drafter;
 
     /// <summary>Speculative steps run and the drafts they kept, since the start (for tests and status).</summary>
     internal (long Steps, long Drafted, long Kept) SpeculationCounts => (Interlocked.Read(ref _specStepsTotal), Interlocked.Read(ref _specDraftedTotal), Interlocked.Read(ref _specKeptTotal));
@@ -3120,7 +3176,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     AdmitTogether(joining, active);
                 }
 
-                if (active.Count == 1 && !active[0].Run.WantsContrast && (Drafts > 0 && _engine.HasDrafter || CopyDraftKey > 0 && _engine.CanVerify && !_engine.IsDistributed) && !Waiting)
+                if (active.Count == 1 && !active[0].Run.WantsContrast && MayDraft(together: false) != (false, false) && !Waiting)
                 {
                     if (!Speculate(active[0]))
                     {
@@ -3131,7 +3187,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     continue;
                 }
                 // Replies running together speculate as one batched verify (AMQL_BATCH_SPEC=0 off).
-                if (active.Count > 1 && (Drafts > 0 && _engine.HasDrafter || CopyDraftKey > 0 && _engine.CanVerify && !_engine.IsDistributed) && BatchSpeculation && SpeculateAll(active))
+                if (active.Count > 1 && MayDraft(together: true) != (false, false) && SpeculateAll(active))
                 {
                     continue;
                 }
@@ -3319,14 +3375,15 @@ internal sealed partial class BatchScheduler : IDisposable
         job.Pace ??= _engine.NewPace(Drafts);
         job.Context ??= NewContext(job);
         job.Context?.Add(token);
-        var copies = CopyDrafts(job, GpuEngine.MaxDrafts, MayBranch(job) ? DraftBranchCount : 1);
+        var may = MayDraft(together: false);
+        var copies = may.Copies ? CopyDrafts(job, GpuEngine.MaxDrafts, MayBranch(job) ? DraftBranchCount : 1) : [];
         if (SpeculateBranched(job, token, copies, t0) is { } branched)
         {
             return branched;
         }
         bool fromCopy = copies.Count > 0;
         var suffix = (fromCopy ? copies[0] : null) ?? job.Run.MemoryDraft(token, GpuEngine.MaxDrafts);
-        if (suffix is null && !(Drafts > 0 && _engine.HasDrafter))
+        if (suffix is null && !may.Drafter)
         {
             // Nothing to verify and no drafter to ask: a plain step.
             job.Context?.Truncate(job.Context.Count - 1);   // the step adds it

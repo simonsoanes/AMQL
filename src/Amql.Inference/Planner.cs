@@ -191,11 +191,13 @@ public static partial class Planner
             ? BindHyperConnection(store, finalNormObj.Id, string.Empty, hc, normSurface.FinalNorm, component.HiddenSize, inject: false, layer: -1)
             : null;
 
+        var settings = ModelSettings.Load(container.Root);
         return new ComponentOpPlan
         {
             ComponentId = componentId,
-            KvFormat = TunedKvFormat(container.Index),
-            NgramFormat = TunedNgramFormat(container.Index),
+            KvFormat = settings.Choice("kv_format") ?? TunedKvFormat(container.Index),
+            NgramFormat = settings.Choice("ngram_format") ?? TunedNgramFormat(container.Index),
+            DrafterChoice = settings.Choice("drafter"),
             Embedding = BuildEmbedding(store, embedObj, surface, component.HiddenSize),
             Layers = layers,
             FinalNorm = finalMixer is not null

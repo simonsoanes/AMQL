@@ -81,7 +81,7 @@ internal static class ExploreRoutes
         });
     }
 
-    private static string StoreDir(ServerSettings settings, string name)
+    internal static string StoreDir(ServerSettings settings, string name)
     {
         ModelStoreRoutes.CheckName(name);
         string store = settings.ModelStore ?? throw new ApiException(501, "this server has no model store: start it with --model-store <folder>",

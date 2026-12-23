@@ -325,6 +325,7 @@ public static partial class ServerApp
         AdapterRoutes.Map(app, models, settings);
         DynamicAdapterRoutes.Map(app, models, settings);
         ExploreRoutes.Map(app, models, settings);
+        SettingsRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
         PeerRoutes.Map(app, models, settings);
         KvPeerRoutes.Map(app, models, settings, kvPeers);
@@ -1790,7 +1791,7 @@ public static partial class ServerApp
         // shown the results without it. Not once a call has named a line by its mark: the harness
         // takes marks back (an edit's anchors), and one the model cannot see it can only guess.
         var decoration = tools is { Count: > 0 } ? LineDecoration.Learn(messages.Where(m => m.Role == "tool").Select(m => m.Content)) : null;
-        var stale = tools is { Count: > 0 } && RefuseStaleCalls ? RepeatedCalls.Stale(messages) : null;
+        var stale = tools is { Count: > 0 } && (model.Settings.Flag("refuse_repeated_calls") ?? RefuseStaleCalls) ? RepeatedCalls.Stale(messages) : null;
         // The agent rules, over the user's current turn: a stall (calls that bring nothing new), and a
         // change the turn must check before it ends. Not where the client chose the call itself, nor
         // where a call opens only at the start of a reply (no lead-in could come before it).
@@ -1812,10 +1813,10 @@ public static partial class ServerApp
         {
             var offered = tools.Select(ToolName).OfType<string>().ToList();
             var current = messages.Skip(Math.Max(TurnStart(messages), 0)).ToList();
-            stall = StallRule.Decide(current, offered, StallCalls);
+            stall = StallRule.Decide(current, offered, model.Settings.Whole("stall_calls") ?? StallCalls);
             check = FinishCheck.Owed(current, relations, offered);
         }
-        if (decoration is not null && PlainToolResults && !decoration.NamedIn(messages))
+        if (decoration is not null && (model.Settings.Flag("hide_line_marks") ?? PlainToolResults) && !decoration.NamedIn(messages))
         {
             messages = messages.Select(m => m.Role == "tool" ? m with { Content = decoration.Plain(m.Content, out _) } : m).ToList();
         }
@@ -1873,7 +1874,7 @@ public static partial class ServerApp
                 Task = lastUser >= 0 ? messages[lastUser].Content : null,
                 CalledSince = since.SelectMany(m => m.ToolCalls ?? []).Select(c => c.Name).ToHashSet(StringComparer.Ordinal),
                 NGram = Packs(body, model, settings, recent), Prefill = prefill, Vote = AnswerVote.Read(body, settings.Vote),
-                Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
+                Copy = (model.Settings.Flag("copy_prior") ?? CopyPrior) && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
                 Memory = settings.Memory.For(body, model),
                 Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
                     without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),

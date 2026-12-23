@@ -167,6 +167,7 @@ amql-cli weights <container-dir> [list | stats|show|dump <object> <tensor>]
 amql-cli quantise <container-dir> --out <dir> [--format nvfp4|mxfp4]   (GPTQ 4-bit copy; quantise compare … to measure it)
 amql-cli attach <container-dir> [--drafter <checkpoint | hf-url>] [--mtp <checkpoint>] [--vision <checkpoint | hf-url>] [--adapter <dir>,…]
                      (--mtp: the model's own drafter from a later revision of its checkpoint; only that segment is rewritten)
+amql-cli settings <container-dir> [<key>=<value> …] [--unset <key>,…]     (how the model is served, kept in it)
 amql-cli fold <container-dir> [--lora <dir>,…] [--adapter <dir>,…] --out <new-dir>
                      (LoRAs added into the stored F32/BF16 weights as the device holds the live merge, Entail adapters attached;
                       every other file and tensor byte for byte; recorded in index.json "folded")

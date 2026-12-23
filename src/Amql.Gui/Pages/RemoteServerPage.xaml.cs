@@ -230,6 +230,8 @@ public partial class RemoteServerPage : UserControl
                 () => ClusterCard.RunAcrossServers(new ClusterRun(m.Id, null)));
             across.IsEnabled = m.IsChat || m.Capabilities.Count == 0;
             buttons.Children.Add(across);
+            buttons.Children.Add(IconButton("\uE9E9", "Model settings: drafters, replies, memory and tool rules, kept in its container",
+                () => new Dialogs.ModelSettingsWindow(new Explorer.ServerModelSource(_server.Client, _server.Label, m.Id)) { Owner = Window.GetWindow(this) }.Show()));
         }
         buttons.Children.Add(IconButton("", "Remove it from the server (its container stays on disk)", () =>
         {

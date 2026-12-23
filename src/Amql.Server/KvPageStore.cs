@@ -227,6 +227,10 @@ public sealed class KvPageStore : IDisposable
         var sb = new StringBuilder(geometry).Append('|');
         foreach (var f in new DirectoryInfo(containerPath).GetFiles().OrderBy(f => f.Name, StringComparer.Ordinal))
         {
+            if (f.Name.StartsWith(Amql.Vindex3.ModelSettings.FileName, StringComparison.Ordinal))
+            {
+                continue;   // how it is served, not what it computes: the formats that matter are in the geometry
+            }
             sb.Append(f.Name).Append(':').Append(f.Length).Append(':').Append(f.LastWriteTimeUtc.Ticks).Append(';');
         }
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));

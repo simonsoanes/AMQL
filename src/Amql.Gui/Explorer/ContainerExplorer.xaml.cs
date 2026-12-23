@@ -360,6 +360,14 @@ public partial class ContainerExplorer : UserControl
 
     // ── adapters ────────────────────────────────────────────────────────
 
+    private void OnModelSettings(object sender, RoutedEventArgs e)
+    {
+        if (_model.Source is { } source)
+        {
+            new Dialogs.ModelSettingsWindow(source) { Owner = Window.GetWindow(this) }.Show();
+        }
+    }
+
     private async void OnAddAdapter(object sender, RoutedEventArgs e) => await AddAdapterAsync(null);
 
     private async Task AddAdapterAsync(string? kind)

@@ -562,6 +562,10 @@ public sealed class ComponentOpPlan
     /// or <c>"nvfp4"</c>), or null: what the engine holds them in when nobody asks for a form.</summary>
     public string? NgramFormat { get; init; }
 
+    /// <summary>Which of the container's drafters to load, as its settings say (<see cref="Amql.Vindex3.ModelSettings"/>):
+    /// <c>block</c>, <c>mtp</c> (any other) or <c>none</c>; null or <c>auto</c> is a block drafter where there is one.</summary>
+    public string? DrafterChoice { get; init; }
+
     /// <summary>The container's drafter over this component's caches, when it has one.</summary>
     public DrafterPlan? Drafter { get; init; }
 
@@ -600,7 +604,7 @@ public sealed class ComponentOpPlan
     internal ComponentOpPlan With(DrafterPlan? drafter, BlockDrafterPlan? blockDrafter) => new()
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
-        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = drafter, BlockDrafter = blockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = drafter, BlockDrafter = blockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = DrafterChoice,
         DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual,
     };
 
@@ -608,7 +612,7 @@ public sealed class ComponentOpPlan
     internal ComponentOpPlan WithLoop(DepthLoopOp loop, IReadOnlyList<LayerVisit> visits) => new()
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
-        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = DrafterChoice,
         DepthLoop = loop, Visits = visits, BlockResidual = BlockResidual,
     };
 

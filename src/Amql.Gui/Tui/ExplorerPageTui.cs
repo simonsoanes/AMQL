@@ -244,6 +244,10 @@ internal sealed class ExplorerPageTui : ITuiPage
         {
             actions.Add(new("▶ Run and display inference…", () => _shell.Visualiser.RunAndDisplay(_model.ContainerPath, _shell.Tools.Session.Cli)));
         }
+        if (_model.Source is { } opened)
+        {
+            actions.Add(new("Model settings…", () => TuiKit.GuardAsync(() => ModelSettingsTui.OpenAsync(opened))));
+        }
         if (node is not null)
         {
             if (node.Kind is NodeKind.Adapters or NodeKind.AdapterGroup or NodeKind.Adapter &&

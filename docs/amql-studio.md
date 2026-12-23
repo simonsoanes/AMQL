@@ -55,6 +55,13 @@ count and size:
 - **Also warned:** when the model is on the server's list (it is taken off), and when it holds the original
   bytes of a baked patch (the bake can no longer be undone).
 
+**Model settings** (the sliders button) opens what the model carries in its container: which drafter to load and what helps
+a reply alone or several at once, sampling and thinking, context and memory formats, and the rules for tool calls. When this
+machine's server lists the model the change goes through it and is used at once; **Save and load again** is there for the
+settings read as a model loads. The same window opens from a remote server's page, the monitor's right-click menu and the
+Explorer, and in the text UI with `s` on a model ([docs](server.md#settings-a-model-carries)). What was set for this
+server's own entry (**Options**) comes before what the model carries, and the window says so.
+
 The rename button gives a container's folder a new name in the same place: the folder is moved, nothing is
 copied. The name is checked as it is typed, and the settings that named the old path follow it: the added
 models, the server's list (with adapters inside the container) and the Train page's form. A model the server

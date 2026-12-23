@@ -5,6 +5,9 @@ public sealed partial class ModelRegistry
     /// <summary>How often loaded models are checked for having sat idle past their <c>idle_minutes</c>.</summary>
     public static readonly TimeSpan IdleCheck = TimeSpan.FromSeconds(30);
 
+    // What the server was told, else what the container carries.
+    private static double? IdleMinutesOf(ServedModel m) => m.Spec.IdleMinutes ?? m.Host?.Settings.Number("idle_minutes");
+
     private readonly Timer _idleTimer;
     private int _releasing;
 
@@ -26,7 +29,7 @@ public sealed partial class ModelRegistry
                 lock (m.Sync)
                 {
                     // a micromodel is never released for idleness: its streams hold no lease, and it learns between requests
-                    due = m.Spec.IdleMinutes is > 0 and var minutes && m.State == ModelState.Loaded && m.Cluster is null && m.Host is not null &&
+                    due = IdleMinutesOf(m) is > 0 and var minutes && m.State == ModelState.Loaded && m.Cluster is null && m.Host is not null &&
                           m.InFlight == 0 && at - m.LastUsedUtc >= TimeSpan.FromMinutes(minutes);
                 }
                 if (!due)
@@ -36,7 +39,7 @@ public sealed partial class ModelRegistry
                 try
                 {
                     await UnloadAsync(m, ifIdle: true, CancellationToken.None);
-                    Log($"{m.Id}: unloaded after {m.Spec.IdleMinutes:0.#} minutes idle; the next request loads it again");
+                    Log($"{m.Id}: unloaded after {IdleMinutesOf(m):0.#} minutes idle; the next request loads it again");
                     released.Add(m.Id);
                 }
                 catch (ApiException e) when (e.Code == "model_busy")

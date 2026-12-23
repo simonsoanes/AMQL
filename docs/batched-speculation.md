@@ -232,22 +232,24 @@ What kept replies that ran together from drafting with a [block drafter](block-d
 - **One pass drafts for every reply** (`GpuEngine.DraftMany`): the drafter's weights and the head are read once, and each
   block attends over its own sequence. 2.2 ms for two replies and 2.6 for four, where one alone takes 1.3 (RTX 5090).
 - **The batched verify is recorded** by its rows a reply and replayed, as a lone one is: 8.7 to 4.7 ms for two replies
-  without drafts, 14.4 to 11.5 at 4+4 rows. A reply checks 0, 1, 3 or 5 drafts, to keep the mixes few.
+  without drafts, 14.4 to 11.5 at 4+4 rows. A reply checks no drafts or an even share of the
+  rows left (all of them when no other reply drafts), to keep the mixes few.
 
 The verify's rows (8 at most, for the reason above) go to the likeliest drafts of any reply.
 
-**Whether to draft at all is measured** (`BatchPace`). For each number of replies the server times plain steps, verifies
-by their rows and what a drafted step takes besides, and drafts only when that brings 10% more tokens a second; it tries
-the slower kind again now and then. On an RTX 5090 it mostly settles on plain steps, since eight rows take twice a
-four-reply plain step:
+**On automatic, replies together use copies only** where the drafter is a block drafter: the measurements below found no
+gain worth having. The model's `draft_together` setting ([server.md](server.md#settings-a-model-carries)) asks for the
+drafter (`all`, `drafter`), and then **whether to draft is measured** (`BatchPace`). For each number of replies the server
+times plain steps, verifies by their rows and what a drafted step takes besides; for each reply, what its own drafts bring.
+A step asks only for the replies whose drafts make it 8% faster than a plain one, tries the others again now and then
+(after 128 steps, then twice as long each time), and scales the drafter's chances by how that reply's drafts have held.
 
-| Replies (256 tokens each) | Before | Drafting always, unrecorded | Now |
+The first version kept no record by reply. On an RTX 5090:
+
+| Replies (256 tokens each) | Before | Drafting always, unrecorded | First version |
 |---|---|---|---|
 | 2, code and prose | 387-395 tok/s | 299 | 361-382 |
 | 4, two of each | 579-593 | 315 | 570-574 |
-
-So on this card there is no gain, and a new server loses a few percent while it learns. `AMQL_BATCH_SPEC=0` keeps
-plain batched steps.
 
 On a DGX Spark (Qwen4-35B-A3B NVFP4 with five adapters, the live service, 256 tokens a reply; medians of 3-5 rounds before
 and of two such runs with it, then 1-2 rounds after going back):
@@ -259,8 +261,20 @@ and of two such runs with it, then 1-2 rounds after going back):
 | 2, prose | 97.8 | 95.4, 95.4 | 94.4 |
 | 4, two of each | 139.0 | 132.5, 135.9 | 137.2 |
 
-Only two code replies gain. Code and prose together lose: the costs are kept by the number of replies, not by how well
-these replies' drafts hold, so it goes on trying where it does not pay. The trial was taken back.
+Only two code replies gained, and the trial was taken back. With results kept by reply, a server of its own beside the
+live one on the same DGX Spark (no adapters; medians of 2-4 rounds, tok/s):
+
+| Replies | Plain steps | Drafting, by reply |
+|---|---|---|
+| 2, code | 97.6 | 97.8 |
+| 2, code and prose | 96.3 | 92.3 |
+| 2, prose | 97.7 | 95.6 |
+| 4, two of each | 139.1 | 134.6 |
+
+A later pair gave 96-99 without and 100 with it for two code replies. Where the time goes there: a plain step of two
+replies takes 20 ms; a drafted one 7.5 ms in the drafter and 4 + 4.8 a row in the verify, so four drafts must bring more
+than two tokens to break even. The first run of each mix of rows is recorded and takes about 55 ms, some six for a pair of
+replies. To gain here the drafter's pass, which is not recorded for several replies, and those first runs must get cheaper.
 
 ## Risks / limits
 

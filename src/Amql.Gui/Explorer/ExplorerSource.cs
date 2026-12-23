@@ -47,9 +47,31 @@ public abstract class ExplorerSource
     public virtual Task<string> RemoveAdapterAsync(string name, string? kind, CancellationToken cancel = default) =>
         throw new InvalidOperationException(AdapterChangeRefusal ?? "adapters cannot be changed here");
 
+    /// <summary>The settings the model carries, described (docs/server.md, "Settings a model carries").</summary>
+    public abstract Task<JsonObject> SettingsAsync(CancellationToken cancel = default);
+
+    /// <summary>Changes them (null clears one) and answers as <see cref="SettingsAsync"/> does. With
+    /// <paramref name="reload"/> a running model is loaded again when a change needs it.</summary>
+    public abstract Task<JsonObject> ChangeSettingsAsync(JsonObject changes, bool reload, CancellationToken cancel = default);
+
+    /// <summary>Where the settings of a container on this machine are best changed: through this machine's server when it
+    /// lists the model, so that they apply to it at once, else in the folder.</summary>
+    public static async Task<ExplorerSource> ForSettingsAsync(ServerProfile profile, string path)
+    {
+        if (ServerController.Instance.IsRunning && ServerOptions.Served(profile, path) is { Enabled: true } served)
+        {
+            var client = ServerClient.ForRunningServer();
+            if ((await client.ModelSettingsAsync(served.EffectiveId)).Ok)
+            {
+                return new ServerModelSource(client, "this machine's server", served.EffectiveId);
+            }
+        }
+        return new LocalContainerSource(path);
+    }
+
     protected static T Ok<T>(ApiResult<T> r, string doing) =>
         r.Ok ? r.Value! : throw new InvalidOperationException(r.RouteMissing
-            ? $"{doing}: the server's build has no explore routes; update it to look into its models from here"
+            ? $"{doing}: the server's build cannot do this; update it to look into and change its models from here"
             : $"{doing}: {r.Error}");
 }
 
@@ -69,6 +91,15 @@ public sealed class LocalContainerSource(string path) : ExplorerSource
 
     public override Task<JsonObject> TensorAsync(string objectId, string tensor, CancellationToken cancel = default) =>
         Task.Run(() => ContainerDescription.Tensor(path, objectId, tensor), cancel);
+
+    public override Task<JsonObject> SettingsAsync(CancellationToken cancel = default) =>
+        Task.Run(() => Amql.Vindex3.ModelSettings.DescribeDir(path), cancel);
+
+    public override Task<JsonObject> ChangeSettingsAsync(JsonObject changes, bool reload, CancellationToken cancel = default) => Task.Run(() =>
+    {
+        Amql.Vindex3.ModelSettings.Change(path, changes);
+        return Amql.Vindex3.ModelSettings.DescribeDir(path);
+    }, cancel);
 
     public override Task<string> AddAdapterAsync(string name, string folder, string? kind, double weight, CancellationToken cancel = default) =>
         Task.Run(() =>
@@ -108,6 +139,12 @@ public sealed class ServerModelSource(ServerClient client, string serverLabel, s
 
     public override async Task<JsonObject> TensorAsync(string objectId, string tensor, CancellationToken cancel = default) =>
         Ok(await client.ExploreTensorAsync(model, objectId, tensor, cancel: cancel), $"{tensor} could not be read");
+
+    public override async Task<JsonObject> SettingsAsync(CancellationToken cancel = default) =>
+        Ok(await client.ModelSettingsAsync(model, cancel: cancel), $"the settings of {model} could not be read");
+
+    public override async Task<JsonObject> ChangeSettingsAsync(JsonObject changes, bool reload, CancellationToken cancel = default) =>
+        Ok(await client.ChangeModelSettingsAsync(model, changes, reload, cancel: cancel), $"the settings of {model} were not changed");
 
     public override async Task<string> AddAdapterAsync(string name, string folder, string? kind, double weight, CancellationToken cancel = default)
     {
@@ -155,4 +192,10 @@ public sealed class ServerContainerSource(ServerClient client, string serverLabe
 
     public override async Task<JsonObject> TensorAsync(string objectId, string tensor, CancellationToken cancel = default) =>
         Ok(await client.ExploreTensorAsync(container, objectId, tensor, container: true, cancel: cancel), $"{tensor} could not be read");
+
+    public override async Task<JsonObject> SettingsAsync(CancellationToken cancel = default) =>
+        Ok(await client.ModelSettingsAsync(container, container: true, cancel), $"the settings of {container} could not be read");
+
+    public override async Task<JsonObject> ChangeSettingsAsync(JsonObject changes, bool reload, CancellationToken cancel = default) =>
+        Ok(await client.ChangeModelSettingsAsync(container, changes, reload: false, container: true, cancel), $"the settings of {container} were not changed");
 }

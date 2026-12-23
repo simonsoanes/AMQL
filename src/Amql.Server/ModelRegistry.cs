@@ -49,7 +49,17 @@ public interface IModelLoader
 public sealed class LocalModelLoader(string? gpuFormat = null, IReadOnlyList<(string? Id, string[] Dirs)>? extraAdapters = null, bool warm = true)
     : IModelLoader
 {
-    public string ResolvePath(ConfiguredModel spec) => MicroModelContainer.Is(spec.Path) ? spec.Path : (spec.Format ?? gpuFormat) switch
+    public string ResolvePath(ConfiguredModel spec)
+    {
+        string path = Resolved(spec);
+        if (!Path.GetFullPath(path).Equals(Path.GetFullPath(spec.Path), StringComparison.OrdinalIgnoreCase))
+        {
+            ModelSettings.Carry(spec.Path, path);   // the copy is served as its original says
+        }
+        return path;
+    }
+
+    private string Resolved(ConfiguredModel spec) => MicroModelContainer.Is(spec.Path) ? spec.Path : (spec.Format ?? gpuFormat) switch
     {
         "nvfp4" => Amql.Merge.Fp4Cache.Resolve(spec.Path, Amql.Merge.Fp4Format.Nvfp4, line => Console.WriteLine($"  {spec.Id}: {line}")),
         "mxfp4" => Amql.Merge.Fp4Cache.Resolve(spec.Path, Amql.Merge.Fp4Format.Mxfp4, line => Console.WriteLine($"  {spec.Id}: {line}")),
@@ -533,7 +543,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     public string ResolvePath(ConfiguredModel spec) => _loader.ResolvePath(spec);
 
     /// <summary>The settings an already-loaded host was loaded with, so it can be loaded again.</summary>
-    public static ConfiguredModel SpecOf(ModelHost host) => new(host.Id, host.Path, host.AdapterDirs, host.Defaults)
+    public static ConfiguredModel SpecOf(ModelHost host) => new(host.Id, host.Path, host.AdapterDirs, host.OwnDefaults)
     {
         KvDir = host.KvDir,
         Context = host.Context,
@@ -1185,6 +1195,8 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         try
         {
             string path = _loader.ResolvePath(spec);
+            // The length the container's settings ask for, where neither the server's entry nor its command line gives one.
+            var context = spec.Context ?? (ContextExtension.Requested is null ? ModelSettings.Load(path).Context : null);
             if (spec.Distribution is { } d)
             {
                 lock (m.Sync)
@@ -1199,7 +1211,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
                 WeightPatch? loras;
                 try
                 {
-                    loras = ModelHost.DistributedLoraPatch(path, spec.Context, spec.Loras);
+                    loras = ModelHost.DistributedLoraPatch(path, context, spec.Loras);
                 }
                 catch (Exception e) when (e is LoraMergeException or InvalidDataException or IOException or ContainerException)
                 {
@@ -1211,7 +1223,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
                 {
                     Log($"{spec.Id}: forming its cluster over {string.Join(", ", d.Nodes.Select(n => n.Address))}");
                 }
-                cluster = await Backend.FormAsync(new ClusterFormRequest(spec.Id, path, spec.Context, d.Context, d.Nodes, d.Capacity, key,
+                cluster = await Backend.FormAsync(new ClusterFormRequest(spec.Id, path, context, d.Context, d.Nodes, d.Capacity, key,
                     ModelHost.DeviceGate) { Lineage = Lineage, Patch = loras }, CancellationToken.None);
                 var formed = cluster;
                 cluster.Ended += reason =>
@@ -1234,7 +1246,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
                     }
                 };
             }
-            host = _loader.Load(spec, path, cluster is null ? null : cluster.CreateSession);
+            host = _loader.Load(spec with { Context = context }, path, cluster is null ? null : cluster.CreateSession);
             if (cluster is { RunsOnBatchScheduler: true } && host.Generator?.Batch is null)
             {
                 throw new ClusterException("a distributed model is served by the batch scheduler alone, and this one " +

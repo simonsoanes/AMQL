@@ -18,6 +18,9 @@
                             ToolTip="Look into a model a server runs (this machine's or a remote one): the server reads its own files and sends what is in them"/>
                     <Button x:Name="AddAdapterButton" Content="🧩 Add adapter…" Click="OnAddAdapter"
                             Padding="8,4" Margin="0,0,4,4" IsEnabled="False"/>
+                    <Button x:Name="SettingsButton" Content="⚙ Model settings…" Click="OnModelSettings"
+                            Padding="8,4" Margin="0,0,4,4" IsEnabled="{Binding IsLoaded}"
+                            ToolTip="Which drafter helps when, how it replies, its memory and tool rules, kept in the container"/>
                     <Button x:Name="RefreshButton" Content="⟳" Click="OnRefresh"
                             Padding="6,4" Margin="0,0,4,4" ToolTip="Read the container again" IsEnabled="{Binding IsLoaded}"/>
                     <Button x:Name="CloseButton" Content="✕" Click="OnCloseContainer"

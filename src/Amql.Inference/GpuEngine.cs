@@ -303,8 +303,8 @@ public sealed partial class GpuEngine : IDisposable
             {
                 // A block drafter, when the container has one, drafts instead of any other
                 // (AMQL_BLOCK_DRAFTER=0 keeps to the others).
-                bool drafting = Environment.GetEnvironmentVariable("AMQL_MTP") is not "0";
-                _block = drafting && Environment.GetEnvironmentVariable("AMQL_BLOCK_DRAFTER") is not "0" && _visits is null
+                bool drafting = Environment.GetEnvironmentVariable("AMQL_MTP") is not "0" && plan.DrafterChoice is not "none";
+                _block = drafting && plan.DrafterChoice is not "mtp" && Environment.GetEnvironmentVariable("AMQL_BLOCK_DRAFTER") is not "0" && _visits is null
                     ? BlockDrafterDevice.TryUpload(this, weights, plan.BlockDrafter) : null;
                 _mtp = drafting && _block is null ? MtpDevice.TryUpload(this, weights, plan) : null;
                 if (drafting && _block is null)
@@ -312,7 +312,7 @@ public sealed partial class GpuEngine : IDisposable
                     _drafter = DrafterDevice.TryUpload(this, weights, plan.Drafter);
                 }
             }
-            else if (shard.IsCoordinator && Environment.GetEnvironmentVariable("AMQL_MTP") is not "0")
+            else if (shard.IsCoordinator && Environment.GetEnvironmentVariable("AMQL_MTP") is not "0" && shard.Full.DrafterChoice is not "none")
             {
                 _mtp = MtpDevice.TryUpload(this, weights, shard.Full);
                 if (DrafterReadsHere(shard, shard.Full.Drafter))
@@ -2570,7 +2570,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         var batch = seqs.ToArray();
         bool recorded = rows <= MaxBatch && _steering is null && !NgramOnHost;
-        LastPassReplayed = recorded;   // PassMany says otherwise when it has to record
+        LastPassReplayed = true;   // PassMany says otherwise when it has to record
         if (recorded)
         {
             Marshal.Copy(ids, 0, _hostToken, rows);
@@ -3064,7 +3064,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
         }
-        LastPassReplayed = _graphReady;
+        LastPassReplayed = _graphReady || NgramOnHost || SelectionProbe is not null;
         PrepareSteer(batch, b);   // before a capture or a replay: the graph reads the response table as it stands
         if (SelectionProbe is not null || NgramOnHost)
         {

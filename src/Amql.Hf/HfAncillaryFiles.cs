@@ -42,6 +42,8 @@ public static class HfAncillaryFiles
         // A generative decision model's renderer marker (from-gguf writes it
         // for a GGUF tagged decision-model): the container serves /v1/decisions.
         "decision.json",
+        // How the model is to be served (Amql.Vindex3.ModelSettings.FileName).
+        "model_settings.json",
     };
 
     /// <summary>Copies whichever of <see cref="Names"/> exist from

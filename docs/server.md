@@ -2192,6 +2192,36 @@ server purges it on that peer. A version baked or activated after the purge, her
 one is refused for as long as the mark stays, even once newer versions are kept. The times compared are each node's own clock. The registry keeps the latest 1,024
 marks.
 
+### Settings a model carries
+
+A container can say how its model is to be served, in `model_settings.json`: which drafter to load and when to draft,
+sampling and thinking defaults, context length and memory formats, unloading when idle, and the rules for tool calls and
+loops. It goes wherever the container goes: copies and conversions of it, and a new version uploaded without the file.
+
+- `GET /v1/models/{id}/settings`: `settings` (what is set) and `groups`: every setting there is, with `title`, `help`,
+  `kind` (`choice`, `toggle`, `integer`, `number`), `choices`, `min`, `max`, `unit`, its `value` (null: not set) and what
+  happens `unset`. `idle` says why one does nothing for this model; `in_use` and `from` that something else decides here.
+- `PUT /v1/models/{id}/settings`: `{"settings": {"draft_together": "copy", "temperature": null}}`. Null clears one, what
+  is not named stays, and a value that does not fit is a 400 with nothing changed. The running model takes the change up
+  at once, but for those marked `needs_reload`, which the answer lists until the model loads again (`"reload": true` does
+  that, after the replies being written). Repeated on the [peers](#adapters-on-every-peer) that serve the container, unless
+  `?peers=none`.
+- The same two under `/amql/containers/{name}/settings` for a container of the model store.
+- `amql-cli settings <container> [key=value …] [--unset key,…]` shows and changes them in a folder.
+
+What comes first: the request; then this server's own entry for the model (`--config`, `PUT /v1/models/{id}`); then these;
+then the makers' `generation_config.json`; then the server's flags. For what is fixed at load (`max_context`, `rope_extend`,
+`kv_format`, `ngram_format`) the command line comes before these too. They are managed as the adapter routes are.
+
+**Drafting.** One drafter is loaded at a time (`drafter`: `auto`, `block`, `mtp`, `none`). `draft_alone` and
+`draft_together` say what helps a reply running alone and replies running together: `auto`, `all` (drafter and copying),
+`drafter`, `copy`, `off`. No choice changes what a reply says. On `auto` a reply alone has both; replies together have copying
+only with a block drafter, and both with any other ([why](batched-speculation.md#drafting-together-with-a-block-drafter-2026-12-23)).
+`AMQL_BATCH_SPEC=0` turns drafting together off where the model is on `auto`.
+
+A setting is one entry in `ModelSettings.Catalogue` (`src/Amql.Vindex3/ModelSettings.cs`): with it there, the routes, the
+command line and both of Studio's screens show, check and save it; what reads it asks `Settings.Choice("key")`.
+
 ### Exploring a model
 
 A client on another machine can look into a model without its files: the server reads its own container and

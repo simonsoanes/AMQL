@@ -395,6 +395,10 @@ internal static partial class ModelStoreRoutes
                     File.Delete(marker);
                 }
                 File.Delete(Path.Combine(dir, ManifestFile));
+                if (Directory.Exists(current) && !File.Exists(Path.Combine(dir, Amql.Vindex3.ModelSettings.FileName)))
+                {
+                    Amql.Vindex3.ModelSettings.Carry(current, dir);   // a new version without settings keeps those people chose
+                }
                 void KeepUpload() => File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
                 var reloaded = new JsonArray();
                 var swapped = new JsonArray();
