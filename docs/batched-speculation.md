@@ -246,9 +246,21 @@ four-reply plain step:
 | 2, code and prose | 387-395 tok/s | 299 | 361-382 |
 | 4, two of each | 579-593 | 315 | 570-574 |
 
-So on this card there is no gain, and a new server loses a few percent while it learns. A DGX Spark's steps are bound by
-memory, where extra rows cost less beside a plain step. By its times for a lone reply, two replies should gain about 15%
-and four nothing; that has not been measured. `AMQL_BATCH_SPEC=0` keeps plain batched steps.
+So on this card there is no gain, and a new server loses a few percent while it learns. `AMQL_BATCH_SPEC=0` keeps
+plain batched steps.
+
+On a DGX Spark (Qwen4-35B-A3B NVFP4 with five adapters, the live service, 256 tokens a reply; medians of 3-5 rounds before
+and of two such runs with it, then 1-2 rounds after going back):
+
+| Replies | Before | Drafting | Back to before |
+|---|---|---|---|
+| 2, code | 97.8 tok/s | 109.7, 101.6 | 95.9 |
+| 2, code and prose | 95.9 | 92.0, 86.9 | 94.1 |
+| 2, prose | 97.8 | 95.4, 95.4 | 94.4 |
+| 4, two of each | 139.0 | 132.5, 135.9 | 137.2 |
+
+Only two code replies gain. Code and prose together lose: the costs are kept by the number of replies, not by how well
+these replies' drafts hold, so it goes on trying where it does not pay. The trial was taken back.
 
 ## Risks / limits
 
