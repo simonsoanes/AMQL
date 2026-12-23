@@ -490,6 +490,7 @@ internal static class AdapterRoutes
             { ["name"] = l.Name, ["path"] = l.Dir, ["weight"] = l.Weight, ["sha256"] = l.Sha256, ["revision"] = Revision(l.Dir) }).ToArray()),
         ["entail_fixed"] = host.EntailChangeRefusal,
         ["lora_fixed"] = host.LoraChangeRefusal,
+        ["hot_training"] = new JsonObject { ["available"] = host.HotTrainingRefusal is null, ["reason"] = host.HotTrainingRefusal },
     };
 
     // Not loaded: what its settings will load.

@@ -12,8 +12,11 @@ namespace Amql.Cli;
 
 internal static partial class Program
 {
-    private static int LoraTrain(string[] args)
+    /// <summary><c>lora-train</c>; with <paramref name="hot"/>, the same run on an engine a server lends while it serves:
+    /// nothing is loaded, and the tokenizer, stop tokens and default layers are the served model's.</summary>
+    private static int LoraTrain(string[] args, HotLoraHost? hot = null)
     {
+        var o = hot?.Output ?? Console.Out;
         var containerDir = Arg(args, 0) ?? throw new CliException("lora-train requires a container directory");
         var problems = new List<string>();
         string? dataPath = OptionValue(args, "--data");
@@ -27,7 +30,7 @@ internal static partial class Program
 
         string component = OptionValue(args, "--component") ?? "target";
         string tokenizerDir = ResolveTokenizerDir(containerDir, args);
-        var tokenizer = Tokenizer(tokenizerDir);
+        var tokenizer = hot?.Tokenizer ?? Tokenizer(tokenizerDir);
         var train = ReadLoraExamples(dataPath!, tokenizer);
         var eval = OptionValue(args, "--eval") is { } evalPath ? ReadLoraExamples(evalPath, tokenizer) : new List<LoraExample>();
         // Frozen LoRAs under the one trained; hashed now, as training reads them.
@@ -37,7 +40,7 @@ internal static partial class Program
 
         var options = new LoraTrainOptions
         {
-            Layers = OptionValue(args, "--layers") is { } layers ? ParseIntList(layers, Array.Empty<int>()) : null,
+            Layers = OptionValue(args, "--layers") is { } layers ? ParseIntList(layers, Array.Empty<int>()) : hot is null ? null : DynamicBake.DefaultLayers(hot.Lease.Plan),
             Rank = IntOption(args, "--rank", 8),
             Alpha = DoubleOption(args, "--alpha", 16),
             LearningRate = DoubleOption(args, "--lr", 2e-3),
@@ -45,8 +48,11 @@ internal static partial class Program
             EvalEvery = IntOption(args, "--eval-every", 10),
             ClipNorm = DoubleOption(args, "--clip", 1.0),
             WeightDecay = DoubleOption(args, "--weight-decay", 0),
+            // lora-train keeps Adam; a run on a served engine takes Rowan unless it is told.
+            Optimizer = TrainedLora.OptimizerOf(OptionValue(args, "--optimizer")) ?? (hot is null ? LoraOptimizer.Adam : LoraOptimizer.Rowan),
+            RowanTrust = DoubleOption(args, "--rowan-trust", 0),
             TargetLoss = DoubleOption(args, "--target-loss", 0.02),
-            GradChecks = IntOption(args, "--grad-checks", 2),
+            GradChecks = IntOption(args, "--grad-checks", hot is null ? 2 : 0),
             Seed = IntOption(args, "--seed", 1234),
             AnchorTokens = IntOption(args, "--anchor-tokens", 40),
             AnchorWeight = DoubleOption(args, "--anchor-weight", 1.0),
@@ -61,15 +67,16 @@ internal static partial class Program
                 "stored" or "lean" => WeightWorkingSet.Lean,
                 var other => throw new CliException($"unknown --weights '{other}' for lora-train: f32 (resident, exact) or stored (lean, as stored)"),
             },
-            StopTokens = ResolveStopTokens(tokenizerDir, tokenizer),
+            StopTokens = hot is null ? ResolveStopTokens(tokenizerDir, tokenizer) : hot.StopTokens,
+            LowerCacheDeviceBytes = hot?.LowerCacheDeviceBytes ?? new LoraTrainOptions().LowerCacheDeviceBytes,
         };
 
-        Console.WriteLine($"container: {containerDir}   tokenizer: {tokenizerDir}");
-        Console.WriteLine($"train:     {train.Count} examples, {train.Sum(e => e.Completion.Length)} supervised tokens");
-        Console.WriteLine($"eval:      {eval.Count} examples");
-        Console.WriteLine($"lora:      rank {options.Rank}, alpha {options.Alpha}, lr {options.LearningRate}, up to {options.Steps} steps");
+        o.WriteLine($"container: {containerDir}   tokenizer: {tokenizerDir}");
+        o.WriteLine($"train:     {train.Count} examples, {train.Sum(e => e.Completion.Length)} supervised tokens");
+        o.WriteLine($"eval:      {eval.Count} examples");
+        o.WriteLine($"lora:      rank {options.Rank}, alpha {options.Alpha}, lr {options.LearningRate}, {options.Optimizer.ToString().ToLowerInvariant()}, up to {options.Steps} steps");
         if (over is not null)
-            Console.WriteLine($"over:      {string.Join(", ", over.Select(o => o.Name))} (frozen, weight 1)");
+            o.WriteLine($"over:      {string.Join(", ", over.Select(l => l.Name))} (frozen, weight 1)");
 
         string logPath = Path.Combine(outDir!, "train.log.jsonl");
         using var logWriter = new StreamWriter(logPath) { AutoFlush = true };
@@ -82,16 +89,16 @@ internal static partial class Program
             switch ((string?)node["kind"])
             {
                 case "step":
-                    Console.WriteLine($"step {node["step"],4}  loss {(double)node["loss"]!,9:F5}  lr {(double)node["lr"]!:0.####e+0}  " +
+                    o.WriteLine($"step {node["step"],4}  loss {(double)node["loss"]!,9:F5}  lr {(double)node["lr"]!:0.####e+0}  " +
                                       $"|g| {(double)node["gradNorm"]!:F4}  {(double)node["seconds"]!:F2}s");
                     break;
                 case "eval":
-                    Console.WriteLine($"  eval @{node["step"]} {node["set"],-5}: {node["exact"]}/{node["of"]} exact, loss {(double)node["loss"]!:F4}  " +
+                    o.WriteLine($"  eval @{node["step"]} {node["set"],-5}: {node["exact"]}/{node["of"]} exact, loss {(double)node["loss"]!:F4}  " +
                                       string.Join(" ", node["cases"]!.AsArray().Select(c =>
                                           $"{c!["id"]}:{((bool)c["exact"]! ? "ok" : "@" + c["firstWrong"])}")));
                     break;
                 default:
-                    Console.WriteLine($"  {line}");
+                    o.WriteLine($"  {line}");
                     break;
             }
         }
@@ -100,11 +107,13 @@ internal static partial class Program
         var anchors = OptionValue(args, "--anchors") is { } anchorPath
             ? File.ReadAllLines(anchorPath).Where(l => l.Trim().Length > 0).Select((l, i) =>
             {
-                var o = JsonNode.Parse(l)!.AsObject();
-                return new LoraExample((string?)o["id"] ?? $"a{i}", tokenizer.EncodeToIds((string)o["prompt"]!).ToArray(), Array.Empty<int>());
+                var a = JsonNode.Parse(l)!.AsObject();
+                return new LoraExample((string?)a["id"] ?? $"a{i}", tokenizer.EncodeToIds((string)a["prompt"]!).ToArray(), Array.Empty<int>());
             }).ToList()
             : null;
-        var report = LoraTrainer.Train(container, component, train, eval, options, Log, anchors, over);
+        // On a lent engine the LoRAs trained over are already in its weights.
+        var report = hot is null ? LoraTrainer.Train(container, component, train, eval, options, Log, anchors, over)
+            : LoraTrainer.Train(hot.Lease, train, eval, options, Log, hot.Cancel, anchors);
 
         TrainedLora.Save(outDir!, report.Layers, container.Index.Model, trainedOver);
         var patchEntries = report.Layers.Select(l => new WeightPatchEntry(l.Down.ObjectId, l.Down.TensorName,
@@ -116,6 +125,7 @@ internal static partial class Program
         {
             ["layers"] = new JsonArray(report.Layers.Select(l => (JsonNode)l.Layer).ToArray()),
             ["rank"] = options.Rank,
+            ["optimizer"] = options.Optimizer.ToString().ToLowerInvariant(),
             ["steps"] = report.StepsRun,
             ["initialLoss"] = double.IsFinite(report.InitialLoss) ? report.InitialLoss : null,
             ["finalLoss"] = report.FinalLoss,
@@ -167,16 +177,16 @@ internal static partial class Program
         }
         File.WriteAllText(Path.Combine(outDir!, "report.json"), summary.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
-        Console.WriteLine();
-        Console.WriteLine($"loss {report.InitialLoss:F4} → {report.FinalLoss:F4} in {report.StepsRun} steps");
+        o.WriteLine();
+        o.WriteLine($"loss {report.InitialLoss:F4} → {report.FinalLoss:F4} in {report.StepsRun} steps");
         for (int i = 0; i < eval.Count; i++)
         {
-            Console.WriteLine($"{eval[i].Id,-12} {(report.EvalBefore[i].Exact ? "ok " : "-- ")}→ {(report.EvalAfter[i].Exact ? "ok " : "-- ")} " +
+            o.WriteLine($"{eval[i].Id,-12} {(report.EvalBefore[i].Exact ? "ok " : "-- ")}→ {(report.EvalAfter[i].Exact ? "ok " : "-- ")} " +
                               OneLine(tokenizer.DecodeText(report.EvalAfter[i].Output)));
         }
-        Console.WriteLine($"adapter:   {outDir}  (adapter_model.safetensors, adapter_config.json, patch.safetensors, train.log.jsonl, report.json)");
+        o.WriteLine($"adapter:   {outDir}  (adapter_model.safetensors, adapter_config.json, patch.safetensors, train.log.jsonl, report.json)");
         if (over is not null)
-            Console.WriteLine($"           a further delta: serve it beside {string.Join(", ", over.Select(o => o.Name))} (patch.safetensors holds its update alone)");
+            o.WriteLine($"           a further delta: serve it beside {string.Join(", ", over.Select(l => l.Name))} (patch.safetensors holds its update alone)");
         return 0;
     }
 
@@ -196,10 +206,24 @@ internal static partial class Program
             .ToList();
 }
 
+/// <summary>An engine a server lends a LoRA run while it serves, with the served model's tokenizer and stop tokens,
+/// how much device memory the run may keep rows in, where its console lines go and what stops it.</summary>
+public sealed record HotLoraHost(LoraEngineLease Lease, HfTokenizer Tokenizer, IReadOnlySet<int>? StopTokens, long LowerCacheDeviceBytes,
+    TextWriter Output, CancellationToken Cancel);
+
 /// <summary>What <c>lora-train</c> reads and writes beside the trainer: the LoRAs it trains over
 /// (<c>--over</c>) and the trained adapter's folder.</summary>
 public static class TrainedLora
 {
+    /// <summary><c>--optimizer</c>'s value (<c>adam</c> or <c>rowan</c>), or null when it was not given.</summary>
+    public static LoraOptimizer? OptimizerOf(string? name) => name?.ToLowerInvariant() switch
+    {
+        null => null,
+        "adam" => LoraOptimizer.Adam,
+        "rowan" => LoraOptimizer.Rowan,
+        _ => throw new CliException($"--optimizer {name}: a LoRA is trained with rowan or adam"),
+    };
+
     /// <summary>The LoRAs named by <c>--over &lt;dir&gt;[,&lt;dir&gt;…]</c>, refused unless they can all be served
     /// beside each other and beside the one written to <paramref name="outDir"/>.</summary>
     public static List<LoraAdapter> ReadOver(string list, string outDir)

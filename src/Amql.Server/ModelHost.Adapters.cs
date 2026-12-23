@@ -236,7 +236,7 @@ public sealed partial class ModelHost
         string fingerprint = StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)),
             next.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)));
         var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
-            () => { _containerIdentity = identity; _fingerprint = fingerprint; });
+            () => { _containerIdentity = identity; _fingerprint = fingerprint; Interlocked.Increment(ref _weightsVersion); });
         _loras = next;
         _dynamic?.WeightsChanged();
         return swap;

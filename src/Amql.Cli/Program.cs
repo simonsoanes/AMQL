@@ -3573,7 +3573,7 @@ internal static partial class Program
                               [--approach provenance|corpus|random|star-elastic] [--seed 42]
                               [--text <corpus.txt>] [--sample 8192] [--min-layers 1]
                               [--min-intermediate 1]
-              amql-cli lora-train <container-dir> --data <train.jsonl> --out <lora-dir> [--eval <jsonl>] [--anchors <jsonl>] [--layers 23] [--rank 8] [--alpha 16] [--lr 2e-3] [--steps 60] [--grad-checks 2] [--no-decode] [--batch 0] [--keep-best]
+              amql-cli lora-train <container-dir> --data <train.jsonl> --out <lora-dir> [--eval <jsonl>] [--anchors <jsonl>] [--layers 23] [--rank 8] [--alpha 16] [--lr 2e-3] [--steps 60] [--grad-checks 2] [--no-decode] [--batch 0] [--keep-best] [--optimizer adam|rowan] [--rowan-trust 0]
                               [--over <lora-dir>[,<lora-dir>…]: train a further delta over these LoRAs, frozen at weight 1 and merged as the server merges them]
                               (each --layers layer's dense FFN down-projection, or its routed FFN's shared expert's; default the last layer)
                               [--weights f32|stored: the frozen weights resident in f32, or as stored (lean); by default f32 when it fits the memory budget]

@@ -29,17 +29,17 @@ public static partial class LoraTrainer
     /// <summary>Train on a lent engine: no weights are loaded, nothing of the engine's is changed but the
     /// LoRA being trained (loaded beside the weights under a private name, on the trainer's own sequence,
     /// freed at the end) and that sequence.</summary>
-    /// <remarks>Anchors are taken by the container path only (the other <c>Train</c> with
-    /// <see cref="LoraTrainOptions.DeviceForward"/>), which runs the same code. Cancellation is
+    /// <remarks>What it trains over is whatever the engine's weights hold, LoRAs merged into them included.
+    /// <paramref name="anchors"/> are prompts whose own reply, as the engine writes it now, is held. Cancellation is
     /// checked before each turn and throws <see cref="OperationCanceledException"/>; the LoRA and the sequence are
     /// freed on every way out.</remarks>
     public static LoraTrainReport Train(LoraEngineLease lease, IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval,
-        LoraTrainOptions options, Action<object> log, CancellationToken cancel = default)
+        LoraTrainOptions options, Action<object> log, CancellationToken cancel = default, IReadOnlyList<LoraExample>? anchors = null)
     {
         if (train.Count == 0)
             throw new MergeException("LoRA training needs at least one example");
         var layerIds = CheckPlan(lease.Plan, options, device: true);
-        return TrainOnEngine(lease, layerIds, train, eval, options, log, null, new List<string>(), cancel);
+        return TrainOnEngine(lease, layerIds, train, eval, options, log, anchors, new List<string>(), cancel);
     }
 
     private static LoraTrainReport TrainOnEngine(LoraEngineLease lease, List<int> layerIds, IReadOnlyList<LoraExample> train,
@@ -53,7 +53,7 @@ public static partial class LoraTrainer
         notes.Add("the forward pass ran on the device engine, the LoRAs beside its weights as a server runs them, and the head, the loss and " +
                   "the backward pass on the device after it; losses are the engine's own, with the head at f32");
         log(new { kind = "device", gpu = true, engine = true,
-            note = "forward and backward passes on the device engine, the LoRAs beside its weights; Adam on the host" });
+            note = "forward and backward passes on the device engine, the LoRAs beside its weights; the optimiser on the host" });
         using var passes = new DevicePasses(lease, loras, options, cancel);
         return RunTraining(passes, loras, train, eval, anchors, options, log, rng, notes, cancel);
     }

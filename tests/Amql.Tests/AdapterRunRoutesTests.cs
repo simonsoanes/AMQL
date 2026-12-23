@@ -404,6 +404,27 @@ public sealed class AdapterRunRoutesTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_Hot_Run_Is_Refused_Where_The_Model_Has_No_Engine_And_For_An_Entail_Program()
+    {
+        await ServeModel();
+        await Input("h", "train.jsonl", """{"prompt":"a","completion":" b"}""");
+        var (status, body) = await Send(HttpMethod.Post, "/amql/adapter-runs/h", """{ "kind": "lora", "hot": true, "over": "m", "data": "train.jsonl" }""");
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("hot_training_refused", (string?)body!["error"]!["code"]);
+        (status, body) = await Send(HttpMethod.Post, "/amql/adapter-runs/h", """{ "kind": "entail", "hot": true, "over": "m", "program": "train.jsonl" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        (status, body) = await Send(HttpMethod.Post, "/amql/adapter-runs/h", """{ "kind": "lora", "over": "m", "data": "train.jsonl", "arguments": ["--optimizer", "sven"] }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Contains("rowan or adam", (string?)body!["error"]!["message"]);
+        // Neither has run: the same folder can be started again.
+        var (_, info) = await Send(HttpMethod.Get, "/amql/adapter-runs/h");
+        Assert.Equal("new", State(info!));
+        var (_, listed) = await Send(HttpMethod.Get, "/v1/models/m/adapters");
+        Assert.False((bool)listed!["hot_training"]!["available"]!);
+        Assert.NotNull((string?)listed["hot_training"]!["reason"]);
+    }
+
+    [Fact]
     public async Task Refusals_Auth_And_Invalid_Arguments()
     {
         await ServeModel();

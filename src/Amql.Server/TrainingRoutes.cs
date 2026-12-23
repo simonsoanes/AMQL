@@ -1183,12 +1183,68 @@ internal static partial class TrainingRoutes
             }
         }
 
+        /// <summary>
+        /// Starts a run in this process, on a thread of its own at below-normal priority, under the same rule of one run
+        /// at a time. <paramref name="begin"/> is called once the run may start and may refuse it by throwing; what it
+        /// returns is the run, given where its console lines go, and answers its exit code.
+        /// </summary>
+        public void StartHere(string name, string container, CancellationTokenSource cancel, Func<Func<TextWriter, int>> begin)
+        {
+            lock (_gate)
+            {
+                if (_current is { Exited: false } busy)
+                {
+                    throw new ApiException(409, $"run '{busy.Name}' is going; this server trains one run at a time", code: "training_busy");
+                }
+                var work = begin();
+                var run = new Launched(name, container, null) { Cancel = cancel };
+                var thread = new Thread(() =>
+                {
+                    int code = -1;
+                    try
+                    {
+                        using var output = new LineWriter(run.AddLine);
+                        code = work(output);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        run.AddLine("cancelled");
+                    }
+                    catch (Exception e)
+                    {
+                        run.AddLine($"error: {e.Message}");
+                        ServerApp.Log($"run '{name}' failed: {e}");
+                    }
+                    finally
+                    {
+                        run.MarkEnded(code);
+                    }
+                })
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.BelowNormal,
+                    Name = $"amql {name}",
+                };
+                _launched[name] = run;
+                _current = run;
+                thread.Start();
+            }
+        }
+
         public bool Stop(string name)
         {
             Launched? run;
             lock (_gate)
             {
                 run = _current is { Exited: false } c && string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase) ? c : null;
+            }
+            if (run?.Cancel is { } cancel)
+            {
+                // It stops at its next device turn.
+                run.StopRequested = true;
+                cancel.Cancel();
+                run.Ended.Wait(TimeSpan.FromSeconds(60));
+                return true;
             }
             if (run?.Process is not { } p)
             {
@@ -1214,6 +1270,12 @@ internal static partial class TrainingRoutes
             lock (_gate)
             {
                 run = _current;
+            }
+            if (run is { Exited: false, Cancel: { } cancel })
+            {
+                cancel.Cancel();
+                run.Ended.Wait(TimeSpan.FromSeconds(5));
+                return;
             }
             if (run is { Exited: false, Process: { } p })
             {
@@ -1333,6 +1395,12 @@ internal static partial class TrainingRoutes
         public List<string>? Nodes { get; } = nodes;
         public DateTime Started { get; } = DateTime.UtcNow;
         public Process? Process { get; set; }
+
+        /// <summary>Stops a run in this process (<see cref="RunSupervisor.StartHere"/>); null for a child's.</summary>
+        public CancellationTokenSource? Cancel { get; init; }
+
+        /// <summary>Set when a run in this process has ended.</summary>
+        public ManualResetEventSlim Ended { get; } = new(false);
         public volatile bool StopRequested;
         public bool Exited => _exited;
         public int? ExitCode { get; private set; }
@@ -1368,6 +1436,13 @@ internal static partial class TrainingRoutes
             }
         }
 
+        public void MarkEnded(int code)
+        {
+            ExitCode = code;
+            _exited = true;
+            Ended.Set();
+        }
+
         public void MarkExited(Process p)
         {
             if (_exited)
@@ -1390,6 +1465,45 @@ internal static partial class TrainingRoutes
             }
             _exited = true;
         }
+    }
+
+    /// <summary>A run's console lines, handed over a line at a time.</summary>
+    private sealed class LineWriter(Action<string?> line) : StringWriter(CultureInfo.InvariantCulture)
+    {
+        public override void Write(char value)
+        {
+            if (value != '\n')
+            {
+                base.Write(value);
+                return;
+            }
+            line(ToString().TrimEnd('\r'));
+            GetStringBuilder().Clear();
+        }
+
+        public override void Write(char[] buffer, int index, int count)
+        {
+            foreach (char c in buffer.AsSpan(index, count))
+            {
+                Write(c);
+            }
+        }
+
+        public override void Write(string? value)
+        {
+            foreach (char c in value ?? "")
+            {
+                Write(c);
+            }
+        }
+
+        public override void WriteLine(string? value)
+        {
+            Write(value);
+            Write('\n');
+        }
+
+        public override void WriteLine() => Write('\n');
     }
 
     /// <summary>On Windows, a job object that kills every child when this process goes, however it goes.</summary>

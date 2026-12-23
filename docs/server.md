@@ -433,9 +433,9 @@ conflicts (cases with a conflict), ms_per_token}`. `adapter.zip` holds the adapt
 `PUT /v1/models/{id}/adapters/{name}` takes as a zip.
 
 **LoRA** body: `{"kind": "lora", "over": "<model id>", "data": "<input>", "eval"?: "<input>", "anchors"?:
-"<input>", "arguments"?: [...]}`. `arguments` passes only `--layers --rank --alpha --lr --steps --eval-every --clip
---weight-decay --target-loss --seed --anchor-tokens --anchor-weight --batch --keep-best --no-decode` (anything
-else, or an option without its value, is 400 `invalid_argument`). The run is `lora-train` over the model's
+"<input>", "hot"?: false, "arguments"?: [...]}`. `arguments` passes only `--layers --rank --alpha --lr --steps --eval-every --clip
+--weight-decay --target-loss --seed --anchor-tokens --anchor-weight --batch --keep-best --no-decode
+--optimizer --rowan-trust` (anything else, or an option without its value, is 400 `invalid_argument`). The run is `lora-train` over the model's
 current LoRAs (`--over`, frozen); a model serving a LoRA at a weight other than 1 is refused (409
 `over_unsupported`: lora-train trains over LoRAs at weight 1 only). Data lines may give `{"messages": […],
 "completion"}` for `{"prompt", "completion"}`; the prompt is then rendered with the model's template and `think`
@@ -448,6 +448,28 @@ eval, and the LoRAs trained over with their `adapter_sha256`) plus `anchors: {of
 lossBefore, lossAfter, kept, after}]}`: whether the model still writes its own reply to each anchor (with
 `--batch`, only anchors among the first 64 training examples are measured). `adapter.zip` holds
 `adapter_config.json` and `adapter_model.safetensors`.
+
+`--optimizer` is `rowan` ([docs](rowan.md)) or `adam`; `report.json` names it. A hot run takes `rowan` unless told;
+the child keeps `adam`. Rowan's row cap (`--rowan-trust`) is off for a LoRA: on a small model 60 steps with the full
+trainer's 0.01 left the loss at 7.5 from 8.7 whatever the rate, where without it Rowan ended a little below Adam at
+each of four rates (0.47 against 0.60 at `--lr 0.02`, 3.7 against 4.1 at the default 0.002).
+
+**Hot: a LoRA trained on the serving model.** `"hot": true` runs it in the server, on the device and the weights the
+model answers from, instead of in a child on the CPU: nothing is loaded a second time, and requests go on. Its device
+work takes turns with the batch scheduler, as a [dynamic bake](dynamic-prefix-learning-adapters.md)'s does, at most
+`--dynamic-bake-share` of the device's time while requests run. The LoRAs a model serves are merged into its weights,
+so it is trained over them as it stands. Nothing it does reaches a reply until its `adapter.zip` is `PUT` to
+`/v1/models/{id}/adapters/{name}`, which merges it into the weights being served, here and at the peers. The files, log,
+report, states and routes are those above; the differences:
+
+- `--layers` not given is the bake's default, the last four layers a LoRA can sit on; its output is the run's console.
+- It ends `failed` when the model's weights change under it (a LoRA applied or removed, a container updated): run it again.
+- Stopping it, or unloading its model, ends it at its next turn on the device (`stopped`). A model being trained is not
+  unloaded for idleness, and no dynamic adapter is baked on it.
+- 409 `hot_training_refused` when the model has no batch scheduler or its engine cannot lend itself (the message says
+  why); 409 `training_busy` while a dynamic bake runs on it. `GET /v1/models/{id}/adapters` says beforehand, as
+  `hot_training: {available, reason}`.
+- Only a LoRA is trained hot: `"kind": "entail"` with it is 400.
 
 ## Models at run time
 

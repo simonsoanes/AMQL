@@ -11,7 +11,8 @@ namespace Amql.Server;
 
 /// <summary>
 /// Adapter build runs (docs/server.md, "Adapter build runs"): an Entail program compiled and tried, or a LoRA trained,
-/// over what a served model runs now, in a child <c>amql-cli adapter-run</c> on the CPU, in
+/// over what a served model runs now, in a child <c>amql-cli adapter-run</c> on the CPU, or (a LoRA, <c>"hot": true</c>)
+/// in this process on the engine the model serves from, between its requests; in
 /// <c>&lt;--train-runs&gt;/.adapter-runs/&lt;name&gt;/</c>. They share the training runs' folder, auth, log and output
 /// paging and supervisor, so one run of either kind goes at a time.
 /// </summary>
@@ -28,7 +29,7 @@ internal static class AdapterRunRoutes
     internal static readonly HashSet<string> LoraOptions = new(StringComparer.Ordinal)
     {
         "--layers", "--rank", "--alpha", "--lr", "--steps", "--eval-every", "--clip", "--weight-decay", "--target-loss", "--seed",
-        "--anchor-tokens", "--anchor-weight", "--batch", "--keep-best", "--no-decode",
+        "--anchor-tokens", "--anchor-weight", "--batch", "--keep-best", "--no-decode", "--optimizer", "--rowan-trust",
     };
 
     // Options that take no value.
@@ -94,6 +95,11 @@ internal static class AdapterRunRoutes
             var body = doc!.RootElement;
             string kind = Text(body, "kind") is "entail" or "lora" ? Text(body, "kind")!
                 : throw new ApiException(400, "'kind' is \"entail\" or \"lora\"", code: "invalid_argument", param: "kind");
+            bool hot = Bool(body, "hot") ?? false;
+            if (hot && kind != "lora")
+            {
+                throw new ApiException(400, "only a LoRA is trained hot (an Entail adapter is compiled, not trained)", code: "invalid_argument", param: "hot");
+            }
             if (runs.IsGoing(Key(name)))
             {
                 throw new ApiException(409, $"run '{name}' is going", code: "training_busy");
@@ -102,18 +108,25 @@ internal static class AdapterRunRoutes
             {
                 throw new ApiException(409, $"run '{name}' has already run: delete it first", code: "run_exists");
             }
-            var spec = StartSpec(registry, body, kind, dir);
+            var spec = StartSpec(registry, body, kind, hot, dir, out var host, out int weights);
             File.WriteAllText(Path.Combine(dir, AdapterRun.SpecFile), spec.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             try
             {
-                runs.Start(Key(name), dir, (string)spec["over"]!, ["--cpu", "adapter-run", dir], null, null);
+                if (hot)
+                {
+                    StartHot(runs, name, dir, (string)spec["over"]!, host, weights, settings);
+                }
+                else
+                {
+                    runs.Start(Key(name), dir, (string)spec["over"]!, ["--cpu", "adapter-run", dir], null, null);
+                }
             }
             catch
             {
                 File.Delete(Path.Combine(dir, AdapterRun.SpecFile));
                 throw;
             }
-            ServerApp.Log($"adapter-runs: '{name}' ({kind}) started over {spec["over"]} ({spec["over_fingerprint"]})");
+            ServerApp.Log($"adapter-runs: '{name}' ({kind}{(hot ? ", on the served engine" : "")}) started over {spec["over"]} ({spec["over_fingerprint"]})");
             return Results.Json(Info(runs, name, dir), Json, statusCode: 201);
         });
 
@@ -170,6 +183,31 @@ internal static class AdapterRunRoutes
         }));
     }
 
+    // A LoRA run in this process on the engine the model serves from. One bake or run trains on it at a time.
+    private static void StartHot(TrainingRoutes.RunSupervisor runs, string name, string dir, string over, ModelHost host, int weights, ServerSettings settings)
+    {
+        var cancel = new CancellationTokenSource();
+        runs.StartHere(Key(name), over, cancel, () =>
+        {
+            if (host.DynamicAdapters(settings)?.Bake is { Running: true } bake)
+            {
+                throw new ApiException(409, $"'{over}' is baking a dynamic adapter ({bake.Id}): one training at a time runs on the served engine", code: "training_busy");
+            }
+            var training = host.BeginHotTraining(Math.Clamp(settings.DynamicAdapters.BakeShare, 0.01, 1.0), weights, cancel);
+            var generator = host.Generator!;
+            return output =>
+            {
+                using (training)
+                {
+                    int code = AdapterRun.ExecuteHot(dir, new HotLoraHost(training.Lease, generator.Tokenizer, generator.StopTokenIds,
+                        DynamicAdapterHost.LowerCacheBudget(), output, cancel.Token));
+                    ServerApp.Log($"adapter-runs: '{name}' {(code == 0 ? "finished" : "failed")}");
+                    return code;
+                }
+            };
+        });
+    }
+
     private static string RunDir(string root, string name, bool mustExist)
     {
         if (!TrainingRoutes.ValidName(name))
@@ -211,7 +249,7 @@ internal static class AdapterRunRoutes
 
     // ── the start: the served model's state, its template's rendering, the child's spec ──
 
-    private static JsonObject StartSpec(ModelRegistry registry, JsonElement body, string kind, string dir)
+    private static JsonObject StartSpec(ModelRegistry registry, JsonElement body, string kind, bool hot, string dir, out ModelHost trained, out int weights)
     {
         string over = Text(body, "over") ?? throw new ApiException(400, "'over' names the served model the adapter is built over", code: "invalid_argument", param: "over");
         var model = registry.Find(over) ?? throw ModelRegistry.NotFound(over);
@@ -226,6 +264,12 @@ internal static class AdapterRunRoutes
         {
             throw new ApiException(409, $"'{over}' is not loaded (or does not generate text): a run is built over what it runs now", code: "model_not_loaded", param: "over");
         }
+        trained = host;
+        weights = host.WeightsVersion;   // read before the LoRAs: a change after it ends a hot run
+        if (hot && host.HotTrainingRefusal is { } cold)
+        {
+            throw new ApiException(409, $"'{over}' cannot be trained while it serves: {cold}", code: "hot_training_refused", param: "hot");
+        }
         string container = served.Path;
         bool chat = Bool(body, "chat") ?? true;
         bool think = Bool(body, "think") ?? host.Defaults.Think ?? false;
@@ -236,7 +280,8 @@ internal static class AdapterRunRoutes
                 "only (lora-train --over), so this run would not train over what it serves", code: "over_unsupported", param: "over");
         }
         // An Entail run reads the model's weights only to run cases: compiling, and reading the silence texts, need its tokenizer alone.
-        if (ReadsWeights(kind, Input(dir, body, "cases", required: false) is not null))
+        // On the served engine nothing is loaded.
+        if (!hot && ReadsWeights(kind, Input(dir, body, "cases", required: false) is not null))
         {
             CheckMemory(container, kind, ComputeBudget.MemoryBudgetBytes);
         }
@@ -278,6 +323,7 @@ internal static class AdapterRunRoutes
         var spec = new JsonObject
         {
             ["kind"] = kind,
+            ["hot"] = hot,
             ["over"] = over,
             ["over_fingerprint"] = host.Fingerprint,
             ["started"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
@@ -469,6 +515,17 @@ internal static class AdapterRunRoutes
             else
             {
                 needValue = false;
+                if ((string?)list[^1] == "--optimizer")
+                {
+                    try
+                    {
+                        TrainedLora.OptimizerOf(token);
+                    }
+                    catch (Exception e)
+                    {
+                        throw new ApiException(400, e.Message, code: "invalid_argument", param: "--optimizer");
+                    }
+                }
             }
             list.Add(token);
         }
@@ -590,6 +647,7 @@ internal static class AdapterRunRoutes
         {
             ["name"] = name,
             ["kind"] = (string?)spec?["kind"],
+            ["hot"] = (bool?)spec?["hot"] ?? false,
             ["state"] = state,
             ["step"] = step,
             ["total_steps"] = total,

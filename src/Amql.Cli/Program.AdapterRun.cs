@@ -29,11 +29,16 @@ public static class AdapterRun
     public const int ExitFailed = 3;
 
     public static int Execute(string runDir) => Program.AdapterRunCommand([runDir]);
+
+    /// <summary>A LoRA run carried out in the serving process, on the engine it lends (<c>"hot": true</c>): the same
+    /// spec, log, report and zip as the child's. Every failure is the run's (<c>result.json</c>) and its exit code; a
+    /// cancelled one throws <see cref="OperationCanceledException"/> and leaves no result, as a killed child does.</summary>
+    public static int ExecuteHot(string runDir, HotLoraHost hot) => Program.AdapterRunCommand([runDir], hot);
 }
 
 internal static partial class Program
 {
-    internal static int AdapterRunCommand(string[] args)
+    internal static int AdapterRunCommand(string[] args, HotLoraHost? hot = null)
     {
         string dir = Path.GetFullPath(Arg(args, 0) ?? throw new CliException("adapter-run requires the run's folder"));
         var spec = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, AdapterRun.SpecFile)))!.AsObject();
@@ -54,7 +59,7 @@ internal static partial class Program
             int code = kind switch
             {
                 "entail" => EntailRunOf(dir, spec, Log, Result),
-                "lora" => LoraRunOf(dir, spec, Log, Result),
+                "lora" => LoraRunOf(dir, spec, Log, Result, hot),
                 _ => throw new CliException($"unknown run kind '{kind}'"),
             };
             return code;
@@ -62,7 +67,18 @@ internal static partial class Program
         catch (CliException e)
         {
             Result("failed", e.Message);
+            if (hot is not null)
+            {
+                hot.Output.WriteLine($"error: {e.Message}");
+                return AdapterRun.ExitFailed;
+            }
             throw;
+        }
+        catch (Exception e) when (hot is not null && e is not OperationCanceledException)
+        {
+            Result("failed", e.Message);
+            hot.Output.WriteLine($"error: {e.Message}");
+            return AdapterRun.ExitFailed;
         }
         finally
         {
@@ -254,7 +270,7 @@ internal static partial class Program
 
     // ── LoRA ──
 
-    private static int LoraRunOf(string dir, JsonObject spec, Action<JsonObject> log, Action<string, string?> result)
+    private static int LoraRunOf(string dir, JsonObject spec, Action<JsonObject> log, Action<string, string?> result, HotLoraHost? hot)
     {
         string containerDir = (string)spec["container"]!;
         string trained = Path.Combine(dir, "trained");
@@ -278,7 +294,7 @@ internal static partial class Program
         }
         args.AddRange(Strings(spec["arguments"]));
         log(new JsonObject { ["kind"] = "lora-train", ["arguments"] = new JsonArray(args.Select(a => (JsonNode?)a).ToArray()) });
-        LoraTrain(args.ToArray());
+        LoraTrain(args.ToArray(), hot);
 
         string adapterDir = Path.Combine(dir, AdapterRun.AdapterFolder);
         if (Directory.Exists(adapterDir))

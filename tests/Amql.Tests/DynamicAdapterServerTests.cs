@@ -276,7 +276,7 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
     private async Task<Served> Start(DynamicAdapterSettings dynamic, string store, IReadOnlyList<string>? peers, string lm, params (string Id, string? Mode)[] models)
     {
         // A folder of its own: the servers of a test serve one container, which would otherwise hold all their stores.
-        var settings = new ServerSettings(DefaultMaxTokens: 8) { ModelStore = store, DynamicAdapters = dynamic with { Dir = Path.Combine(store, "dynamic") }, Peers = peers ?? [] };
+        var settings = new ServerSettings(DefaultMaxTokens: 8) { ModelStore = store, TrainRuns = Path.Combine(store, ".train-runs"), DynamicAdapters = dynamic with { Dir = Path.Combine(store, "dynamic") }, Peers = peers ?? [] };
         var registry = new ModelRegistry(new LocalModelLoader(warm: false));
         var app = ServerApp.Build(registry, settings);
         app.Urls.Add("http://127.0.0.1:0");

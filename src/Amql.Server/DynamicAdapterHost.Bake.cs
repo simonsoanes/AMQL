@@ -22,7 +22,7 @@ public sealed partial class DynamicAdapterHost
         {
             lock (_bakeLock)
             {
-                return _disposed || _model.Disposed ? "the model is being unloaded" : LoadRefusal;
+                return _disposed || _model.Disposed ? "the model is being unloaded" : _model.HotTrains ? "a LoRA is being trained on it" : LoadRefusal;
             }
         }
     }
@@ -90,7 +90,7 @@ public sealed partial class DynamicAdapterHost
 
     // The trainer's lower-layer cache on the device: its default, but no more than the device has free at the bake's
     // start less a reserve for the requests served meanwhile (past it, the rows are kept in host memory).
-    private static long LowerCacheBudget()
+    internal static long LowerCacheBudget()
     {
         long most = new LoraTrainOptions().LowerCacheDeviceBytes;
         try

@@ -658,7 +658,7 @@ public sealed partial class ModelHost : IDisposable
                 string fingerprint = StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)),
                     next.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)));
                 swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
-                    () => { _weightPath = path; _containerIdentity = identity; _fingerprint = fingerprint; });
+                    () => { _weightPath = path; _containerIdentity = identity; _fingerprint = fingerprint; Interlocked.Increment(ref _weightsVersion); });
                 _weightStore = store;
                 _loras = next;
             }
@@ -702,6 +702,7 @@ public sealed partial class ModelHost : IDisposable
         }
         Free(() => NGram?.Dispose());
         Free(() => _dynamic?.Dispose());
+        Free(StopHotTraining);
         Free(() => Generator?.Dispose());
         Free(() => Embedder?.Dispose());
         Free(() => Recognizer?.Dispose());

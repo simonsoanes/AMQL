@@ -27,6 +27,14 @@ public sealed record LoraTrainOptions
     public int TargetEvalGap { get; init; } = 1;
     public double ClipNorm { get; init; } = 1.0;
     public double WeightDecay { get; init; }
+
+    /// <summary>What steps the factors.</summary>
+    public LoraOptimizer Optimizer { get; init; } = LoraOptimizer.Adam;
+
+    /// <summary>Rowan's per-row trust cap, 0 for none (the default here). The full trainer's 0.01 holds a row's change to
+    /// 1% of its norm over a floor of 0.01: a LoRA's B starts at zero, so the cap would hold its first steps to 1e-4 an
+    /// element whatever the rate.</summary>
+    public double RowanTrust { get; init; }
     public int Seed { get; init; } = 1234;
 
     /// <summary>Stop once the mean training loss is below this, every training
@@ -405,7 +413,10 @@ public static partial class LoraTrainer
             return batch;
         }
         var adamM = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
-        var adamV = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
+        // The second moment: Adam's an element, Rowan's a row (A has a row a rank, B a row an output), with the rows' norms.
+        bool rowan = options.Optimizer == LoraOptimizer.Rowan;
+        var adamV = loras.Select(l => rowan ? (A: new float[l.Rank], B: new float[l.Hidden]) : (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
+        var rowW2 = rowan ? loras.Select(l => (A: RowSquares(l.A, l.Rank), B: RowSquares(l.B, l.Hidden))).ToList() : null;
         double lr = options.LearningRate;
         double initialLoss = double.NaN, lastLoss = double.NaN;
         var stepLoss = new Dictionary<int, double>();
@@ -527,10 +538,16 @@ public static partial class LoraTrainer
             double gradNorm = Math.Sqrt(grads.Sum(g => SumSq(g.A) + SumSq(g.B)));
             double clip = gradNorm > options.ClipNorm ? options.ClipNorm / gradNorm : 1.0;
             adamT++;
-            double b1 = 0.9, b2 = 0.999, eps = 1e-8;
+            double b1 = 0.9, b2 = rowan ? 0.95 : 0.999, eps = 1e-8;   // each as its own defaults
             double c1 = 1 - Math.Pow(b1, adamT), c2 = 1 - Math.Pow(b2, adamT);
             for (int i = 0; i < loras.Count; i++)
             {
+                if (rowW2 is not null)
+                {
+                    RowanStep(loras[i].A, grads[i].A, adamM[i].A, adamV[i].A, rowW2[i].A, loras[i].Rank, lr, clip, b1, b2, c1, c2, eps, options.RowanTrust, options.WeightDecay);
+                    RowanStep(loras[i].B, grads[i].B, adamM[i].B, adamV[i].B, rowW2[i].B, loras[i].Hidden, lr, clip, b1, b2, c1, c2, eps, options.RowanTrust, options.WeightDecay);
+                    continue;
+                }
                 AdamStep(loras[i].A, grads[i].A, adamM[i].A, adamV[i].A, lr, clip, b1, b2, eps, c1, c2, options.WeightDecay);
                 AdamStep(loras[i].B, grads[i].B, adamM[i].B, adamV[i].B, lr, clip, b1, b2, eps, c1, c2, options.WeightDecay);
             }
