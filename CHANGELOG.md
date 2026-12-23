@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **server:** tool results keep their line marks (`L42:a3f9c1│`) by default ([docs](docs/server.md)). They were hidden until a call had used one, so an agent's first anchored edit had to invent its anchors. `--hide-line-marks` hides them, for very small models; `--keep-line-marks` is now the default and still accepted.
 - **server:** a model with a block-sparse indexer (Qwen4) sends a peer only a conversation's new rows too; it was left out of that and sent every conversation whole ([docs](docs/server.md)).
 - **gpu:** a prompt piece of a few rows past 8 could read a gated DeltaNet's convolution history while the next kernel overwrote it, so the same continued conversation could answer differently from run to run (seen on DGX Sparks with Qwen4-35B-A3B at 9 rows; not on an RTX 5090). The n-gram table's quantiser lacked the same wait. A test now checks that every kernel launched early waits.
 - **server:** prompt state on disk (`--kv-disk`, frequent prefixes) names the LoRAs merged into the weights at load, so a model started again with another LoRA no longer restores state made under the first.
@@ -203,7 +204,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **feat(server):** reasoning. Thinking is switched by `chat_template_kwargs.enable_thinking`, `reasoning_effort` / `reasoning.effort`, or `--think`, and comes back as `reasoning_content` (chat) or a `reasoning` output item (Responses), in streams too. Sent back on a later turn, it is rendered as the template renders it.
 - **feat(server):** several models, each with its own settings: `--config <models.json>` gives every model its path, adapters and defaults (`think`, `max_tokens`, `temperature`, `top_p`, `top_k`), and the same container can be served under several ids. `/v1/models` lists each chat model's context length, tools, thinking, adapters and defaults, and `GET /v1/models/{id}` returns one.
 - **feat(server):** three more for Qwen 3.5 0.8B in Hydra's agent:
-  - **Plain tool results** (`--keep-line-marks`): the model is shown tool results without their learned line decoration; it read `L4:e3b0c4│` on a blank line as a missing line and patched 18 lines of a sound file.
+  - **Plain tool results** (`--hide-line-marks`; the default until December 2026): the model is shown tool results without their learned line decoration; it read `L4:e3b0c4│` on a blank line as a missing line and patched 18 lines of a sound file.
   - **What a schema says in words:** a property described as only for some values of the object's required enum ("(replace_text only)") is offered only after that value, and of a "X or Y, never both" pair only one may be written.
   - **Mentioned tools** (`--no-mention-rule`): the first call after the user's message names the first tool the message names, when the message names tools and not in a clause saying not to.
   - **The user's turn** begins at the user's own message: notes a harness adds after it, or after a tool result, no longer hide the task.

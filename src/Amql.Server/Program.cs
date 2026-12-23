@@ -433,7 +433,8 @@ for (int i = 0; i < args.Length; i++)
                 return 2;
             }
             break;
-        case "--keep-line-marks": ServerApp.PlainToolResults = false; break;
+        case "--hide-line-marks": ServerApp.PlainToolResults = true; break;
+        case "--keep-line-marks": ServerApp.PlainToolResults = false; break;   // the default; kept for existing command lines
         case "--copy-prior": ServerApp.CopyPrior = true; break;
         case "--contrast" or "--contrast-messages" or "--contrast-mode" or "--contrast-plausibility" or "--contrast-thinking":
             if (ContrastOption(args[i], args[i] == "--contrast-thinking" ? "" : Next()) is { } contrastError)
@@ -807,7 +808,8 @@ for (int i = 0; i < args.Length; i++)
                                           the reply goes on to that call instead, at most MAX (3) times a turn. Patterns over
                                           tool names: | between alternatives, * any run. Repeatable; a request may give its
                                           own as "check_before_finish" (default off)
-                  --keep-line-marks       show tool results with their line decoration (line numbers, hashes) instead of plain
+                  --hide-line-marks       show tool results without their line decoration (line numbers, hashes) until a call
+                                          names a line by it; for a very small model that misreads it as the file's text
                   --copy-prior            in a tool call's value that is one unbroken word so far (a path, an anchor, a name),
                                           favour how the conversation's own text goes on (experimental)
                   --contrast A            contrastive context decoding for every chat reply (default 0, off; a request turns it

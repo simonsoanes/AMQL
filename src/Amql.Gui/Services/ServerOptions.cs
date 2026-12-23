@@ -24,7 +24,7 @@ public static class ServerOptions
         ("No mention rule", "--no-mention-rule: do not open optional parameters the conversation names", p => p.NoMentionRule, (p, v) => p.NoMentionRule = v),
         ("No announce rule", "--no-announce-rule: allow a reply to end on a colon without a call", p => p.NoAnnounceRule, (p, v) => p.NoAnnounceRule = v),
         ("Allow repeated calls", "--allow-repeated-calls: allow a call that already returned the same result twice", p => p.AllowRepeatedCalls, (p, v) => p.AllowRepeatedCalls = v),
-        ("Keep line marks", "--keep-line-marks: show tool results with their line decoration", p => p.KeepLineMarks, (p, v) => p.KeepLineMarks = v),
+        ("Hide line marks", "--hide-line-marks: show tool results without their line decoration, for very small models", p => p.HideLineMarks, (p, v) => p.HideLineMarks = v),
     };
 
     /// <summary>--gpu-format for the whole server.</summary>

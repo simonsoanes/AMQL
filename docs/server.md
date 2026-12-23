@@ -1373,15 +1373,15 @@ header lines copied above it. The shorter forms the model also writes (`L42:code
 of a copy (marked twice) are removed too. Values that merely contain a mark or two are left alone. The log says
 when it acts.
 
-The model is also shown the results without the decoration: a 0.8B model read `L4:e3b0c4│` on a blank line as a
-missing line, listed 18 lines of a sound file as missing and patched them one by one; shown the same file plain,
-it restated the six requirements of the task and wrote the program. A JSON result is written back compactly with
-its text unescaped; one with nothing decorated is sent as it came. Hiding the marks has a cost when the harness
-takes them back, as anchors an edit names lines by (`L42:a3f9c1`): the model can only guess them. On the coding
-benchmark Kaja-Ink wrote `L1:a1b2c3d4e5f6` and `L5:0a1b2c3d…`, and every anchored edit failed. So once a call in
-the conversation has passed a value shaped like a mark (a learned decoration without its separator, a guessed
-hash included, or a short line that opens with one, such as `L1:namespace Calendar;`), the results are shown
-with their marks. `--keep-line-marks` always shows the results as they came.
+The model is shown the results as they came, marks included. An edit tool may take the marks back as anchors
+(`L42:a3f9c1`), and a model that was not shown them can only guess: with the marks hidden, the first anchored edits of
+seven replayed Qwen4-35B-A3B coding conversations named 7 real anchors and 62 invented ones, and 78 and 14 with them
+shown. `--hide-line-marks` shows the results without them, for a very small model that misreads them: a 0.8B model read
+`L4:e3b0c4│` on a blank line as a missing line and patched 18 lines of a sound file one by one; shown the same file
+plain, it wrote the program. A JSON result is then written back compactly with its text unescaped, and the marks return
+once a call in the conversation has passed a value shaped like one (a learned decoration without its separator, a
+guessed hash included, or a short line that opens with one, such as `L1:namespace Calendar;`). Hiding was the default
+until December 2026; `--keep-line-marks` is still accepted.
 
 **Repeated calls.** At temperature 0 a small model copies its own previous call from the conversation: it ran the
 program, got the output, and ran it again, and again. A call (tool and arguments, key order ignored) that has

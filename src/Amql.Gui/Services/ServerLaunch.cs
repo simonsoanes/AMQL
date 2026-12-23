@@ -99,7 +99,7 @@ public static class ServerLaunch
         if (p.NoMentionRule) a.Add("--no-mention-rule");
         if (p.NoAnnounceRule) a.Add("--no-announce-rule");
         if (p.AllowRepeatedCalls) a.Add("--allow-repeated-calls");
-        if (p.KeepLineMarks) a.Add("--keep-line-marks");
+        if (p.HideLineMarks) a.Add("--hide-line-marks");
         if (p.StallRule is { } k && k > 0) { a.Add("--stall-rule"); a.Add(k.ToString(CultureInfo.InvariantCulture)); }
         if (p.LoopIterations is { } passes && passes > 0) { a.Add("--loop-iterations"); a.Add(passes.ToString(CultureInfo.InvariantCulture)); }
         if (p.LoopExit is { Length: > 0 } loopExit) { a.Add("--loop-exit"); a.Add(loopExit.Trim()); }

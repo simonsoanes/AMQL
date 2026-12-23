@@ -90,7 +90,7 @@ public sealed class ServerProfile
     public bool NoMentionRule { get; set; }
     public bool NoAnnounceRule { get; set; }
     public bool AllowRepeatedCalls { get; set; }
-    public bool KeepLineMarks { get; set; }
+    public bool HideLineMarks { get; set; }
 
     /// <summary>--thinking-budget N: a reply's thinking is closed after N tokens; null leaves it unlimited.</summary>
     public int? ThinkingBudget { get; set; }

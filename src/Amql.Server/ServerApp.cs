@@ -1557,9 +1557,10 @@ public static partial class ServerApp
     /// returned the same result twice.</summary>
     internal static bool RefuseStaleCalls = true;
 
-    /// <summary>Set false (<c>--keep-line-marks</c>) to show the model tool results with the line
-    /// decoration they came with (line numbers, hashes) instead of plain.</summary>
-    internal static bool PlainToolResults = true;
+    /// <summary>Set true (<c>--hide-line-marks</c>) to show the model tool results without the line
+    /// decoration they came with (line numbers, hashes). Off by default: an edit tool may take the
+    /// marks back as anchors, and a model that was not shown them invents them.</summary>
+    internal static bool PlainToolResults = false;
 
     /// <summary>Set (<c>--copy-prior</c>) to blend the request's own text, as an n-gram pack, into a tool
     /// call's value while it is one unbroken word: a small model garbles a path or an anchor that is in
@@ -1785,7 +1786,7 @@ public static partial class ServerApp
         }
 
         // The line decoration of the tool results (line numbers, hashes), so a value that copies
-        // a file as it was shown is written as the file; and, unless --keep-line-marks, the model is
+        // a file as it was shown is written as the file; and, with --hide-line-marks, the model is
         // shown the results without it. Not once a call has named a line by its mark: the harness
         // takes marks back (an edit's anchors), and one the model cannot see it can only guess.
         var decoration = tools is { Count: > 0 } ? LineDecoration.Learn(messages.Where(m => m.Role == "tool").Select(m => m.Content)) : null;
