@@ -63,7 +63,7 @@ string? voiceStore = null;
 string? modelStore = Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } envStore ? Path.GetFullPath(envStore) : null;
 string? trainRuns = null;
 string? judgeHosts = null;
-// Training runs are on by default (a folder chosen below when --train-runs is not given); --no-train turns them off.
+// Training runs are on by default (in the model store when --train-runs is not given); --no-train turns them off.
 bool trainEnabled = true;
 // The other servers adapter changes are repeated on (--peers, AMQL_PEERS, "peers" in --config); off by default.
 IReadOnlyList<string> peers = [];
@@ -615,13 +615,14 @@ for (int i = 0; i < args.Length; i++)
                                             its previous life frees it at the next join instead of waiting 60 s
                   --model-store DIR         a folder of containers other machines can list, send and delete over
                                             /amql/containers (also AMQL_MODEL_STORE); as a cluster node, a
-                                            coordinator's container is looked for here by its folder name
+                                            coordinator's container is looked for here by its folder name.
+                                            Default: the folder the first model's container is in; with no
+                                            model, containers beside --state, else in %LOCALAPPDATA%/amql
                   --voice-store DIR         named voices for /v1/audio/speech (GET /v1/audio/voices, POST and DELETE
                                             /amql/voices); default: a voices folder beside --model-store
                   --train-runs DIR          run amql-cli train for a remote client over /amql/training, one run at a
                                             time, each in DIR/<name>/ (containers from --model-store). On by
-                                            default: DIR is train-runs beside --state, else
-                                            %LOCALAPPDATA%/amql/train-runs
+                                            default: DIR is .train-runs in the model store
                   --judge-hosts LIST        the judge servers a persona run (/amql/persona-runs) may reach: host
                                             names, addresses and CIDR ranges, comma-separated; default: this
                                             server only (localhost,127.0.0.0/8,::1). Link-local never; loopback
@@ -699,9 +700,8 @@ for (int i = 0; i < args.Length; i++)
                   --dynamic-candidate-minutes M  in memory, how long a candidate is kept (default 30)
                   --dynamic-prefix-minutes M  in memory, how long a prompt and its candidates are kept after its last
                                 request (default 10); each request keeps it longer
-                  --dynamic-adapters-dir DIR  where (DIR/<model id>; default: the model store's
-                                .adapters/<model id>/dynamic-adapters, else dynamic-adapters beside --state, else
-                                %LOCALAPPDATA%/amql/dynamic-adapters)
+                  --dynamic-adapters-dir DIR  where (DIR/<model id>; default: in the model's container,
+                                adapters/models/<model id>/dynamic-adapters)
                   --dynamic-candidates-mb N  the most candidate bytes kept per model (default 256); the oldest go first
                   --dynamic-control F  the fraction of requests that could be adapted served as before instead
                                 (default 0.05): fresh candidates of the model alone, and a comparison
@@ -859,22 +859,6 @@ if (PrefixDisk.Defaults is { Enabled: true, Root: null })
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", "prefixes"),
     };
 }
-// Dynamic adapters with no model store and no folder of their own: beside the server's other state.
-dynamicAdapters = dynamicAdapters with
-{
-    StateRoot = statePath is not null ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(statePath))!, "dynamic-adapters")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", "dynamic-adapters"),
-};
-if (!trainEnabled)
-{
-    trainRuns = null;
-}
-else if (trainRuns is null)
-{
-    // Beside the server's other state: the state file's folder, else the user's local data.
-    trainRuns = statePath is not null ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(statePath))!, "train-runs")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", "train-runs");
-}
 if (ropeExtend is not null && maxContext is null)
 {
     Console.Error.WriteLine("--rope-extend needs --max-context");
@@ -990,23 +974,6 @@ var registry = new ModelRegistry(new LocalModelLoader(gpuFormat, adapterSpecs, w
     Lineage = clusterName ?? $"{Environment.MachineName}|{urls}",
 };
 
-// The node endpoint opens first, so a coordinator waiting for this host forms as soon as it can, whatever
-// this host's own models are doing.
-if (clusterListen is not null)
-{
-    if (!System.Net.IPEndPoint.TryParse(clusterListen, out var listen) || listen.Port == 0)
-    {
-        Console.Error.WriteLine("--cluster-listen needs ip:port, e.g. --cluster-listen 0.0.0.0:7100");
-        return 2;
-    }
-    await backend.StartNodeAsync(new ClusterNodeOptions(listen, keys, clusterCapacity, registry, ModelHost.DeviceGate)
-    {
-        ContainerRoots = modelStore is null ? [] : [modelStore],
-    }, CancellationToken.None);
-    Console.WriteLine($"cluster:   node endpoint on {backend.Listening ?? clusterListen}" +
-                      (keys.Keys.Count == 0 ? " (no key set: joins are refused until one is, PUT /v1/cluster/key)" : ""));
-}
-
 // The start settings, then the state file's run-time changes over them.
 ServerState? state = null;
 if (statePath is not null)
@@ -1024,6 +991,42 @@ if (statePath is not null)
     }
     registry.StateFile = file;
 }
+// Containers and training runs are kept with the containers served, unless told where (--model-store, --train-runs).
+modelStore ??= DefaultFolders.ModelStore(
+    [.. containers.Select(c => c.Path), .. images is null ? [] : new[] { imageSpec![(imageSpec!.IndexOf('=') + 1)..] },
+     .. (state?.Models ?? []).Select(m => m.Spec?.Path).OfType<string>()], statePath);
+dynamicAdapters = dynamicAdapters with { FormerRoot = DefaultFolders.FormerDynamicAdapters(statePath) };
+if (!trainEnabled)
+{
+    trainRuns = null;
+}
+else if (trainRuns is null)
+{
+    trainRuns = DefaultFolders.TrainRuns(modelStore);
+    string former = DefaultFolders.FormerTrainRuns(statePath);
+    if (Directory.Exists(former) && Directory.EnumerateDirectories(former).Any())
+    {
+        Console.WriteLine($"training:  earlier runs are in {former}, which is no longer the default: --train-runs \"{former}\" goes on using it");
+    }
+}
+
+// The node endpoint opens first, so a coordinator waiting for this host forms as soon as it can, whatever
+// this host's own models are doing.
+if (clusterListen is not null)
+{
+    if (!System.Net.IPEndPoint.TryParse(clusterListen, out var listen) || listen.Port == 0)
+    {
+        Console.Error.WriteLine("--cluster-listen needs ip:port, e.g. --cluster-listen 0.0.0.0:7100");
+        return 2;
+    }
+    await backend.StartNodeAsync(new ClusterNodeOptions(listen, keys, clusterCapacity, registry, ModelHost.DeviceGate)
+    {
+        ContainerRoots = [modelStore],
+    }, CancellationToken.None);
+    Console.WriteLine($"cluster:   node endpoint on {backend.Listening ?? clusterListen}" +
+                      (keys.Keys.Count == 0 ? " (no key set: joins are refused until one is, PUT /v1/cluster/key)" : ""));
+}
+
 // One peer list for the server's life: the start settings', or the one saved at run time in the state file.
 var peerList = PeerList.AtStart(peers, peersSource, state);
 if (state?.Peers is { } savedPeers)
@@ -1107,10 +1110,7 @@ if (dynamicAdapters.Mode != DynamicAdapterMode.Off)
                       $"up to {dynamicAdapters.CandidateBytes >> 20} MiB per model; control fraction {dynamicAdapters.Control:0.###}" +
                       (dynamicAdapters.Mode == DynamicAdapterMode.Auto ? $"; a prefix is baked again after {dynamicAdapters.BakeAfter} new candidates" : ""));
 }
-if (modelStore is not null)
-{
-    Console.WriteLine($"store:     containers are received into and listed from {modelStore} (/amql/containers)");
-}
+Console.WriteLine($"store:     containers are received into and listed from {modelStore} (/amql/containers)");
 if (trainRuns is not null)
 {
     Console.WriteLine($"training:  runs go in {trainRuns} (/amql/training; --no-train turns this off)");

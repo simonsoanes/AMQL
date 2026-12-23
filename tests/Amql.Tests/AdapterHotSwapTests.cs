@@ -437,6 +437,12 @@ public sealed class AdapterHotSwapTests : IDisposable
         string f1 = await Fingerprint(s, "eng");
         Assert.NotEqual(f0, f1);
 
+        // It is in the container, which says so: a server given the container alone runs it, under this id only.
+        Assert.StartsWith(ModelAdapters.Root(lm, "eng"), lora.Dir);
+        var carried = ModelAdapters.With(new ConfiguredModel("eng", lm, null, new ModelDefaults()));
+        Assert.Equal(new LoraSpec(lora.Dir, 0.5), Assert.Single(carried.Loras!));
+        Assert.Null(ModelAdapters.With(new ConfiguredModel("other", lm, null, new ModelDefaults())).Loras);
+
         // An Entail adapter, named by its folder on this host.
         string entail = Path.Combine(_dir.Path, "src", "maths");
         EntailSparseAdapter.Write(File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "mathematics.entail.txt")), lm, entail);
@@ -451,7 +457,7 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.NotEqual(f1, await Fingerprint(s, "eng"));
         Assert.True(s.Registry.Find("eng")!.Spec.ExactAdapters);
 
-        // A Hugging Face PEFT LoRA named by its folder: converted into the model store, then added.
+        // A Hugging Face PEFT LoRA named by its folder: converted into the container, then added.
         string peftDir = WritePeft(Path.Combine(_dir.Path, "src", "peft"), targets, 9);
         File.WriteAllText(Path.Combine(peftDir, "revision.json"), """{"id":"r-peft"}""");
         using (var put = await s.Http.PutAsync("/v1/models/eng/adapters/peft", Json(new JsonObject { ["path"] = peftDir })))
@@ -459,7 +465,7 @@ public sealed class AdapterHotSwapTests : IDisposable
             Assert.True(put.StatusCode == HttpStatusCode.Created, await put.Content.ReadAsStringAsync());
         }
         var peftLora = host.Loras.Single(l => l.Name == "peft");
-        Assert.StartsWith(Path.Combine(_dir.Path, "store", AdapterRoutes.AdaptersFolder, "eng"), peftLora.Dir);
+        Assert.StartsWith(ModelAdapters.Root(lm, "eng"), peftLora.Dir);
         Assert.False(PeftLora.IsPeft(peftLora.Dir));
         Assert.True(PeftLora.IsPeft(peftDir));   // the source is left as it was
         Assert.Equal("""{"id":"r-peft"}""", File.ReadAllText(Path.Combine(peftLora.Dir, "revision.json")));   // kept through conversion
@@ -481,7 +487,7 @@ public sealed class AdapterHotSwapTests : IDisposable
             Assert.Equal(HttpStatusCode.OK, del.StatusCode);
         }
         Assert.Empty(host.Loras);
-        Assert.Empty(Directory.EnumerateDirectories(Path.Combine(_dir.Path, "store", AdapterRoutes.AdaptersFolder, "eng")));
+        Assert.Empty(Directory.EnumerateDirectories(ModelAdapters.Root(lm, "eng")));
         using (var del = await s.Http.DeleteAsync("/v1/models/eng/adapters/maths?kind=entail"))
         {
             Assert.Equal(HttpStatusCode.OK, del.StatusCode);

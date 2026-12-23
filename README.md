@@ -337,8 +337,8 @@ are built in. Checkpoints are written only between optimiser steps, atomically; 
 file or `--max-minutes` stop the run at the next such point, and `--resume` continues it exactly.
 The result is a weight patch for `--patch`, or a baked container. `--data` can be given several times: each
 epoch trains the files in that order, each shuffled within itself (`--data-mix` shuffles them together).
-With `--tp`/`--tp-local` the run is split across GPUs and machines, and an `amql-server` started with
-`--train-runs` runs it for a remote client, which AMQL Studio's Train page uses. See
+With `--tp`/`--tp-local` the run is split across GPUs and machines, and an `amql-server`
+runs it for a remote client, which AMQL Studio's Train page uses. See
 [Training](docs/training.md) and [remote training](docs/remote-training.md).
 
 `bake-predicate` writes a rule into the weights — "always reply in French", "you are

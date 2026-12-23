@@ -383,7 +383,7 @@ public static class MixerConversion
                 File.WriteAllBytes(Path.Combine(stage, mapRel), JsonSerializer.SerializeToUtf8Bytes(manifest, ViJson.Options));
             }
 
-            foreach (var file in Directory.EnumerateFiles(container.Root, "*", SearchOption.AllDirectories))
+            foreach (var file in Amql.Vindex3.ContainerState.ModelFiles(container.Root))
             {
                 string rel = Path.GetRelativePath(container.Root, file).Replace('\\', '/');
                 if (rel is "index.json" || rel == graphRel || rel == mapRel || rel == entry.Segment) continue;

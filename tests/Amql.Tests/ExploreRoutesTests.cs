@@ -150,7 +150,7 @@ public sealed class ExploreRoutesTests : IDisposable
                 using var put = await http.PutAsync("/v1/models/tiny/adapters/junk?kind=entail", body);
                 Assert.False(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
             }
-            string uploads = Path.Combine(store, AdapterRoutes.AdaptersFolder, "tiny");
+            string uploads = ModelAdapters.Root(registry.Find("tiny")!.Spec.Path, "tiny");
             Assert.True(!Directory.Exists(uploads) || Directory.GetDirectories(uploads, "junk@*").Length == 0);
         }
         finally

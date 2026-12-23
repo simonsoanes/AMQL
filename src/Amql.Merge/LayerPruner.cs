@@ -805,7 +805,7 @@ public static class LayerPruner
             }
 
             // ── byte-copy everything else ────────────────────────────────
-            foreach (var file in Directory.EnumerateFiles(containerDir, "*", SearchOption.AllDirectories))
+            foreach (var file in Amql.Vindex3.ContainerState.ModelFiles(containerDir))
             {
                 // Index paths use forward slashes; normalise the relative
                 // path so the rebuilt files (stack segment included) are

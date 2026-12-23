@@ -431,8 +431,9 @@ internal static partial class ModelStoreRoutes
                     if (users.Count == 0)
                     {
                         Sweep(registry, store, name, keep: null);
-                        final = Directory.Exists(Path.Combine(store, name)) ? NextVersionDir(store, name) : Path.Combine(store, name);
+                        final = ReadyPlain(store, name, dir) ? Path.Combine(store, name) : NextVersionDir(store, name);
                         await MoveAsync(dir, final);
+                        ModelAdapters.Adopt(final, replace: true);
                     }
                     else
                     {
@@ -451,6 +452,7 @@ internal static partial class ModelStoreRoutes
                         appliedStates = applied.States;
                         double heldMs = applied.HeldMs;
                         outageMs = Math.Round(heldMs, 1);
+                        ModelAdapters.Adopt(final, replace: false);   // the models served keep the adapters they run
                         Sweep(registry, store, name, keep: final);
                     }
                 }
@@ -717,13 +719,77 @@ internal static partial class ModelStoreRoutes
             }
             try
             {
-                Directory.Delete(dir, recursive: true);
-                ServerApp.Log($"store: deleted {dir}, superseded");
+                if (DeleteModel(dir))
+                {
+                    ServerApp.Log($"store: deleted {dir}, superseded");
+                }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 // Still open: the next sweep.
             }
+        }
+    }
+
+    /// <summary>Deletes a superseded version's model. The folder of the container's plain name also keeps the adapters of
+    /// every version (<see cref="ModelAdapters"/>), which stay. Whether anything was deleted.</summary>
+    private static bool DeleteModel(string dir)
+    {
+        if (!Directory.Exists(Path.Combine(dir, Amql.Vindex3.ContainerState.ModelAdaptersFolder)))
+        {
+            Directory.Delete(dir, recursive: true);
+            return true;
+        }
+        bool any = false;
+        File.Delete(Path.Combine(dir, "index.json"));   // first: what is left of a deletion cut short is no container
+        foreach (string file in Directory.EnumerateFiles(dir).ToList())
+        {
+            File.Delete(file);
+            any = true;
+        }
+        string kept = Path.Combine(dir, Amql.Vindex3.ContainerState.ModelAdaptersFolder);
+        string adapters = Path.GetDirectoryName(kept)!;
+        foreach (string sub in Directory.EnumerateDirectories(dir).Where(d => !ModelAdapters.Same(d, adapters))
+                     .Concat(Directory.EnumerateDirectories(adapters).Where(d => !ModelAdapters.Same(d, kept))).ToList())
+        {
+            Directory.Delete(sub, recursive: true);
+            any = true;
+        }
+        return any;
+    }
+
+    /// <summary>Makes the container's plain name free for the files in <paramref name="incoming"/>, which no model is served
+    /// from: true when it is. Adapters kept there go into the incoming folder, unless it came with some for that model.</summary>
+    private static bool ReadyPlain(string store, string name, string incoming)
+    {
+        string plain = Path.Combine(store, name);
+        if (!Directory.Exists(plain))
+        {
+            return true;
+        }
+        string kept = Path.Combine(plain, Amql.Vindex3.ContainerState.ModelAdaptersFolder);
+        if (!Directory.Exists(kept) || Directory.EnumerateFiles(plain, "*", SearchOption.AllDirectories)
+                .Any(f => !f.StartsWith(kept + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;   // files an engine still has open
+        }
+        try
+        {
+            string to = Path.Combine(incoming, Amql.Vindex3.ContainerState.ModelAdaptersFolder);
+            Directory.CreateDirectory(to);
+            foreach (string dir in Directory.EnumerateDirectories(kept).ToList())
+            {
+                if (!Directory.Exists(Path.Combine(to, Path.GetFileName(dir))))
+                {
+                    Directory.Move(dir, Path.Combine(to, Path.GetFileName(dir)));
+                }
+            }
+            Directory.Delete(plain, recursive: true);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -801,10 +867,8 @@ internal static partial class ModelStoreRoutes
     }
 
     private static Dictionary<string, string> ContainerFiles(string dir) =>
-        new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories)
-            .Select(f => (Relative: Path.GetRelativePath(dir, f.FullName).Replace('\\', '/'), f.FullName))
-            .Where(f => !f.Relative.StartsWith("kv-cache/", StringComparison.OrdinalIgnoreCase))
-            .ToDictionary(f => f.Relative, f => f.FullName, StringComparer.Ordinal);
+        Amql.Vindex3.ContainerState.ModelFiles(dir)
+            .ToDictionary(f => Path.GetRelativePath(dir, f).Replace('\\', '/'), f => f, StringComparer.Ordinal);
 
     private static (long Bytes, int Files) Measure(string dir)
     {

@@ -66,7 +66,8 @@ under `adapters/` or `loras/`.
 size, or older than the source (2 s slack), and its date is set to the source's. A second backup of unchanged models
 copies nothing. Nothing in the folder is deleted; files the manifest no longer names stay. Each file is written to
 `.part` and moved into place, and the manifest is written last, so a reader never sees a manifest naming files that are
-not there yet. A container's `kv-cache` folder is left out.
+not there yet. A container's adapters are copied with it, those
+added over HTTP too; its `kv-cache` folder and the request and reply text a dynamic adapter store recorded are left out.
 
 Both are management routes: the API key when one is set, else this machine only.
 

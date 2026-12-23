@@ -276,7 +276,7 @@ public sealed partial class ModelHost
                         Candidates = DynamicAdapterHost.CandidatesOf(Defaults.DynamicCandidates) ?? settings.DynamicAdapters.Candidates,
                         CollectAfter = Defaults.DynamicCollectAfter ?? settings.DynamicAdapters.CollectAfter,
                     };
-                    _dynamic = new DynamicAdapterHost(this, mode, dynamic, DynamicAdapterHost.RootFor(settings, Id), settings);
+                    _dynamic = new DynamicAdapterHost(this, mode, dynamic, DynamicAdapterHost.OpenRoot(settings, Id, ContainerFolder), settings);
                 }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)

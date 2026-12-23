@@ -15,7 +15,7 @@ namespace Amql.Server;
 /// <item><c>GET /v1/models/{id}/adapters</c>: the Entail adapters beside it and the LoRAs in its weights.</item>
 /// <item><c>PUT /v1/models/{id}/adapters/{name}</c>: adds one, or replaces one of that name. The body is a zip of
 /// the adapter's folder (<c>Content-Type: application/zip</c>; <c>?kind=</c> and <c>?weight=</c> in the query),
-/// kept in the model store under <c>.adapters/{id}/</c>; or JSON <c>{"path"}</c> (a folder on this host) or
+/// kept in the model's container under <c>adapters/models/{id}/</c>; or JSON <c>{"path"}</c> (a folder on this host) or
 /// <c>{"store"}</c> (a folder of the model store), with <c>"kind"</c> and <c>"weight"</c>.</item>
 /// <item><c>DELETE /v1/models/{id}/adapters/{name}</c>: takes it away (<c>?kind=</c> when both kinds have that name).</item>
 /// </list>
@@ -32,8 +32,9 @@ namespace Amql.Server;
 /// </summary>
 internal static class AdapterRoutes
 {
-    /// <summary>The model store's folder that holds adapters sent to the server, one folder per model.</summary>
-    public const string AdaptersFolder = ".adapters";
+    /// <summary>The model store's folder that held adapters sent to the server, one folder per model, before they were
+    /// kept in the model's container (<see cref="ModelAdapters"/>). One still running from there is swept when it goes.</summary>
+    public const string FormerFolder = ".adapters";
 
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -66,7 +67,7 @@ internal static class AdapterRoutes
             await gate.WaitAsync(ctx.RequestAborted);
             try
             {
-                var (dir, kind, weight, uploaded) = await Source(ctx, settings, id, name);
+                var (dir, kind, weight, uploaded) = await Source(ctx, settings, model, name);
                 var (when, within) = When(ctx);
                 kind ??= LoraAdapter.IsLora(dir) ? "lora" : "entail";
 
@@ -76,16 +77,15 @@ internal static class AdapterRoutes
                 async Task<(JsonObject Answer, int Status)> Apply(ModelHost host)
                 {
                     applied = host;
+                    var before = Folders(host, name);
                     AdapterChange change;
                     try
                     {
                         if (kind == "lora" && PeftLora.IsPeft(dir))
                         {
                             // A Hugging Face PEFT LoRA: written as amql-lora-v1 for this model's weights, in the upload's
-                            // own folder, or in a new one of the model store when it was named by a folder.
-                            string to = uploaded ? dir : settings.ModelStore is { } store ? UploadDir(store, id, name)
-                                : throw new ApiException(400, $"'{dir}' is a PEFT LoRA; this server has no model store to write it converted into: " +
-                                    "send it as a zip, or convert it first with 'amql-cli peft-lora'", code: "invalid_adapter");
+                            // own folder, or in a new one of the container's when it was named by a folder.
+                            string to = uploaded ? dir : UploadDir(host.ContainerFolder, id, name);
                             var converted = await Task.Run(() => host.ConvertPeft(dir, to));
                             ServerApp.Log($"adapters: {id}: PEFT LoRA '{name}' converted, {converted.Targets.Count} targets, into {to}");
                             dir = to;
@@ -116,7 +116,7 @@ internal static class AdapterRoutes
                         ServerApp.Log($"adapters: {id}: '{name}' was the other kind; that one is taken away");
                     }
                     registry.Readapt(model, host);
-                    Sweep(settings, id, name, host);
+                    Sweep(settings, id, before, host);
                     ServerApp.Log($"adapters: {id}: {kind} '{name}' {(change.Replaced ? "replaced" : "added")} from {dir}" + Swapped(change.Swap));
                     var answer = Listed(host);
                     answer["changed"] = Changed(change, "added");
@@ -178,6 +178,7 @@ internal static class AdapterRoutes
                 async Task<JsonObject> Apply(ModelHost host)
                 {
                     applied = host;
+                    var before = Folders(host, name);
                     AdapterChange? change = null;
                     try
                     {
@@ -202,7 +203,7 @@ internal static class AdapterRoutes
                         throw new ApiException(404, $"{id} runs no {(kind is null ? "" : kind + " ")}adapter named '{name}'", code: "adapter_not_found", param: "name");
                     }
                     registry.Readapt(model, host);
-                    Sweep(settings, id, name, host);
+                    Sweep(settings, id, before, host);
                     ServerApp.Log($"adapters: {id}: {change.Kind} '{name}' taken away" + Swapped(change.Swap));
                     var answer = Listed(host);
                     answer["changed"] = Changed(change, "removed");
@@ -271,28 +272,33 @@ internal static class AdapterRoutes
         return settings.Peers.Count > 0 && peers != "none";
     }
 
-    /// <summary>The adapter's folder, kind and weight, from the request: a zip kept in the store, or a folder named.</summary>
-    private static string UploadDir(string store, string id, string name)
+    /// <summary>A new folder for an adapter sent to a model, in the model's container.</summary>
+    private static string UploadDir(string container, string id, string name)
     {
-        string root = Path.Combine(store, AdaptersFolder, Safe(id));
-        Directory.CreateDirectory(root);
+        string root = ModelAdapters.Root(container, id);
+        try
+        {
+            Directory.CreateDirectory(root);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new ApiException(409, $"{id}: its adapters are kept in its container, and {root} cannot be made: {e.Message}", code: "container_not_writable");
+        }
         // Each upload a folder of its own: the one it replaces is still open while replies run it.
         return Path.Combine(root, $"{name}@{DateTime.UtcNow:yyyyMMddHHmmssfff}");
     }
 
-    private static async Task<(string Dir, string? Kind, double Weight, bool Uploaded)> Source(HttpContext ctx, ServerSettings settings, string id, string name)
+    /// <summary>The adapter's folder, kind and weight, from the request: a zip kept in the container, or a folder named.</summary>
+    private static async Task<(string Dir, string? Kind, double Weight, bool Uploaded)> Source(HttpContext ctx, ServerSettings settings, ServedModel model, string name)
     {
         var query = ctx.Request.Query;
         if (ctx.Request.ContentType?.StartsWith("application/zip", StringComparison.OrdinalIgnoreCase) == true)
         {
-            string store = settings.ModelStore ?? throw new ApiException(501,
-                "adapters are sent as a zip only to a server with a model store (--model-store <folder>); else name a folder on this host with {\"path\"}",
-                "not_implemented", "no_model_store");
             if (ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
             {
                 limit.MaxRequestBodySize = null;   // an Entail adapter is a container of its own
             }
-            string dir = UploadDir(store, id, name);
+            string dir = UploadDir(model.Spec.Path, model.Id, name);
             string zip = dir + ".zip", unpacked = dir + ".unpacked";
             try
             {
@@ -398,30 +404,43 @@ internal static class AdapterRoutes
     /// <summary>A model id as a folder name: anything but letters, digits and <c>. _ - +</c> becomes <c>_</c>.</summary>
     internal static string Safe(string id) => string.Concat(id.Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+' ? c : '_'));
 
-    /// <summary>Deletes the uploads of <paramref name="name"/> the model no longer runs (as far as the disk lets it:
-    /// one whose adapter is still read by a reply in flight stays, for a later sweep).</summary>
-    private static void Sweep(ServerSettings settings, string id, string name, ModelHost host)
+    // The folders of the adapters of that name the model runs.
+    private static List<string> Folders(ModelHost host, string name) =>
+        host.AdapterNames.Zip(host.AdapterDirs).Where(a => a.First == name).Select(a => a.Second)
+            .Concat(host.Loras.Where(l => l.Name == name).Select(l => l.Dir)).Select(d => Path.GetFullPath(d).TrimEnd('/', '\\')).ToList();
+
+    // Uploads this server stopped running and could not delete yet (a reply in flight still read them).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Superseded = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Deletes the uploads among <paramref name="before"/> the model no longer runs (as far as the disk lets it:
+    /// one whose adapter is still read by a reply in flight goes at a later sweep). Only what this server ran:
+    /// another serving the same container keeps its own uploads in the same folder.</summary>
+    private static void Sweep(ServerSettings settings, string id, List<string> before, ModelHost host)
     {
-        if (settings.ModelStore is not { } store)
+        var roots = new List<string> { ModelAdapters.Root(host.ContainerFolder, id) };
+        if (settings.ModelStore is { } store)
         {
-            return;
+            roots.Add(Path.Combine(store, FormerFolder, Safe(id)));
         }
-        string root = Path.Combine(store, AdaptersFolder, Safe(id));
-        if (!Directory.Exists(root))
+        foreach (string dir in before.Where(d => Path.GetFileName(d).Contains('@') && roots.Any(r => ModelAdapters.Same(Path.GetDirectoryName(d)!, r))))
         {
-            return;
+            Superseded[dir] = 0;
         }
-        var used = host.AdapterDirs.Concat(host.Loras.Select(l => l.Dir)).Select(d => Path.GetFullPath(d).TrimEnd('/', '\\')).ToList();
-        foreach (var dir in Directory.EnumerateDirectories(root, name + "@*"))
+        var used = host.AdapterDirs.Concat(host.Loras.Select(l => l.Dir)).ToList();
+        foreach (string dir in Superseded.Keys.Where(d => roots.Any(r => ModelAdapters.Same(Path.GetDirectoryName(d)!, r))))
         {
-            string full = Path.GetFullPath(dir);
-            if (used.Any(u => u.Equals(full, StringComparison.OrdinalIgnoreCase) || u.StartsWith(full + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+            if (used.Any(u => ModelAdapters.Same(u, dir)))
             {
+                Superseded.TryRemove(dir, out _);
                 continue;
             }
             try
             {
-                Directory.Delete(dir, recursive: true);
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+                Superseded.TryRemove(dir, out _);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {

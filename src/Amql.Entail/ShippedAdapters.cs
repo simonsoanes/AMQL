@@ -11,6 +11,9 @@ public static class ShippedAdapters
 {
     public const string Folder = "adapters";
 
+    /// <summary>The folder in it for adapters given to one model over a server's API; not an adapter's name.</summary>
+    public const string ModelsFolder = "models";
+
     /// <summary>The container's adapter folders, in order; none when it carries none.</summary>
     public static IReadOnlyList<string> List(string containerDir)
     {
@@ -49,6 +52,10 @@ public static class ShippedAdapters
         foreach (var (name, dir) in adapters)
         {
             Check(containerDir, dir);
+            if (name.Equals(ModelsFolder, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new EntailException($"an adapter in a container cannot be called '{ModelsFolder}': that folder holds the adapters a server was given for its models");
+            }
             string to = Path.Combine(containerDir, Folder, name);
             if (Directory.Exists(to))
             {

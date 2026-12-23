@@ -357,7 +357,7 @@ internal static partial class ModelStoreRoutes
     }
 
     /// <summary>Whether a sweep leaves a version: kept until a time not yet passed, or holding an Entail adapter a
-    /// model's settings name (a copy carried in that version).</summary>
+    /// model's settings name (a copy carried in that version). Live adapters do not keep one: a sweep leaves them.</summary>
     private static bool Spared(ModelRegistry registry, string store, string dir)
     {
         if (RetainedUntil(store, Path.GetFileName(dir)) is not null)
@@ -365,8 +365,9 @@ internal static partial class ModelStoreRoutes
             return true;
         }
         string root = Path.GetFullPath(dir).TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
-        return registry.Models.Any(m => (m.Spec.Adapters ?? []).Concat((m.Spec.Loras ?? []).Select(l => l.Path))
-            .Any(a => Path.GetFullPath(a).StartsWith(root, StringComparison.OrdinalIgnoreCase)));
+        string live = root + Amql.Vindex3.ContainerState.ModelAdaptersFolder + Path.DirectorySeparatorChar;
+        return registry.Models.Any(m => (m.Spec.Adapters ?? []).Concat((m.Spec.Loras ?? []).Select(l => l.Path)).Select(Path.GetFullPath)
+            .Any(a => a.StartsWith(root, StringComparison.OrdinalIgnoreCase) && !a.StartsWith(live, StringComparison.OrdinalIgnoreCase)));
     }
 
     // ── going back to a version ──

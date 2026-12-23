@@ -107,6 +107,7 @@ public class EntailMarksTests
         Assert.Equal(second, ShippedAdapters.Resolve(second, container));   // a folder that is there is itself
         Assert.Throws<EntailException>(() => ShippedAdapters.Resolve("third", container));
         Assert.Throws<EntailException>(() => ShippedAdapters.Attach(container, [Adapter("theirs", other)]));
+        Assert.Throws<EntailException>(() => ShippedAdapters.Attach(container, [Adapter("models", container)]));   // the folder for adapters given to a model
     }
 
     private static void WriteTokenizer(string dir, bool byteLevel, string[] vocab)

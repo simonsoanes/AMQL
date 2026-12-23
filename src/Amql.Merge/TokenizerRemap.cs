@@ -929,11 +929,11 @@ public sealed class TokenizerRemapPlan
     private static void CopyContainer(string from, string to)
     {
         Directory.CreateDirectory(to);
-        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        foreach (var file in Amql.Vindex3.ContainerState.ModelFiles(from))
         {
             string rel = Path.GetRelativePath(from, file);
             string top = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
-            if (top is "kv-cache" or TokenizerRemap.UndoDir or TokenizerRemap.ReportFile)
+            if (top is TokenizerRemap.UndoDir or TokenizerRemap.ReportFile)
             {
                 continue;
             }

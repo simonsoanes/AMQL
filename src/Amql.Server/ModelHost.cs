@@ -47,6 +47,16 @@ public sealed partial class ModelHost : IDisposable
 
     public string Id { get; }
     public string Path { get; }
+
+    /// <summary>The container its settings name, whose folder keeps its adapters (<see cref="ModelAdapters"/>):
+    /// <see cref="Path"/>, or the original of the 4-bit copy that is served.</summary>
+    internal string ContainerFolder
+    {
+        get => _containerFolder ?? Path;
+        set => _containerFolder = value;
+    }
+
+    private string? _containerFolder;
     public Capability Capabilities { get; private set; }
     public long Created { get; }
     public SemaphoreSlim Gate { get; }

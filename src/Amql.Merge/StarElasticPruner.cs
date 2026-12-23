@@ -954,7 +954,7 @@ public static class StarElasticPruner
                 return null;
             }
 
-            foreach (var file in Directory.EnumerateFiles(container.Root, "*", SearchOption.AllDirectories))
+            foreach (var file in Amql.Vindex3.ContainerState.ModelFiles(container.Root))
             {
                 string rel = Path.GetRelativePath(container.Root, file).Replace('\\', '/');
                 if (rel.Equals(IndexFile, StringComparison.Ordinal) ||

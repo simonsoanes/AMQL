@@ -128,7 +128,7 @@ internal static partial class Program
     private static void CopyDirectory(string from, string to)
     {
         Directory.CreateDirectory(to);
-        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        foreach (var file in Amql.Vindex3.ContainerState.ModelFiles(from))
         {
             string dest = Path.Combine(to, Path.GetRelativePath(from, file));
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);

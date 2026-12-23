@@ -44,9 +44,6 @@ public static class ContainerFold
     /// <summary>The key of <c>index.json</c> that lists what was folded into a container, oldest first.</summary>
     public const string RecordKey = "folded";
 
-    /// <summary>A container's runtime state, never copied: the disk pages of a KV cache.</summary>
-    private const string KvCacheFolder = "kv-cache";
-
     public static FoldReport Fold(string containerDir, IReadOnlyList<FoldLora> loras, IReadOnlyList<FoldEntail> entail, string outDir,
         CancellationToken cancel = default)
     {
@@ -138,12 +135,11 @@ public static class ContainerFold
 
                 // Every file but the segments rewritten, the index and runtime state, copied as it is.
                 var rewritten = bySegment.Keys.Select(r => container.Index.Representations[r].Segment.Replace('\\', '/')).ToHashSet(StringComparer.Ordinal);
-                foreach (var file in Directory.EnumerateFiles(containerDir, "*", SearchOption.AllDirectories))
+                foreach (var file in Amql.Vindex3.ContainerState.ModelFiles(containerDir))
                 {
                     cancel.ThrowIfCancellationRequested();
                     string relative = Path.GetRelativePath(containerDir, file).Replace('\\', '/');
-                    if (relative == "index.json" || rewritten.Contains(relative) ||
-                        relative.StartsWith(KvCacheFolder + "/", StringComparison.OrdinalIgnoreCase))
+                    if (relative == "index.json" || rewritten.Contains(relative))
                         continue;
                     string to = Path.Combine(temporary, relative);
                     Directory.CreateDirectory(Path.GetDirectoryName(to)!);

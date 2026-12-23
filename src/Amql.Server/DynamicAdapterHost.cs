@@ -40,12 +40,13 @@ public sealed record DynamicAdapterSettings
     public DynamicAdapterMode Mode { get; init; } = DynamicAdapterMode.Off;
 
     /// <summary>The root over every model's store (<c>--dynamic-adapters-dir</c>): a model's is
-    /// <c>&lt;Dir&gt;/&lt;model id&gt;</c>. Null: beside the model store's adapters, else <see cref="StateRoot"/>.</summary>
+    /// <c>&lt;Dir&gt;/&lt;model id&gt;</c>. Null: in the model's container
+    /// (<see cref="ModelAdapters"/>).</summary>
     public string? Dir { get; init; }
 
-    /// <summary>The root used when there is neither <see cref="Dir"/> nor a model store: beside <c>--state</c>, else
-    /// the user's local application data. Null: the user's local application data.</summary>
-    public string? StateRoot { get; init; }
+    /// <summary>Where servers with no model store kept them before they went in the containers: a store there is
+    /// copied into the container the first time. Null: not looked for.</summary>
+    public string? FormerRoot { get; init; }
 
     /// <summary>The most bytes of candidates kept per model (<c>--dynamic-candidates-mb</c>).</summary>
     public long CandidateBytes { get; init; } = 256L << 20;
@@ -200,24 +201,59 @@ public sealed partial class DynamicAdapterHost : IDisposable
     };
 
     /// <summary>
-    /// A model's store root: <c>&lt;--dynamic-adapters-dir&gt;/&lt;id&gt;</c>; else
-    /// <c>&lt;model store&gt;/.adapters/&lt;id&gt;/dynamic-adapters</c>, beside the adapters sent to the server; else
-    /// <c>&lt;state root&gt;/&lt;id&gt;</c> (the model id made safe as a folder name in each).
+    /// A model's store root: <c>&lt;--dynamic-adapters-dir&gt;/&lt;id&gt;</c>, else
+    /// <c>&lt;container&gt;/adapters/models/&lt;id&gt;/dynamic-adapters</c>, beside the adapters it was given
+    /// (the model id made safe as a folder name in each).
     /// </summary>
-    public static string RootFor(ServerSettings settings, string id)
+    public static string RootFor(ServerSettings settings, string id, string container) =>
+        settings.DynamicAdapters.Dir is { } dir
+            ? Path.Combine(Path.GetFullPath(dir), AdapterRoutes.Safe(id))
+            : Path.Combine(ModelAdapters.Root(container, id), DynamicAdapterStore.Folder);
+
+    /// <summary>
+    /// <see cref="RootFor"/>, after a store an earlier version kept elsewhere (<c>&lt;model store&gt;/.adapters/&lt;id&gt;</c>,
+    /// or <see cref="DynamicAdapterSettings.FormerRoot"/>) is copied there, when there is none yet. Copied, not moved:
+    /// going back to that version finds its own. One that cannot be copied is used where it is.
+    /// </summary>
+    internal static string OpenRoot(ServerSettings settings, string id, string container)
     {
+        string root = RootFor(settings, id, container);
+        if (settings.DynamicAdapters.Dir is not null || Directory.Exists(root))
+        {
+            return root;
+        }
         string safe = AdapterRoutes.Safe(id);
-        var d = settings.DynamicAdapters;
-        if (d.Dir is { } dir)
+        string? former = new[]
         {
-            return Path.Combine(Path.GetFullPath(dir), safe);
-        }
-        if (settings.ModelStore is { } store)
+            settings.ModelStore is { } store ? Path.Combine(store, AdapterRoutes.FormerFolder, safe, DynamicAdapterStore.Folder) : null,
+            settings.DynamicAdapters.FormerRoot is { } f ? Path.Combine(f, safe) : null,
+        }.FirstOrDefault(d => d is not null && File.Exists(Path.Combine(d, DynamicAdapterStore.RegistryFile)));
+        if (former is null)
         {
-            return Path.Combine(store, AdapterRoutes.AdaptersFolder, safe, DynamicAdapterStore.Folder);
+            return root;
         }
-        string root = d.StateRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", DynamicAdapterStore.Folder);
-        return Path.Combine(root, safe);
+        string partial = root + ".partial";
+        try
+        {
+            if (Directory.Exists(partial))
+            {
+                Directory.Delete(partial, recursive: true);
+            }
+            foreach (string file in Directory.EnumerateFiles(former, "*", SearchOption.AllDirectories))
+            {
+                string to = Path.Combine(partial, Path.GetRelativePath(former, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                File.Copy(file, to);
+            }
+            Directory.Move(partial, root);
+            ServerApp.Log($"{id}: dynamic adapters copied from {former} into the container ({root}); the old folder is no longer used and can be deleted");
+            return root;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            ServerApp.Log($"{id}: dynamic adapters stay in {former}: they could not be copied into the container ({e.Message})");
+            return former;
+        }
     }
 
     /// <summary>Why the model serves no dynamic adapter now (it records only), or null when it serves them.</summary>

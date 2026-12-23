@@ -7,7 +7,7 @@ namespace Amql.Inference.DynamicAdapters;
 
 /// <summary>
 /// The store of dynamically learned adapters and of the candidates (recorded requests and replies) they are trained
-/// from, under one root (the server's is <c>&lt;model-store&gt;/.adapters/&lt;model&gt;/dynamic-adapters</c>):
+/// from, under one root (the server's is <c>&lt;container&gt;/adapters/models/&lt;model&gt;/dynamic-adapters</c>):
 /// <code>
 /// registry.json
 /// adapters/&lt;prefix&gt;/&lt;version&gt;/                     an amql-lora-v1 folder + dynamic.json

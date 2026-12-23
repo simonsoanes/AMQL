@@ -438,7 +438,16 @@ public static class QuantiseContainer
                 string name = Path.GetFileName(dir);
                 if (name != "segments")
                 {
-                    CopyDirectory(dir, Path.Combine(outDir, name));
+                    foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                    {
+                        string relative = Path.GetRelativePath(container.Root, file);
+                        if (Amql.Vindex3.ContainerState.IsModel(relative))
+                        {
+                            string copy = Path.Combine(outDir, relative);
+                            Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+                            File.Copy(file, copy, overwrite: true);
+                        }
+                    }
                 }
             }
             index["authority"] = "derived";
@@ -945,19 +954,6 @@ public static class QuantiseContainer
             _session?.Dispose();
             _store?.Dispose();
             _reader?.Dispose();
-        }
-    }
-
-    private static void CopyDirectory(string from, string to)
-    {
-        Directory.CreateDirectory(to);
-        foreach (var file in Directory.EnumerateFiles(from))
-        {
-            File.Copy(file, Path.Combine(to, Path.GetFileName(file)), overwrite: true);
-        }
-        foreach (var dir in Directory.EnumerateDirectories(from))
-        {
-            CopyDirectory(dir, Path.Combine(to, Path.GetFileName(dir)));
         }
     }
 }

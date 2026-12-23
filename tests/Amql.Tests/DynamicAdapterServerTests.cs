@@ -183,15 +183,29 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
     }
 
     [Fact]
-    public void A_models_store_is_beside_its_adapters_or_where_the_settings_say()
+    public void A_models_store_is_in_its_container_or_where_the_settings_say()
     {
-        string store = Path.Combine(_dir.Path, "store");
-        Assert.Equal(Path.Combine(store, ".adapters", "a_b", "dynamic-adapters"),
-            DynamicAdapterHost.RootFor(new ServerSettings { ModelStore = store }, "a/b"));
+        string container = Path.Combine(_dir.Path, "c");
+        string inside = Path.Combine(container, "adapters", "models", "a_b", "dynamic-adapters");
+        Assert.Equal(inside, DynamicAdapterHost.RootFor(new ServerSettings(), "a/b", container));
+        Assert.Equal(inside, DynamicAdapterHost.RootFor(new ServerSettings { ModelStore = _dir.Path }, "a/b", container + "@3"));
         Assert.Equal(Path.Combine(_dir.Path, "dyn", "a_b"),
-            DynamicAdapterHost.RootFor(new ServerSettings { ModelStore = store, DynamicAdapters = new() { Dir = Path.Combine(_dir.Path, "dyn") } }, "a/b"));
-        Assert.Equal(Path.Combine(_dir.Path, "state", "a_b"),
-            DynamicAdapterHost.RootFor(new ServerSettings { DynamicAdapters = new() { StateRoot = Path.Combine(_dir.Path, "state") } }, "a/b"));
+            DynamicAdapterHost.RootFor(new ServerSettings { DynamicAdapters = new() { Dir = Path.Combine(_dir.Path, "dyn") } }, "a/b", container));
+    }
+
+    [Fact]
+    public void A_store_kept_outside_the_container_is_copied_in_once()
+    {
+        string container = Path.Combine(_dir.Path, "c"), former = Path.Combine(_dir.Path, "store", ".adapters", "m", "dynamic-adapters");
+        Directory.CreateDirectory(Path.Combine(former, "adapters", "p", "v0001"));
+        File.WriteAllText(Path.Combine(former, "registry.json"), "one");
+        File.WriteAllText(Path.Combine(former, "adapters", "p", "v0001", "w"), "weights");
+        var settings = new ServerSettings { ModelStore = Path.Combine(_dir.Path, "store") };
+        string root = DynamicAdapterHost.OpenRoot(settings, "m", container);
+        Assert.Equal(DynamicAdapterHost.RootFor(settings, "m", container), root);
+        Assert.Equal("weights", File.ReadAllText(Path.Combine(root, "adapters", "p", "v0001", "w")));
+        File.WriteAllText(Path.Combine(former, "registry.json"), "two");   // the old build, gone back to, goes on with its own
+        Assert.Equal("one", File.ReadAllText(Path.Combine(DynamicAdapterHost.OpenRoot(settings, "m", container), "registry.json")));
     }
 
     [Fact]
@@ -261,7 +275,8 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
 
     private async Task<Served> Start(DynamicAdapterSettings dynamic, string store, IReadOnlyList<string>? peers, string lm, params (string Id, string? Mode)[] models)
     {
-        var settings = new ServerSettings(DefaultMaxTokens: 8) { ModelStore = store, DynamicAdapters = dynamic, Peers = peers ?? [] };
+        // A folder of its own: the servers of a test serve one container, which would otherwise hold all their stores.
+        var settings = new ServerSettings(DefaultMaxTokens: 8) { ModelStore = store, DynamicAdapters = dynamic with { Dir = Path.Combine(store, "dynamic") }, Peers = peers ?? [] };
         var registry = new ModelRegistry(new LocalModelLoader(warm: false));
         var app = ServerApp.Build(registry, settings);
         app.Urls.Add("http://127.0.0.1:0");
@@ -332,7 +347,7 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
     private static string Reply(JsonObject r) =>
         string.Join(" ", r["choices"]![0]!["logprobs"]!["content"]!.AsArray().Select(t => t!["token"]!.GetValue<string>()));
 
-    private string Root(string id) => DynamicAdapterHost.RootFor(new ServerSettings { ModelStore = Store }, id);
+    private string Root(string id) => DynamicAdapterHost.RootFor(new ServerSettings { DynamicAdapters = new() { Dir = Path.Combine(Store, "dynamic") } }, id, Engine());
 
     private static List<string> CandidateFiles(string root) =>
         Directory.Exists(Path.Combine(root, "candidates"))
@@ -433,13 +448,18 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
             {
                 Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
             }
-            string adapters = Path.GetDirectoryName(root)!;
+            string adapters = ModelAdapters.Root(Engine(), "rec");   // where the uploads go, and a dynamic store by default
+            string beside = Path.Combine(DynamicAdapterHost.RootFor(new ServerSettings(), "rec", Engine()), "keep.txt");
+            Assert.StartsWith(adapters, beside);
+            Directory.CreateDirectory(Path.GetDirectoryName(beside)!);
+            File.WriteAllText(beside, "x");
             Assert.Single(Directory.GetDirectories(adapters, "facts@*"));
             using (var delete = await s.Http.DeleteAsync("/v1/models/rec/adapters/facts"))
             {
                 Assert.True(delete.IsSuccessStatusCode, await delete.Content.ReadAsStringAsync());
             }
             Assert.Empty(Directory.GetDirectories(adapters, "facts@*"));
+            Assert.True(File.Exists(beside));
         }
         Assert.True(File.Exists(marker));
         Assert.True(Directory.Exists(Path.Combine(root, "adapters")));
@@ -1087,8 +1107,8 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
         await using var peer = await Start(settings, Path.Combine(_dir.Path, "peer"), null, lm, ("on", null));
         await using var stranger = await Start(settings, Path.Combine(_dir.Path, "stranger"), null, other, ("on", null));
         await using var head = await Start(settings, Path.Combine(_dir.Path, "head"), [peer.Http.BaseAddress!.ToString().TrimEnd('/'), stranger.Http.BaseAddress!.ToString().TrimEnd('/')], lm, ("on", null));
-        string headRoot = DynamicAdapterHost.RootFor(head.Settings, "on");
-        string peerRoot = DynamicAdapterHost.RootFor(peer.Settings, "on");
+        string headRoot = DynamicAdapterHost.RootFor(head.Settings, "on", Engine());
+        string peerRoot = DynamicAdapterHost.RootFor(peer.Settings, "on", Engine());
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
         var tokenizer = head.Registry.Find("on")!.Host!.Generator!.Tokenizer;
         Seed(head.Registry.Find("on")!.Host!.DynamicAdapters(head.Settings)!, prefix, tokenizer);   // candidates: the head's alone
@@ -1361,9 +1381,9 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
                 [peerMem.Http.BaseAddress!.ToString().TrimEnd('/'), peerDisk.Http.BaseAddress!.ToString().TrimEnd('/')], lm, ("on", null));
             try
             {
-                string headRoot = DynamicAdapterHost.RootFor(head.Settings, "on");
-                string memRoot = DynamicAdapterHost.RootFor(peerMem.Settings, "on");
-                string diskRoot = DynamicAdapterHost.RootFor(peerDisk.Settings, "on");
+                string headRoot = DynamicAdapterHost.RootFor(head.Settings, "on", Engine());
+                string memRoot = DynamicAdapterHost.RootFor(peerMem.Settings, "on", Engine());
+                string diskRoot = DynamicAdapterHost.RootFor(peerDisk.Settings, "on", Engine());
                 var host = head.Registry.Find("on")!.Host!;
                 var dynamic = host.DynamicAdapters(head.Settings)!;
                 var prefix = ScenarioHash.Prefix(DynamicAdapterMemoryTests.System, SecretTools());

@@ -26,9 +26,6 @@ public static class Provisioning
     public const string ManifestName = "amql-manifest.json";
     public const int Version = 1;
 
-    /// <summary>Folders inside a container a backup leaves out (paged-out prompt state belongs to the host).</summary>
-    private static readonly HashSet<string> SkippedFolders = new(StringComparer.OrdinalIgnoreCase) { "kv-cache" };
-
     /// <summary>Two dates closer than this are the same (FAT and some web servers keep 2 s).</summary>
     private static readonly TimeSpan Slack = TimeSpan.FromSeconds(2);
 
@@ -138,7 +135,7 @@ public static class Provisioning
             // version of the same number made on another node): they are compared by content, not size and date
             bool byContent = Directory.Exists(source) && Amql.MicroModel.Hosting.MicroModelContainer.Is(source);
             IEnumerable<(string File, string Rel)> listed = File.Exists(source) ? [(source, rel)]
-                : Directory.Exists(source) ? Walk(source).ToList().Select(f => (f, rel + "/" + Path.GetRelativePath(source, f).Replace('\\', '/')))
+                : Directory.Exists(source) ? Walk(source).Where(f => Amql.Vindex3.ContainerState.Travels(Path.GetRelativePath(source, f))).ToList().Select(f => (f, rel + "/" + Path.GetRelativePath(source, f).Replace('\\', '/')))
                 : throw new IOException($"{source}: not found");
             foreach (var (file, fileRel) in listed)
             {
@@ -198,10 +195,6 @@ public static class Provisioning
         }
         foreach (var dir in Directory.EnumerateDirectories(root))
         {
-            if (SkippedFolders.Contains(Path.GetFileName(dir)))
-            {
-                continue;
-            }
             foreach (var file in Walk(dir))
             {
                 yield return file;

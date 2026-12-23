@@ -483,9 +483,9 @@ mechanical core, 5–6 the loop, 7 the distributed case.
 ### Where things are
 
 Dynamic adapters and their candidates live apart from the adapters people make and
-maintain (`<container>/adapters`, uploads under `<model store>/.adapters/<model>/<name>@<time>`),
+maintain (`<container>/adapters/<name>`, uploads under `<container>/adapters/models/<model>/<name>@<time>`),
 which stay where they are. Each model has one folder, by default
-`<model store>/.adapters/<model>/dynamic-adapters` (`--dynamic-adapters-dir` moves it):
+`<container>/adapters/models/<model>/dynamic-adapters` (`--dynamic-adapters-dir` moves it):
 
 ```
 dynamic-adapters/

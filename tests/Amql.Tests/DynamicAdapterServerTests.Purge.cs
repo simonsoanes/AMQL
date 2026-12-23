@@ -47,9 +47,9 @@ public sealed partial class DynamicAdapterServerTests
         await using var head = await Start(disk, Path.Combine(_dir.Path, "head"), [peer.Http.BaseAddress!.ToString().TrimEnd('/')], lm, ("on", null));
         // A server the head does not know of (as one that was down during the purge), whose own peer is the head.
         await using var late = await Start(disk, Path.Combine(_dir.Path, "late"), [head.Http.BaseAddress!.ToString().TrimEnd('/')], lm, ("on", null));
-        string headRoot = DynamicAdapterHost.RootFor(head.Settings, "on");
-        string peerRoot = DynamicAdapterHost.RootFor(peer.Settings, "on");
-        string lateRoot = DynamicAdapterHost.RootFor(late.Settings, "on");
+        string headRoot = DynamicAdapterHost.RootFor(head.Settings, "on", Engine());
+        string peerRoot = DynamicAdapterHost.RootFor(peer.Settings, "on", Engine());
+        string lateRoot = DynamicAdapterHost.RootFor(late.Settings, "on", Engine());
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
         var tokenizer = head.Registry.Find("on")!.Host!.Generator!.Tokenizer;
         var headDynamic = head.Registry.Find("on")!.Host!.DynamicAdapters(head.Settings)!;

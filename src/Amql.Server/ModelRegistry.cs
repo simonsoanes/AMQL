@@ -455,9 +455,11 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     /// <summary>Lists a model, unloaded, or loaded with <paramref name="loaded"/> (already built by the caller).</summary>
     public ServedModel Add(ConfiguredModel spec, ModelHost? loaded = null)
     {
+        spec = ModelAdapters.With(spec);
         var m = new ServedModel(spec);
         if (loaded is not null)
         {
+            loaded.ContainerFolder = spec.Path;
             Share(loaded);
             m.Host = loaded;
             m.State = ModelState.Loaded;
@@ -484,7 +486,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         var m = Add(spec);
         lock (_models)
         {
-            _startSpecs[spec.Id] = spec;
+            _startSpecs[spec.Id] = m.Spec;
         }
         return m;
     }
@@ -525,6 +527,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         {
             m.Spec = spec;
         }
+        ModelAdapters.Record(spec, onlyIfRecorded: true);   // an adapter folded in or dropped is not run again beside it
         SaveState();
     }
 
@@ -532,10 +535,12 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     /// here or after a restart, runs the same ones and no others.</summary>
     public void Readapt(ServedModel m, ModelHost host)
     {
+        ConfiguredModel spec;
         lock (m.Sync)
         {
-            m.Spec = m.Spec with { Adapters = host.AdapterDirs.ToList(), ExactAdapters = true, Loras = host.LoraSpecs };
+            m.Spec = spec = m.Spec with { Adapters = host.AdapterDirs.ToList(), ExactAdapters = true, Loras = host.LoraSpecs };
         }
+        ModelAdapters.Record(spec);
         SaveState();
     }
 
@@ -555,6 +560,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     /// requests in flight) and the next load uses the new settings. Whether it was added.</summary>
     public async Task<(ServedModel Model, bool Created)> PutAsync(ConfiguredModel spec, CancellationToken cancel)
     {
+        spec = ModelAdapters.With(spec);
         ServedModel? existing;
         lock (_models)
         {
@@ -1247,6 +1253,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
                 };
             }
             host = _loader.Load(spec with { Context = context }, path, cluster is null ? null : cluster.CreateSession);
+            host.ContainerFolder = spec.Path;
             if (cluster is { RunsOnBatchScheduler: true } && host.Generator?.Batch is null)
             {
                 throw new ClusterException("a distributed model is served by the batch scheduler alone, and this one " +

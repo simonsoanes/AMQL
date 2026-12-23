@@ -1146,7 +1146,7 @@ internal static partial class Program
         {
             throw new CliException($"--bake {bakeDir}: the directory is not empty");
         }
-        foreach (var file in Directory.EnumerateFiles(containerDir, "*", SearchOption.AllDirectories))
+        foreach (var file in Amql.Vindex3.ContainerState.ModelFiles(containerDir))
         {
             string target = Path.Combine(bakeDir, Path.GetRelativePath(containerDir, file));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);

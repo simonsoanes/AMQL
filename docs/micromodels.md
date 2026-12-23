@@ -144,14 +144,14 @@ process (`LocalMicroRunner`) or split the agents over frames.
 
 ## Server API
 
-A micromodel is a model like any other on amql-server: a container in `--model-store`, a line in the
+A micromodel is a model like any other on amql-server: a container in the model store, a line in the
 model list, kept in the state file, backed up, provisioned and sent to a peer by the same paths as a
 model of weights. `/amql/micromodels` holds its own operations.
 
 ### In the model store
 
 `POST /amql/micromodels` makes the container `{store}/{key}` and lists it as a model (as `PUT
-/v1/models/{key}` with `"load": true` would); with no `--model-store` it is refused (501). The container:
+/v1/models/{key}` with `"load": true` would). The container:
 
 | File | |
 |---|---|

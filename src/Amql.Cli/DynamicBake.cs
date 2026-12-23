@@ -769,12 +769,12 @@ public static class DynamicBake
     }
 
     /// <summary>The model's id in a store root laid out as the server lays it out
-    /// (<c>&lt;model-store&gt;/.adapters/&lt;model&gt;/dynamic-adapters</c>), else a placeholder.</summary>
+    /// (<c>&lt;container&gt;/adapters/models/&lt;model&gt;/dynamic-adapters</c>), else a placeholder.</summary>
     public static string ModelId(string root)
     {
         string full = Path.GetFullPath(root).TrimEnd('/', '\\');
         string? model = Path.GetDirectoryName(full);
-        return model is not null && Path.GetFileName(Path.GetDirectoryName(model)) == ".adapters" ? Path.GetFileName(model) : "<model>";
+        return model is not null && Path.GetFileName(Path.GetDirectoryName(model)) is "models" or ".adapters" ? Path.GetFileName(model) : "<model>";
     }
 
     private static string Reason(string? why) => why is null ? "skipped" : why.StartsWith("does not render", StringComparison.Ordinal) ? "do not render"

@@ -50,12 +50,15 @@ public static class HfUploader
     public const string Endpoint = "https://huggingface.co";
     private const string LfsJson = "application/vnd.git-lfs+json";
 
-    /// <summary>The files of a folder that are published: all of them, but hidden ones and download state.</summary>
+    /// <summary>The files of a folder that are published: all of them, but hidden ones and download state. An AMQL
+    /// container goes with its adapters and without what a server keeps for itself (<see cref="Amql.Vindex3.ContainerState.Travels"/>).</summary>
     public static IReadOnlyList<(string Path, string Full, long Size)> Files(string dir)
     {
         string root = System.IO.Path.GetFullPath(dir);
+        bool container = File.Exists(System.IO.Path.Combine(root, "index.json"));
         return Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
             .Select(f => (Path: System.IO.Path.GetRelativePath(root, f).Replace('\\', '/'), Full: f))
+            .Where(f => !container || Amql.Vindex3.ContainerState.Travels(f.Path))
             .Where(f => !f.Path.Split('/').Any(part => part.StartsWith('.')))
             .OrderBy(f => f.Path, StringComparer.Ordinal)
             .Select(f => (f.Path, f.Full, new FileInfo(f.Full).Length))

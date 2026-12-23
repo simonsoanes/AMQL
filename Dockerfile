@@ -7,7 +7,8 @@
 #       --model /models/qwen3.5-4b
 #
 # The server listens on 0.0.0.0:8000 (--urls is already given; a later --urls wins).
-# Model containers are mounted under /models; --model-store /models also works.
+# Model containers are mounted under /models, which is then the model store too (sent containers, adapters and training
+# runs are written there); with no --model, give --model-store /models.
 #
 # Provisioned (docs/provisioning.md; e.g. on RunPod, with two environment variables and no command):
 #   docker run --gpus all -p 8000:8000 -e AMQL_PROVISION_URL=https://host/backup -e AMQL_PROVISION_KEY=… \

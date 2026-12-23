@@ -25,7 +25,7 @@ public sealed record ContainerFile(string Path, long Bytes, string FullPath);
 /// bytes as they are read to be sent, so a file is read once, not once to hash and again to send; a
 /// <see cref="TransferHashes"/> shared between servers keeps them, so a later server's send reads nothing extra. Servers are sent to one after the
 /// other: they share this machine's uplink. A container's <c>kv-cache</c> folder (a server's saved prompt state, not
-/// the model) is left out. No UI: both front ends and the tests use it.
+/// the model) is left out, as is the text dynamic adapters may have recorded; its adapters go with it. No UI: both front ends and the tests use it.
 /// </summary>
 public static class ContainerTransfer
 {
@@ -37,9 +37,6 @@ public static class ContainerTransfer
     public static long MaxPieceBytes { get; set; } = 1L << 30;
 
     private const int ReadBlock = 8 << 20;
-
-    /// <summary>Folders at a container's top level that are a server's working state, not the model.</summary>
-    public static readonly IReadOnlySet<string> SkippedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "kv-cache" };
 
     private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)];
 
@@ -68,8 +65,7 @@ public static class ContainerTransfer
         foreach (var f in new DirectoryInfo(root).EnumerateFiles("*", SearchOption.AllDirectories))
         {
             string relative = Path.GetRelativePath(root, f.FullName).Replace('\\', '/');
-            string top = relative.Split('/')[0];
-            if (relative.Contains('/') && SkippedFolders.Contains(top))
+            if (!Amql.Vindex3.ContainerState.Travels(relative))
             {
                 continue;
             }

@@ -48,7 +48,7 @@ sudo scripts/service/install-server-linux.sh --uninstall                        
 |---|---|
 | `/opt/amql-server/bin/` | the release folder (`ROOT`); the one before an upgrade is kept in `bin.previous` |
 | `/etc/amql-server/amql-server.env` | the settings: `AMQL_URLS`, `AMQL_API_KEY`, `AMQL_SERVER_ARGS` (models and any other arguments), `AMQL_CLUSTER_ARGS`, `AMQL_CLUSTER_KEY`. Mode 600, root only (systemd reads it before dropping to the service user). Written once; edit it, then `systemctl restart amql-server` |
-| `/var/lib/amql-server/` | `containers/` (the [model store](#the-model-store)), `state.json` (models [added at run time](#settings-that-survive-a-restart)), `train-runs/` (`DATA`) |
+| `/var/lib/amql-server/` | `containers/` (the [model store](#the-model-store)), `state.json` (models [added at run time](#settings-that-survive-a-restart)) (`DATA`). Training runs are in `containers/.train-runs/` |
 
 - **Models:** without `MODELS` the server starts empty; models put with `PUT /v1/models/{id}` or sent to the
   store are kept in the state file, so they come back after a restart. The service user (`amql`, added to
@@ -176,14 +176,23 @@ number of callers; without it `gpus` is empty. The endpoint needs the API key wh
 
 ## The model store
 
-`--model-store DIR` (or `AMQL_MODEL_STORE`) gives the server a folder of containers that another machine can
-list, send to and delete from over HTTP, so a server can be given a model without a share or a copy by hand.
-AMQL Studio's *Send to remote servers* uses it. Without a store these routes answer 501 `no_model_store`. They
+The model store is a folder of containers that another machine can list, send to and delete from over HTTP, so a
+server can be given a model without a share or a copy by hand. AMQL Studio's *Send to remote servers* uses it.
+It is on by default: the folder the first model's container is in (`--model D:\models\qwen` makes it
+`D:\models`), else `containers` beside the `--state` file, else `%LOCALAPPDATA%/amql/containers`.
+`--model-store DIR` (or `AMQL_MODEL_STORE`) names another. The server prints which it uses as it starts. Servers
+that serve containers of one folder share the store: an update sent to one can delete a superseded version
+another still serves, so give each its own, or `--model-store`, where that matters. The routes
 change the host's disk, so they follow the model routes' rule: the API key when one is set and, with none,
 callers on this machine only (403 `management_needs_api_key`).
 
 The store also holds [micromodels](micromodels.md#in-the-model-store) (`POST /amql/micromodels` makes one
 there): their containers are listed with `kind: "micromodel"` and travel, back up and provision like any other.
+
+A container is sent, backed up and published to Hugging Face with its adapters: the built-in ones and those
+[added to a model](#where-added-adapters-are-kept), which run on the other machine as they did here under the same
+model id. What stays behind is its `kv-cache/` and the text a dynamic adapter store recorded from requests and
+replies. An export to a Hugging Face checkpoint or GGUF has no adapters in it.
 
 | Route | Body | Does |
 |---|---|---|
@@ -348,8 +357,10 @@ retain it first if it may be wanted again. 409 `container_not_served` when no mo
 
 Training runs are on by default: a remote client (AMQL Studio's Train page, *Run on* a server) may run
 `amql-cli train` here, over `/amql/training` (routes, shapes and checks in [remote-training.md](remote-training.md)). Each run
-lives in `DIR/<name>/`, where `DIR` is `--train-runs DIR`, else `train-runs` beside the `--state` file, else
-`%LOCALAPPDATA%/amql/train-runs` (made at the first run); containers are named by their `--model-store` folder, never by path; the client's
+lives in `DIR/<name>/`, where `DIR` is `--train-runs DIR`, else `.train-runs` in the [model store](#the-model-store) (made at the first run). Runs in
+the folder older versions used (`train-runs` beside the `--state` file or in `%LOCALAPPDATA%/amql`) stay there, and
+the server says so as it starts; `--train-runs` goes on with them. Containers are named by their folder in the model
+store, never by path; the client's
 options pass an allow-list and the server alone chooses `--data/--eval/--out`. One run at a time (409
 `training_busy`). The child is amql-cli (`AMQL_CLI`, else beside the server, else PATH) at below-normal
 priority, killed with the server (a job object on Windows), so an interrupted run resumes from its
@@ -1760,10 +1771,30 @@ unloading it, so what it knows can be adjusted as it is learned. The routes are 
 
 `kind` is `entail` or `lora`; left out, a folder with `adapter_config.json` and `adapter_model.safetensors` is a
 LoRA and any other an Entail adapter. A name means one adapter: putting a LoRA under the name of an Entail adapter
-takes that one away, and the other way round. A zip is kept in the model store (`--model-store`) under
-`.adapters/{id}/{name}@{time}`, a folder per upload, so the adapter it replaces is never overwritten under a reply
-still running it; uploads the model no longer runs are deleted. A folder named by `path` or `store` must be called
+takes that one away, and the other way round. A zip is kept [in the model's container](#where-added-adapters-are-kept),
+a folder per upload, so the adapter it replaces is never overwritten under a reply still running it; uploads the
+model no longer runs are deleted. A folder named by `path` or `store` must be called
 as the adapter is, since its folder's name is all a later load has to go by.
+
+#### Where added adapters are kept
+
+In the container, all under `adapters/`:
+
+| Path | What |
+|---|---|
+| `adapters/{name}/` | the built-in adapters: `index.json` lists them and every model of the container runs them |
+| `adapters/models/{id}/{name}@{time}/` | the adapters added to model `{id}` over these routes |
+| `adapters/models/{id}/active.json` | which of them, and of the built-in ones, that model runs, in order, with each LoRA's weight |
+| `adapters/models/{id}/dynamic-adapters/` | its [dynamic adapters](#dynamic-adapters) |
+
+So a model started from the container under the same id runs what it ran before, on this machine or another, with
+no state file. Settings that name `adapters` or `loras` (a flag, `--config`, `--state`, a `PUT`) win over
+`active.json`, and it is passed over when the container now holds another model. An adapter run from a folder outside
+the container (`path`) is not recorded there. The versions of a container (`name@2`) share the one folder, in
+`name`, so an update keeps the adapters. An operation that writes a container of other weights (quantise, prune,
+fold, bake) does not copy them. A container that cannot be written to refuses an upload with 409
+`container_not_writable`. Adapters earlier versions kept in the model store's `.adapters/{id}/` go on running from
+there until they are replaced.
 
 Each entry carries `sha256`, the identity of the adapter's files as loaded, and `revision`, the parsed content of
 the folder's `revision.json` (null when it is absent or not valid JSON; a bad file never fails the list). The hash
@@ -1838,8 +1869,8 @@ patched shared expert would be rounded too.
 
 **Hugging Face PEFT LoRAs** (`adapter_config.json` with `"peft_type": "LORA"` and `adapter_model.safetensors`)
 are converted to `amql-lora-v1` for the model's weights before they are added: a zip upload in its own folder, a
-folder named by `path` or `store` into a new folder under the model store's `.adapters/{id}/` (the source is left
-as it was; without a model store it is refused, convert it first). Each module's weight name
+folder named by `path` or `store` into a new folder [in the container](#where-added-adapters-are-kept) (the source is
+left as it was). Each module's weight name
 (`model.layers.3.self_attn.q_proj.weight`) is matched to the stored tensor whose name is its longest dotted suffix
 (`3.self_attn.q_proj.weight`) at B's rows × A's columns; a module that matches none, or several objects equally,
 is refused with 400 `invalid_adapter` rather than guessed. The scale is PEFT's: `lora_alpha / r`, or
@@ -1868,8 +1899,7 @@ behaves exactly as before.
 every model of every peer whose `container` equals this model's — the container identity the fingerprint
 rests on, reported by `GET /v1/models/{id}` and each entry of `GET /v1/models` (an unloaded model's is read
 from its path; null when that cannot be read). Two models serve the same container exactly when these are
-equal and not `none/none`. The PUT sends the adapter's folder as a zip (the upload form the route takes, so
-the peer needs `--model-store`), with the same name, kind, weight and `when`/`within_s`; the DELETE is the
+equal and not `none/none`. The PUT sends the adapter's folder as a zip (the upload form the route takes), with the same name, kind, weight and `when`/`within_s`; the DELETE is the
 same call on the peer. Every call goes with `?peers=none`, so a peer does not propagate again, under this
 server's API key (the cluster shares one, as `/amql/update` assumes). Peers are contacted in parallel, each
 with a timeout of 120 s plus `within_s`, and one line per peer is logged.
@@ -1954,7 +1984,7 @@ It is off by default, and the adapters people maintain (`adapters`, `loras`, the
 | Setting | Default | Meaning |
 |---|---|---|
 | `--dynamic-adapters off\|record\|on\|auto` | `off` | `record` keeps candidates; `on` also serves active versions; `auto` also bakes a prefix by itself (below). Per model: `"dynamic_adapters"` in its settings (as `thinking_budget`), which wins over the flag |
-| `--dynamic-adapters-dir DIR` | — | each model's store is `DIR/{id}` |
+| `--dynamic-adapters-dir DIR` | in the container | each model's store is `DIR/{id}` |
 | `--dynamic-candidates memory\|disk` | `memory` | where candidates and the prompts they came with are kept: in memory only, for limited times, or on disk ([What is kept, and where](#what-is-kept-and-where)). Per model: `"dynamic_candidates"` |
 | `--dynamic-collect-after N` | 20 | the requests a prefix (system prompt and tools) is seen in before anything of it is kept beyond its hash and a count. Per model: `"dynamic_collect_after"` |
 | `--dynamic-candidate-minutes M` | 30 | in memory, how long a candidate is kept after it was recorded |
@@ -1964,9 +1994,11 @@ It is off by default, and the adapters people maintain (`adapters`, `loras`, the
 | `--dynamic-bake-after N` | 200 | in `auto` mode, the candidates a prefix records (and in memory holds) between two bakes the server starts by itself |
 | `--dynamic-bake-share F` | 0.2 | the most of the device's time a bake on the server takes while requests are running or waiting (above 0, at most 1); idle, it runs back to back |
 
-**Where it is kept.** A model's store is `DIR/{id}` with `--dynamic-adapters-dir`; else, with a model store,
-`.adapters/{id}/dynamic-adapters` beside the uploaded adapters (the adapter routes never list or sweep it); else
-`dynamic-adapters/{id}` beside the state file (or under the user's local application data). In it, `counts/` holds
+**Where it is kept.** A model's store is `DIR/{id}` with `--dynamic-adapters-dir`, else `adapters/models/{id}/dynamic-adapters` in
+its container, beside the [adapters added to it](#where-added-adapters-are-kept) (the adapter routes never list or
+sweep it). A store an earlier version kept elsewhere is copied there the first time. Two servers that serve one
+container under one id would share it: give one of them `--dynamic-adapters-dir`. The baked versions go with the
+container when it is sent, backed up or published; the candidates, counts and logs do not. In it, `counts/` holds
 each prefix's count of requests, `adapters/{prefix}/v0001…` the baked versions, `registry.json` the state of each
 version: `active` (served), `previous` (the active one before it), `ready` (verified, kept, not served until
 activated) or `rejected`; and with `--dynamic-candidates disk` only, `candidates/` holds the recorded replies by

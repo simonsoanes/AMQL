@@ -807,7 +807,7 @@ public static class CommandCatalog
         new("dynamic-adapters status", CatTraining, "Show a model's dynamically learned adapters: each prefix's tools, active version and the call scenarios seen.", new[]
         {
             Pos("root", "dynamic-adapters dir", EditorKind.Directory,
-                "The model's dynamic-adapters folder, as the server prints it (<model-store>/.adapters/<model>/dynamic-adapters). Empty with --server.", required: false),
+                "The model's dynamic-adapters folder, as the server prints it (<container>/adapters/models/<model>/dynamic-adapters). Empty with --server.", required: false),
             Opt("server", "--server", EditorKind.Text, "", "A running server's URL (http://host:port): its state of the model's dynamic adapters instead of a folder's."),
             Opt("model", "--model", EditorKind.Text, "", "With --server: the model's id on the server."),
             Opt("apiKey", "--api-key", EditorKind.Text, "", "With --server: the server's API key, when it has one."),

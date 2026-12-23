@@ -3579,7 +3579,7 @@ internal static partial class Program
                               [--weights f32|stored: the frozen weights resident in f32, or as stored (lean); by default f32 when it fits the memory budget]
                               [--device: the forward pass on the device engine, as a server runs it]
               amql-cli dynamic-adapters status <dynamic-adapters-dir> [--json]
-                              (each prefix's tools, active version and scenarios seen; the folder is the one the server prints, <model-store>/.adapters/<model>/dynamic-adapters)
+                              (each prefix's tools, active version and scenarios seen; the folder is the one the server prints, <container>/adapters/models/<model>/dynamic-adapters)
               amql-cli dynamic-adapters status --server <url> --model <id> [--api-key <key>] [--json]
                               (the same from a running server, with whether it serves each version and its running or last bake)
               amql-cli dynamic-adapters bake <container-dir> --root <dynamic-adapters-dir> [--prefix <hash>] [--min-seen 20] [--holdout 0.2]

@@ -35,7 +35,7 @@
 #   $CONFIG_DIR/amql-server.env   the settings (written once; edit, then systemctl restart $SERVICE)
 #   $DATA/containers/             the model store (/amql/containers)
 #   $DATA/state.json              models added and loaded at run time, applied at the next start
-#   $DATA/train-runs/             training runs (/amql/training)
+#   $DATA/containers/.train-runs/ training runs (/amql/training)
 set -euo pipefail
 
 ROOT="${ROOT:-/opt/amql-server}"

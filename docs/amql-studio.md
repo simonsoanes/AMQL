@@ -195,8 +195,8 @@ machine's own server is unaffected: it can still be started, stopped, given mode
 before.
 
 The remote server must listen on the network and, to be changed from here, have an API key: with none, a
-server lets only its own machine manage it (it can still be watched). Give it `--model-store <folder>` to send
-models to it. For example:
+server lets only its own machine manage it (it can still be watched). Models sent to
+it go in the folder its own containers are in; `--model-store <folder>` names another. For example:
 
 ```powershell
 amql-server --urls http://0.0.0.0:8000 --api-key <key> --model-store D:\models --cluster-listen 0.0.0.0:7100
