@@ -20,7 +20,7 @@ public sealed partial class GpuEngine
     public long SharedWeightBytes { get; private set; }
     private Owners? _pageReaders;
     public bool SharesLiveWeights => (_pageReaders is { } pages && Volatile.Read(ref pages.Count) > 1) ||
-        _owners.Values.Any(o => Volatile.Read(ref o.Count) > 1);
+        _owners.Values.Any(o => Volatile.Read(ref o.Count) > 1) || _pinOwners.Values.Any(o => Volatile.Read(ref o.Count) > 1);
 
     internal long EstimateGenerationBytes(WeightPatch? next)
     {
@@ -33,6 +33,11 @@ public sealed partial class GpuEngine
             else if (_mapExperts && _builtStore is not null && ExpertPages.Contains(s.Result.Ptr) &&
                 s.Result.Type == NVFP4 && PageChanges(s, new WeightLoader(_builtStore, next), changed) is { } pages)
                 extra -= s.Allocs.Sum(a => a.Bytes) - pages.Dirty.Count * ExpertPages.Block;
+        }
+        // An n-gram table on the device whose rows stay as they are is read from this engine too (SharedTable).
+        foreach (var table in _layers.Select(l => l.Ngram).OfType<NgramDevice>())
+        {
+            if (!table.OnHost && !table.Op.Shards.Any(changed.Contains)) extra -= table.DeviceTables.Sum(t => t.Bytes);
         }
         return Math.Max(0L, extra);
     }
@@ -61,6 +66,39 @@ public sealed partial class GpuEngine
                 plan.Dirty.Add(at);
         }
         return plan;
+    }
+
+    /// <summary>An expert stack as the engine this generation is made beside holds it on its device, when it is that
+    /// engine's leaf <paramref name="index"/>; null otherwise (no such engine, another leaf there, or a stack it
+    /// keeps in host memory).</summary>
+    private WeightScope? ParentStack(int index, IReadOnlyList<(OperandRef Operand, int Rows)> parts)
+    {
+        if (_parentWeights is not { } parent || index >= parent._scopes.Count)
+        {
+            return null;
+        }
+        var old = parent._scopes[index];
+        return old.Matrix is not null && old.Allocs.Count != 0 && old.ExpertRows is { } rows && rows.SequenceEqual(parts) ? old : null;
+    }
+
+    /// <summary>What this generation holds of its own of a stack shared with <see cref="ParentStack"/>: nothing when
+    /// no weight in it changed, the blocks that differ when it is mapped; null when it would be built whole.</summary>
+    private long? GenerationStackBytes(WeightScope old, WeightLoader weights)
+    {
+        if (_parentWeights is not { } parent || _changedWeights is not { } changed)
+        {
+            return null;
+        }
+        if (!old.Reads.Overlaps(changed))
+        {
+            return 0;
+        }
+        // Four-bit codes only, as EstimateGenerationBytes counts them: finding a BF16 stack's changes reads its
+        // weights, which here would be a read outside the stack's own build (it is still shared when it is built).
+        return _mapExperts && old.Result.Type == NVFP4 && ExpertPages.Contains(old.Matrix!.Ptr) &&
+               parent.PageChanges(old, weights, changed) is { } pages
+            ? pages.Dirty.Count * ExpertPages.Block
+            : null;
     }
 
     private unsafe DeviceMatrix? ShareLeaf(WeightScope scope, WeightLoader weights)

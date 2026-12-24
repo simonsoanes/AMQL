@@ -57,6 +57,13 @@ public sealed partial class GpuEngine
         public bool OnHost { get; set; }                  // read by the host each pass (steps uncaptured)
         public int WType { get; set; } = -1;              // the rows' form (amqe_ngram_row_bytes): 0 BF16, 1 f32, 5 Q8, 6 NVFP4
         public string Placement { get; set; } = "";       // where the table went, for the load report
+        // What a later generation of the same weights reads the table from instead of loading it again
+        // (GpuEngine.NgramPlace.cs): the shards' addresses, the device allocations or pinned host blocks under them
+        // and the rows each was loaded with.
+        public IntPtr[] Addresses { get; set; } = [];
+        public (IntPtr Ptr, long Bytes)[] DeviceTables { get; set; } = [];
+        public IntPtr[] PinnedTables { get; set; } = [];
+        public long[] ShardRows { get; set; } = [];
         public long TokBytes { get; init; }               // (n-1) ints
         public long ConvBytes { get; init; }              // (kernel-1)·n · width floats
         public int N { get; init; }

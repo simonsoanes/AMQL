@@ -101,11 +101,70 @@ public sealed partial class GpuEngine
             // not change the speed. So with the stored form asked for and pinning on auto, a table
             // that fits nowhere as stored tries Q8, then NVFP4, before that slow path.
             var forms = format == "stored" && NgramPin == "auto" ? new[] { stored, NgQ8, NgNvfp4 } : new[] { requested };
+            if (SharedTable(ng, layers.IndexOf(ng), weights, forms))
+            {
+                continue;
+            }
             if (!forms.Any(f => Placed(ng, weights, f, unified)))
             {
                 HostRead(ng, weights, storedSize);
             }
         }
+    }
+
+    // Pinned tables read by more than one generation, as _owners counts device allocations (GpuEngine.Generation.cs).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, Owners> _pinOwners = new();
+
+    /// <summary>A generation made beside a serving engine (GpuEngine.Generation.cs) reads that engine's table where
+    /// the new weights leave its rows as they were: the same allocations, counted, so nothing is read from the
+    /// container or held twice. False when there is no such engine, the rows changed, or its table is in a form
+    /// this engine would not have chosen (or read by the host each pass).</summary>
+    private bool SharedTable(NgramDevice ng, int index, WeightLoader weights, int[] forms)
+    {
+        if (_parentWeights is not { } parent || _changedWeights is not { } changed)
+        {
+            return false;
+        }
+        var tables = parent._layers.Where(l => l.Ngram is not null).Select(l => l.Ngram!).ToList();
+        if (index < 0 || index >= tables.Count)
+        {
+            return false;
+        }
+        var old = tables[index];
+        var shards = ng.Op.Shards;
+        if (old.OnHost || old.Addresses.Length != shards.Count || old.RowWidth != ng.RowWidth || !forms.Contains(old.WType) ||
+            !old.Op.Shards.SequenceEqual(shards) || shards.Any(changed.Contains) ||
+            !old.ShardRows.SequenceEqual(shards.Select(s => weights.Rows.RowsOf(s))))
+        {
+            return false;
+        }
+        foreach (var (ptr, bytes) in old.DeviceTables)
+        {
+            var owner = parent._owners.GetOrAdd(ptr, static _ => new Owners());
+            if (!_owners.TryAdd(ptr, owner)) throw new InvalidOperationException("Duplicate shared n-gram table allocation.");
+            Interlocked.Increment(ref owner.Count);
+            _allocations.Add(ptr);
+            _weightAllocations.Add((ptr, bytes));
+            _builtBytes += bytes;
+            SharedWeightBytes += bytes;
+        }
+        foreach (var host in old.PinnedTables)
+        {
+            var owner = parent._pinOwners.GetOrAdd(host, static _ => new Owners());
+            if (!_pinOwners.TryAdd(host, owner)) throw new InvalidOperationException("Duplicate shared n-gram table block.");
+            Interlocked.Increment(ref owner.Count);
+            _ngPinned.Add(host);
+        }
+        UploadPointersTo(ng.Tables, old.Addresses);
+        Check(Native.amqe_sync(_engine), "ngram table");
+        ng.WType = old.WType;
+        ng.OnHost = false;
+        ng.Placement = old.Placement;
+        ng.Addresses = old.Addresses;
+        ng.DeviceTables = old.DeviceTables;
+        ng.PinnedTables = old.PinnedTables;
+        ng.ShardRows = old.ShardRows;
+        return true;
     }
 
     /// <summary>The table in form <paramref name="type"/> on the device, or pinned in host
@@ -180,6 +239,7 @@ public sealed partial class GpuEngine
         var hosts = new List<IntPtr>();
         IntPtr staging = IntPtr.Zero, quantised = IntPtr.Zero;
         var allocated = new List<IntPtr>();
+        var kept = new List<(IntPtr Ptr, long Bytes)>();
         try
         {
             long most = shards.Max(s => weights.Rows.RowsOf(s));
@@ -195,6 +255,7 @@ public sealed partial class GpuEngine
                 {
                     dst = Alloc(bytes);
                     allocated.Add(dst);
+                    kept.Add((dst, bytes));
                     ReadShard(weights, shards[s], rows, ng.RowWidth, type, dst);
                     tables[s] = dst;
                     continue;
@@ -220,6 +281,7 @@ public sealed partial class GpuEngine
                     {
                         dst = Alloc(bytes);
                         allocated.Add(dst);
+                        kept.Add((dst, bytes));
                         tables[s] = dst;
                     }
                     Check(NgramNative.amqe_ngram_quantise(_engine, staging, dst, rows, ng.RowWidth, type), "ngram quantise");
@@ -240,6 +302,10 @@ public sealed partial class GpuEngine
             UploadPointersTo(ng.Tables, tables);
             ng.WType = type;
             ng.OnHost = false;
+            ng.Addresses = tables;
+            ng.DeviceTables = kept.ToArray();
+            ng.PinnedTables = hosts.ToArray();
+            ng.ShardRows = shards.Select(s => weights.Rows.RowsOf(s)).ToArray();
             _ngPinned.AddRange(hosts);
             hosts.Clear();
             allocated.Clear();
@@ -303,7 +369,11 @@ public sealed partial class GpuEngine
     {
         foreach (var h in _ngPinned)
         {
-            Native.amqe_host_free(h);
+            // A block another generation still reads stays until the last of them lets go.
+            if (!_pinOwners.TryRemove(h, out var owner) || Interlocked.Decrement(ref owner.Count) == 0)
+            {
+                Native.amqe_host_free(h);
+            }
         }
         _ngPinned.Clear();
     }

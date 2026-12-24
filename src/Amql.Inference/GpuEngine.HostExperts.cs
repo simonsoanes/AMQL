@@ -140,8 +140,23 @@ public sealed partial class GpuEngine
         // When some stacks will be on the host, room for one layer's pair of them on the device too:
         // the staging a prompt chunk copies them into (StagedStack).
         var needs = pending.Select(EstimateStackBytes).ToArray();
+        // Beside the engine this generation was made from (GpuEngine.Generation.cs), a stack that engine holds on
+        // its device takes only what differs: placed by its whole size it would go to host memory for want of room
+        // the generation never needs, and be read from the container again.
+        var twins = pending.Select((stack, i) => ParentStack(_scopes.Count + i, stack.Parts)).ToArray();
+        var shared = new bool[pending.Count];
+        for (int i = 0; i < pending.Count; i++)
+        {
+            if (twins[i] is { } twin && GenerationStackBytes(twin, pending[i].Weights) is { } own)
+            {
+                // Whether the generation as a whole has room is the caller's to say (EstimateGenerationBytes): the
+                // reserve below is kept free of whole stacks, and the engine beside this one already fills it.
+                needs[i] = own;
+                shared[i] = true;
+            }
+        }
         long sum = needs.Sum();
-        bool allFit = ExpertPlacement == "device" || unified ||
+        bool allFit = ExpertPlacement == "device" || unified || shared.All(x => x) ||
                       (ExpertPlacement != "host" && sum <= DeviceMemory().Free - reserve && (cap is not { } c0 || WeightBytes + sum <= c0));
         // Short of room, a drafter's stacks stored at 16 bits beside a trunk stored at 4 bits are
         // quantised to NVFP4 as they load (to nearest): a quarter of the memory and of the bus, and
@@ -165,7 +180,7 @@ public sealed partial class GpuEngine
         {
             var p = pending[i];
             long need = needs[i];
-            bool onDevice = unified || ExpertPlacement == "device" || hostFull;
+            bool onDevice = unified || ExpertPlacement == "device" || hostFull || shared[i];
             if (!onDevice && ExpertPlacement != "host")
             {
                 long free = DeviceMemory().Free;
@@ -186,6 +201,10 @@ public sealed partial class GpuEngine
             DeviceMatrix built;
             long before = _builtBytes;
             _stackFormat = quantiseDrafter && p.Drafter && !FourBitStored(p) ? GpuWeightFormat.Nvfp4 : null;
+            if (shared[i] && twins[i] is { } held)
+            {
+                _stackFormat = held.StackFormat;   // the form it is shared in
+            }
             if (onDevice)
             {
                 built = Stack(p.Weights, p.Cols, p.Parts);

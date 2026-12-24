@@ -53,7 +53,8 @@ public sealed partial class GpuEngine
         internal static nint Map(long bytes, nint parent, HashSet<long>? dirty)
         {
             int device;
-            if (Api.Value is not { } d || d.Device(&device) != 0) return 0;
+            // The driver's calls act on the calling thread's context: bind the device as every native call does.
+            if (Api.Value is not { } d || Native.amqe_free(IntPtr.Zero) != 0 || d.Device(&device) != 0) return 0;
             var prop = new Prop { Type = 1, Location = 1, Device = device };
             var access = new Access { Location = 1, Device = device, Flags = 3 };
             long unit;
@@ -94,6 +95,9 @@ public sealed partial class GpuEngine
         internal static bool Free(nint ptr)
         {
             if (!Sizes.TryRemove(ptr, out long size)) return false;
+            // On whichever thread lets go of the engine: without the device bound the driver refuses, and the
+            // blocks would stay held with nothing left that names them.
+            Native.amqe_free(IntPtr.Zero);
             Drop(Api.Value!, ptr, size, size);
             return true;
         }
