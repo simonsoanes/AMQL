@@ -46,6 +46,7 @@ internal sealed partial class BatchScheduler
     internal void GuestTurn(Action work, double share = 1.0) => Guest(() => Device(() =>
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        using var beside = Governor.BatchRunning();   // tokens beside it are not the batch's own pace
         try
         {
             work();

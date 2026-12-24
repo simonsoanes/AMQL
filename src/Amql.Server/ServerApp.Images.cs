@@ -52,6 +52,7 @@ internal sealed class NativeImageBackend : IImageBackend, IDisposable
         _model.ValidateSize(width, height);
         return Task.Run(() =>
         {
+            using var demand = Amql.Inference.Scheduling.GpuGovernor.Shared.Open(Amql.Inference.Scheduling.GpuWork.Interactive);
             var rgb = _model.Generate(request.Prompt, width, height, request.Seed ?? Random.Shared.Next(), cancel);
             return Amql.Inference.PngOutput.Encode(rgb, cancel);
         }, cancel);

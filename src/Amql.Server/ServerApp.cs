@@ -2208,7 +2208,7 @@ public static partial class ServerApp
         void Write(string? eventName, JsonObject data) =>
             channel.Writer.TryWrite((eventName is null ? "" : $"event: {eventName}\n") + $"data: {data.ToJsonString(Json)}\n\n");
 
-        await model.Gate.WaitAsync(ctx.RequestAborted);
+        await model.EnterAsync(ctx.RequestAborted);
         var running = Task.Run(() =>
         {
             try
@@ -2225,7 +2225,7 @@ public static partial class ServerApp
             }
             finally
             {
-                model.Gate.Release();
+                model.Exit();
             }
         });
 

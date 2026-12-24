@@ -5,6 +5,7 @@ using Amql.Cli;
 using Amql.Entail;
 using Amql.Hf;
 using Amql.Inference;
+using Amql.Inference.Scheduling;
 using Amql.Vindex3;
 
 namespace Amql.Server;
@@ -92,12 +93,35 @@ public sealed partial class ModelHost : IDisposable
     /// <summary>Takes <see cref="Gate"/> for one request. A speech or transcription model on the shared device
     /// goes ahead of models waiting their turn (<see cref="Amql.Inference.Distributed.TpDeviceGate.EnterUrgentAsync"/>):
     /// someone is listening for it, while a chat model's reply only pauses between its steps or prompt slices.</summary>
-    public Task EnterAsync(CancellationToken cancel) =>
-        Urgent ? DeviceTurns.EnterUrgentAsync(cancel) : Gate.WaitAsync(cancel);
+    public async Task EnterAsync(CancellationToken cancel)
+    {
+        // A batching model's scheduler tells the governor of each reply itself.
+        var demand = !SharesDevice ? null : GpuGovernor.Shared.Open(
+            Urgent ? GpuWork.Speech : GpuWork.Interactive);
+        try
+        {
+            await (Urgent ? DeviceTurns.EnterUrgentAsync(cancel) : Gate.WaitAsync(cancel));
+        }
+        catch
+        {
+            demand?.Dispose();
+            throw;
+        }
+        if (demand is not null)
+        {
+            _demand = demand;   // one holder at a time: the device gate is held from here to Exit
+        }
+    }
+
+    private GpuDemand? _demand;
 
     /// <summary>Gives back what <see cref="EnterAsync"/> took.</summary>
     public void Exit()
     {
+        if (SharesDevice)
+        {
+            Interlocked.Exchange(ref _demand, null)?.Dispose();
+        }
         if (Urgent)
         {
             DeviceTurns.ExitUrgent();
@@ -2836,7 +2860,6 @@ internal sealed partial class BatchScheduler : IDisposable
     private readonly long _freeAfterLoad;   // device memory free once the model was on it (auto reserve)
     private readonly long _memoryTotal;
     private readonly bool _unifiedMemory;
-    private KvBounds Bounds => _paging.BoundsFor(_memoryTotal, _unifiedMemory, _freeAfterLoad);
     // Replies holding a sequence, over every model of the process: the active work the reserve is kept for.
     private static int s_working;
     private KvPageStore? _store;
@@ -2983,6 +3006,7 @@ internal sealed partial class BatchScheduler : IDisposable
     {
         if (FrozenBorrowed)
             throw new ApiException(409, "Training is using frozen weights. Retry after the run pauses or finishes.", code: "training_busy");
+        using var publishing = Governor.Hold(GpuHold.Publication, 0);   // batch work waits until the weights are in place
         if (_engine.IsDistributed)
         {
             return SwapAcrossNodes(weights, applied);
@@ -3017,9 +3041,11 @@ internal sealed partial class BatchScheduler : IDisposable
         }
         GpuEngine.StagedWeights? staged = null;
         string? why = null;
-        long need = _engine.WeightBytes, free = GpuEngine.DeviceMemory().Free;
+        long need = _engine.WeightBytes;
+        using var aside = SetAside(need);
+        long free = GpuEngine.DeviceMemory().Free;
         // Room for a second copy beside what active work needs: built beside, put in place in one short turn.
-        if (free - need > Math.Max(512L << 20, Bounds.Floor))
+        if (free - need > Math.Max(512L << 20, OwnBounds.Floor))
         {
             try
             {
@@ -3163,6 +3189,7 @@ internal sealed partial class BatchScheduler : IDisposable
         PrefixArrived(job);   // BatchScheduler.Prefixes.cs
         PeerArrived(job);     // BatchScheduler.Peers.cs
         run.Trace?.Queued();
+        using var demand = job.Demand = Opened(run);
         _waiting.Add(job);
         return job.Done.Task.GetAwaiter().GetResult();
     }
@@ -3211,6 +3238,10 @@ internal sealed partial class BatchScheduler : IDisposable
                 {
                     continue;
                 }
+                if (_pacedFrom == 0)
+                {
+                    PaceFromHere();
+                }
                 // A reply waiting for rows to fork its answers into goes before new requests.
                 var joining = new List<Job>();
                 while (_awaitingRoom.Count == 0 && TakeWaiting(active.Concat(joining).ToList(), out var waiting))
@@ -3220,6 +3251,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 if (joining.Count > 0)
                 {
                     AdmitTogether(joining, active);
+                    PaceFromHere();
                 }
 
                 if (active.Count == 1 && !active[0].Run.WantsContrast && MayDraft(together: false) != (false, false) && !Waiting)
@@ -3250,6 +3282,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             finally
             {
+                Paced(active);
                 ExitIteration(active.Count > 0 || _awaitingRoom.Count > 0 || _deferred is not null);
             }
         }
@@ -3719,6 +3752,8 @@ internal sealed partial class BatchScheduler : IDisposable
             var logits = Device(() => _engine.PrefillMany(seqs, prompts, (j, n) => group[members[j]].Job.Run.Trace?.Read(n)));
             for (int j = 0; j < members.Count; j++)
             {
+                var read = group[members[j]];
+                read.Job.Demand?.Reading(read.Prompt.Length - read.Job.Seq!.Position);
                 result[members[j]] = logits[j];
             }
             if (members.All(s => group[s].Job.Seq!.Position >= to[s]))
@@ -3731,11 +3766,13 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             ServeKeptWork();   // a peer waiting for a kept state does not wait for the whole prompt
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            PaceFromHere();
             while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
             {
                 try
                 {
                     StepAll(active);
+                    Paced(active);
                 }
                 catch (Exception e)
                 {
@@ -3920,6 +3957,8 @@ internal sealed partial class BatchScheduler : IDisposable
             // This reply is active work now: what is kept beside it gives the reserve back before its prompt is read.
             TrimToBudget();
             Reserve(seqNow, prompt.Length + 1, plannedLength);
+            job.Demand?.Reading(prompt.Length - reused);
+            job.Demand?.Needs(_engine.GrowthBytes(seqNow, (int)Math.Min(plannedLength + 1, int.MaxValue)));
             if (prompt.Length - reused >= ReuseMissWorthLogging)
             {
                 _log?.Invoke($"kv: reused {reused} of {prompt.Length} prompt tokens; " + (keptCount == 0 ? "nothing was kept"
@@ -4035,6 +4074,7 @@ internal sealed partial class BatchScheduler : IDisposable
         AdmitWithout(job, active, plannedLength);
         job.Prior = prior;
         job.Run.Begin(() => logits, verdict, prior);
+        job.Demand?.Answers();
         HiddenFor(job, firstHidden);
         BeginWithout(job);
         active.Add(job);
@@ -4092,6 +4132,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 _readRowsPerSecond = n / Math.Max(1e-3, System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
             }
             job.Run.Trace?.Read(seq.Position - at);
+            job.Demand?.Reading(prompt.Length - seq.Position);
             if (seq.Position >= to)
             {
                 return logits;
@@ -4102,11 +4143,13 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             ServeKeptWork();   // a peer waiting for a kept state does not wait for the whole prompt
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            PaceFromHere();
             while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
             {
                 try
                 {
                     StepAll(active);
+                    Paced(active);
                 }
                 catch (Exception e)
                 {

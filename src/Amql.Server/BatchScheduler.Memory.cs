@@ -20,7 +20,7 @@ internal sealed partial class BatchScheduler
         }
         foreach (var batch in s_live.Keys)
         {
-            if (GpuEngine.DeviceMemoryAvailable() >= bytes + batch.Bounds.Floor)
+            if (GpuEngine.DeviceMemoryAvailable() >= bytes + batch.OwnBounds.Floor)
             {
                 continue;
             }
@@ -29,7 +29,7 @@ internal sealed partial class BatchScheduler
                 using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 batch.WithKeptAsync(() =>
                 {
-                    while (batch._free.Count > 0 && GpuEngine.DeviceMemoryAvailable() < bytes + batch.Bounds.Floor)
+                    while (batch._free.Count > 0 && GpuEngine.DeviceMemoryAvailable() < bytes + batch.OwnBounds.Floor)
                     {
                         batch.Evict(batch.NextOut(), "making room for a model");
                     }

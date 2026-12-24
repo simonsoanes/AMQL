@@ -151,6 +151,7 @@ internal sealed partial class BatchScheduler
     /// and the peers (<see cref="Offer"/>).</summary>
     private void PublishKept()
     {
+        CountKept();
         if (_prefixes is null && _peers is null)
         {
             return;

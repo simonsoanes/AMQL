@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Amql.Server;
@@ -55,6 +56,7 @@ internal static class HostSampler
                 },
                 ["uptime_seconds"] = (long)(DateTime.Now - self.StartTime).TotalSeconds,
             };
+            o["gpu_governor"] = GovernorJson(Amql.Inference.Scheduling.GpuGovernor.Shared.Status());
             if (settings.ModelStore is { } store)
             {
                 o["store"] = new JsonObject { ["path"] = store, ["free_bytes"] = ModelStoreRoutes.FreeBytes(store) };
@@ -66,6 +68,22 @@ internal static class HostSampler
             Gate.Release();
         }
     }
+
+    // What the GPU is being used for, and what training may take of it (docs/gpu-governor.md).
+    internal static JsonObject GovernorJson(Amql.Inference.Scheduling.GpuGovernorStatus s) => new()
+    {
+        ["condition"] = JsonNamingPolicy.SnakeCaseLower.ConvertName(s.Turn.Condition.ToString()),
+        ["training_share"] = Math.Round(s.Turn.Share, 3),
+        ["training_unit_ms"] = s.Turn.Unit.TotalMilliseconds,
+        ["waiting"] = s.Waiting,
+        ["answering"] = s.Answering,
+        ["speech"] = s.Speech,
+        ["future_cache_bytes"] = s.FutureCacheBytes,
+        ["room_bytes"] = s.RoomBytes,
+        ["held_bytes"] = new JsonObject(s.Held.Select(h => KeyValuePair.Create(JsonNamingPolicy.SnakeCaseLower.ConvertName(h.Key.ToString()), (JsonNode?)h.Value))),
+        ["first_token_ms"] = Math.Round(s.FirstTokenMs, 1),
+        ["token_slowdown"] = Math.Round(s.Slowdown, 3),
+    };
 
     // ── CPU ─────────────────────────────────────────────────────────────────
 
