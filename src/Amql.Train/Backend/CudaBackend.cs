@@ -15,6 +15,7 @@ internal static class TrainNative
     [DllImport(Lib)] public static extern unsafe int amqt_download(void* dst, IntPtr src, long bytes);
     [DllImport(Lib)] public static extern int amqt_copy(IntPtr dst, IntPtr src, long bytes);
     [DllImport(Lib)] public static extern int amqt_sync();
+    [DllImport(Lib)] public static extern int amqt_stream_priority(out int priority, out int least, out int greatest);
     [DllImport(Lib)] public static extern int amqt_mem_info(out long free, out long total);
     [DllImport(Lib)] public static extern int amqt_fill(IntPtr p, long n, float v);
     [DllImport(Lib)] public static extern int amqt_axpby(long n, float a, IntPtr x, float b, IntPtr y);
@@ -507,6 +508,16 @@ public sealed partial class CudaBackend : IBackend
     public void Fill(Tensor t, float value) => Check(TrainNative.amqt_fill(t.Device, t.Length, value), "fill");
     public void Copy(Tensor source, Tensor target) => Check(TrainNative.amqt_copy(target.Device, source.Device, source.Length * 4), "copy");
     public void Synchronize() => Check(TrainNative.amqt_sync(), "sync");
+
+    /// <summary>
+    /// The priority of the trainer's stream, which every kernel and copy here is queued on, and the device's range
+    /// (<paramref name="Least"/> is the lowest priority, the larger number).
+    /// </summary>
+    public (int Priority, int Least, int Greatest) StreamPriority()
+    {
+        Check(TrainNative.amqt_stream_priority(out int priority, out int least, out int greatest), "stream priority");
+        return (priority, least, greatest);
+    }
 
     // ── elementwise ──────────────────────────────────────────────────────
 

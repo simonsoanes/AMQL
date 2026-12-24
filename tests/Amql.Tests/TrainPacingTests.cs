@@ -130,6 +130,19 @@ public class TrainPacingTests
         gpu.Dispose();
     }
 
+    [Fact]
+    public void The_trainer_queues_on_a_stream_of_the_lowest_priority_the_device_has()
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;
+        }
+        var (priority, least, greatest) = gpu.StreamPriority();
+        Assert.Equal(least, priority);
+        Assert.True(least >= greatest, $"range {least}..{greatest}");
+    }
+
     // ── memory (GovernedMemory) ──────────────────────────────────────────
 
     [Fact]

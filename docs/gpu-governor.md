@@ -84,8 +84,37 @@ waits count against its clock, so it ends, or saves, at another step.
 never paced.
 
 `amql-cli train --profile` prints the longest single call of each kernel after the first step (from the end of the
-call before, so the host's time between two calls, a checkpoint's disk writes for example, counts too). A kernel that has started runs to its end, so the longest ones are part of what a request can wait behind,
-whatever the unit.
+call before, so the host's time between two calls, a checkpoint's disk writes for example, counts too). A kernel that
+has started runs to its end, so the longest ones are part of what a request can wait behind, whatever the unit. On
+Qwen3.5-0.8B (BF16, two sequences of 512 tokens, the upper 12 layers trained, AdamW, RTX 5090) none passes the 10 ms
+unit: the head's GEMM 6.1 ms, cross entropy 4.6 ms, the delta rule's backward 3.6 ms, a fill 2.1 ms. The head's GEMM
+and cross entropy grow with the tokens of a micro-batch and would pass 10 ms at about 1,700 of them; none is split,
+since a GEMM split by rows may get another cuBLAS algorithm and other bits.
+
+Its stream: every kernel, cuBLAS and cuSOLVER call, copy and memset of the trainer (`amql_train.cu`) is queued on one
+non-blocking stream of its own, made at the device's lowest priority, so it neither waits for nor holds up the legacy
+stream, and `amqt_sync` waits for that stream alone. A copy to or from the host waits for it, as `cudaMemcpy` did; a
+free waits for it first. Weights it borrows from the engine (`GpuEngine.Frozen.cs`) are written, with the host waiting,
+before they are lent, and the loan ends after `amqt_sync`. The trained bits are those of the legacy stream: four runs
+(AdamW f32 and 8-bit, Rowan, SOAP-Muon) on the test model give the same files byte for byte before and after.
+
+### Measured
+
+One `amql-server` on the RTX 5090 (`--gpu-memory 14`), a throwaway Qwen3.5-0.8B container (BF16), two clients each
+streaming one reply after another (a 40 to 400 word passage to summarise, 64 tokens out, temperature 0), 90 s a state.
+The training run is in the server over the same model: two sequences of 512 tokens a step, the upper 12 layers, AdamW,
+constant learning rate. Measured 2026-12-24 with the trainer on its own stream.
+
+| State | Replies | Errors | First token p50 / p90 | Between tokens p50 / p90 / p99 | Training steps/s |
+|---|---|---|---|---|---|
+| No training | 1,051 | 0 | 34 / 49 ms | 2.79 / 4.57 / 19.8 ms | — |
+| Training, governed | 932 | 0 | 36 / 58 ms | 2.83 / 5.31 / 22.6 ms | 0.63 |
+| Training, `--training-ungoverned` | 322 | 0 | 63 / 125 ms | 4.55 / 24.0 / 86.3 ms | 4.68 |
+| No training, again | 1,012 | 0 | 35 / 52 ms | 2.88 / 4.94 / 20.3 ms | — |
+
+Governed, replies are close to those with no training, and training gets 13% of the steps it gets ungoverned: with
+two clients always asking, the device is rarely idle, and the light share is what it has. While it trained the run held
+2.0 GB of optimiser state and 9.5 GB of the rest, kept blocks included. One run of each, on one machine: not a spread.
 
 ## Weight publication
 
@@ -99,8 +128,10 @@ come, the room left, the memory held, the time to first token and the slowdown.
 
 ## What is not covered
 
-- Training queues on the legacy default stream, at normal priority. A non-blocking stream of its own at the lowest
-  priority waits until the -901 fault left open in commit 17ad420 is found.
+- The trainer's stream has the lowest priority, but so has every engine stream: they are made without one, and a
+  stream's default is the lowest (the RTX 5090 reads 0, in a range of 0 to -5). So the GPU does not yet prefer the
+  engine's waiting blocks; that needs the engine's streams made at a higher priority, which is engine code and not
+  done here. Until then only the pacing orders the two.
 - A streamed run (`--stream`), and work a run queues from threads other than its own, are paced only at its own
   thread's kernels.
 - Under pressure only the optimiser's state leaves the device. Activations of the step in progress, the weights and
