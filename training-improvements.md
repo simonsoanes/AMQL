@@ -4,21 +4,21 @@ Shared handoff. Numbers follow the original architecture review. Update your own
 
 | # | Work | Owner | Status |
 |---|---|---|---|
-| 1 | Share immutable frozen weights with inference | Codex | Implemented, static review only |
-| 2 | Reuse frozen lower layers | Codex | Implemented, static review only |
-| 3 | Keep patches in native representation | Codex | Implemented for resident NVFP4 matrices, static review only |
+| 1 | Share immutable frozen weights with inference | Codex | Implemented |
+| 2 | Reuse frozen lower layers | Codex | Implemented |
+| 3 | Keep patches in native representation | Codex | Implemented for resident NVFP4 matrices |
 | 4 | GPU resource governor | Separate agent | Governor, server and trainer side done, merged in 705ce95: pacing between kernels, memory reported and optimiser state to the host under pressure, the trainer on its own lowest-priority stream and serving streams at the highest, training (in-server runs and hot LoRA runs) waiting while any request is open and going on as the last ends, measured (docs/gpu-governor.md). Dynamic bakes keep running beside requests at --dynamic-bake-share (Simon's decision, 2026-12-24: a net benefit long term); priority measured neutral |
-| 5 | Publish changed expert blocks | Codex | Implemented, static review only |
-| 6 | Separate completion from promotion | Codex | Implemented held-out checkpoint selection, static review only |
-| 7 | Preserve exact training state across runs | Codex | Implemented for hot-run checkpoint continuation, static review only |
-| 8 | Immutable weight generations | Codex | Implemented for hot promotion, discard and rollback, static review only |
-| 9 | Share compatible patched frozen weights | Codex | Implemented in 5bf24db, static review only |
-| 12 | Share physical expert blocks | Codex | Opt-in CUDA path in 240d90a, static review only |
-| 10 | Reuse frozen activations by example | Codex | Implemented in 4e5659d, static review only |
-| 11 | Streamed and packed native patches | Codex | Implemented in 300d964, static review only |
-| 14 | Generation-specific KV and prefix storage | Codex | Implemented in 1fa9b04, static review only |
-| 15 | Retention guard on promotion | Codex | Opt-in in dd84195, static review only |
-| 17 | Asynchronous incremental checkpoints | Codex | Opt-in for resident local training, static review only |
+| 5 | Publish changed expert blocks | Codex | Implemented |
+| 6 | Separate completion from promotion | Codex | Implemented held-out checkpoint selection |
+| 7 | Preserve exact training state across runs | Codex | Implemented for hot-run checkpoint continuation |
+| 8 | Immutable weight generations | Codex | Implemented for hot promotion, discard and rollback |
+| 9 | Share compatible patched frozen weights | Codex | Implemented in 5bf24db |
+| 12 | Share physical expert blocks | Codex | Default where supported in c867ccf |
+| 10 | Reuse frozen activations by example | Codex | Implemented in 4e5659d |
+| 11 | Streamed and packed native patches | Codex | Implemented in 300d964 |
+| 14 | Generation-specific KV and prefix storage | Codex | Implemented in 1fa9b04 |
+| 15 | Retention guard on promotion | Codex | Default with validation data in b6af7a8 |
+| 17 | Asynchronous incremental checkpoints | Codex | Default for resident single-model runs in 7a7efc0 |
 
 ## Promotion API
 
@@ -46,6 +46,13 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 ## Work log
 
+- Four checkpoint writer tests passed in a separate CPU run. Stopped the independent whole Qwen4 35B comparison under concurrent GPU load after 19 of 80 expert stacks spilled to host memory. No conclusion from that run. Repeat on an idle 5090 for independent confirmation of the earlier full-model results below.
+
+- **Release validation on RTX 5090.** 136 focused tests passed, including frozen reuse, native and streamed resume, concurrent serving, retention and rollback, patch swapping, KV paging and prefix storage. The four-layer Qwen4 expert generation check passed against a fresh load with mapping disabled and enabled (12 mapped stacks per engine when enabled). Eight local split-read cases passed. Local split reads exercise sequence reconstruction without measuring inter-node behaviour.
+
+- **Independent RTX 5090 check.** On Qwen3.5 0.8B, layer 23, 16 steps, saves every two, keep one, writer budgets 0/64/64/0 MiB, elapsed from first completed step to finish averaged 2.751 s synchronous and 1.689 s asynchronous (39% shorter for this save-heavy interval). All four runs finished at loss 3.5481 with identical SHA-256 hashes for each final checkpoint file and patch across runs. Normal dense updates reused no blocks. A near-zero learning rate control skipped 73,411,936 bytes per save on steps 6 and 8.
+- [DGX inference review](docs/dgx-inference-review.md) covers the two-node limit, pipeline drain, generation and proposed cluster experiments. No cluster access. Earlier static-only notes below describe the implementation stage.
+
 - **Defaults after measurement (2026-12-24, RTX 5090).** #12, #15 and #17 are now on by default.
   - #12: expert stacks are mapped in shared blocks unless `AMQL_EXPERT_VMM=0`. Qwen4 35B, loaded in turn six times each way in one process: prompts 10,025 tok/s both ways, decode 168.3 against 167.4, load 27.3 s against 26.3 s, the same bits. A generation with one expert changed in each of 40 layers needs 647 MiB of its own against 5,847 MiB, which does not fit beside the model on a 32 GB card.
   - Found on the way and fixed: a generation read the n-gram table from the container again and held a second copy, and its unchanged expert stacks went to host memory for want of the device's reserve. The fork above took 35 to 63 s; it takes 0.5 s. A generation now reads its parent's table where the rows are unchanged, and shared stacks stay on the device. The mapping calls bind the device first, so a release from another thread cannot leave blocks held.
@@ -53,9 +60,9 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
   - #15: a run over a loaded model with a validation corpus is checked at 0.5 nats a token unless the request gives a limit, or null for none. See "Retention check" for the measurements behind the figure.
   - Not measured on a DGX: the mapping on unified memory falls back to ordinary buffers where the driver refuses it.
 
-- #17 **Bounded asynchronous incremental checkpoints**. Set AMQL_CHECKPOINT_ASYNC_MB=64 to opt in. Resident single-model snapshots are copied on the training thread and queued to a writer. Skip matching 1 MiB blocks in files recycled from expired checkpoints of this run. Final save and pause wait for completion. Best-only, streamed and distributed saves are unchanged. Verify resume equivalence, write failures, pruning, pause and reusedBytes before relying on it. #15 committed as dd84195. Static review only.
+- #17 **Bounded asynchronous incremental checkpoints**. AMQL_CHECKPOINT_ASYNC_MB=0 disables the writer. Resident single-model snapshots are copied on the training thread and queued to a writer. Skip matching 1 MiB blocks in files recycled from expired checkpoints of this run. Final save and pause wait for completion. Best-only, streamed and distributed saves are unchanged. Verify resume equivalence, write failures, pruning, pause and reusedBytes before relying on it. #15 committed as dd84195. Static review only.
 
-- #15 **Guard against forgetting**. Opt in at start with max_validation_loss_increase and a separate validate corpus. Compare the actual selected checkpoint with step zero overall, per file and per class. Missing or mismatched scores block promotion. The limit is in nats/token. The export remains available. #14 committed as 1fa9b04. Static review only.
+- #15 **Guard against forgetting**. Override max_validation_loss_increase at start with a separate validate corpus. Compare the actual selected checkpoint with step zero overall, per file and per class. Missing or mismatched scores block promotion. The limit is in nats/token. The export remains available. #14 committed as 1fa9b04. Static review only.
 
 - #14 **Generation-aware disk KV and frequent prefixes**. Supersedes #8's disk bypass. Trained stores have fingerprint-specific directories and record keys. Idle swaps drain old writers before reopening, and rollback can reuse saved state. Base folders stay compatible. Budgets are per folder, so retained generations can increase disk usage. #11 committed as 300d964. Static review only.
 
@@ -63,9 +70,9 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 - #10 **Reuse individual frozen examples**. Cache fully padded token sequences by exact content within the run. A mixed batch evaluates only misses and restores the original order. FrozenHits now counts examples. Different padding lengths miss. Compare mixed batches, repeated ids and MoE numerics when permitted. #12 committed as 240d90a. Static review only.
 
-- #12 **Share expert blocks across generations**. Opt in before model load with `AMQL_EXPERT_VMM=1` on 64-bit CUDA. Contiguous virtual stacks share untouched 16 MiB allocations. Native code ranges and BF16 expert projections use #5's change analysis. Unsupported allocations use ordinary buffers. A failed fork drains readers. Check driver support, memory peaks, rollback and unload before enabling broadly. #9 committed as 5bf24db. Static review only.
+- #12 **Share expert blocks across generations**. Disable before model load with `AMQL_EXPERT_VMM=0` on 64-bit CUDA. Contiguous virtual stacks share untouched 16 MiB allocations. Native code ranges and BF16 expert projections use #5's change analysis. Unsupported allocations use ordinary buffers. A failed fork drains readers. Check driver support, memory peaks, rollback and unload before enabling broadly. #9 committed as 5bf24db. Static review only.
 
-- #9 **Share patched frozen weights**. Exact overlay comparison allows native NVFP4 and unrounded F32 loans. Rounded BF16 and mismatched overlays stay private. #8 committed as 77ad357. The historical #3 slice issue was fixed in fe933a5. Next in order are #12, #10, #11, #14, #15 and #17. Static review only.
+- #9 **Share patched frozen weights**. Exact overlay comparison allows native NVFP4 and unrounded F32 loans. Rounded BF16 and mismatched overlays stay private. #8 committed as 77ad357. The historical #3 slice issue was fixed in fe933a5. All seven follow-ups are implemented.
 
 - #8 shares reference-counted, unchanged matrix allocations between compatible local GPU hosts. One prior host can drain while new requests use the promoted host. Each has its own scheduler, KV, captures and speculative state. Disk KV and prefix reuse are off for trained or overlapping loads. The fallback waits up to five minutes for readers before swapping. Existing reload opt-in still applies.
 - GET `/amql/models/{id}/trained` shows the current and previous fingerprints. POST `/amql/models/{id}/trained/rollback` exchanges them. History holds one patch in memory and expires on unload. Trained fingerprints now use patch content, so older trained fingerprints may fail the resume promotion guard. See `docs/remote-training.md`.
@@ -76,7 +83,7 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 - #6 committed as `fd9cf7e`. Promotion is opt-in. Check absent eval, baseline wins, minimum gains in both metric directions, pauses and a changed serving version when permitted.
 - #5 committed as `7000b79`.
-- **`main` does not compile since #3 (`f84d86c`)**: `src/Amql.Train/Model/Parameters.cs` lines 483, 484, 498 and 499 use `raw.Elements` / `raw.Scales` on a nullable (`raw!.Value.` builds). Left for Codex: with a replacement those lines should perhaps slice `codes` / `scales` instead, since `raw` is null then.
+- Historical #3 compile issue (resolved in fe933a5): `src/Amql.Train/Model/Parameters.cs` lines 483, 484, 498 and 499 use `raw.Elements` / `raw.Scales` on a nullable (`raw!.Value.` builds). Left for Codex: with a replacement those lines should perhaps slice `codes` / `scales` instead, since `raw` is null then.
 - #4 is in `src/Amql.Inference/Scheduling` and `src/Amql.Server/BatchScheduler.Governor.cs`. A weight swap now runs inside `GpuGovernor.Hold(Publication)`. 240 server, cache, swap and bake tests pass on this base with the four lines above patched locally. The trainer side will touch `CudaBackend`, `Tape`, `ServedTraining` and `amql_train.cu`.
 
 - #5 stages changed 4 KiB pages of native NVFP4 expert codes (including undo) or individual changed BF16 expert projections. Uses the existing full leaf replay for unsupported layouts. Check page boundaries, unrelated experts, mixed changes, rollback and device digests against a fresh load when permitted.
