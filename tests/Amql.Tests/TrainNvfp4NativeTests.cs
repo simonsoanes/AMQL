@@ -532,6 +532,28 @@ public sealed class TrainNvfp4NativeTests : IDisposable
             }
         }
         Assert.True(moved > 0);
+
+        string run = Path.Combine(_dir.Path, "packed-run");
+        var state = new TrainState { Step = 1, Options = new TrainOptions { Optimizer = Optimizer.AdamW, Nvfp4Native = true } };
+        var trainer = new Trainer(native, state, [new TrainSequence([1, 2], [false, true])], [], run, (_, _) => { });
+        var saved = trainer.Save();
+        string path = Path.Combine(run, "patch.safetensors");
+        Trainer.ExportPatch(saved, qStore, path, null);
+        var live = Trainer.ServingPatch(path, saved, qStore);
+        var portable = WeightPatch.Load(path).Entries.ToDictionary(e => e.Key);
+        var origin = Trainer.SaveOrigin(run, "fixture", "target", null, live);
+        var restored = Trainer.RestoreOrigin(run, saved, origin, "fixture", "target", qStore, Optimizer.AdamW)!;
+        Assert.Equal(live.ContentId, restored.ContentId);
+        using var next = new TrainableModel(qPlan, qStore, cpu, new TrainSelection(), 16, restored,
+            nvfp4Native: Nvfp4NativeSettings.Default);
+        foreach (var stack in stacks)
+        {
+            var entry = live.Entries.Single(e => e.Key == stack.Key);
+            Assert.NotNull(entry.Native?.ExpertGlobals);
+            Assert.True(entry.Delta.AsSpan().SequenceEqual(portable[entry.Key].Delta));
+            var units = next.Parameters.Native.Single(p => p.Key == stack.Key).Native!.Units;
+            Assert.Equal(entry.Native.Codes, units.SelectMany(u => PackedBytes.Download(u.Codes, u.CodeBytes)).ToArray());
+        }
     }
 
     /// <summary>On the device: the same loss and gradients as the host's native model (up to the order of f32 sums), and

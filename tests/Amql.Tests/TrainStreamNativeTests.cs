@@ -258,6 +258,14 @@ public sealed class TrainStreamNativeTests : IDisposable
         string a = Path.Combine(_dir.Path, "resident.safetensors"), b = Path.Combine(_dir.Path, "streamed.safetensors");
         Trainer.ExportPatch(Trainer.LatestCheckpoint(residentDir)!, c.Store, a, "t");
         Trainer.ExportPatch(Trainer.LatestCheckpoint(outDir)!, c.Store, b, "t");
+        if (native)
+        {
+            var live = Trainer.ServingPatch(b, Trainer.LatestCheckpoint(outDir)!, c.Store);
+            Assert.Contains(live.Entries, entry => entry.Native is not null);
+            var exported = WeightPatch.Load(b).Entries.ToDictionary(e => e.Key);
+            foreach (var entry in live.Entries)
+                Assert.True(exported[entry.Key].Delta.AsSpan().SequenceEqual(entry.Delta), entry.Key);
+        }
         var x = WeightPatch.Load(a).Entries.ToDictionary(e => e.Key);
         var y = WeightPatch.Load(b).Entries.ToDictionary(e => e.Key);
         Assert.Equal(x.Keys.OrderBy(k => k), y.Keys.OrderBy(k => k));
