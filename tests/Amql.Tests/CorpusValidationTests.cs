@@ -370,20 +370,95 @@ public sealed class CorpusValidationTests
         var record = JsonNode.Parse(File.ReadAllText(Path.Combine(run, "run.json")))!["validate"]!;
         Assert.Equal((3, "topic"), ((int)record["every"]!, (string)record["classField"]!));
 
+        // The standalone command on the run's latest checkpoint (step 4) gives the run's own step-4 numbers.
+        string standalone = Path.Combine(dir.Path, "standalone");
+        Assert.Equal(0, Validate([container, "--data", held, "--out", standalone, "--class-field", "topic", "--seq-len", "32", "--run", run, .. Device]));
+        Assert.Equal((double)validations[2]["all"]!["loss"]!, (double)Report(standalone)["all"]!["loss"]!, 5);
+
         // Resumed for two more steps: the set read back though the file it came from changed, step 0 not scored again,
-        // and the change still against step 0. --validate itself cannot be given again.
-        File.WriteAllText(held, Jsonl(dir.Path, "other.jsonl", 2, 9) is var other ? File.ReadAllText(other) : "");
-        var e = Assert.ThrowsAny<Exception>(() => Train([container, "--data", train, "--out", run, "--steps", "6", "--resume", "--patch-only", "--validate", held, .. Device]));
+        // and the change still against step 0. The original --validate again is accepted; other files and another
+        // limit are not.
+        File.WriteAllText(held, File.ReadAllText(Jsonl(dir.Path, "other.jsonl", 2, 9)));
+        var e = Assert.ThrowsAny<Exception>(() => Train([container, "--data", train, "--out", run, "--steps", "6", "--resume", "--patch-only",
+            "--validate", train, .. Device]));
         Assert.Contains("cannot change on a resume", e.Message);
-        Assert.Equal(0, Train([container, "--data", train, "--out", run, "--steps", "6", "--resume", "--patch-only", .. Device]));
+        e = Assert.ThrowsAny<Exception>(() => Train([container, "--data", train, "--out", run, "--steps", "6", "--resume", "--patch-only",
+            "--validate-limit", "3", .. Device]));
+        Assert.Contains("--validate-limit cannot change", e.Message);
+        Assert.Equal(0, Train([container, "--data", train, "--out", run, "--steps", "6", "--resume", "--patch-only", "--validate", held,
+            "--validate-every", "3", "--validate-class-field", "topic", .. Device]));
         validations = Lines(log, "validate");
         Assert.Equal([0, 3, 4, 6], validations.Select(v => (int)v["step"]!));
         Assert.Equal(9, (int)validations[3]["all"]!["rows"]!);
         Assert.Equal((double)validations[3]["all"]!["loss"]! - (double)validations[0]["all"]!["loss"]!, (double)validations[3]["all"]!["change"]!, 5);
         Assert.Equal("step 0", (string)validations[3]["baseline"]!);
 
-        // Options of validation with no files to validate are refused.
-        e = Assert.ThrowsAny<Exception>(() => Train(TrainArgs(container, train, Path.Combine(dir.Path, "run3"), "--steps", "2", "--validate-every", "1")));
+        // Options of validation with no files to validate are refused, before anything is loaded.
+        e = Assert.ThrowsAny<Exception>(() => Train(TrainArgs(container, train, Path.Combine(dir.Path, "run3"), "--steps", "2", "--validate-class-by", "label")));
         Assert.Contains("needs --validate", e.Message);
+    }
+
+    /// <summary>The review's cases: a validation row longer than every training row (the model is sized for it), a start
+    /// that fails while building the set and then starts again, two inputs of one file name, and local SGD across
+    /// replicas, which validates at the ends of its rounds.</summary>
+    [Fact]
+    public void Training_Validation_Sizes_The_Model_Recovers_From_A_Failed_Start_And_Runs_Under_Local_Sgd()
+    {
+        using var dir = new TempDir();
+        string container = Container(dir);
+        string train = Path.Combine(dir.Path, "short.jsonl");
+        File.WriteAllLines(train, Enumerable.Range(0, 16).Select(i => new JsonObject { ["text"] = i % 2 == 0 ? "the cat" : "a dog" }.ToJsonString()));
+        string notes = Path.Combine(dir.Path, "notes.txt");
+        File.WriteAllText(notes, string.Join(' ', Enumerable.Range(0, 120).Select(i => Words[(i * 7) % Words.Length])));
+        Directory.CreateDirectory(Path.Combine(dir.Path, "one"));
+        Directory.CreateDirectory(Path.Combine(dir.Path, "two"));
+        string first = Jsonl(Path.Combine(dir.Path, "one"), "data.jsonl", 4, 1);
+        string second = Jsonl(Path.Combine(dir.Path, "two"), "data.jsonl", 4, 2);
+        string bodies = Path.Combine(dir.Path, "bodies.jsonl");
+        File.WriteAllLines(bodies, [new JsonObject { ["body"] = "the cat sat" }.ToJsonString()]);
+
+        string run = Path.Combine(dir.Path, "run");
+        var e = Assert.ThrowsAny<Exception>(() => Train(TrainArgs(container, train, run, "--steps", "2", "--validate", bodies)));
+        Assert.Contains("no row could be scored", e.Message);
+        Assert.False(Directory.Exists(Path.Combine(run, ValidationRun.Folder)));
+        Assert.False(Directory.Exists(Path.Combine(run, ValidationRun.Folder + ".partial")));
+
+        Assert.Equal(0, Train(TrainArgs(container, train, run, "--steps", "2", "--validate", notes, "--validate", first, "--validate", second,
+            "--validate", bodies, "--validate-text-field", "text")));
+        var validations = Lines(Path.Combine(run, "train.log.jsonl"), "validate");
+        Assert.Equal([0, 2], validations.Select(v => (int)v["step"]!));
+        Assert.Equal(["notes.txt", first, second], validations[0]["files"]!.AsArray().Select(g => (string)g!["name"]!));
+        Assert.True((long)validations[0]["files"]![0]!["tokens"]! > 32);   // windows of a 32-token sequence, longer than any training row
+
+    }
+
+    /// <summary>Local SGD across replicas (<c>--dp-sync every:K</c>) has its own loop: it validates at step 0 and at the end
+    /// of each round that reaches a multiple of the interval, and at the last step.</summary>
+    [Fact]
+    public async Task Local_Sgd_Validates_At_Its_Rounds_Ends()
+    {
+        await using var rig = new TrainDataParallelTests.Rig("qwen3");
+        var o = TrainDataParallelTests.Options(Optimizer.AdamW, 1, new DataParallelSettings { LocalSteps = 2, Outer = "avg", OuterLearningRate = 1 }, steps: 7);
+        var dp = await rig.Form(o, [() => new CpuBackend(2)]);
+        using var head = rig.Local(new CpuBackend(2), o.SeqLen);
+        var rows = TrainDataParallelTests.EvalData(rig.Vocab).Select((s, i) => new ValidationRow(i, 0, i, i % 2 == 0 ? "even" : "odd", [s], s.TargetCount)).ToList();
+        string folder = Path.Combine(rig.Scratch, "validation");
+        var validation = new ValidationRun
+        {
+            Set = new ValidationSet { Files = ["eval"], Rows = rows, SeqLen = o.SeqLen },
+            Directory = folder,
+            Every = 3,
+            SeqLen = o.SeqLen,
+        };
+        var steps = new List<int>();
+        new Trainer(head, new TrainState { Model = "dp-test", Options = o }, TrainDataParallelTests.TrainData(rig.Vocab), [], Path.Combine(rig.Scratch, "run"),
+            (kind, payload) => { if (kind == "validate") steps.Add((int)((JsonObject)payload)["step"]!); })
+        {
+            DataParallel = dp,
+            Validation = validation,
+        }.Run(new PauseControl());
+        // Rounds end at 2, 4, 6 and 7: 4 holds 3, 6 holds 6, 7 is the last.
+        Assert.Equal([0, 4, 6, 7], steps);
+        Assert.True(File.Exists(ValidationRun.ReportPath(folder, 6)));
     }
 }

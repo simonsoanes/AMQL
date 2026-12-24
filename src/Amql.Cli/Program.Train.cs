@@ -809,6 +809,10 @@ internal static partial class Program
         }
         if (!resume && classify is not null) RecordClassifyRun(outDir, classify);
         File.Delete(Path.Combine(outDir, "PAUSE"));
+        // --validate (Program.Validate.cs): the frozen corpus scored by class and file as the run goes. Read before the
+        // model is built, which is sized for its sequences too.
+        var validateNotes = new List<string>();
+        var validation = ValidationForTraining(args, outDir, resume, o, tokenizer, eos, m => { Console.WriteLine("  validate note: " + m); validateNotes.Add(m); });
 
         var backend = TrainDevice(args);
         if (o.Precision == "bf16")
@@ -859,7 +863,8 @@ internal static partial class Program
         // With a persona, its anchors take up to a whole sequence too. Otherwise the longest row the run will see,
         // training or held out: an evaluation row may be longer than every training row.
         int maxSeq = onPolicy || objectiveData is not null || classify is not null || o.Persona is not null ? o.SeqLen
-            : Math.Min(o.SeqLen, Math.Max(train.Max(s => s.Tokens.Length), eval.Count == 0 ? 0 : eval.Max(s => s.Tokens.Length)));
+            : Math.Min(o.SeqLen, Math.Max(Math.Max(train.Max(s => s.Tokens.Length), eval.Count == 0 ? 0 : eval.Max(s => s.Tokens.Length)),
+                validation?.Set.Rows.SelectMany(r => r.Sequences).Max(s => s.Tokens.Length) ?? 0));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
         var nativeSettings = o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null;
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware,
@@ -971,9 +976,6 @@ internal static partial class Program
             {
                 case "validate":
                     Console.WriteLine(ValidateLine(node));
-                    break;
-                case "validate-note":
-                    Console.WriteLine($"  validate note: {(string?)node["message"]}");
                     break;
                 case "step":
                 {
@@ -1088,8 +1090,7 @@ internal static partial class Program
             var classifyLog = classify is null ? Log : LockedLog(Log);
             using var classified = classify is null ? null
                 : OpenClassified(classify, tokenizer.EncodeToIds, o.SeqLen, eos, classifyLog, pause, () => state.Step);
-            // --validate (Program.Validate.cs): the frozen corpus scored by class and file as the run goes.
-            var validation = ValidationForTraining(args, outDir, resume, o, tokenizer, eos, classifyLog);
+            foreach (string note in validateNotes) Log("validate-note", new { message = note });
             var trainer = classified is not null ? new Trainer(model, state, classified, eval, outDir, classifyLog) { DataParallel = replicas?.Run, Validation = validation }
                 : new Trainer(model, state, train, eval, outDir, Log)
             {

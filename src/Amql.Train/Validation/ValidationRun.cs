@@ -26,6 +26,11 @@ public sealed class ValidationRun
 
     public bool Due(int step, int lastStep) => step == 0 || step == lastStep || (Every > 0 && step % Every == 0);
 
+    /// <summary>Due in a round of steps <paramref name="first"/> to <paramref name="last"/> (local SGD across replicas): at
+    /// its end when the round holds a multiple of <see cref="Every"/>, or the last step.</summary>
+    public bool DueIn(int first, int last, int lastStep) =>
+        last == lastStep || (Every > 0 && last / Every > (first - 1) / Every);
+
     /// <summary>Scores the set with the model's current weights and records it; returns the report.</summary>
     public ValidationReport Run(TrainableModel model, int step, Action<string, object> log) =>
         Run(b => Negate(model.TargetLogprobs(b)), step, log);

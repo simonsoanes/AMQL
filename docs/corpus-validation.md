@@ -13,12 +13,14 @@ change since the run's first validation (or since a baseline report). It never p
 
 `--data` may be repeated (`--validate` for a training run). Each file is read by its kind:
 
-- **JSON lines, JSON, Parquet**: one row per record. A row is learned whole from `"text"`, or as
+- **JSON lines (`.jsonl`, `.ndjson`, and `.json` read a line at a time, as training reads them), Parquet**:
+  one row per record. A row is learned whole from `"text"`, or as
   `"prompt"` and `"completion"`, where only the completion is scored. This is the same as `--data` in
   training, so a held-out file of a training run can be validated as it is.
 - **CSV, TSV** (gzipped or not): one row per line, read as `classify` reads it (docs/classify.md). The
   text is the `text` column. With `prompt` and `completion` columns, only the completion is scored.
-- **Anything else**: plain text. The whole file is one row, named after the file.
+- **Anything else**: plain text. The whole file is one row, named after the file. (Under `--classify`, every
+  input is read as `classify run` reads it instead, by its detected format.)
 
 `--text-field <name>` names the text column or field instead of `text`.
 
@@ -31,7 +33,7 @@ A row's class is the first of these that applies:
    The row's text is that output's record (`text`, or `prompt` and `completion`), and falls back to the
    row's own text when the record has neither. Rows the rules drop or that fail are counted as
    `unclassified` and are not scored. `--class-by label` uses the classifier's label as the class
-   instead of the output. `--classify-server`, `--classify-model` and `--classify-api-key` work as they
+   instead of the output; a row that a rule decided before the classifier saw it has no label, and so no class. `--classify-server`, `--classify-model` and `--classify-api-key` work as they
    do for `train --classify`. Rules of kind `none` need no server.
 2. The value of `--class-field <name>` in the row. Without the option, `class` is used, then `label`.
 3. None: the row counts only in its file and in the whole set.
@@ -76,13 +78,15 @@ same numbers, apart from GPU rounding.
 
 ```powershell
 amql-cli validate containers/qwen3.5-0.8b --data corpus/a.jsonl --data corpus/b.csv --out validations/first `
-    [--class-field topic] [--classify rules/topics.classify.json] [--run runs/docs [--best | --checkpoint step-0000200]] `
+    [--class-field topic] [--classify rules/topics.classify.json] [--run runs/docs [--best | --checkpoint runs/docs/checkpoints/step-0000200]] `
     [--patch runs/docs/patch.safetensors] [--baseline validations/base/report.json] [--fail-above 3.0] `
     [--seq-len 512] [--batch 4] [--eos] [--device cuda] [--gpu-memory 12] [--limit 10000]
 ```
 
 - `--run` validates a training run's weights instead of the container's: by default its latest
-  checkpoint, or the best weights with `--best`, or a named checkpoint with `--checkpoint`.
+  checkpoint, or the best weights with `--best`, or the checkpoint folder named by `--checkpoint`. A run that
+  started from `--patch` keeps that patch under the weights it did not train, as it had them. A run over a served
+  model's LoRAs (in-server training) is validated without them.
   `--patch` starts from a weight patch, as `train --patch` does.
 - `--limit` scores only the first N rows of the set.
 - `--out` is the validation's folder. By default it is `validations/<container name>-<time>`.
@@ -115,14 +119,21 @@ at the last step. Each validation:
 - logs a `validate` line to `train.log.jsonl`.
 
 `change` is measured against step 0. A resumed run reads the set from `validation/` and does not score
-step 0 again. Validation runs on the head of a data-parallel or tensor-parallel run, and inside the
-server's in-server training (it waits for requests the same way the steps do). It costs one forward pass
-over the set. `--validate-*` options other than the files are kept in `run.json`.
+step 0 again (unless the run paused before its first step). The original command with `--resume` is
+accepted; other `--validate` files, or another `--validate-limit`, are refused. `--validate-every` and
+`--validate-fail-above` may change on a resume, and are kept. A start that fails while it builds the set
+leaves nothing behind; a new start of a run with no checkpoint yet builds the set again.
+
+Validation runs on the head of a data-parallel or tensor-parallel run, and inside the server's in-server
+training (it waits for requests the same way the steps do). With local SGD across replicas
+(`--dp-sync every:K`) it runs at the end of the round that reaches a multiple of `--validate-every`. The
+model is sized for the set's longest sequence too. It costs one forward pass over the set, and a pause
+waits for a validation in progress to finish. `--validate-*` options other than the files are kept in `run.json`.
 
 ### The `validate` line
 
 ```json
-{"kind":"validate","step":100,"seconds":4.2,"rows":1200,"unusable":0,"unclassified":3,
+{"kind":"validate","step":100,"complete":true,"seconds":4.2,"rows":1200,"unusable":0,"unclassified":3,
  "all":{"rows":1200,"tokens":183004,"bytes":731200,"loss":2.113,"bitsPerByte":0.763,"perplexity":8.27,
         "rowLossMedian":2.05,"rowLossP90":2.9,"failing":41,"change":-0.212},
  "classes":[{"name":"billing","rows":400,...},{"name":"refunds",...}],
@@ -131,7 +142,8 @@ over the set. `--validate-*` options other than the files are kept in `run.json`
 ```
 
 The groups have the fields in the table above, and `name`. `classes` is sorted by name. Rows with no class
-are in no class entry. The same object, without `kind`, is the report file.
+are in no class entry. When two inputs have the same file name, the files are named by their paths as given.
+The same object, without `kind`, is the report file.
 
 ## In AMQL Studio
 

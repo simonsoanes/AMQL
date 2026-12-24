@@ -47,13 +47,14 @@ internal static partial class Program
     private const int ValidationPreviewChars = 160;
 
     /// <summary>
-    /// Reads, classes and tokenises the rows of <paramref name="v"/> into a set, frozen into <paramref name="folder"/>.
+    /// Reads, classes and tokenises the rows of <paramref name="v"/> into a set; the caller saves it into
+    /// <paramref name="folder"/> (a classifier's outputs are written there as it goes).
     /// A row is a JSON record or a CSV/TSV line (<c>text</c>, or <c>prompt</c> and <c>completion</c>), or a whole
     /// plain-text file; it is tokenised as a line of <c>train --data</c> is (<see cref="TrainExample"/>).
     /// </summary>
     private static ValidationSet BuildValidationSet(ValidationInput v, HfTokenizer tokenizer, string folder, Action<string> note)
     {
-        var set = new ValidationSet { Files = v.Files.Select(DataFiles.Name).ToList(), SeqLen = v.SeqLen };
+        var set = new ValidationSet { Files = ValidationFileNames(v.Files), SeqLen = v.SeqLen };
         var byteLengths = new Dictionary<int, int>();
         int notes = 0;
         void Note(string message)
@@ -100,7 +101,7 @@ internal static partial class Program
             string scored = (string?)record["text"] ?? (string?)record["completion"] ?? "";
             set.Rows.Add(new ValidationRow(set.Rows.Count, file, ordinal, cls is { Length: > 0 } ? cls : null, sequences, bytes)
             {
-                Preview = scored.Length <= ValidationPreviewChars ? scored : scored[..ValidationPreviewChars],
+                Preview = Preview(scored),
             });
         }
 
@@ -126,8 +127,33 @@ internal static partial class Program
                 set.ClassSource = "field:class/label";
             }
         }
-        set.Save(folder);
         return set;
+    }
+
+    /// <summary>Each input's name in the reports: its file name, or the path as given when two inputs share one.</summary>
+    private static List<string> ValidationFileNames(IReadOnlyList<string> files)
+    {
+        var names = files.Select(DataFiles.Name).ToList();
+        var shared = names.GroupBy(n => n, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var result = files.Select((f, i) => shared.Contains(names[i]) ? f : names[i]).ToList();
+        // Still the same (the same file twice): numbered.
+        for (int i = 0; i < result.Count; i++)
+        {
+            int n = result.Take(i).Count(r => string.Equals(r, result[i], StringComparison.OrdinalIgnoreCase));
+            if (n > 0) result[i] += $" ({n + 1})";
+        }
+        return result;
+    }
+
+    /// <summary>The first characters of a row's text, never ending inside a surrogate pair.</summary>
+    private static string Preview(string text)
+    {
+        if (text.Length <= ValidationPreviewChars)
+        {
+            return text;
+        }
+        int n = char.IsHighSurrogate(text[ValidationPreviewChars - 1]) ? ValidationPreviewChars - 1 : ValidationPreviewChars;
+        return text[..n];
     }
 
     /// <summary>A file's rows as their fields: JSON lines or Parquet records, CSV/TSV lines, or one row of plain text.</summary>
@@ -148,7 +174,7 @@ internal static partial class Program
                 JsonObject o;
                 try
                 {
-                    o = JsonNode.Parse(raw)!.AsObject();
+                    o = JsonNode.Parse(raw) as JsonObject ?? throw new InvalidOperationException("the line is not an object");
                 }
                 catch (Exception e) when (e is JsonException or InvalidOperationException)
                 {
@@ -235,7 +261,7 @@ internal static partial class Program
         set.ClassSource = $"classify:{rules.Name ?? Path.GetFileName(v.RulesPath!)}" + (v.ClassByLabel ? " (label)" : "");
         string classified = Path.Combine(folder, "classified");
         using var http = ClassifyHttp();
-        var pipeline = new ClassifyPipeline(rules, inputs, classified, http, v.ClassifyApiKey, new ClassifyRunOptions { Force = true });
+        var pipeline = new ClassifyPipeline(rules, inputs, classified, http, v.ClassifyApiKey, new ClassifyRunOptions());
         try
         {
             foreach (var row in pipeline.RunRoutedAsync().ToBlockingEnumerable())
@@ -328,12 +354,20 @@ internal static partial class Program
             : throw new CliException($"{name} {raw}: a whole number, at least {min}");
     }
 
+    /// <summary>The options of <c>train --validate</c> other than the files: refused without it.</summary>
+    private static readonly string[] ValidateOptions =
+    [
+        "--validate-every", "--validate-class-field", "--validate-text-field", "--validate-classify", "--validate-class-by",
+        "--validate-classify-server", "--validate-classify-model", "--validate-classify-api-key", "--validate-fail-above", "--validate-limit",
+    ];
+
     /// <summary>
     /// <c>train --validate</c>: the run's validation, its set frozen into <c>&lt;run&gt;/validation</c> when the run
-    /// starts (read back on a resume, with the options <c>run.json</c> recorded). Null when the run has none.
+    /// starts (read back on a resume, with the options <c>run.json</c> recorded). Null when the run has none. Called
+    /// before the model is built, so a bad option costs nothing and the model is sized for the set's sequences too.
     /// </summary>
     private static ValidationRun? ValidationForTraining(string[] args, string outDir, bool resume, TrainOptions o, HfTokenizer tokenizer, int? eos,
-        Action<string, object> log)
+        Action<string> note)
     {
         string folder = Path.Combine(outDir, ValidationRun.Folder);
         string runPath = Path.Combine(outDir, "run.json");
@@ -341,22 +375,37 @@ internal static partial class Program
         bool given = HasOption(args, "--validate");
         if (!given && saved is null)
         {
-            foreach (string option in new[] { "--validate-every", "--validate-class-field", "--validate-classify", "--validate-fail-above", "--validate-limit", "--validate-text-field" })
+            foreach (string option in ValidateOptions.Where(option => HasOption(args, option)))
             {
-                if (HasOption(args, option))
-                {
-                    throw new CliException($"{option} needs --validate <file>: the files to validate");
-                }
+                throw new CliException($"{option} needs --validate <file>: the files to validate");
+            }
+            if (resume && ValidationSet.Exists(folder))
+            {
+                throw new CliException($"{folder} holds a validation set but run.json records none: the run's record was changed");
             }
             return null;
         }
+        if (resume && saved is null)
+        {
+            throw new CliException("--validate cannot be added to a run that started without it: start a new run instead");
+        }
         if (resume && given)
         {
-            throw new CliException("--validate cannot change on a resume: the run's validation set is frozen in " + folder);
+            // The original command again is fine; other files are not (the set is frozen).
+            var files = ExpandData(RepeatedValues(args, "--validate")).Select(DataFiles.Full).ToList();
+            var was = saved!["files"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+            if (!files.SequenceEqual(was, StringComparer.OrdinalIgnoreCase))
+            {
+                throw new CliException("--validate cannot change on a resume: the run's validation set is frozen in " + folder);
+            }
+        }
+        int? limit = WholeOption(args, "--validate-limit", 1) ?? (int?)saved?["limit"];
+        if (saved is not null && limit != (int?)saved["limit"])
+        {
+            throw new CliException("--validate-limit cannot change on a resume: every validation is compared with step 0's, over the same rows");
         }
         int every = WholeOption(args, "--validate-every", 0) ?? (int?)saved?["every"] ?? o.EvalEvery;
         double? failAbove = PositiveOption(args, "--validate-fail-above") ?? (double?)saved?["failAbove"];
-        int? limit = WholeOption(args, "--validate-limit", 1) ?? (int?)saved?["limit"];
         ValidationSet set;
         if (resume)
         {
@@ -365,28 +414,48 @@ internal static partial class Program
                 throw new CliException($"the run validates, but its set is missing from {folder}");
             }
             set = ValidationSet.Load(folder);
+            if (every != (int?)saved!["every"] || failAbove != (double?)saved["failAbove"])
+            {
+                // Kept, so a later resume goes on with them.
+                var run = JsonNode.Parse(File.ReadAllText(runPath))!.AsObject();
+                run["validate"]!["every"] = every;
+                run["validate"]!["failAbove"] = failAbove;
+                File.WriteAllText(runPath, run.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            }
         }
         else
         {
-            if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any())
-            {
-                throw new CliException($"{folder} holds a validation from an earlier start of this run: delete that folder, or choose another --out");
-            }
+            // A new start (no checkpoint): what an earlier start left is replaced. Built aside and moved in whole, so a
+            // start that fails while building leaves nothing in the way.
             var input = ValidationInputFrom(args, "--validate", "validate-", o.SeqLen, eos);
+            string partial = folder + ".partial";
+            if (Directory.Exists(partial)) Directory.Delete(partial, recursive: true);
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
             var sw = Stopwatch.StartNew();
-            set = BuildValidationSet(input, tokenizer, folder, m => log("validate-note", new { message = m }));
+            try
+            {
+                set = BuildValidationSet(input, tokenizer, partial, note);
+                if (set.Rows.Count == 0)
+                {
+                    throw new CliException($"--validate: no row could be scored ({set.Unusable} unusable, {set.Unclassified} not classified)");
+                }
+                set.Save(partial);
+            }
+            catch
+            {
+                if (Directory.Exists(partial)) Directory.Delete(partial, recursive: true);
+                throw;
+            }
+            Directory.Move(partial, folder);
             var record = input.Record();
+            record["files"] = new JsonArray(input.Files.Select(f => (JsonNode)DataFiles.Full(f)).ToArray());
             record["every"] = every;
             record["failAbove"] = failAbove;
             record["limit"] = limit;
             var run = JsonNode.Parse(File.ReadAllText(runPath))!.AsObject();
             run["validate"] = record;
             File.WriteAllText(runPath, run.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-            Console.WriteLine($"validate: {ValidationSetSummary(set)} ({sw.Elapsed.TotalSeconds:F1} s), every {(every > 0 ? every + " steps" : "start and end")}");
-        }
-        if (set.Rows.Count == 0)
-        {
-            throw new CliException($"--validate: no row could be scored ({set.Unusable} unusable, {set.Unclassified} not classified)");
+            Console.WriteLine($"validate:  {ValidationSetSummary(set)} ({sw.Elapsed.TotalSeconds:F1} s), every {(every > 0 ? every + " steps" : "start and end")}");
         }
         return new ValidationRun
         {
@@ -490,11 +559,19 @@ internal static partial class Program
             {
                 var input = ValidationInputFrom(args, "--data", "", seqLen, eos);
                 var sw0 = Stopwatch.StartNew();
+                // A classification an earlier attempt here left unfinished is started again.
+                string classified = Path.Combine(outDir, "classified");
+                if (Directory.Exists(classified)) Directory.Delete(classified, recursive: true);
                 set = BuildValidationSet(input, tokenizer, outDir, m =>
                 {
                     Console.WriteLine("  note: " + m);
                     Log("note", new JsonObject { ["message"] = m });
                 });
+                if (set.Rows.Count == 0)
+                {
+                    throw new CliException($"no row could be scored ({set.Unusable} unusable, {set.Unclassified} not classified)");
+                }
+                set.Save(outDir);
                 var record = input.Record();
                 record["container"] = Path.GetFullPath(containerDir);
                 File.WriteAllText(Path.Combine(outDir, "validate.json"), record.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
@@ -521,6 +598,19 @@ internal static partial class Program
                 int tensors = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
                 weights = Path.GetFullPath(ckpt);
                 Console.WriteLine($"weights:  {ckpt} ({tensors} tensors)");
+                // A run that started from a patch holds only the weights it trained: the others keep the start patch's
+                // deltas, as they did in the run.
+                string runFile = Path.Combine(runDir, "run.json");
+                if (File.Exists(runFile) && JsonNode.Parse(File.ReadAllText(runFile))?["startPatch"] is JsonValue sp && sp.GetValue<string>() is { Length: > 0 } start)
+                {
+                    if (!File.Exists(start))
+                    {
+                        throw new CliException($"--run {runDir} started from the patch {start}, which is gone: its untrained weights cannot be put back");
+                    }
+                    var merged = WeightPatch.Retrained(WeightPatch.Load(start), WeightPatch.Load(patchPath), under: null)!;
+                    WeightPatch.Save(patchPath, merged.Entries, merged.Model);
+                    Console.WriteLine($"          and the run's start patch {start} under the weights it did not train");
+                }
             }
             else if (HasOption(args, "--best") || OptionValue(args, "--checkpoint") is not null)
             {
