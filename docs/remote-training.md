@@ -177,8 +177,9 @@ When the run finishes with `apply: "memory"`, its patch goes into the served wei
 - **Overlapping generations.** With active requests and sufficient GPU memory, a compatible local batch engine
   shares unchanged device matrices with a second engine. Existing requests finish on the old host. New requests
   acquire the new host after publication. Each host owns its KV, speculative state and graph captures. The old
-  engine retires when its last request ends. Disk KV and prefix stores stay disabled on the new host because
-  their keys omit the trained patch. The run reports `mode: "generation"` and `shared_weight_bytes`.
+  engine retires when its last request ends. Trained disk KV and frequent-prefix stores use separate
+  `generations/<fingerprint>` folders. Rollback can reuse matching records. Disk budgets apply per folder,
+  so old generations can occupy space after retirement. The run reports `mode: "generation"` and `shared_weight_bytes`.
 - **An exclusive swap.** Without overlap, the server pauses admission and waits up to five minutes for existing
   requests to finish. It then patches or replaces the buffers and drops old prompt states before admitting work.
   The trained weights are held on the device in the form the model's own are: a matrix stored as BF16 is rounded

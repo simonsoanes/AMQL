@@ -13,10 +13,44 @@ namespace Amql.Server;
 
 public sealed partial class ModelHost
 {
+    // Keep the base model's existing disk format and location. Trained
+    // generations have separate indexes, files and background writers.
+    private string? CacheNamespace => _trained is null ? null : Fingerprint;
+    private static string GenerationFolder(string dir, string? generation) => generation is null
+        ? dir : System.IO.Path.Combine(dir, "generations", generation);
+
+    private static KvPageStore? OpenGenerationPages(string path, BatchScheduler batch, KvPaging paging,
+        string loraKey, string? generation, Action<string> log) =>
+        paging.DiskDir is { } dir
+            ? new KvPageStore(GenerationFolder(dir, generation),
+                KvPageStore.Fingerprint(path, batch.MarkGeometry + loraKey + generation),
+                paging.DiskBudget, paging.ExpireSeconds, log)
+            : null;
+
+    private void ReopenGenerationCaches(BatchScheduler batch)
+    {
+        void Log(string message) => ServerApp.Log($"{Id}: {message}");
+        batch.SwitchPromptStores(() =>
+        {
+            try
+            {
+                var paging = KvPaging.For(Id, _weightPath, KvDir);
+                string loras = LoraKey(LoraSpecs);
+                string? generation = CacheNamespace;
+                batch.Configure(paging, OpenGenerationPages(_weightPath, batch, paging, loras, generation, Log), Log);
+                OpenPrefixStore(Id, _weightPath, batch, AdapterDirs, paging, loras, Distributed, Log, generation);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                Log($"could not reopen prompt caches: {ex.Message}");
+            }
+        });
+    }
+
     /// <summary>Opens a batching model's frequent-prefix store, when the server has a folder for it; the
     /// load note to show, or null. Never inside the container, never for a distributed model.</summary>
     private static string? OpenPrefixStore(string id, string path, BatchScheduler batch, IReadOnlyList<string>? adapters, KvPaging paging,
-        string loraKey, bool distributed, Action<string> log)
+        string loraKey, bool distributed, Action<string> log, string? generation)
     {
         var settings = PrefixDisk.Defaults;
         if (settings.FolderFor(id) is not { } dir)
@@ -34,7 +68,8 @@ public sealed partial class ModelHost
         }
         try
         {
-            string key = PrefixStore.KeyOf(KvPageStore.Fingerprint(path, batch.MarkGeometry + loraKey),
+            dir = GenerationFolder(dir, generation);
+            string key = PrefixStore.KeyOf(KvPageStore.Fingerprint(path, batch.MarkGeometry + loraKey + generation),
                 (adapters ?? []).Select(a => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(a).TrimEnd('/', '\\'))),
                 paging.ExactF16, paging.ExactPrefix);
             var store = new PrefixStore(dir, key, settings, log);

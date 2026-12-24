@@ -39,6 +39,8 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 ## Work log
 
+- #14 **Generation-aware disk KV and frequent prefixes**. Supersedes #8's disk bypass. Trained stores have fingerprint-specific directories and record keys. Idle swaps drain old writers before reopening, and rollback can reuse saved state. Base folders stay compatible. Budgets are per folder, so retained generations can increase disk usage. #11 committed as 300d964. Static review only.
+
 - #11 **Preserve streamed and packed NVFP4 patches**. Streamed 2D weights read checksummed codes directly. Resident packed 3D experts carry per-expert factors through training origins, managed execution and CUDA visit loads. Scales and globals must match at use. The portable F32 export remains. This does not add streamed training of packed 3D models. #10 committed as 4e5659d. Static review only.
 
 - #10 **Reuse individual frozen examples**. Cache fully padded token sequences by exact content within the run. A mixed batch evaluates only misses and restores the original order. FrozenHits now counts examples. Different padding lengths miss. Compare mixed batches, repeated ids and MoE numerics when permitted. #12 committed as 240d90a. Static review only.

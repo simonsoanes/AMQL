@@ -73,7 +73,7 @@ public sealed partial class ModelHost
             var change = SwapTrained(p.Next?.Patch, p.Next?.Run, reload);
             if (!change.Reload)
             {
-                Generator?.Batch?.RetirePromptStates();
+                if (Generator?.Batch is { } batch) ReopenGenerationCaches(batch);
                 Remember(p.Before);
             }
             return change;
@@ -85,8 +85,10 @@ public sealed partial class ModelHost
         lock (_loraLock)
         {
             CheckPublication(p);
+            if (p.Before.Weights?.Run == p.Next?.Run && p.Before.Weights?.Patch.ContentId == p.Next?.Patch.ContentId)
+                return null; // never open two writers in the same generation directory
             if (Distributed || _dynamic is not null || _weightPath != Path || ContainerIdentity == "none/none" ||
-                Generator?.Batch is not { } batch || WeightSwapRefusal is not null || WeightStore is not { } store ||
+                Generator?.Batch is not { } batch || batch.HasRetiredStores || WeightSwapRefusal is not null || WeightStore is not { } store ||
                 Widened(p.Next?.Patch, store).Count != 0 || Widened(_trained, store).Count != 0 ||
                 batch.NoRoomFor(batch.Engine.EstimateGenerationBytes(ServedPatch(_loras, p.Next?.Patch)) + (512L << 20)) is not null)
                 return null;

@@ -240,8 +240,7 @@ public sealed partial class ModelHost : IDisposable
         var host = LoadEngines(id, path, adapters, context, sessions, loras, distributed ? null : trained, previousEngine);
         try
         {
-            return ConfigureHost(host, id, path, adapters, defaults, kvDir, context, distributed, loras,
-                persistent: previousEngine is null && trained is null);
+            return ConfigureHost(host, id, path, adapters, defaults, kvDir, context, distributed, loras);
         }
         catch
         {
@@ -251,44 +250,12 @@ public sealed partial class ModelHost : IDisposable
     }
 
     private static ModelHost ConfigureHost(ModelHost host, string id, string path, IReadOnlyList<string>? adapters,
-        ModelDefaults? defaults, string? kvDir, ContextExtension? context, bool distributed, IReadOnlyList<LoraSpec>? loras,
-        bool persistent)
+        ModelDefaults? defaults, string? kvDir, ContextExtension? context, bool distributed, IReadOnlyList<LoraSpec>? loras)
     {
         void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {id}: {line}");
         var library = host.Generator is { } g
             ? new NGramLibrary(path, TokenizerFingerprint(g.Tokenizer), Log)
             : null;
-        if (host.Generator?.Batch is { } batch)
-        {
-            var paging = KvPaging.For(id, path, kvDir);
-            // A distributed engine's saved state is a record here and each node's part on that node's
-            // own disk (docs/tensor-parallel.md, "KV paging across nodes"); its geometry names the
-            // cluster's formation, so records of an earlier formation are deleted as stale at load.
-            var store = persistent && paging.DiskDir is { } dir
-                ? new KvPageStore(dir, KvPageStore.Fingerprint(path, batch.MarkGeometry + LoraKey(loras)), paging.DiskBudget, paging.ExpireSeconds, Log)
-                : null;
-            batch.Configure(paging, store, Log);
-            if (host.Notes is List<string> kvNotes && (batch.KvFormat.Format != "f32" || batch.KvFormat.Refusal is not null))
-            {
-                kvNotes.Add(batch.KvFormat.Refusal is { } why ? $"KV cache stays f32: {why}"
-                    : $"KV cache stored as {batch.KvFormat.Format}" + (batch.KvFormat.Format != "nvfp4" ? "" : paging.ExactPrefix switch
-                    {
-                        < 0 => $", each conversation's system prompt and first user message at {(paging.ExactF16 ? "FP16" : "f32")}",
-                        0 => "",
-                        var n => $", each conversation's first {n} tokens at {(paging.ExactF16 ? "FP16" : "f32")}",
-                    }));
-            }
-            if (store is not null && host.Notes is List<string> notes)
-            {
-                notes.Add((paging.RestartOnly ? $"kept prompt state goes to {store.Folder} when the model closes, for after a restart "
-                               : $"prompt state pages out to {store.Folder} after {paging.IdleFor(disk: true):F0} s idle ") +
-                               $"(up to {paging.DiskBudget / (1024.0 * 1024 * 1024):F1} GiB, deleted after {paging.ExpireSeconds:F0} s)");
-            }
-            if (persistent && OpenPrefixStore(id, path, batch, adapters, paging, LoraKey(loras), distributed, Log) is { } prefixNote && host.Notes is List<string> prefixNotes)
-            {
-                prefixNotes.Add(prefixNote);
-            }
-        }
         var loaded = new ModelHost(host, defaults ?? new ModelDefaults(), ModelSettings.Load(path),
             (adapters ?? Array.Empty<string>()).Select(d => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(d).TrimEnd('/', '\\'))).ToList())
         {
@@ -299,6 +266,36 @@ public sealed partial class ModelHost : IDisposable
             Distributed = distributed,
         };
         loaded.Refingerprint();
+        if (loaded.Generator?.Batch is { } batch)
+        {
+            var paging = KvPaging.For(id, path, kvDir);
+            string? generation = loaded.CacheNamespace;
+            // A distributed engine's saved state is a record here and each node's part on that node's
+            // own disk (docs/tensor-parallel.md, "KV paging across nodes"); its geometry names the
+            // cluster's formation, so records of an earlier formation are deleted as stale at load.
+            var store = OpenGenerationPages(path, batch, paging, LoraKey(loras), generation, Log);
+            batch.Configure(paging, store, Log);
+            if (loaded.Notes is List<string> kvNotes && (batch.KvFormat.Format != "f32" || batch.KvFormat.Refusal is not null))
+            {
+                kvNotes.Add(batch.KvFormat.Refusal is { } why ? $"KV cache stays f32: {why}"
+                    : $"KV cache stored as {batch.KvFormat.Format}" + (batch.KvFormat.Format != "nvfp4" ? "" : paging.ExactPrefix switch
+                    {
+                        < 0 => $", each conversation's system prompt and first user message at {(paging.ExactF16 ? "FP16" : "f32")}",
+                        0 => "",
+                        var n => $", each conversation's first {n} tokens at {(paging.ExactF16 ? "FP16" : "f32")}",
+                    }));
+            }
+            if (store is not null && loaded.Notes is List<string> notes)
+            {
+                notes.Add((paging.RestartOnly ? $"kept prompt state goes to {store.Folder} when the model closes, for after a restart "
+                               : $"prompt state pages out to {store.Folder} after {paging.IdleFor(disk: true):F0} s idle ") +
+                               $"(up to {paging.DiskBudget / (1024.0 * 1024 * 1024):F1} GiB, deleted after {paging.ExpireSeconds:F0} s)");
+            }
+            if (OpenPrefixStore(id, path, batch, adapters, paging, LoraKey(loras), distributed, Log, generation) is { } prefixNote && loaded.Notes is List<string> prefixNotes)
+            {
+                prefixNotes.Add(prefixNote);
+            }
+        }
         return loaded;
     }
 
@@ -3227,7 +3224,20 @@ internal sealed partial class BatchScheduler : IDisposable
     }
 
     // On the batch thread: kept states were computed with the old weights.
-    internal void RetirePromptStates() => WeightTurn(() => { DropAfterWeightSwap(); return 0; });
+    // Called under the registry's idle hold. Finish any deferred disk writes
+    // before a rollback can reopen the same namespace.
+    internal bool HasRetiredStores => _retired.Count != 0;
+    internal void SwitchPromptStores(Action open) => Guest(() =>
+    {
+        Device(() => { DropAfterWeightSwap(); return 0; });
+        foreach (var old in _retired)
+        {
+            try { old.Dispose(); }
+            catch (Exception e) { _log?.Invoke($"retired prompt store: {e.Message}"); }
+        }
+        _retired.Clear();
+        open();
+    }, 1.0);
 
     private void DropAfterWeightSwap()
     {
