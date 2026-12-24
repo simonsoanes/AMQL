@@ -231,6 +231,8 @@ public sealed class TrainState
     public long TokensSeen { get; set; }
     public double Seconds { get; set; }
     public double? LastLoss { get; set; }
+    /// <summary>Step-zero held-out score, retained across pauses for promotion decisions.</summary>
+    public double? InitialEval { get; set; }
     public double? BestEval { get; set; }
     public int? BestStep { get; set; }
     public bool Finished { get; set; }

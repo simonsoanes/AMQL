@@ -617,6 +617,7 @@ public sealed partial class Trainer
         Persona?.Begin(_model, State, _log);
         if (State.Step == 0 && _eval.Count > 0 && Measure() is { } e0)
         {
+            if (double.IsFinite(e0)) State.InitialEval = e0;
             // --persona-gate: the base is the best so far only when it is itself inside every trait's band.
             bool gated = false;
             if (O.Persona is { Gate: true } && Persona is not null)

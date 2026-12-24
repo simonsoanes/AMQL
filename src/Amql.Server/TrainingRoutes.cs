@@ -1520,6 +1520,8 @@ internal static partial class TrainingRoutes
                 // Trained over a loaded model in this process: the model, its container, and whether the result went in.
                 o["over"] = inSitu["over"]?.DeepClone();
                 o["apply"] = inSitu["apply"]?.DeepClone();
+                o["promotion"] = inSitu["promotion"]?.DeepClone() ?? JsonValue.Create("latest");
+                o["min_eval_gain"] = inSitu["min_eval_gain"]?.DeepClone() ?? JsonValue.Create(0);
                 if (inSitu["container"]?.GetValue<string>() is { } served)
                 {
                     o["container"] = Path.GetFileName(served.TrimEnd('/', '\\'));

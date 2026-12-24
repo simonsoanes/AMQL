@@ -17,6 +17,57 @@ public sealed class ServedTrainSource
     /// <summary>The operand store over it, as the model's engines read it.</summary>
     public required OperandStore Store { get; init; }
     internal string? NativeCheckpoint { get; set; }
+    internal bool SelectedBest => Promotion != "latest" && SelectedStep.HasValue;
+    public string Promotion { get; init; } = "latest";
+    public double MinimumGain { get; init; }
+    public string? Refusal { get; private set; }
+    public int? SelectedStep { get; private set; }
+    public double? Baseline { get; private set; }
+    public double? BestScore { get; private set; }
+    public double? Gain { get; private set; }
+    public int? ExportedTensors { get; internal set; }
+
+    // A refused promotion still exports the completed run's latest checkpoint.
+    // No fallback to publishing it when a requested best checkpoint is absent.
+    internal string SelectCheckpoint(string dir, string latest, Amql.Train.TrainState state, bool higher)
+    {
+        if (Promotion == "latest")
+        {
+            SelectedStep = state.Step;
+            return latest;
+        }
+        string best = Path.Combine(dir, "best");
+        Baseline = state.InitialEval;
+        if (state.BestEval is not { } score || !double.IsFinite(score) || state.BestStep is not > 0)
+            Refusal = "No eligible trained checkpoint beat the starting weights on held-out data.";
+        else if (!File.Exists(Path.Combine(best, Amql.Train.Trainer.WeightsFile)) ||
+                 !File.Exists(Path.Combine(best, Amql.Train.Trainer.StateFile)))
+            Refusal = "The best checkpoint is unavailable.";
+        else
+        {
+            var saved = Amql.Train.Trainer.ReadState(best);
+            BestScore = score;
+            if (saved.Step != state.BestStep || saved.BestEval != score || saved.Model != state.Model ||
+                saved.DataHash != state.DataHash || saved.Step > state.Step)
+                Refusal = "The best checkpoint does not match this run.";
+            else
+            {
+                if (Baseline is { } initial)
+                {
+                    double gain = higher ? score - initial : initial - score;
+                    if (double.IsFinite(gain)) Gain = gain;
+                }
+                if (Promotion == "validated" && (Gain is not > 0 || Gain.Value < MinimumGain))
+                    Refusal = "The held-out score lacks a baseline or did not improve enough.";
+                else
+                {
+                    SelectedStep = saved.Step;
+                    return best;
+                }
+            }
+        }
+        return latest;
+    }
 
     /// <summary>The patch the model serves over the store (null for none): the run starts from these weights, and the
     /// patch it writes is measured from the store, so it holds this one too.</summary>

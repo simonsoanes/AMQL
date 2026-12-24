@@ -9,11 +9,32 @@ Shared handoff. Numbers follow the original architecture review. Update your own
 | 3 | Keep patches in native representation | Codex | Implemented for resident NVFP4 matrices, static review only |
 | 4 | GPU resource governor | Separate agent | Reserved. Codex will not implement this |
 | 5 | Publish changed expert blocks | Codex | Implemented, static review only |
-| 6 | Separate completion from promotion | Codex | In progress, checkpoint selection and validation |
+| 6 | Separate completion from promotion | Codex | Implemented held-out checkpoint selection, static review only |
 | 7 | Preserve exact training state across runs | Unassigned | Review only. Check frozen overlays on resident resume |
 | 8 | Immutable weight generations | Unassigned | Proposed |
 
+## Promotion API
+
+For a loaded model, POST to `/amql/training/runs/{name}` with the usual data and arguments. For example, after uploading training and held-out files, include these fields.
+
+```json
+{
+  "over": "model-id",
+  "apply": "memory",
+  "promotion": "validated",
+  "min_eval_gain": 0.01
+}
+```
+
+- `latest` is the existing default. `best` selects the trainer's saved best eligible trained step. Both `best` and `validated` require eval data and an evaluation after step zero. Enable evaluation with a positive `--eval-every`.
+- `validated` also requires a finite positive improvement over step zero of at least `min_eval_gain` (absolute score units, default 0). The trainer supplies the metric direction. This uses the training evaluation, with no additional deployed-model or general-capability evaluation.
+- On refusal the latest export remains available, the current server weights stay in place and `applied.json` records the reason. On selection the export uses the selected checkpoint. `apply: none` skips publication. Policy and threshold persist on resume. Set the threshold back to 0 when switching away from validated promotion.
+- Check the run's `applied` object for the selected step and scores. The latest optimiser checkpoint remains the source for resume.
+
 ## Work log
+
+- #6 keeps promotion opt-in. Check absent eval, baseline wins, minimum gains in both metric directions, pauses and a changed serving version when permitted.
+- #5 committed as `7000b79`.
 
 - #5 stages changed 4 KiB pages of native NVFP4 expert codes (including undo) or individual changed BF16 expert projections. Uses the existing full leaf replay for unsupported layouts. Check page boundaries, unrelated experts, mixed changes, rollback and device digests against a fresh load when permitted.
 - #3 committed as `f84d86c`.

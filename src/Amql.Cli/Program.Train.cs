@@ -1129,9 +1129,12 @@ internal static partial class Program
                                   $"(export there: amql-cli train export <head --out dir>)");
                 return 0;
             }
+            if (served is not null)
+                ckpt = served.SelectCheckpoint(outDir, ckpt, final, trainer.EvalHigherIsBetter);
             string patchPath = Path.Combine(outDir, "patch.safetensors");
             int n = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
-            if (served is not null && o.Nvfp4Native && !streamed)
+            if (served is not null) served.ExportedTensors = n;
+            if (served is not null && o.Nvfp4Native && (!streamed || served.SelectedBest))
                 served.NativeCheckpoint = ckpt;
             Console.WriteLine();
             Console.WriteLine($"finished: {final.Step} steps, last loss {final.LastLoss:F4}" +

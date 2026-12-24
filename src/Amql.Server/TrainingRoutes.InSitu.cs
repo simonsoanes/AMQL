@@ -55,6 +55,28 @@ internal static partial class TrainingRoutes
         return (args, dataArgs);
     }
 
+    private sealed record PromotionPolicy(string Mode, double MinimumGain);
+
+    private static PromotionPolicy Promotion(JsonElement body, JsonObject? record = null)
+    {
+        string mode = record?["promotion"]?.GetValue<string>() ?? "latest";
+        double minimum = record?["min_eval_gain"]?.GetValue<double>() ?? 0;
+        if (body.ValueKind == JsonValueKind.Object)
+        {
+            if (body.TryGetProperty("promotion", out var asked))
+                mode = asked.ValueKind == JsonValueKind.String ? asked.GetString()! : "";
+            if (body.TryGetProperty("min_eval_gain", out var gain) &&
+                (gain.ValueKind != JsonValueKind.Number || !gain.TryGetDouble(out minimum)))
+                minimum = -1;
+        }
+        if (mode is not ("latest" or "best" or "validated"))
+            throw new ApiException(400, "promotion must be latest, best or validated", code: "invalid_argument", param: "promotion");
+        if (!double.IsFinite(minimum) || minimum < 0 || (minimum > 0 && mode != "validated"))
+            throw new ApiException(400, "min_eval_gain requires validated promotion and a finite nonnegative number",
+                code: "invalid_argument", param: "min_eval_gain");
+        return new(mode, minimum);
+    }
+
     private static string ApplyMode(JsonElement body, string? recorded = null)
     {
         string apply = body.ValueKind == JsonValueKind.Object && Text(body, "apply") is { } a ? a : recorded ?? "memory";
@@ -99,6 +121,7 @@ internal static partial class TrainingRoutes
         }
         var extra = CheckArguments(body);
         string apply = ApplyMode(body);
+        var promotion = Promotion(body);
         string? token = HubToken(body);
         if (File.Exists(Path.Combine(dir, LogFile)) || File.Exists(Path.Combine(dir, LatestFile)))
         {
@@ -106,6 +129,9 @@ internal static partial class TrainingRoutes
         }
         string input = Path.Combine(dir, InputFolder);
         var (data, _) = InputArguments(name, input);
+        if (promotion.Mode != "latest" && !data.Contains("--eval"))
+            throw new ApiException(400, "Upload held-out eval data before requesting best or validated promotion",
+                code: "invalid_argument", param: "promotion");
         var host = LoadedHost(registry, over);
         RunGates.Start(GateKey(name), name, () =>
         {
@@ -115,7 +141,7 @@ internal static partial class TrainingRoutes
             {
                 throw new ApiException(400, "a persona run trains in a process of its own: give 'container' for it, not 'over'", code: "invalid_argument", param: "over");
             }
-            Launch(registry, trainer, name, dir, host, over, apply, token, resume: false, start =>
+            Launch(registry, trainer, name, dir, host, over, apply, promotion, token, resume: false, start =>
             {
                 var args = new List<string> { start.Path };
                 args.AddRange(data);
@@ -149,18 +175,20 @@ internal static partial class TrainingRoutes
         }
         var host = LoadedHost(registry, over);
         string? fingerprint = record["fingerprint"]?.GetValue<string>();
-        Launch(registry, trainer, name, dir, host, over, apply, token, resume: true, start =>
+        var promotion = Promotion(body, record);
+        Launch(registry, trainer, name, dir, host, over, apply, promotion, token, resume: true, start =>
         {
             var args = new List<string> { start.Path, "--out", dir, "--resume", "--patch-only" };
             args.AddRange(extra);
             return args;
-        }, fingerprint);
+        }, fingerprint, record);
     }
 
     // Takes the model, records the run, and trains it on a thread of its own; the result goes into the served weights
     // when the run finishes and "apply" is "memory".
-    private static void Launch(ModelRegistry registry, RunSupervisor trainer, string name, string dir, ModelHost host, string over, string apply, string? token, bool resume,
-        Func<InSituStart, List<string>> arguments, string? startedOn = null)
+    private static void Launch(ModelRegistry registry, RunSupervisor trainer, string name, string dir, ModelHost host, string over, string apply,
+        PromotionPolicy promotion, string? token, bool resume,
+        Func<InSituStart, List<string>> arguments, string? startedOn = null, JsonObject? previous = null)
     {
         var cancel = new CancellationTokenSource();
         trainer.StartHere(name, over, cancel, () =>
@@ -178,29 +206,32 @@ internal static partial class TrainingRoutes
                 File.Delete(Path.Combine(dir, "patch.safetensors"));
                 File.Delete(Path.Combine(dir, AppliedFile));
                 File.Delete(Path.Combine(dir, PauseFile));
-                if (!resume)
+                // Persist overrides across a second pause without changing the
+                // fingerprint or start time of the original training run.
+                var metadata = previous ?? new JsonObject
                 {
-                    File.WriteAllText(Path.Combine(dir, InSituFile), new JsonObject
-                    {
-                        ["over"] = over,
-                        ["container"] = start.Path,
-                        ["apply"] = apply,
-                        ["fingerprint"] = host.Fingerprint,
-                        ["started"] = DateTime.UtcNow.ToString("O"),
-                    }.ToJsonString(Json));
-                }
+                    ["over"] = over, ["container"] = start.Path,
+                    ["fingerprint"] = host.Fingerprint, ["started"] = DateTime.UtcNow.ToString("O"),
+                };
+                metadata["apply"] = apply;
+                metadata["promotion"] = promotion.Mode;
+                metadata["min_eval_gain"] = promotion.MinimumGain;
+                string path = Path.Combine(dir, InSituFile);
+                File.WriteAllText(path + ".tmp", metadata.ToJsonString(Json));
+                File.Move(path + ".tmp", path, overwrite: true);
                 ServerApp.Log($"training: '{name}' {(resume ? "resumed" : "started")} over the loaded model '{over}', in this process");
                 return output =>
                 {
                     int code;
                     Amql.Inference.WeightPatch? trained = null;
+                    var source = start.Source(cancel.Token, promotion.Mode, promotion.MinimumGain);
                     using (HfDatasets.UseToken(token))
                     {
                         try
                         {
-                            var source = start.Source(cancel.Token);
                             code = ServedTraining.Run(args.ToArray(), source, output);
-                            if (code == 0) trained = ServedTraining.FinishedPatch(dir, source);
+                            if (code == 0 && apply == "memory" && source.Refusal is null && source.ExportedTensors.HasValue)
+                                trained = ServedTraining.FinishedPatch(dir, source);
                         }
                         finally
                         {
@@ -209,9 +240,9 @@ internal static partial class TrainingRoutes
                             claim.Dispose();
                         }
                     }
-                    if (trained is not null)
+                    if (code == 0 && source.ExportedTensors.HasValue)
                     {
-                        Applied(registry, name, dir, host, over, apply, trained, start, output);
+                        Applied(registry, name, dir, host, over, apply, trained, start, source, output);
                     }
                     ServerApp.Log($"training: '{name}' over '{over}' {(code == 0 ? "ended" : "failed")}");
                     return code;
@@ -226,10 +257,24 @@ internal static partial class TrainingRoutes
     }
 
     // A finished run's patch, put in place of the served weights (or not), as applied.json records.
-    private static void Applied(ModelRegistry registry, string name, string dir, ModelHost host, string over, string apply, Amql.Inference.WeightPatch trained, InSituStart start, TextWriter output)
+    private static void Applied(ModelRegistry registry, string name, string dir, ModelHost host, string over, string apply,
+        Amql.Inference.WeightPatch? trained, InSituStart start, ServedTrainSource source, TextWriter output)
     {
-        var record = new JsonObject { ["model"] = over, ["tensors"] = trained.Entries.Count, ["at"] = DateTime.UtcNow.ToString("O") };
-        if (apply != "memory")
+        var record = new JsonObject
+        {
+            ["model"] = over, ["tensors"] = source.ExportedTensors, ["at"] = DateTime.UtcNow.ToString("O"),
+            ["promotion"] = source.Promotion, ["selected_step"] = source.SelectedStep,
+            ["baseline"] = source.Baseline, ["best_eval"] = source.BestScore, ["eval_gain"] = source.Gain,
+            ["min_eval_gain"] = source.MinimumGain,
+        };
+        if (source.Refusal is not null || (apply == "memory" && trained is null))
+        {
+            record["applied"] = false;
+            record["code"] = "promotion_refused";
+            record["reason"] = source.Refusal ?? "No training patch was available.";
+            output.WriteLine($"applied:  no ({record["reason"]})");
+        }
+        else if (apply != "memory")
         {
             record["applied"] = false;
             record["reason"] = "apply: none";
@@ -240,7 +285,7 @@ internal static partial class TrainingRoutes
             try
             {
                 // On the run's own thread: waiting here holds nothing but the run's end.
-                var how = PutInPlace(registry, over, host.ApplyTrained(name, trained, start)).GetAwaiter().GetResult();
+                var how = PutInPlace(registry, over, host.ApplyTrained(name, trained!, start)).GetAwaiter().GetResult();
                 record["applied"] = true;
                 foreach (var (key, value) in how)
                 {
