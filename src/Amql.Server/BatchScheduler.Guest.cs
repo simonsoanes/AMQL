@@ -43,8 +43,9 @@ internal sealed partial class BatchScheduler
     /// after it, so a caller that takes turn after turn gives the batch every other one. Throws
     /// <see cref="ObjectDisposedException"/> once the scheduler has stopped. Training's turns
     /// (<paramref name="training"/>) first wait while the GPU governor keeps batch work from the device (any request
-    /// open, unless <c>--training-share</c> is set), and go on as soon as it lets it; <paramref name="stop"/> ends the
-    /// wait with <see cref="OperationCanceledException"/>.
+    /// open, unless <c>--training-share</c> is set), and go on as soon as it lets it. <paramref name="stop"/> ends the
+    /// wait and the turn runs: a stopped run's last turn frees its LoRA and scratch from the engine, and its other
+    /// turns check the stop themselves before they ask for one.
     /// </summary>
     internal void GuestTurn(Action work, double share = 1.0, bool training = false, CancellationToken stop = default)
     {
@@ -62,9 +63,8 @@ internal sealed partial class BatchScheduler
             return;
         }
         // Every model's requests in the process count, as for any batch work; polled, as a guest holds no pacer.
-        while (Governor.Next().Paused && !_waiting.IsAddingCompleted)
+        while (Governor.Next().Paused && !_waiting.IsAddingCompleted && !stop.IsCancellationRequested)
         {
-            stop.ThrowIfCancellationRequested();
             stop.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(10));
         }
     }

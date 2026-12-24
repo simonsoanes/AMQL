@@ -169,6 +169,23 @@ public sealed partial class DynamicAdapterServerTests
         Assert.False(host.HotTrains);
         Assert.Empty(host.Generator!.Batch!.Engine.Loras);
 
+        // Stopped while a request is open: it was waiting for it, and its last turn still frees its LoRA.
+        await Inputs(s, "waiting");
+        Assert.Equal(HttpStatusCode.Created, (await StartHotRun(s, "waiting", endless)).Code);
+        await RunIs(s, "waiting", i => (int?)i["step"] > 0);
+        using (var request = Amql.Inference.Scheduling.GpuGovernor.Shared.Open(Amql.Inference.Scheduling.GpuWork.Interactive, 10))
+        {
+            await Task.Delay(500);   // a turn under way when it opened ends
+            var (_, held) = await Send(s, HttpMethod.Get, "/amql/adapter-runs/waiting");
+            await Task.Delay(500);
+            var (_, later) = await Send(s, HttpMethod.Get, "/amql/adapter-runs/waiting");
+            Assert.Equal((int?)held["step"], (int?)later["step"]);   // no step while the request is open
+            (_, info) = await Send(s, HttpMethod.Post, "/amql/adapter-runs/waiting/stop");
+            Assert.Equal("stopped", (string?)info["state"]);
+            Assert.False(host.HotTrains);
+            Assert.Empty(host.Generator!.Batch!.Engine.Loras);
+        }
+
         await Inputs(s, "unloaded");
         Assert.Equal(HttpStatusCode.Created, (await StartHotRun(s, "unloaded", endless)).Code);
         await RunIs(s, "unloaded", i => (int?)i["step"] > 0);

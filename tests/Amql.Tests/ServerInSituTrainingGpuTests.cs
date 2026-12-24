@@ -558,6 +558,9 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
         using var stop = new CancellationTokenSource();
         var traffic = Traffic(s, 3, stop.Token);
         JsonObject info;
+        // By default the run would wait for the requests, which never stop here: ungoverned, it trains beside them
+        // throughout, which is what this asks of the engine and the trainer.
+        TrainingRoutes.Ungoverned = true;
         try
         {
             // An eval row longer than every training row, evaluated as the run goes.
@@ -565,6 +568,7 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
         }
         finally
         {
+            TrainingRoutes.Ungoverned = false;
             stop.Cancel();
         }
         var (ok, failed) = await traffic;
