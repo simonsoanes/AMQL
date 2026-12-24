@@ -151,6 +151,13 @@ log in to the server's machine or container: the client can send its own token w
 - Answer: `{ dataset, commit, files, bytes, config, splits }`.
 - The start and the resume take `hfToken` too: the trainer reads the Hub with it.
 
+### Validation (`/amql/validation-runs`, docs/corpus-validation.md)
+
+`PUT /amql/validation-runs/{name}/dataset?index=N` and `PUT /amql/training/runs/{name}/dataset/validate?index=N`
+take `{ dataset, hfToken? }` as above, kept as `input/data[-N].hf` and `input/validate[-N].hf`; the start passes
+each pinned file as its own `--data` (or `--validate`), and `amql-cli validate` streams them. A local
+`amql-cli validate --data hf://datasets/…` streams them the same way.
+
 ### Persona flag (`/amql/persona-runs`)
 
 `PUT /amql/persona-runs/{name}/dataset` with `{ dataset, hfToken? }` names flag's data in place of

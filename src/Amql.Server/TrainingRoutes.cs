@@ -41,7 +41,15 @@ internal static partial class TrainingRoutes
         // --confine itself; --persona-data names a file and is not taken; mode teacher stays local, as --teacher does.
         "--persona-mode", "--persona-share", "--persona-gate", "--persona-lambda", "--persona-mu", "--persona-taps", "--persona-hold",
         "--persona-hold-gain", "--persona-hold-max", "--persona-measure-every", "--persona-max-tokens",
+        // Corpus validation as the run trains (docs/corpus-validation.md): the files and rules go up with the data
+        // (…/data/validate, …/dataset/validate, …/validate-rules) and the server passes --validate and
+        // --validate-classify itself; the classifier's server and key come in the start's 'validate' block.
+        "--validate-every", "--validate-fail-above", "--validate-limit", "--validate-class-field", "--validate-text-field",
+        "--validate-class-by", "--validate-classify-model",
     };
+
+    /// <summary>The rules for classifying a run's validation rows, in its input.</summary>
+    private const string ValidateRulesFile = "validate-rules.json";
 
     /// <summary>The folder of a run's input that holds the persona spec and its files.</summary>
     private const string PersonaFolder = "persona";
@@ -147,7 +155,7 @@ internal static partial class TrainingRoutes
             foreach (var dir in Directory.EnumerateDirectories(root).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
             {
                 string name = Path.GetFileName(dir);
-                if (ValidName(name) && name != AdapterRunRoutes.Folder && name != PersonaRunRoutes.Folder)
+                if (ValidName(name) && name != AdapterRunRoutes.Folder && name != PersonaRunRoutes.Folder && name != ValidationRunRoutes.Folder)
                 {
                     runs.Add(trainer.Info(name, dir));
                 }
@@ -164,14 +172,15 @@ internal static partial class TrainingRoutes
         app.MapPut("/amql/training/runs/{name}/data/{which}", async (HttpContext ctx, string name, string which) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: false);
-            if (which is not ("data" or "eval"))
+            if (which is not ("data" or "eval" or "validate"))
             {
-                throw new ApiException(400, "the file is 'data' or 'eval'", code: "invalid_argument", param: "which");
+                throw new ApiException(400, "the file is 'data', 'eval' or 'validate'", code: "invalid_argument", param: "which");
             }
             string ext = ctx.Request.Query["ext"].ToString() is { Length: > 0 } e ? e : "jsonl";
-            if (ext is not ("jsonl" or "txt" or "parquet"))
+            if (which == "validate" ? !ValidationRunRoutes.Extensions.Contains(ext) : ext is not ("jsonl" or "txt" or "parquet"))
             {
-                throw new ApiException(400, "'ext' is jsonl, txt or parquet", code: "invalid_argument", param: "ext");
+                throw new ApiException(400, which == "validate" ? "'ext' is one of " + string.Join(", ", ValidationRunRoutes.Extensions)
+                    : "'ext' is jsonl, txt or parquet", code: "invalid_argument", param: "ext");
             }
             int index = DataIndex(ctx, which);
             string stem = DataStem(which, index);
@@ -204,9 +213,9 @@ internal static partial class TrainingRoutes
         app.MapPut("/amql/training/runs/{name}/dataset/{which}", async (HttpContext ctx, string name, string which) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: false);
-            if (which is not ("data" or "eval"))
+            if (which is not ("data" or "eval" or "validate"))
             {
-                throw new ApiException(400, "the dataset is 'data' or 'eval'", code: "invalid_argument", param: "which");
+                throw new ApiException(400, "the dataset is 'data', 'eval' or 'validate'", code: "invalid_argument", param: "which");
             }
             int index = DataIndex(ctx, which);
             if (trainer.IsGoing(name))
@@ -229,6 +238,25 @@ internal static partial class TrainingRoutes
             return Results.Json(DatasetAnswer(resolved), Json);
         });
 
+        // Classify rules for the run's validation rows (docs/corpus-validation.md): checked as they arrive.
+        app.MapPut("/amql/training/runs/{name}/validate-rules", async (HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: false);
+            if (trainer.IsGoing(name))
+            {
+                throw new ApiException(409, $"run '{name}' is going; its files cannot change", code: "training_busy");
+            }
+            string final = Path.Combine(dir, InputFolder, ValidateRulesFile);
+            var answer = await ReceiveInto(ctx, final + ".upload");
+            if (ValidationRunRoutes.RulesProblem(final + ".upload") is { } why)
+            {
+                File.Delete(final + ".upload");
+                throw new ApiException(400, "the rules do not load: " + why, code: "invalid_rules", param: "rules");
+            }
+            File.Move(final + ".upload", final, overwrite: true);
+            return Results.Json(answer, Json);
+        });
+
         app.MapPut("/amql/training/runs/{name}/persona/{**path}", async (HttpContext ctx, string name, string path) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: false);
@@ -246,6 +274,11 @@ internal static partial class TrainingRoutes
             var body = doc!.RootElement;
             if (Text(body, "over") is { } over)
             {
+                if (File.Exists(Path.Combine(dir, InputFolder, ValidateRulesFile)) || body.TryGetProperty("validate", out _))
+                {
+                    throw new ApiException(400, "a run over a loaded model validates with classes from a field only: it runs in this server's process, " +
+                        "where no classifier key can be kept to it (remove the rules)", code: "invalid_argument", param: "validate");
+                }
                 // A loaded model, trained in this process from the weights it serves (TrainingRoutes.InSitu.cs).
                 StartInSitu(registry, trainer, name, dir, body, over);
                 return Results.Json(trainer.Info(name, dir), Json);
@@ -264,6 +297,18 @@ internal static partial class TrainingRoutes
             var (inputs, dataArgs) = InputArguments(name, input);
             var args = new List<string> { "train", container };
             args.AddRange(inputs);
+            string rules = Path.Combine(input, ValidateRulesFile);
+            if (File.Exists(rules) && !inputs.Contains("--validate"))
+            {
+                throw new ApiException(400, "the run has validation rules but no validation files: PUT them to …/data/validate first", code: "invalid_argument", param: "validate");
+            }
+            var classifyEnv = new Dictionary<string, string>();
+            args.AddRange(await ValidationRunRoutes.ClassifyArguments(body.TryGetProperty("validate", out var validate) ? validate : default,
+                File.Exists(rules) ? rules : null, "validate-", JudgeHosts(settings), classifyEnv, ctx.RequestAborted));
+            if (classifyEnv.Count > 0)
+            {
+                hub = hub is null ? classifyEnv : new Dictionary<string, string>(hub.Concat(classifyEnv));
+            }
             // The run ends with its patch alone: the store's containers change only by a commit (…/bake, then commit).
             args.AddRange(["--out", dir, "--patch-only"]);
             args.AddRange(extra);
@@ -403,6 +448,42 @@ internal static partial class TrainingRoutes
         AdapterRunRoutes.Map(app, registry, settings, trainer);
         // Persona actions (profile, measure, bake, flag) for a client's Persona page, likewise.
         PersonaRunRoutes.Map(app, settings, trainer);
+        // Corpus validations for a client's Validate page, likewise (docs/corpus-validation.md).
+        ValidationRunRoutes.Map(app, settings, trainer);
+    }
+
+    private static Amql.Persona.JudgeHosts? _judgeHosts;
+    private static string? _judgeHostsText;
+
+    /// <summary>The server's <c>--judge-hosts</c>, parsed once.</summary>
+    private static Amql.Persona.JudgeHosts JudgeHosts(ServerSettings settings)
+    {
+        if (_judgeHosts is null || _judgeHostsText != settings.JudgeHosts)
+        {
+            _judgeHosts = Amql.Persona.JudgeHosts.Parse(settings.JudgeHosts);
+            _judgeHostsText = settings.JudgeHosts;
+        }
+        return _judgeHosts;
+    }
+
+    /// <summary>The store container a training run was started on, by its folder name; null when the run records
+    /// none, or one outside this server's store.</summary>
+    internal static string? StoreContainerOf(ServerSettings settings, string runDir)
+    {
+        if (ReadRun(runDir)?.Container is not { } recorded || settings.ModelStore is not { } store)
+        {
+            return null;
+        }
+        // The store's folder the recorded path lies in (a container may be served from a version inside it).
+        string root = Path.GetFullPath(store).TrimEnd(Path.DirectorySeparatorChar);
+        for (string? at = Path.GetFullPath(recorded).TrimEnd(Path.DirectorySeparatorChar); at is not null; at = Path.GetDirectoryName(at))
+        {
+            if (Path.GetDirectoryName(at) is { } parent && string.Equals(parent.TrimEnd(Path.DirectorySeparatorChar), root, StringComparison.OrdinalIgnoreCase))
+            {
+                return Path.GetFileName(at);
+            }
+        }
+        return null;
     }
 
     // ── shared with adapter runs ────────────────────────────────────────────
@@ -598,7 +679,7 @@ internal static partial class TrainingRoutes
 
     private static string RunDir(string root, string name, bool mustExist)
     {
-        if (!ValidName(name) || name == AdapterRunRoutes.Folder || name == PersonaRunRoutes.Folder)
+        if (!ValidName(name) || name == AdapterRunRoutes.Folder || name == PersonaRunRoutes.Folder || name == ValidationRunRoutes.Folder)
         {
             throw new ApiException(400, "a run's name is 1 to 64 of letters, digits, '.', '_' and '-', without '..'", code: "invalid_run_name", param: "name");
         }
@@ -1067,6 +1148,19 @@ internal static partial class TrainingRoutes
         {
             Add("best/" + f);
         }
+        // Corpus validation's reports (docs/corpus-validation.md): one per validated step, with its rows.
+        string validation = Path.Combine(dir, "validation");
+        if (Directory.Exists(validation))
+        {
+            foreach (string file in Directory.EnumerateFiles(validation, "step-*").Order(StringComparer.Ordinal))
+            {
+                string n = Path.GetFileName(file);
+                if (n.EndsWith(".json", StringComparison.Ordinal) || n.EndsWith(".rows.jsonl", StringComparison.Ordinal))
+                {
+                    Add("validation/" + n);
+                }
+            }
+        }
         return list;
     }
 
@@ -1280,6 +1374,7 @@ internal static partial class TrainingRoutes
                 info.Environment.Remove("AMQL_CLUSTER_KEY");
                 info.Environment.Remove("AMQL_JUDGE_API_KEY");
                 info.Environment.Remove("AMQL_GENERATOR_API_KEY");
+                info.Environment.Remove("AMQL_CLASSIFY_API_KEY");
                 if (clusterKey is not null)
                 {
                     info.Environment["AMQL_CLUSTER_KEY"] = clusterKey;

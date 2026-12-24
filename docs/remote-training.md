@@ -48,7 +48,8 @@ All routes need the server's API key like the other `/amql` management routes. R
 --sven-kappa --soap-frequency --soap-ns-steps --soap-no-sqrt --soap-max-dim --rowan-trust
 --rowan-unit-gain`, and the persona options `--persona-mode --persona-share --persona-gate --persona-lambda
 --persona-mu --persona-taps --persona-hold --persona-hold-gain --persona-hold-max --persona-measure-every
---persona-reextract-every`); anything else, or anything naming a
+--persona-reextract-every`), and the validation options `--validate-every --validate-fail-above --validate-limit
+--validate-class-field --validate-text-field --validate-class-by --validate-classify-model`; anything else, or anything naming a
 path (`--data --eval --out --patch --tp* --persona --persona-data`), is 400 `invalid_argument` naming it.
 
 **A persona** (docs/persona-vectors.md, section 5): `PUT /amql/training/runs/{name}/persona/{path}` sends
@@ -60,6 +61,12 @@ outside its folder is 400 `invalid_spec` (as for persona runs, below). **Until `
 `--persona`**, `"persona": true` and every `--persona-*` option are 400 `persona_not_supported`
 (`TrainingRoutes.TrainerTakesPersona`): train ignores options it does not know, so the run would train without
 the persona and not say so.
+
+**Validation** (docs/corpus-validation.md, "On a remote server"): a training run takes validation files at
+`…/data/validate` and `…/dataset/validate` (`?index=N`), rules at `…/validate-rules`, the `--validate-*`
+options above, and `validate: { classifyServer?, classifyKey? }` in the start; `/files` lists its
+`validation/step-*` reports. Validations on their own are `/amql/validation-runs` (`src/Amql.Server/ValidationRunRoutes.cs`),
+in `<--train-runs>/.validation-runs/<name>/`, under the same supervisor.
 
 **Persona runs** (`src/Amql.Server/PersonaRunRoutes.cs`), for the Persona page's Profile, Measure, Bake and
 Flag, in `<--train-runs>/.persona-runs/<name>/`, under the same supervisor (one run of any kind at a time):

@@ -56,6 +56,14 @@ internal static partial class TrainingRoutes
                 args.AddRange(["--eval", one]);
             }
         }
+        // Corpus validation's files (docs/corpus-validation.md), a dataset as its pinned files.
+        foreach (string file in ValidationRunRoutes.InputFiles(input, "validate"))
+        {
+            foreach (string one in DataArguments(file))
+            {
+                args.AddRange(["--validate", one]);
+            }
+        }
         return (args, dataArgs);
     }
 
