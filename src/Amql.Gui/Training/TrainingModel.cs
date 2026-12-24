@@ -274,12 +274,25 @@ public sealed class TrainingSettings
 
     private PersonaTrainingSettings _persona = new();
 
+    // ── validating a corpus as the run goes ─────────────────────────────────
+
+    /// <summary>--validate and its options (ValidationModel.cs): files scored by class and by file every so many steps.
+    /// Settings saved before it existed load with no files.</summary>
+    public ValidationTrainingSettings Validation
+    {
+        get => _validation;
+        set => _validation = value ?? new ValidationTrainingSettings();
+    }
+
+    private ValidationTrainingSettings _validation = new();
+
     public TrainingSettings Clone()
     {
         var copy = (TrainingSettings)MemberwiseClone();
         copy.DataFiles = new List<string>(DataFiles);
         copy._classify = _classify.Clone();
         copy._persona = _persona.Clone();
+        copy._validation = _validation.Clone();
         return copy;
     }
 }
@@ -410,6 +423,8 @@ public static class TrainingArguments
             if (c.Concurrency is { } concurrency && ClassifyConcurrencyOption is { } concurrencyOption)
                 Add(concurrencyOption, concurrency.ToString(CultureInfo.InvariantCulture));
         }
+        // Corpus validation: nothing without files, nor for a run on a server (it takes no --validate yet).
+        a.AddRange(ValidationArguments.Train(s));
         switch (s.Scope)
         {
             case TrainingScope.AllButEmbedding:
@@ -561,7 +576,7 @@ public static class TrainingArguments
                 case "--dp-outer-momentum": s.DpOuterMomentum = D(Next()); break;
                 case "--dp-wire": s.DpWire = Next(); break;
                 default:
-                    if (TrainingPersona.TryParse(s.Persona, a, Next))
+                    if (TrainingPersona.TryParse(s.Persona, a, Next) || ValidationArguments.TryParseTrain(s.Validation, a, Next))
                     {
                         break;
                     }
@@ -618,6 +633,7 @@ public static class TrainingArguments
     private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal)
     {
         "--data", "--eval", "--out", "--patch", "--bake", PersonaTrainOptions.Spec, PersonaTrainOptions.Data,
+        "--validate", "--validate-classify",
     };
 
     /// <summary>The result options: a server's run keeps its patch alone, and the client asks for the rest when it ends
@@ -935,6 +951,7 @@ public static class TrainingArguments
         {
             problems.Add($"The held-out file does not exist: {s.EvalFile.Trim()}");
         }
+        problems.AddRange(ValidationArguments.TrainProblems(s));
         if (s.RunDirectory.Trim().Length == 0)
         {
             problems.Add("Give the run a folder.");
@@ -1259,6 +1276,9 @@ public sealed record TrainLogEvent(string Kind, int Step)
 
     /// <summary>What a <c>classify-note</c> line says.</summary>
     public string? Message { get; init; }
+
+    /// <summary>On a <c>validate</c> line (a run with --validate): the report of the validation at this step.</summary>
+    public ValidationReportView? Validation { get; init; }
 }
 
 /// <summary>Reads the trainer's log lines.</summary>
@@ -1312,6 +1332,7 @@ public static class TrainLog
                 ExactDuplicates = Long(o, "exactDuplicates"),
                 FuzzyDuplicates = Long(o, "fuzzyDuplicates"),
                 Message = Text(o, "message"),
+                Validation = kind.GetString() == "validate" ? ValidationReportView.Parse(o) : null,
                 Finished = o.TryGetProperty("finished", out var fin) && fin.ValueKind is JsonValueKind.True or JsonValueKind.False ? fin.GetBoolean() : null,
                 Time = Text(o, "time") is { } t && DateTime.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) ? at : null,
             };
@@ -1354,6 +1375,20 @@ public sealed class TrainLogReader
     public List<TrainLogEvent> ReadNew()
     {
         var events = new List<TrainLogEvent>();
+        foreach (var line in ReadNewLines())
+        {
+            if (TrainLog.Parse(line) is { } e)
+            {
+                events.Add(e);
+            }
+        }
+        return events;
+    }
+
+    /// <summary>The complete lines added since the last read, as text (for a log of another kind: validate.log.jsonl).</summary>
+    public List<string> ReadNewLines()
+    {
+        var lines = new List<string>();
         byte[] bytes;
         try
         {
@@ -1364,7 +1399,7 @@ public sealed class TrainLogReader
             }
             if (file.Length == _offset)
             {
-                return events;
+                return lines;
             }
             file.Seek(_offset, SeekOrigin.Begin);
             bytes = new byte[file.Length - _offset];
@@ -1385,22 +1420,16 @@ public sealed class TrainLogReader
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            return events;      // not there yet, or busy for a moment
+            return lines;       // not there yet, or busy for a moment
         }
         int end = Array.LastIndexOf(bytes, (byte)'\n');
         if (end < 0)
         {
-            return events;
+            return lines;
         }
         _offset += end + 1;
-        foreach (var line in Encoding.UTF8.GetString(bytes, 0, end).Split('\n'))
-        {
-            if (TrainLog.Parse(line) is { } e)
-            {
-                events.Add(e);
-            }
-        }
-        return events;
+        lines.AddRange(Encoding.UTF8.GetString(bytes, 0, end).Split('\n'));
+        return lines;
     }
 }
 
@@ -1518,6 +1547,9 @@ public sealed class TrainingProgress
 
     public List<TrainingCheckpoint> Checkpoints { get; } = new();
 
+    /// <summary>The run's corpus validations (<c>validate</c> lines), oldest first: step 0, then every so many steps.</summary>
+    public List<ValidationReportView> Validations { get; } = new();
+
     /// <summary>What the trainer said besides numbers: steps it skipped, a partial step dropped at a pause.</summary>
     public List<string> Notes { get; } = new();
 
@@ -1546,6 +1578,7 @@ public sealed class TrainingProgress
                 LossPoints.RemoveAll(p => p.Step > e.Step);
                 EvalPoints.RemoveAll(p => p.Step > e.Step);
                 Checkpoints.RemoveAll(c => c.Step > e.Step);
+                Validations.RemoveAll(v => (v.Step ?? 0) > e.Step);
                 _gated.RemoveWhere(s => s > e.Step);
                 Loss = LossPoints.Count > 0 ? LossPoints[^1].Loss : null;
                 EvalLoss = EvalPoints.Count > 0 ? EvalPoints[^1].Loss : null;
@@ -1583,6 +1616,19 @@ public sealed class TrainingProgress
                 if (e.Loss is { } scored)
                 {
                     AddEval(e.Step, scored);
+                }
+                break;
+            case "validate":
+                if (e.Validation is { } report)
+                {
+                    int at = report.Step ?? e.Step;
+                    Validations.RemoveAll(v => (v.Step ?? 0) == at);
+                    Validations.Add(report.Step is null ? new ValidationReportView
+                    {
+                        Step = at, Seconds = report.Seconds, Rows = report.Rows, Unusable = report.Unusable, Unclassified = report.Unclassified,
+                        All = report.All, Classes = report.Classes, Files = report.Files, FailAbove = report.FailAbove, Baseline = report.Baseline,
+                    } : report);
+                    Validations.Sort((x, y) => (x.Step ?? 0).CompareTo(y.Step ?? 0));
                 }
                 break;
             case "rollout":

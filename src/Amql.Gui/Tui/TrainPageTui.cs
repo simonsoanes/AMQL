@@ -37,6 +37,8 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private readonly ObservableCollection<string> _runRows = new();
     private readonly Label _runsFolder = new() { X = 0, Y = 0, Width = Dim.Fill() };
     private readonly TextView _output = new() { X = 0, Y = 0, Width = Dim.Fill(), Height = Dim.Fill(), ReadOnly = true };
+    private readonly TextView _validation = new() { X = 0, Y = 0, Width = Dim.Fill(), Height = Dim.Fill(1), ReadOnly = true };
+    private bool _validationByFile;
 
     private List<ModelEntry> _models = new();
     private List<TrainingRunInfo> _runs = new();
@@ -90,7 +92,15 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         _outputTab = new View { Title = "_Output", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
         _outputTab.Add(_output);
 
-        _tabs.Add(settings, runs, _outputTab);
+        var validationTab = new View { Title = "_Validation", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
+        var byWhat = TuiKit.Button("Classes / files", () =>
+        {
+            _validationByFile = !_validationByFile;
+            RefreshRun();
+        }, 0, Pos.AnchorEnd(1));
+        validationTab.Add(_validation, byWhat);
+
+        _tabs.Add(settings, runs, validationTab, _outputTab);
         _root.Add(_tabs);
 
         if (Saved.AutoName && (Form.Container.Length > 0 || Form.DataFile.Length > 0))
@@ -253,6 +263,35 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 "Training the loaded model and updating it: the weights it is given are saved into its container as well (folded in and committed). " +
                 "Off keeps them in its memory alone, until a container update or a restart of the server.")
                 { IsEnabled = Idle, IsVisible = () => !f.IsLocal && f.TrainLoaded && f.Result == TrainingResult.UpdateModel },
+
+            new HeaderField("Validation", "A corpus scored row by row, by class and by file, before the first step, every so many steps and at the end (train --validate). None: no validation."),
+            new InfoField("On a server", () => "not taken yet: the files are kept, and left out of the run",
+                "A run on a remote server does not take --validate yet.") { IsVisible = () => !f.IsLocal },
+            new ActionField("Files to validate", EditValidateFiles,
+                "--validate: the files scored as the run goes. JSON lines, JSON and Parquet are read as training data is; CSV and TSV one row a line; anything else as one row. " +
+                "It never picks the weights: the held-out file does that. Enter adds or removes them.",
+                () => f.Validation.FileList.Count switch
+                {
+                    0 => "(none)  ▸",
+                    1 => Amql.Hf.Datasets.DataFiles.Display(f.Validation.FileList[0]) + "  ▸",
+                    int n => $"{Amql.Hf.Datasets.DataFiles.Display(f.Validation.FileList[0])} and {n - 1} more  ▸",
+                })
+                { IsEnabled = () => Idle() && f.IsLocal },
+            new TextValueField("Class field", () => f.Validation.ClassField, v => f.Validation.ClassField = v.Trim(),
+                "--validate-class-field: the column or field that holds a row's class. Empty: class, then label.")
+                { IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled, Placeholder = "class, then label" },
+            new PathField("Rules to classify", directory: false, () => f.Validation.ClassifyRules, v => f.Validation.ClassifyRules = v,
+                "--validate-classify: a rules file (*.classify.json) whose classifier sorts the rows into classes once, before they are scored. The rules file's own server and model are asked. Space clears it.")
+                { MustExist = true, IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled },
+            new TextValueField("Validate every (steps)", () => f.Validation.Every is { } e ? Num(e) : "", v => f.Validation.Every = v.Trim().Length == 0 ? null : I(v),
+                "--validate-every: steps between validations. Empty: as often as the held-out loss.")
+                { IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled, Placeholder = "as often as the held-out loss", Validate = TextValueField.OptionalInt },
+            new TextValueField("Fail above (nats)", () => f.Validation.FailAbove is { } l ? Num(l) : "", v => f.Validation.FailAbove = v.Trim().Length == 0 ? null : D(v),
+                "--validate-fail-above: rows whose mean loss per token is above this are counted as failing. Empty: no limit.")
+                { IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled, Placeholder = "no limit", Validate = TextValueField.OptionalNumber },
+            new TextValueField("Rows at most", () => f.Validation.Limit is { } r ? Num(r) : "", v => f.Validation.Limit = v.Trim().Length == 0 ? null : I(v),
+                "--validate-limit: score only the first rows of the set, to keep each validation short. Empty: every row.")
+                { IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled, Placeholder = "every row", Validate = TextValueField.OptionalInt },
 
             new HeaderField("On-policy distillation (teacher)", "Empty trains on your examples as usual."),
             new PathField("Teacher (optional)", directory: true, () => f.Teacher, v => { f.Teacher = v; DescribeData(); },
@@ -551,6 +590,43 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             Form.Container = path;
         }
         Rename();
+    }
+
+    /// <summary>The files to validate: add one, or choose one to remove it.</summary>
+    private void EditValidateFiles()
+    {
+        var v = Form.Validation;
+        int selected = 0;
+        while (true)
+        {
+            var files = v.FileList;
+            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").ToList();
+            if (TuiKit.Choose("Files to validate", items, Math.Min(selected, items.Count - 1),
+                    "Scored row by row as the run goes. Choose a file to remove it.") is not { } index)
+            {
+                break;
+            }
+            if (index == files.Count)
+            {
+                if (TuiKit.PickPath("A file to validate", directory: false, files.LastOrDefault() ?? "") is { Length: > 0 } path)
+                {
+                    if (!File.Exists(path))
+                    {
+                        TuiKit.Info("Validation", $"The file does not exist: {path}");
+                        continue;
+                    }
+                    files.Add(path);
+                    selected = files.Count - 1;
+                }
+            }
+            else if (TuiKit.Confirm("Files to validate", $"Remove {files[index]}?", "_Remove", "_Keep"))
+            {
+                files.RemoveAt(index);
+                selected = index;
+            }
+            v.Files = files;
+        }
+        Changed();
     }
 
     /// <summary>The list of data files: add one, or choose one to move up or down or remove.</summary>
@@ -994,6 +1070,49 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         // A run that classifies its data: how the classifier is getting on, above the trainer's latest note.
         string classify = p.Classifying ? "Classifier: " + p.ClassifySummary : "";
         _message.Text = s.Message ?? string.Join("\n", new[] { classify, p.Notes.Count > 0 ? p.Notes[^1] : "" }.Where(l => l.Length > 0));
+        string table = ValidationText(p.Validations, _validationByFile, width + 30);
+        if (_validation.Text != table)
+        {
+            _validation.Text = table;
+        }
+    }
+
+    /// <summary>The Validation tab: one row per class (or file) and All, then each one's loss over the steps.</summary>
+    internal static string ValidationText(IReadOnlyList<ValidationReportView> reports, bool files, int width)
+    {
+        if (reports.Count == 0)
+        {
+            return "No validation in this run. Add files to validate under Settings ▸ Validation; the table is read from the run's log, " +
+                   "so a run started in a terminal with --validate shows here too.";
+        }
+        var latest = reports[^1];
+        var rows = ValidationTable.Rows(reports, files);
+        int name = Math.Clamp(rows.Max(r => r.Name.Length) + 2, 8, 32);
+        string first = reports.Count > 1 ? $"Step {reports[0].Step ?? 0}" : "Step 0";
+        var lines = new List<string>
+        {
+            $"At step {latest.Step ?? 0:N0}: {latest.Rows:N0} rows scored" + (latest.Unusable > 0 ? $", {latest.Unusable:N0} unusable" : "") +
+            (latest.Unclassified > 0 ? $", {latest.Unclassified:N0} unclassified" : "") +
+            (latest.FailAbove is { } limit ? $"; failing is above {TrainingArguments.Number(limit)} nats" : "") + $"   (showing {(files ? "files" : "classes")})",
+            "",
+            (files ? "File" : "Class").PadRight(name) + "Rows".PadLeft(9) + first.PadLeft(11) + "Latest".PadLeft(9) + "Change".PadLeft(9) + "Bits/B".PadLeft(8) + "Failing".PadLeft(9),
+        };
+        foreach (var r in rows)
+        {
+            lines.Add(TuiKit.Shorten(r.Name, name - 1).PadRight(name) + r.Rows.ToString("N0").PadLeft(9) + ValidationTableRow.Loss3(r.FirstLoss).PadLeft(11) +
+                      ValidationTableRow.Loss3(r.Loss).PadLeft(9) + ValidationTableRow.Signed(r.Change).PadLeft(9) +
+                      (r.BitsPerByte is { } b ? b.ToString("0.000", CultureInfo.InvariantCulture) : "–").PadLeft(8) +
+                      (r.Failing is { } f ? f.ToString("N0") : "–").PadLeft(9));
+        }
+        if (reports.Count > 1)
+        {
+            lines.Add("");
+            foreach (var (seriesName, points) in ValidationTable.Series(reports, files))
+            {
+                lines.Add(Curve(TuiKit.Shorten(seriesName, 14), points, Math.Max(10, width - 40)));
+            }
+        }
+        return string.Join("\n", lines);
     }
 
     /// <summary>A loss series as a sparkline between its lowest and highest value, with where it started and where it is.</summary>

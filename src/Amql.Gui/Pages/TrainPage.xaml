@@ -158,6 +158,32 @@
                         <windows:LossChart x:Name="Chart" Height="220"/>
                         <TextBlock x:Name="DetailText" Style="{StaticResource Caption}" Margin="0,8,0,0"/>
                         <TextBlock x:Name="NotesText" Style="{StaticResource Caption}" Margin="0,4,0,0" Visibility="Collapsed"/>
+
+                        <!-- Corpus validation: each class's (or file's) loss, from the validate lines of the log. -->
+                        <StackPanel x:Name="ValidationSection" Margin="0,16,0,0" Visibility="Collapsed">
+                            <DockPanel Margin="0,0,0,4">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <RadioButton x:Name="ValidateByClass" Content="Classes" GroupName="ValidateBy" IsChecked="True" Margin="0,0,14,0" Checked="OnValidateByChanged"/>
+                                    <RadioButton x:Name="ValidateByFile" Content="Files" GroupName="ValidateBy" Checked="OnValidateByChanged"/>
+                                </StackPanel>
+                                <TextBlock Text="Validation" Style="{StaticResource SectionTitle}" Margin="0"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ValidationSummary" Style="{StaticResource Caption}" Margin="0,0,0,6" TextWrapping="Wrap"/>
+                            <DataGrid x:Name="ValidationGrid" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                                      CanUserAddRows="False" CanUserSortColumns="True" GridLinesVisibility="Horizontal" MaxHeight="260" Margin="0,0,0,8">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn x:Name="ValidationNameColumn" Header="Class" Binding="{Binding Name}" Width="*"/>
+                                    <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" Width="80"/>
+                                    <DataGridTextColumn x:Name="ValidationFirstColumn" Header="Loss at step 0" Binding="{Binding First}" Width="110"/>
+                                    <DataGridTextColumn Header="Latest loss" Binding="{Binding Latest}" Width="100"/>
+                                    <DataGridTextColumn Header="Change" Binding="{Binding Change}" Width="90"/>
+                                    <DataGridTextColumn Header="Bits/byte" Binding="{Binding BitsPerByte}" Width="90"/>
+                                    <DataGridTextColumn Header="Failing" Binding="{Binding Failing}" Width="80"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                            <WrapPanel x:Name="ValidationLegend" Margin="0,0,0,4"/>
+                            <windows:LossChart x:Name="ValidationChart" Height="200"/>
+                        </StackPanel>
                     </StackPanel>
 
                     <!-- What happened, in full: a pause, a stop, or everything amql-cli said when it failed. -->
@@ -291,6 +317,62 @@
                         <CheckBox x:Name="SaveLoadedCheck" Margin="200,2,0,4" Checked="OnSettingChanged" Unchecked="OnSettingChanged" Visibility="Collapsed"
                                   Content="Save the weights it is given into its container as well"/>
                         <TextBlock x:Name="ResultHelp" Style="{StaticResource HelpText}" Margin="200,0,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Corpus validation: files scored row by row, by class and by file, as the run goes -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Validation" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock x:Name="ValidateRemoteNote" Style="{StaticResource HelpText}" Margin="200,0,0,6" Visibility="Collapsed"
+                                   Text="A run on a server does not take validation files yet: they are kept here, and left out of its command line."/>
+                        <StackPanel x:Name="ValidatePanel">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Files to validate (optional)" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
+                                <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
+                                    <Button Click="OnAddValidate" Content="Add…" Margin="0,0,0,4" ToolTip="--validate: add one or more files to score as the run goes"/>
+                                    <Button Click="OnRemoveValidate" Content="Remove"/>
+                                </StackPanel>
+                                <ListBox x:Name="ValidateList" MinHeight="44" MaxHeight="120"/>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,6"
+                                       Text="A corpus the model is scored on, row by row, before the first step, every so many steps and at the end. The run panel shows each class's loss, its change since step 0 and the rows over the limit. JSON lines, JSON and Parquet are read as training data is; CSV and TSV one row a line; anything else as one row. It never picks the weights: the held-out file does that."/>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Class field" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="ValidateClassBox" Width="200" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                         ToolTip="--validate-class-field: the column or field that holds a row's class. Empty: class, then label."/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Rules to classify (optional)" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <Button DockPanel.Dock="Right" Click="OnBrowseValidateRules" Margin="6,0,0,0" Content="Browse…"/>
+                                <TextBox x:Name="ValidateRulesBox" TextChanged="OnSettingChanged"
+                                         ToolTip="--validate-classify: a rules file (*.classify.json) whose classifier sorts the rows into classes once, before they are scored. The rules file's own server and model are asked."/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Validate every (steps)" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBox x:Name="ValidateEveryBox" Width="100" TextChanged="OnSettingChanged"
+                                             ToolTip="--validate-every: steps between validations. Empty: as often as the held-out loss (Score held-out every)."/>
+                                    <TextBlock Text="empty: as often as the held-out loss" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Fail above (nats)" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBox x:Name="ValidateFailBox" Width="100" TextChanged="OnSettingChanged"
+                                             ToolTip="--validate-fail-above: rows whose mean loss per token is above this are counted as failing. Empty: no limit."/>
+                                    <TextBlock Text="empty: no limit" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Rows at most" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBox x:Name="ValidateLimitBox" Width="100" TextChanged="OnSettingChanged"
+                                             ToolTip="--validate-limit: score only the first rows of the set, to keep each validation short. Empty: every row."/>
+                                    <TextBlock Text="empty: every row" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="14,0,0,0"/>
+                                </StackPanel>
+                            </DockPanel>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 

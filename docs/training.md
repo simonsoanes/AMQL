@@ -1056,6 +1056,21 @@ back (`--classify-server` may name another). A resume replays nothing: training 
 checkpoint, classification from its manifest, and every position holds the sequence it held before. How
 the store, the manifest and the checkpoint stay in step through a crash is in docs/classify.md, part B.
 
+## Validating a corpus as the run trains
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/topics --steps 400 `
+    --validate corpus/a.jsonl --validate corpus/b.csv [--validate-every 100] [--validate-class-field topic] `
+    [--validate-classify rules/topics.classify.json] [--validate-fail-above 3.0]
+```
+
+`--validate` (repeatable) scores a corpus by class and by file before the first step, every `--validate-every`
+steps (by default `--eval-every`) and at the last. It writes `validate` lines to the log, and a report and per-row
+scores into `<run>/validation/`. Classes come from a field of each row, or from a classifier that runs once over
+the corpus. The rows are frozen when the run starts, so every validation, and a resume, scores the same set. It
+picks no weights; `--eval` does that. The same scoring runs on its own as `amql-cli validate`. Both are described
+in [corpus-validation.md](corpus-validation.md).
+
 ## Pausing and resuming
 
 The state is consistent only between optimiser steps: then the weights, both AdamW moments (Sven has

@@ -27,6 +27,22 @@ public sealed class LossChart : FrameworkElement
     private int _totalSteps;
     private Point? _hover;
 
+    /// <summary>Named series in place of the two (<see cref="ShowSeries"/>); null for the training and held-out pair.</summary>
+    private IReadOnlyList<(string Name, Brush Brush, IReadOnlyList<(int Step, double Loss)> Points)>? _series;
+
+    /// <summary>The colours of named series, in order: the first (the whole set) is the strongest.</summary>
+    public static readonly IReadOnlyList<Brush> SeriesBrushes = new[]
+    {
+        Color.FromRgb(0x3B, 0x82, 0xF6), Color.FromRgb(0xF5, 0x9E, 0x0B), Color.FromRgb(0x10, 0xB9, 0x81), Color.FromRgb(0xEF, 0x44, 0x44),
+        Color.FromRgb(0x8B, 0x5C, 0xF6), Color.FromRgb(0x06, 0xB6, 0xD4), Color.FromRgb(0xEC, 0x48, 0x99), Color.FromRgb(0x84, 0xCC, 0x16),
+    }.Select(Frozen).ToList();
+
+    /// <summary>The colour of the <paramref name="index"/>th named series (they repeat after eight).</summary>
+    public static Brush SeriesBrush(int index) => SeriesBrushes[index % SeriesBrushes.Count];
+
+    /// <summary>What the chart says while it has no points.</summary>
+    public string EmptyText { get; set; } = "The loss appears here after the first step.";
+
     public LossChart()
     {
         MinHeight = 120;
@@ -40,6 +56,21 @@ public sealed class LossChart : FrameworkElement
     {
         _train = train.Where(p => double.IsFinite(p.Loss)).ToList();
         _eval = eval.Where(p => double.IsFinite(p.Loss)).ToList();
+        _totalSteps = totalSteps;
+        _series = null;
+        InvalidateVisual();
+    }
+
+    /// <summary>
+    /// Shows any number of named series on one axis, each a line with a dot at every point, in
+    /// <see cref="SeriesBrush"/> order (corpus validation: the whole set, then each class). The hover readout names each.
+    /// </summary>
+    public void ShowSeries(IReadOnlyList<(string Name, IReadOnlyList<(int Step, double Loss)> Points)> series, int totalSteps)
+    {
+        _series = series.Select((s, i) => (s.Name, SeriesBrush(i),
+            (IReadOnlyList<(int Step, double Loss)>)s.Points.Where(p => double.IsFinite(p.Loss)).ToList())).ToList();
+        _train = Array.Empty<(int, double)>();
+        _eval = Array.Empty<(int, double)>();
         _totalSteps = totalSteps;
         InvalidateVisual();
     }
@@ -61,11 +92,11 @@ public sealed class LossChart : FrameworkElement
         const double top = 8, bottom = 18, left = 44, right = 8;
         double plotW = w - left - right, plotH = h - top - bottom;
 
-        var all = _train.Concat(_eval).ToList();
+        var all = _series is { } named ? named.SelectMany(s => s.Points).ToList() : _train.Concat(_eval).ToList();
         if (all.Count == 0)
         {
             dc.DrawLine(grid, new Point(left, top + plotH + 0.5), new Point(left + plotW, top + plotH + 0.5));
-            var waiting = Text("The loss appears here after the first step.", 11.5, ink, dpi);
+            var waiting = Text(EmptyText, 11.5, ink, dpi);
             dc.DrawText(waiting, new Point(left + (plotW - waiting.Width) / 2, top + plotH / 2 - 8));
             return;
         }
@@ -94,8 +125,19 @@ public sealed class LossChart : FrameworkElement
         var end = Text(lastStep.ToString("N0", CultureInfo.CurrentCulture), 10.5, ink, dpi);
         dc.DrawText(end, new Point(left + plotW - end.Width, top + plotH + 3));
 
-        DrawSeries(dc, _train, At, TrainBrush, dots: _train.Count == 1);
-        DrawSeries(dc, _eval, At, EvalBrush, dots: true);
+        if (_series is { } lines)
+        {
+            // The first (the whole set) is drawn last, on top.
+            for (int i = lines.Count - 1; i >= 0; i--)
+            {
+                DrawSeries(dc, lines[i].Points, At, lines[i].Brush, dots: true);
+            }
+        }
+        else
+        {
+            DrawSeries(dc, _train, At, TrainBrush, dots: _train.Count == 1);
+            DrawSeries(dc, _eval, At, EvalBrush, dots: true);
+        }
 
         if (_hover is { } mouse && mouse.X >= left - 4 && mouse.X <= left + plotW + 4)
         {
@@ -104,6 +146,19 @@ public sealed class LossChart : FrameworkElement
             dc.DrawLine(new Pen(ink, 1) { DashStyle = DashStyles.Dot }, new Point(x, top), new Point(x, top + plotH));
             var surface = TryFindResource("CardBackgroundFillColorDefaultBrush") as Brush ?? Brushes.White;
             string text = $"step {near.Step:N0}";
+            if (_series is { } hovered)
+            {
+                // At most six named in the readout, so it stays one line.
+                foreach (var (name, brush, points) in hovered.Take(6))
+                {
+                    var at = points.Where(p => p.Step == near.Step).ToList();
+                    if (at.Count > 0 && at[^1] is var hit)
+                    {
+                        dc.DrawEllipse(surface, new Pen(brush, 2), At(hit), 4, 4);
+                        text += $" · {name} {hit.Loss.ToString("0.000", CultureInfo.CurrentCulture)}";
+                    }
+                }
+            }
             if (Nearest(_train, near.Step) is { } t)
             {
                 dc.DrawEllipse(surface, new Pen(TrainBrush, 2), At(t), 4, 4);
