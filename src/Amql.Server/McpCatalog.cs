@@ -308,6 +308,13 @@ internal static partial class McpCatalog
         new("training", "GET", "/amql/training/runs/{name}/files", "list_training_files", "A run's result files."),
         new("training", "GET", "/amql/training/runs/{name}/files/{**path}", "get_training_file", "Read a result file of a run.") { Ranged = true },
         new("training", "DELETE", "/amql/training/runs/{name}", "delete_training_run", "Delete a run, its checkpoints and its files."),
+        new("training", "GET", "/amql/pipelines", "list_pipelines", "The training pipelines this server orchestrates, and where each stands."),
+        new("training", "GET", "/amql/pipelines/{name}", "get_pipeline", "Where a pipeline's stages stand."),
+        new("training", "PUT", "/amql/pipelines/{name}", "run_pipeline", "Run training stages one after another from this server: each started, followed, baked and committed before the next.")
+            { Body = ["steps!:array Each {id, title?, url, key?, run, start, result: update|new|none, container?, as?, best?}: the run's data already sent to its server"] },
+        new("training", "POST", "/amql/pipelines/{name}/pause", "pause_pipeline", "End a pipeline after the stage that is going."),
+        new("training", "POST", "/amql/pipelines/{name}/stop", "stop_pipeline", "Stop a pipeline and the run that is going.") { Destructive = true },
+        new("training", "DELETE", "/amql/pipelines/{name}", "delete_pipeline", "Forget a pipeline that is not going."),
         new("training", "PUT", "/amql/training/runs/{name}/validate-rules", "put_training_validate_rules", "Send the classify rules for a training run's validation files, before its start. The body is the rules.") { BodyRequired = true, Body = [] },
         new("training", "DELETE", "/amql/training/runs/{name}/validate-rules", "delete_training_validate_rules", "Take back the classify rules sent for a run's validation files, before its start."),
         new("training", "DELETE", "/amql/training/runs/{name}/data/validate", "delete_training_validate_data", "Take back a validation file or dataset sent for a run, before its start.") { Query = ["index:int Which one, from 0"] },

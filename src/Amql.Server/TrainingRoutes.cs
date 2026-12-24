@@ -155,7 +155,7 @@ internal static partial class TrainingRoutes
             foreach (var dir in Directory.EnumerateDirectories(root).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
             {
                 string name = Path.GetFileName(dir);
-                if (ValidName(name) && name != AdapterRunRoutes.Folder && name != PersonaRunRoutes.Folder && name != ValidationRunRoutes.Folder)
+                if (ValidName(name) && name != AdapterRunRoutes.Folder && name != PersonaRunRoutes.Folder && name != ValidationRunRoutes.Folder && name != PipelineRoutes.Folder)
                 {
                     runs.Add(trainer.Info(name, dir));
                 }
@@ -695,7 +695,7 @@ internal static partial class TrainingRoutes
 
     private static string RunDir(string root, string name, bool mustExist)
     {
-        if (!ValidName(name) || name == AdapterRunRoutes.Folder || name == PersonaRunRoutes.Folder || name == ValidationRunRoutes.Folder)
+        if (!ValidName(name) || name == AdapterRunRoutes.Folder || name == PersonaRunRoutes.Folder || name == ValidationRunRoutes.Folder || name == PipelineRoutes.Folder)
         {
             throw new ApiException(400, "a run's name is 1 to 64 of letters, digits, '.', '_' and '-', without '..'", code: "invalid_run_name", param: "name");
         }
