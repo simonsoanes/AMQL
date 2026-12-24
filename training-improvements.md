@@ -33,13 +33,13 @@ For a loaded model, POST to `/amql/training/runs/{name}` with the usual data and
 
 ## Work log
 
-- #6 keeps promotion opt-in. Check absent eval, baseline wins, minimum gains in both metric directions, pauses and a changed serving version when permitted.
+- #6 committed as `fd9cf7e`. Promotion is opt-in. Check absent eval, baseline wins, minimum gains in both metric directions, pauses and a changed serving version when permitted.
 - #5 committed as `7000b79`.
 
 - #5 stages changed 4 KiB pages of native NVFP4 expert codes (including undo) or individual changed BF16 expert projections. Uses the existing full leaf replay for unsupported layouts. Check page boundaries, unrelated experts, mixed changes, rollback and device digests against a fresh load when permitted.
 - #3 committed as `f84d86c`.
 
-- #3 keeps resident 2D NVFP4 checkpoint matrices with matching fixed scales as codes in the live patch. Dense differences are lazy. The portable v1 export still writes F32 deltas. Other formats, packed 3D and streamed exports use that existing path. Native swaps invalidate decoded prompt weights. Older native builds disable that cache on native publication. Verify apply, undo, repeat training and fold when permitted.
+- #3 keeps resident 2D NVFP4 checkpoint matrices with matching fixed scales as codes in the live patch. Dense differences are lazy. The portable v1 export still writes F32 deltas. Other formats, packed 3D and streamed latest checkpoints use that existing path. A streamed run's best weights-only checkpoint can use the native path. Dense native swaps invalidate decoded prompt weights. Older native builds disable that cache on dense native publication. Verify apply, undo, repeat training and fold when permitted.
 - #2 committed as `c832b40`.
 
 - #2 uses a per-run host LRU of exact batches including all residual streams, and discards the lower tape layer by layer even on a miss. `AMQL_FROZEN_CACHE_MB` defaults to 256, zero disables. Bypasses streams, shards, visits, taps and choice tracing. Compare loss and gradients with caching off, including tied embeddings, trainable experts, reordered batches and Qwen 4. No measurements yet.
