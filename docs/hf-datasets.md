@@ -123,13 +123,32 @@ data page v2, no dictionary, and delta and byte-stream-split encodings. Every ro
 - **train** (`docs/training.md`): `--data` and `--eval` take datasets. JSONL and Parquet rows are examples
   (`{"text"}` or `{"prompt", "completion"}`, or `{"prompt"}` with a teacher); anything else is plain text.
   `--dpo` and `--reward` read their JSONL or Parquet rows the same way. A held-out dataset with several
-  files is read whole. Training reads its data into memory as before; only the copy on disk is saved.
+  files is read whole; `--eval` may also be given more than once. Training reads its data into memory as before; only the copy on disk is saved.
 - **tokenizer** (`docs/tokenizer-generator.md`): datasets in `--data` are expanded and recorded pinned.
   Parquet rows count like JSONL lines. `--sample-bytes` reads windows spread through a plain or JSONL
   file by range, every nth row group of a Parquet file, and the start of a gzipped one.
 
-Refused: a dataset as data for a training run on a **remote server**. The server takes data files sent to
-it; train on this computer, or add files.
+## On a server
+
+A training run on a remote amql-server (docs/remote-training.md) streams a dataset from the Hub itself,
+so the data takes no disk on the server and nothing goes through the client:
+
+- The client names the dataset: `PUT /amql/training/runs/{name}/dataset/{data|eval}?index=N` with
+  `{ "dataset": "hf://datasets/owner/name…" }` (or the huggingface.co address).
+- The server looks it up then, with **its own** token (`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or the
+  `huggingface-cli` token where the server runs; a client's token never travels). A dataset it cannot
+  read is refused at once with 400 `dataset_unreadable`.
+- It writes `<run>/input/<data|eval>[-N].hf`: the dataset's files pinned to the commit it found, one a
+  line. That is all it stores. Naming a dataset replaces a file uploaded at that place, and the other
+  way round.
+- At the start the server passes each pinned file as its own `--data` (or `--eval`), in place; the
+  trainer streams them as a local run does, and `run.json` keeps them, so a resume reads the same
+  commit. A `.hf` line that is not a pinned dataset file is refused, so the reference can never name a
+  path on the server.
+- Answer: `{ dataset, commit, files, bytes, config, splits }`.
+
+Studio does this for every `hf://` entry of a remote run's data and held-out lists: it shows "streamed
+by the server, not stored" with the commit and size, and uploads the local files beside them as before.
 
 ## Studio
 
@@ -157,7 +176,7 @@ groups and finishes in 2.3 s.
 
 ## Not built
 
-- Streaming to a remote training server. The server would have to read the Hub itself.
+- Adapter runs (`/amql/adapter-runs`) and persona runs on a server take uploaded files only.
 - Arrow IPC files and WebDataset tar shards. A dataset of those is read from the Parquet export when the
   Hub has one.
 - Parquet's page index and statistics are not used to skip within a row group. An encrypted Parquet file is

@@ -719,10 +719,6 @@ public static class TrainingArguments
         {
             problems.Add("Training only some rows (--train-rows) is for runs on this computer for now.");
         }
-        if (s.DataList.Append(s.EvalFile.Trim()).Any(Amql.Hf.Datasets.DataFiles.IsRemote))
-        {
-            problems.Add("A Hugging Face dataset is streamed by runs on this computer: a server takes data files sent to it. Train here, or add files.");
-        }
         foreach (var option in SplitArguments(s.ExtraArguments).Where(a => a.StartsWith("--", StringComparison.Ordinal)))
         {
             if (!RemoteOptions.Contains(option))
@@ -1858,6 +1854,11 @@ public static class TrainingRuns
                     dataFiles = [data];
                 }
                 eval = Text(o, "eval");
+                if (o.TryGetProperty("eval", out var evals) && evals.ValueKind == JsonValueKind.Array)
+                {
+                    // A held-out dataset of several files: the first stands for it.
+                    eval = evals.EnumerateArray().Where(d => d.ValueKind == JsonValueKind.String).Select(d => d.GetString()!).FirstOrDefault();
+                }
                 if (Text(o, "started") is { } s && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at))
                 {
                     started = at;

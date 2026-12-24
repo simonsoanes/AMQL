@@ -612,7 +612,7 @@ internal static partial class Program
         var classify = ClassifyTrainingFrom(args, outDir, resume, dataPaths, o);
         PersonaRefusals(args, o, streamed, classify is not null);   // --persona (Program.TrainPersona.cs)
         // Replies written only to extract a trait (docs/persona-vectors.md, rule 6) are never training data.
-        foreach (string path in dataPaths.Append(OptionValue(args, "--eval")).OfType<string>().Where(p => !DataFiles.IsRemote(p)))
+        foreach (string path in dataPaths.Concat(RepeatedValues(args, "--eval")).Where(p => !DataFiles.IsRemote(p)))
         {
             try
             {
@@ -645,14 +645,18 @@ internal static partial class Program
         string trainSummary = string.Join("; ", summaries) +
                               (dataPaths.Count > 1 ? dataMix ? " (all files shuffled together)" : " (files in this order, each shuffled within itself)" : "");
         if (classify is not null) trainSummary = classify.Summary;
-        string? evalPath = OptionValue(args, "--eval");
-        if (resume && evalPath is null)
+        // --eval may be repeated, and may be a dataset: all its files are the evaluation set, recorded pinned.
+        var evalGiven = RepeatedValues(args, "--eval");
+        if (resume && evalGiven.Count == 0)
         {
-            evalPath = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eval"]?.GetValue<string>();
+            evalGiven = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eval"] switch
+            {
+                JsonArray list => list.Select(n => n!.GetValue<string>()).ToList(),
+                JsonValue one => [one.GetValue<string>()],
+                _ => [],
+            };
         }
-        // --eval may be a dataset too: all its files are the evaluation set.
-        var evalFiles = evalPath is null ? [] : ExpandData([evalPath]);
-        if (evalFiles.Count == 1) evalPath = evalFiles[0];
+        var evalFiles = ExpandData(evalGiven);
         var eval = new List<TrainSequence>();
         foreach (string evalFile in evalFiles)
         {
@@ -722,7 +726,12 @@ internal static partial class Program
                 ["model"] = container.Index.Model,
                 ["data"] = dataPaths.Count == 1 ? DataFiles.Full(dataPaths[0]) : new JsonArray(dataPaths.Select(d => (JsonNode)DataFiles.Full(d)).ToArray()),
                 ["dataMix"] = dataPaths.Count > 1 ? dataMix : null,
-                ["eval"] = evalPath is null ? null : DataFiles.Full(evalPath),
+                ["eval"] = evalFiles.Count switch
+                {
+                    0 => null,
+                    1 => DataFiles.Full(evalFiles[0]),
+                    _ => new JsonArray(evalFiles.Select(e => (JsonNode)DataFiles.Full(e)).ToArray()),
+                },
                 ["eos"] = eos is not null,
                 ["tokenizerHash"] = tokenizerHash,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,

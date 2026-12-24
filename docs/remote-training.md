@@ -25,7 +25,8 @@ All routes need the server's API key like the other `/amql` management routes. R
 | Route | Does |
 |---|---|
 | `GET /amql/training` | `{ enabled, cli, runs: [RunInfo] }` |
-| `PUT /amql/training/runs/{name}/data/{data\|eval}` | streams the body to `<run>/input/<data\|eval>.<ext>` (`?ext=jsonl\|txt`, default jsonl; several training files: `?index=N`, 0-based in training order, stored as `data`, `data-1`, …, all passed as repeated `--data`); answers `{bytes, sha256}` |
+| `PUT /amql/training/runs/{name}/data/{data\|eval}` | streams the body to `<run>/input/<data\|eval>.<ext>` (`?ext=jsonl\|txt\|parquet`, default jsonl; several training files: `?index=N`, 0-based in training order, stored as `data`, `data-1`, …, all passed as repeated `--data`); answers `{bytes, sha256}` |
+| `PUT /amql/training/runs/{name}/dataset/{data\|eval}` | a Hugging Face dataset in place of a file (`?index=N` as above): body `{ dataset }`. The server looks it up with its own token and stores only `<run>/input/<stem>.hf`, the files pinned to a commit; the trainer streams them, so the data takes no disk here ([hf-datasets.md](hf-datasets.md), "On a server"). Answers `{ dataset, commit, files, bytes, config, splits }`; 400 `dataset_unreadable` when the server cannot read it |
 | `POST /amql/training/runs/{name}` | starts a run. Body `{ container, arguments: [..], tp?: {...} | dp?: {...} }` (below). Server builds `train <store>/<container> --data <run>/input/data.* [--eval …] --out <run> …arguments` |
 | `POST /amql/training/runs/{name}/resume` | `train <container> --out <run> --resume` (+ the same tp or dp block, optional; a `dp` run with `sync: every:K` needs it, since each worker holds optimiser state) |
 | `POST /amql/training/runs/{name}/bake` | the run's weights into the store (below, "Bake"). Body `{ as?, best?, container? }`; answers `{ name, staged, path?, files: [{path, bytes, sha256}] }` |

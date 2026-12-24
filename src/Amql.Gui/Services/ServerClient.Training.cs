@@ -29,7 +29,7 @@ public sealed partial class ServerClient
     /// server stored. The server passes the data files to the trainer in index order.</summary>
     public async Task<ApiResult<StoredData>> PutTrainingDataAsync(string run, string kind, string file, CancellationToken cancel = default, int index = 0)
     {
-        string ext = Path.GetExtension(file).TrimStart('.').ToLowerInvariant() is "txt" or "md" ? "txt" : "jsonl";
+        string ext = Path.GetExtension(file).TrimStart('.').ToLowerInvariant() switch { "txt" or "md" => "txt", "parquet" => "parquet", _ => "jsonl" };
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         cts.CancelAfter(FileTimeout);
         try
@@ -61,6 +61,19 @@ public sealed partial class ServerClient
         {
             return new ApiResult<StoredData>(null, 0, $"{file} could not be read: {e.Message}", null, false);
         }
+    }
+
+    /// <summary><c>PUT /amql/training/runs/{name}/dataset/{data|eval}?index=N</c>: a Hugging Face dataset in place of a data
+    /// file. Nothing is uploaded: the server looks the dataset up with its own token, keeps its files pinned to the commit
+    /// it found, and the trainer streams them from the Hub, so the data takes no disk on the server.</summary>
+    public async Task<ApiResult<StoredDataset>> PutTrainingDatasetAsync(string run, string kind, string dataset, CancellationToken cancel = default, int index = 0)
+    {
+        var r = await SendJsonAsync(HttpMethod.Put, $"{RunPath(run)}/dataset/{kind}?index={index}", new JsonObject { ["dataset"] = dataset }, ReadTimeout, cancel);
+        return r.Map(n =>
+        {
+            var o = n as JsonObject ?? new JsonObject();
+            return new StoredDataset(Str(o, "dataset") ?? dataset, Str(o, "commit") ?? "", (int)(ClusterJson.Long(o, "files") ?? 0), ClusterJson.Long(o, "bytes") ?? 0);
+        });
     }
 
     /// <summary><c>PUT /amql/training/runs/{name}/persona/{path}</c>: one file of the persona spec's folder (the spec, its
@@ -297,6 +310,9 @@ public sealed record TrainingServer(bool Enabled, string? Cli, IReadOnlyList<Rem
 
 /// <summary>A data file as the server stored it.</summary>
 public sealed record StoredData(long Bytes, string Sha256);
+
+/// <summary>A dataset a server will stream for a run: its name, the commit its files are pinned to, how many and how large.</summary>
+public sealed record StoredDataset(string Dataset, string Commit, int Files, long Bytes);
 
 /// <summary>A run as the server reports it (RunInfo).</summary>
 /// <param name="State">starting, running, pausing, paused, finished, failed, stopped or interrupted.</param>

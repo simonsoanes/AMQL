@@ -69,6 +69,19 @@ public sealed partial class TrainingSession
             {
                 for (int i = 0; i < data.Count; i++)
                 {
+                    if (Amql.Hf.Datasets.DataFiles.IsRemote(data[i]))
+                    {
+                        // The server streams a dataset from the Hub itself: its name goes, not its data.
+                        Say(generation, $"Naming {data[i]} to {server.Label} (it streams the dataset from the Hub)…");
+                        var named = await client.PutTrainingDatasetAsync(name, "data", data[i], kill.Token, index: i);
+                        if (!named.Ok)
+                        {
+                            Fail(generation, $"{server.Label} cannot read the dataset {data[i]}: {named.Error}" + Hint(named));
+                            return;
+                        }
+                        Say(generation, DatasetLine(named.Value!));
+                        continue;
+                    }
                     Say(generation, $"Sending {Path.GetFileName(data[i])} to {server.Label}…");
                     var sent = await client.PutTrainingDataAsync(name, "data", data[i], kill.Token, index: i);
                     if (!sent.Ok)
@@ -78,7 +91,17 @@ public sealed partial class TrainingSession
                     }
                     Say(generation, $"{Path.GetFileName(data[i])}: {sent.Value!.Bytes:N0} bytes, SHA-256 {sent.Value.Sha256}");
                 }
-                if (eval.Length > 0)
+                if (eval.Length > 0 && Amql.Hf.Datasets.DataFiles.IsRemote(eval))
+                {
+                    var named = await client.PutTrainingDatasetAsync(name, "eval", eval, kill.Token);
+                    if (!named.Ok)
+                    {
+                        Fail(generation, $"{server.Label} cannot read the held-out dataset {eval}: {named.Error}" + Hint(named));
+                        return;
+                    }
+                    Say(generation, "held out: " + DatasetLine(named.Value!));
+                }
+                else if (eval.Length > 0)
                 {
                     Say(generation, $"Sending {Path.GetFileName(eval)} to {server.Label}…");
                     var held = await client.PutTrainingDataAsync(name, "eval", eval, kill.Token);
@@ -531,8 +554,13 @@ public sealed partial class TrainingSession
     });
 
     /// <summary>What to do about a refusal the server's code names.</summary>
+    private static string DatasetLine(StoredDataset d) =>
+        $"{d.Dataset}: {d.Files} file(s), {Amql.Hf.HfDownloader.FormatBytes(d.Bytes)} at {d.Commit[..Math.Min(12, d.Commit.Length)]}, streamed by the server, not stored";
+
     private static string Hint<T>(ApiResult<T> r) => r.Code switch
     {
+        "dataset_unreadable" => " The server reads the Hub with its own token: for a gated or private dataset set HF_TOKEN where the server runs.",
+        _ when r.RouteMissing && typeof(T) == typeof(StoredDataset) => " The server's version cannot stream datasets: update it.",
         "no_training" => " The server was started with --no-train.",
         "training_busy" => " The server trains one run at a time: wait for its run, or pause it.",
         "run_exists" => " The server already holds a run of that name: give this one another name.",
