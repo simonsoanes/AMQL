@@ -25,9 +25,29 @@ public static class ServerStats
     /// <summary>The request this async flow serves, if it came through the server's pipeline.</summary>
     public static RequestTrace? Current => CurrentTrace.Value;
 
-    public static RequestTrace Begin(string method, string path)
+    /// <summary>The headers a client may name its request in, the first one sent winning.</summary>
+    public static readonly string[] ClientIdHeaders = ["X-Request-Id", "X-Correlation-Id", "X-Client-Request-Id"];
+
+    private const int ClientIdLimit = 128;
+
+    /// <summary>The id a client gave its request, as the lists show it: trimmed, control characters dropped, at
+    /// most 128 characters; null when it sent none.</summary>
+    public static string? ClientIdOf(Microsoft.AspNetCore.Http.IHeaderDictionary headers)
     {
-        var trace = new RequestTrace(Interlocked.Increment(ref _nextId), method, path);
+        foreach (string name in ClientIdHeaders)
+        {
+            if (headers.TryGetValue(name, out var values) && values.Count > 0 && values[0] is { } sent)
+            {
+                string id = new(sent.Trim().Where(c => !char.IsControl(c)).Take(ClientIdLimit).ToArray());
+                if (id.Length > 0) return id;
+            }
+        }
+        return null;
+    }
+
+    public static RequestTrace Begin(string method, string path, string? clientId = null)
+    {
+        var trace = new RequestTrace(Interlocked.Increment(ref _nextId), method, path) { ClientId = clientId };
         Active[trace.Id] = trace;
         CurrentTrace.Value = trace;
         return trace;
@@ -74,8 +94,10 @@ public static class ServerStats
         }
     }
 
-    /// <summary>The status document: process, per-model totals, in-flight and recent requests.</summary>
-    public static JsonObject Snapshot(IReadOnlyList<ServedModel> models)
+    /// <summary>The status document: process, per-model totals, in-flight and recent requests. With
+    /// <paramref name="clientId"/>, the two lists hold only the requests a client sent under that id, the recent
+    /// ones out of all that are kept; the totals stay the server's.</summary>
+    public static JsonObject Snapshot(IReadOnlyList<ServedModel> models, string? clientId = null)
     {
         var process = Process.GetCurrentProcess();
         var gc = GC.GetGCMemoryInfo();
@@ -90,6 +112,8 @@ public static class ServerStats
 
         // Throughput over the last minute: completion tokens of requests that finished in it.
         var lastMinute = recent.Where(t => (now - t.FinishedUtc!.Value).TotalSeconds <= 60).ToArray();
+
+        bool Asked(RequestTrace t) => clientId is null || t.ClientId == clientId;
 
         var modelArray = new JsonArray();
         foreach (var served in models)
@@ -163,8 +187,8 @@ public static class ServerStats
                 ["completion_tokens_last_minute"] = lastMinute.Sum(t => (long)t.CompletionTokens),
             },
             ["models"] = modelArray,
-            ["active"] = new JsonArray(active.Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
-            ["recent"] = new JsonArray(recent.Take(50).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
+            ["active"] = new JsonArray(active.Where(Asked).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
+            ["recent"] = new JsonArray(recent.Where(Asked).Take(50).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
         };
     }
 
@@ -205,6 +229,9 @@ public sealed class RequestTrace
     }
 
     public long Id { get; }
+
+    /// <summary>The id the client gave the request in a header (<see cref="ServerStats.ClientIdHeaders"/>), if it sent one.</summary>
+    public string? ClientId { get; init; }
     public string Method { get; }
     public string Path { get; }
     public DateTime StartedUtc { get; } = DateTime.UtcNow;
@@ -379,6 +406,10 @@ public sealed class RequestTrace
             ["cached_tokens"] = CachedTokens,
             ["finish_reason"] = FinishReason,
         };
+        if (ClientId is not null)
+        {
+            metrics["client_request_id"] = ClientId;
+        }
         AddWorkMetrics(metrics);
         return metrics;
     }

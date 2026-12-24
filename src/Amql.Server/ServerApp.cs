@@ -205,7 +205,7 @@ public static partial class ServerApp
         app.Use(async (ctx, next) =>
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            var trace = ServerStats.Begin(ctx.Request.Method, ctx.Request.Path.Value ?? "");
+            var trace = ServerStats.Begin(ctx.Request.Method, ctx.Request.Path.Value ?? "", ServerStats.ClientIdOf(ctx.Request.Headers));
             try
             {
                 await next(ctx);
@@ -307,12 +307,14 @@ public static partial class ServerApp
         }, Json));
 
         // What the server is doing, for a monitor: in-flight and recent requests, per-model totals.
-        app.MapGet("/amql/status", () =>
+        app.MapGet("/amql/status", (Delegate)((HttpContext ctx) =>
         {
-            var status = ServerStats.Snapshot(models.Models);
+            // ?client_request_id= keeps the lists to the requests a client sent under that id.
+            string? asked = ctx.Request.Query["client_request_id"].FirstOrDefault();
+            var status = ServerStats.Snapshot(models.Models, string.IsNullOrEmpty(asked) ? null : asked);
             status["kv_peers"] = kvPeers.Describe();
             return Results.Json(status, Json);
-        });
+        }));
 
         app.MapGet("/v1/models", () => Results.Json(new JsonObject
         {

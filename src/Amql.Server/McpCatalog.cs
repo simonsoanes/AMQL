@@ -441,7 +441,8 @@ internal static partial class McpCatalog
 
         // ── system ──
         new("system", "GET", "/health", "get_health", "Whether the server is up, its build, and its models' ids."),
-        new("system", "GET", "/amql/status", "get_status", "What the server is doing: requests in flight and recent, totals and speed per model."),
+        new("system", "GET", "/amql/status", "get_status", "What the server is doing: requests in flight and recent, totals and speed per model.")
+            { Query = ["client_request_id:string Only the requests sent with this id in X-Request-Id (or X-Correlation-Id, X-Client-Request-Id)"] },
         new("system", "GET", "/amql/system", "get_system", "The machine: CPU, memory, GPUs, disk."),
         new("system", "GET", "/amql/version", "get_version", "This build, and whether it can update itself."),
         new("system", "POST", "/amql/update/check", "check_update", "Fetch the branch the server updates from and compare it with this build.") { Body = ["repo The checkout on the server", "ref The branch"] },

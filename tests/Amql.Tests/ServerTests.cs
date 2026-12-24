@@ -326,6 +326,43 @@ public sealed class ServerTests : IClassFixture<ServerTests.Hosts>
     }
 
     [Fact]
+    public async Task Status_Lists_A_Request_Under_The_Id_Its_Client_Sent()
+    {
+        async Task<JsonNode> Status(string query = "") => JsonNode.Parse(await _h.Client.GetStringAsync("/amql/status" + query))!;
+        async Task Chat(string? header, string? id)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/chat/completions")
+            {
+                Content = new StringContent("""{"model":"lm","messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0}""",
+                    System.Text.Encoding.UTF8, "application/json"),
+            };
+            if (header is not null) request.Headers.TryAddWithoutValidation(header, id);
+            Assert.Equal(HttpStatusCode.OK, (await _h.Client.SendAsync(request)).StatusCode);
+        }
+        string mine = "agent-" + Guid.NewGuid().ToString("N"), other = "agent-" + Guid.NewGuid().ToString("N");
+        string longId = "long-" + Guid.NewGuid().ToString("N") + new string('x', 300);
+        await Chat("X-Request-Id", mine);
+        await Chat("X-Correlation-Id", other);
+        await Chat("X-Request-Id", longId);
+        await Chat(null, null);
+
+        // ServerStats is process-wide and other tests run beside this one: find the requests, not their places.
+        var recent = (await Status())["recent"]!.AsArray();
+        string?[] ids = recent.Select(r => r!["client_request_id"]?.GetValue<string>()).ToArray();
+        Assert.Contains(mine, ids);
+        Assert.Contains(other, ids);
+        Assert.Contains(longId[..128], ids);                                    // cut to 128 characters
+        Assert.Contains(recent, r => r!["client_request_id"] is null);          // none sent: no field
+
+        var only = await Status("?client_request_id=" + mine);
+        var listed = Assert.Single(only["recent"]!.AsArray());
+        Assert.Equal(mine, listed!["client_request_id"]!.GetValue<string>());
+        Assert.Equal(4, listed["completion_tokens"]!.GetValue<int>());
+        Assert.Empty(only["active"]!.AsArray());
+        Assert.Empty((await Status("?client_request_id=nobody"))["recent"]!.AsArray());
+    }
+
+    [Fact]
     public async Task Status_Reports_What_The_Server_Did()
     {
         // ServerStats is process-wide, so compare against a snapshot taken first.

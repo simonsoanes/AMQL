@@ -195,6 +195,10 @@ a second. It returns:
 - `active` and `recent` (the newest 50 of 200 kept): each request's path, model, status, prompt and
   completion tokens (streamed so far for an active one), seconds, `ttft_seconds` (time to first token, from
   when generation starts), `decode_tps` (tokens after the first over the time after it) and finish reason.
+  A request sent with an `X-Request-Id` header (or `X-Correlation-Id`, `X-Client-Request-Id`; the first one
+  present, at most 128 characters) carries it as `client_request_id`, so a client can find its own.
+  `GET /amql/status?client_request_id=<id>` keeps both lists to the requests sent under that id, the recent
+  ones out of all 200 kept.
 
 Health checks, `/v1/models` and status polls are left out of the counts and lists. The endpoint needs the API
 key when one is set. Each model also reports its `state` (see below), and `error` when it failed.
