@@ -35,7 +35,7 @@ internal sealed class HotTraining : IDisposable
                 throw new MergeException("the model's weights changed while the run trained over them (a LoRA was applied or removed, or its " +
                     "container updated): run it again over what the model serves now");
             }
-        }, share));
+        }, share, training: true, stop: cancel.Token));
     }
 
     public LoraEngineLease Lease { get; }

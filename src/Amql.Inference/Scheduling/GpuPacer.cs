@@ -24,6 +24,9 @@ public sealed class GpuPacer : IDisposable
     /// <summary>Called when memory is short, on the work's thread with its work drained: free what can be freed.</summary>
     public Action? ReleaseMemory { get; set; }
 
+    /// <summary>How often a wait looks again with no change signalled (speech's quiet time, free memory); tests set it.</summary>
+    internal double PollSeconds { get; init; } = 0.05;
+
     /// <summary>Seconds spent waiting for foreground work so far.</summary>
     public double WaitedSeconds { get; private set; }
 
@@ -79,7 +82,7 @@ public sealed class GpuPacer : IDisposable
                 return turn;
             }
             // Speech's quiet time and free memory change with no event: look again now and then.
-            _governor.Await(seen, TimeSpan.FromSeconds(Math.Clamp(owed - waited, 0.001, 0.05)));
+            _governor.Await(seen, TimeSpan.FromSeconds(Math.Clamp(owed - waited, 0.001, PollSeconds)));
         }
     }
 

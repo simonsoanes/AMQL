@@ -180,21 +180,27 @@ public class GpuGovernorTests
     public async Task Waiting_work_waits_past_the_pause_limit_and_goes_on_at_once_when_the_last_request_ends()
     {
         var g = new GpuGovernor { Options = new() { MaxPauseSeconds = 0.05 } };
-        var request = g.Open(GpuWork.Interactive, promptTokens: 100_000);   // a long prompt too: no unit leaks through
+        var request = g.Open(GpuWork.Interactive, promptTokens: 100);
+        request.Answers();
+        var longPrompt = g.Open(GpuWork.Interactive, promptTokens: 100_000);   // no unit leaks through for it either
         var resumed = new TaskCompletionSource<double>();
         var work = Task.Run(() =>
         {
-            using var pacer = new GpuPacer(g);
+            // Looks again only every 5 s by itself: going on sooner is the request's end waking it.
+            using var pacer = new GpuPacer(g) { PollSeconds = 5 };
             pacer.Point(() => { });
             resumed.SetResult(Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
         });
         await Task.Delay(400);
+        longPrompt.Dispose();
+        Assert.Equal(GpuCondition.Replies, g.Next().Condition);
+        await Task.Delay(300);
         Assert.False(resumed.Task.IsCompleted, "batch work ran while a request was open");
         double ended = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         request.Dispose();
-        double at = await resumed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        double at = await resumed.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await work;
-        Assert.InRange(at - ended, 0, 0.02);   // woken by the request's end, not by a poll
+        Assert.InRange(at - ended, 0, 1.0);   // woken by the request's end: a poll would take 5 s
     }
 
     // ── pacing, in real time ──────────────────────────────────────────────────────────────────────────────
