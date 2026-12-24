@@ -157,10 +157,10 @@ public sealed class PipelineRunner
         Raise();
     }
 
-    /// <summary>A remote training run's mirror cannot tell a run still going from one that stopped: what was last seen
+    /// <summary>A remote run's mirror cannot tell a run still going from one that stopped: what was last seen
     /// stands until it is followed again, unless the mirror shows it ended.</summary>
     private static PipelineReading Remembered(PipelineStage stage, PipelineStageRun run, PipelineReading reading) =>
-        stage.Kind == PipelineStageKind.Train && run.Server is not null && reading.Status == PipelineStageStatus.Running
+        run.Server is not null && reading.Status == PipelineStageStatus.Running
         && run.Status is PipelineStageStatus.Paused or PipelineStageStatus.Failed or PipelineStageStatus.Completed
             ? reading with { Status = run.Status, Message = run.Message }
             : reading;
@@ -173,6 +173,14 @@ public sealed class PipelineRunner
         PipelineStageKind.Tokenizer => Tokenizer.RunDirectory,
         PipelineStageKind.Classify => Classify.RunDirectory,
         _ => Validation.Directory,
+    };
+
+    /// <summary>The remote server the session's run is on; null for this computer (and for the kinds that run only here).</summary>
+    private static string? RemoteServerName(PipelineStageKind kind) => kind switch
+    {
+        PipelineStageKind.Train => Training.RemoteServerName,
+        PipelineStageKind.Validate => Validation.RemoteServerName,
+        _ => null,
     };
 
     private static bool SessionActive(PipelineStageKind kind) => kind switch
@@ -235,13 +243,13 @@ public sealed class PipelineRunner
             {
                 return;     // an old run of the stage's folder only being shown
             }
-            PipelinePlan.Started(stage, dir, DateTime.Now, kind == PipelineStageKind.Train ? Training.RemoteServerName : null);
+            PipelinePlan.Started(stage, dir, DateTime.Now, RemoteServerName(kind));
         }
         var run = stage.Runs.Last(r => PipelinePlan.SameFolder(r.Directory, dir));
         var reading = PipelineReadings.Read(stage, dir);
         reading = Session(kind, stage, reading);
         PipelinePlan.Apply(run, reading, DateTime.Now);
-        if (kind == PipelineStageKind.Train && Training.RemoteServerName is { } server)
+        if (RemoteServerName(kind) is { } server)
         {
             run.Server = server;
         }
@@ -439,7 +447,7 @@ public sealed class PipelineRunner
         if (problem is null)
         {
             PipelinePlan.Started(stage, PipelinePlan.FormRunDirectory(stage), DateTime.Now,
-                stage.Kind == PipelineStageKind.Train && !stage.Train!.Form.IsLocal ? RemoteServers.Find(stage.Train.Form.Target)?.Label : null);
+                stage.Target.Length > 0 ? RemoteServers.Find(stage.Target)?.Label ?? stage.Target : null);
             Save();
             Say(null);
         }

@@ -156,9 +156,16 @@ public sealed class PipelineStage
 
     /// <summary>Where the stage runs, in words: a remote server's label for a training run there, else this computer.</summary>
     public string RunsOn(Func<string, string?> serverLabel) =>
-        Kind == PipelineStageKind.Train && Train is { Form.IsLocal: false } t
-            ? serverLabel(t.Form.Target.Trim()) ?? "a remote server (no longer in the list)"
-            : "This computer";
+        Target is { Length: > 0 } target ? serverLabel(target) ?? "a remote server (no longer in the list)" : "This computer";
+
+    /// <summary>The remote server the stage's form runs on (training and validation can run on one); empty for this computer.</summary>
+    [JsonIgnore]
+    public string Target => Kind switch
+    {
+        PipelineStageKind.Train => Train?.Form.Target.Trim() ?? "",
+        PipelineStageKind.Validate => Validate?.Form.Target.Trim() ?? "",
+        _ => "",
+    };
 }
 
 /// <summary>Where a pipeline is driven from: what starts each stage when the one before it completes.</summary>

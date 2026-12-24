@@ -367,6 +367,7 @@ public static class PipelineReadings
             ValidationState.Running => PipelineStageStatus.Running,
             ValidationState.Finished => PipelineStageStatus.Completed,
             ValidationState.Stopped when info.Report is not null => PipelineStageStatus.Completed,
+            ValidationState.Interrupted or ValidationState.NotStarted when info.Remote is not null => PipelineStageStatus.Running,   // only its server knows
             ValidationState.Stopped or ValidationState.Interrupted => PipelineStageStatus.Failed,
             _ => PipelineStageStatus.NotStarted,
         };
@@ -389,6 +390,10 @@ public static class PipelineReadings
             }
         }
         string? message = status == PipelineStageStatus.Failed ? info.Summary + ". Run the stage again." : null;
+        if (info.Remote is not null && status == PipelineStageStatus.Running && info.State != ValidationState.Running)
+        {
+            message = "It runs on a remote server: open the stage to follow it there.";
+        }
         return new PipelineReading(status, info.Summary, stats) { Message = message };
     }
 }
