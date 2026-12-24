@@ -11,7 +11,9 @@
 //                          minibatch drawn from the ring, forward, backward, gradient, update
 //
 // K2 runs after the host has its predictions and before the next tick's K1 (stream order), so
-// training never delays a prediction and the next tick sees the trained weights. The host's
+// training never delays a prediction and the next tick sees the trained weights. The stream has the
+// device's highest priority, ahead of the language models' (amql_gpu.h); K2 shares it because the next
+// K1 waits for K2, and a K2 held behind a language model would hold that prediction too. The host's
 // inputs are read straight from mapped pinned memory and the outputs written straight to it
 // (no copies); the staging area is double-buffered so the host fills tick N+1 while K2 of tick N
 // still reads its plans.
@@ -417,7 +419,7 @@ AMQM_EXPORT void* amqm_create(int maxModels, long long stagingBytes, long long o
     p->host = new MmModel[maxModels];
     std::memset(p->host, 0, sizeof(MmModel) * maxModels);
     bool fail = cudaMalloc(&p->dev, sizeof(MmModel) * maxModels) != cudaSuccess
-        || cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking) != cudaSuccess
+        || amql_micro_stream(&p->stream) != cudaSuccess
         || cudaEventCreateWithFlags(&p->predicted, cudaEventDisableTiming) != cudaSuccess;
     for (int h = 0; h < 2 && !fail; h++)
     {
@@ -490,6 +492,13 @@ AMQM_EXPORT void amqm_destroy(void* pool)
 
 AMQM_EXPORT void* amqm_staging(void* pool, int half) { return ((MmPool*)pool)->stagingHost[half & 1]; }
 AMQM_EXPORT void* amqm_output(void* pool, int half) { return ((MmPool*)pool)->outHost[half & 1]; }
+/// The priority the pool's stream was made at and the device's highest (a lower number is a higher one), for the tests.
+AMQM_EXPORT int amqm_stream_priority(void* pool, int* priority, int* greatest)
+{ AMQL_BIND_DEVICE();
+    int least = 0;
+    int rc = mm_ok(cudaStreamGetPriority(((MmPool*)pool)->stream, priority));
+    return rc ? rc : mm_ok(cudaDeviceGetStreamPriorityRange(&least, greatest));
+}
 AMQM_EXPORT int amqm_smem_optin(void* pool) { return ((MmPool*)pool)->smemOptIn; }
 AMQM_EXPORT long long amqm_device_bytes(void* pool) { return ((MmPool*)pool)->deviceBytes; }
 

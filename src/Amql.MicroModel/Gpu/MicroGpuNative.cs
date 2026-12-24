@@ -68,6 +68,7 @@ internal static unsafe partial class MicroGpuNative
     [LibraryImport(Lib)] internal static partial nint amqm_staging(nint pool, int half);
     [LibraryImport(Lib)] internal static partial nint amqm_output(nint pool, int half);
     [LibraryImport(Lib)] internal static partial int amqm_smem_optin(nint pool);
+    [LibraryImport(Lib)] internal static partial int amqm_stream_priority(nint pool, out int priority, out int greatest);
     [LibraryImport(Lib)] internal static partial long amqm_device_bytes(nint pool);
     [LibraryImport(Lib)] internal static partial int amqm_define(nint pool, int slot, int layers, int* widths, int* acts, float* parameters, int replayCap);
     [LibraryImport(Lib)] internal static partial int amqm_free(nint pool, int slot);

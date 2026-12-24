@@ -146,10 +146,25 @@ Busy, replies are as fast as with no training, and training gets only the gaps b
 of the 4.68 steps/s it gets alone and ungoverned; the time between tokens is unchanged, and the first token is slower
 at p90 (42 to 78 ms): a request that arrives while training has queued its unit (up to 100 ms when idle) waits for it.
 
-Engine streams at the highest priority, the trainer's at the lowest, against all of them at the default: plain serving
+Engine streams at the highest priority (now one below it, see next), the trainer's at the lowest, against all of them at the default: plain serving
 (busy, no training), six runs of 90 s each, interleaved, is 983 replies on average without and 980 with, first token
 p50 36 to 38 ms and between tokens p99 about 20 ms both ways. It costs nothing measurable and showed no gain either:
 sparse with training, first token p90 was 78 ms without and 93 ms with, one run each: not enough to tell either way.
+
+Three levels: micromodels (`amql_micro.cu`) at the device's highest priority, the language models and speech one below,
+the trainer at the lowest. A micromodel's tick is tiny and something waits on it, so its waiting blocks go before a
+language model's. Its online training shares the stream, and so the priority: the next tick waits for it. On a device with
+fewer than three levels micromodels and language models share the highest.
+
+A tick (256 agents, 16x64x64x4, training on, 200 a second) beside an engine kept busy with matrix products, RTX 5090,
+three interleaved runs each way; before is the micromodels' stream at the lowest priority:
+
+| Engine's kernels | Tick p50 / p99 before | after | Engine's products a second |
+|---|---|---|---|
+| about 2 ms each | 1,416 / 1,948 us | 101 / 248 us | 465 before, 465 after |
+| about 0.15 ms each | 94 / 161 us | 94 / 172 us | 6,627 before, 6,580 after |
+
+With short kernels a tick hardly waits either way. Alone it takes about 65 us.
 
 ## Weight publication
 
@@ -164,8 +179,8 @@ come, the room left, the memory held, the time to first token and the slowdown.
 ## What is not covered
 
 - A priority orders only blocks that wait: a kernel of training's already started, and what it queued in its last unit
-  (up to 100 ms when idle), still run when a request arrives. The micromodel's stream (`amql_micro.cu`), which both
-  predicts for replies and trains, is still made at the default priority.
+  (up to 100 ms when idle), still run when a request arrives. The same goes for a micromodel's tick and a
+  language model's kernel that has started.
 - A streamed run (`--stream`), and work a run queues from threads other than its own, are paced only at its own
   thread's kernels.
 - Under pressure only the optimiser's state leaves the device. Activations of the step in progress, the weights and

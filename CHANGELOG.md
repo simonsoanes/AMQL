@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- **gpu:** micromodels go before the language models on a shared GPU ([docs](docs/gpu-governor.md)). Their stream had the default priority, the lowest on CUDA; it now has the device's highest, the language models' and speech's one below, and in-server training's the lowest.
 - **server:** a run over a loaded model on a GPU no longer loads the model again to put its result in unless the request said `"reload": true` ([docs](docs/remote-training.md#training-the-loaded-model)). Trained weights that do not fit the model's device buffers (a changed NVFP4 or 8-bit matrix is held wide) were put in by a reload since the layout fix below: an outage nobody asked for, and more device memory afterwards. Now the run finishes with `applied: false` and the code `reload_needed`, its patch kept and the model untouched; with `"reload": true` the reload is still refused (`reload_would_not_fit`) when the device has no room for the wider weights. `DELETE /amql/models/{id}/trained` takes `?reload=true` in the same way. A model on the CPU or with `--no-batch` is loaded again as before.
 
 ### Fixed

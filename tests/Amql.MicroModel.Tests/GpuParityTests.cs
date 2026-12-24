@@ -306,6 +306,24 @@ public class GpuParityTests(ITestOutputHelper log)
     [GpuFact]
     public void TheLibrarySpeaksThisBuildsInterfaceVersion() =>
         Assert.Equal(MicroGpuNative.AbiVersion, MicroGpuNative.amqm_abi_version());
+
+    [GpuFact]
+    public void ThePoolsStreamHasTheDevicesHighestPriority()
+    {
+        // The language models' streams are one level below (TrainPacingTests), so a tick's waiting blocks go first.
+        nint pool = MicroGpuNative.amqm_create(1, 1024, 256);
+        Assert.NotEqual(0, pool);
+        try
+        {
+            Assert.Equal(0, MicroGpuNative.amqm_stream_priority(pool, out int priority, out int greatest));
+            log.WriteLine($"priority {priority}, the device's highest {greatest}");
+            Assert.Equal(greatest, priority);
+        }
+        finally
+        {
+            MicroGpuNative.amqm_destroy(pool);
+        }
+    }
 }
 
 

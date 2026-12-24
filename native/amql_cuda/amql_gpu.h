@@ -408,23 +408,29 @@ static inline void amql_bind_device()
 #define AMQL_BIND_DEVICE() amql_bind_device()
 
 // ── stream priority (both platforms) ───────────────────────────────────────
-// Streams that serve requests are made at the device's highest priority, the
-// trainer's (amql_train.cu) at its lowest, so a request's waiting blocks are
-// scheduled before training's as SMs come free. On CUDA a stream made without
-// one gets the lowest, the same as the trainer's (HIP's default is in the
-// middle of its range). A priority orders only waiting blocks:
-// one that has started runs to its end. Where the device has no range the
-// stream is made as before.
-static inline cudaError_t amql_serving_stream(cudaStream_t* s)
+// Micromodels (native/amql_micro) are made at the device's highest priority:
+// their work is tiny and something waits on every tick. The language models'
+// and speech's streams come one level below, the trainer's (amql_train.cu) at
+// the lowest, so as SMs come free waiting blocks are scheduled in that order.
+// On CUDA a stream made without a priority gets the lowest (HIP's default is in
+// the middle of its range). A priority orders only waiting blocks: one that has
+// started runs to its end. A device with fewer than three levels has none to
+// spare between the two: there both are at the highest, so that serving stays
+// ahead of training. With no range the stream is made as before.
+static inline cudaError_t amql_priority_stream(cudaStream_t* s, bool micro)
 {
-    int least = 0, greatest = 0;
+    int least = 0, greatest = 0;   // a lower number is a higher priority
     if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess)
     {
         (void)cudaGetLastError();
-        greatest = 0;
+        least = greatest = 0;
     }
-    return cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, greatest);
+    int priority = !micro && least - greatest >= 2 ? greatest + 1 : greatest;
+    return cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, priority);
 }
+
+static inline cudaError_t amql_serving_stream(cudaStream_t* s) { return amql_priority_stream(s, false); }
+static inline cudaError_t amql_micro_stream(cudaStream_t* s) { return amql_priority_stream(s, true); }
 
 // ── tensor-core fragments ──────────────────────────────────────────────────
 // mma.sync m16n8k16 (FP16 in, f32 accumulate) and the FP16 pair it takes; on

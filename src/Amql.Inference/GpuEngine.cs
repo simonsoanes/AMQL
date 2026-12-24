@@ -5675,7 +5675,7 @@ public sealed partial class GpuEngine : IDisposable
         Check(Native.amqe_dense_cache_cap(_engine, Math.Max(0, cap - WeightBytes)), "dense cache cap");
     }
 
-    /// <summary>The priority a new engine's stream gets (the device's highest where it has a range); null without a device.</summary>
+    /// <summary>The priority a new engine's stream gets (one below the device's highest, which is the micromodels'); null without a device.</summary>
     internal static int? ServingStreamPriority()
     {
         if (!CudaShim.Enabled || Native.amqe_create(out IntPtr engine) != 0)

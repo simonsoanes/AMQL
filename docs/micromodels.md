@@ -58,7 +58,8 @@ tick.Predict(slot, features, rows, outputs);        // answers written here befo
 engine.Run(tick);                                   // training follows, before the next tick
 ```
 
-On the GPU a tick is two launches on one stream: K1 runs every prediction (one block per tile of rows of
+On the GPU a tick is two launches on one stream, at a higher priority than the language models'
+([gpu-governor.md](gpu-governor.md)): K1 runs every prediction (one block per tile of rows of
 one model, every layer fused, activations and the layer's weights in shared memory) and copies the
 observations into the models' replay rings; the host waits on an event for K1 only. K2 then trains every
 touched model (one block per model, its steps in a loop: gather the minibatch, forward, backward,
