@@ -27,6 +27,7 @@ public sealed partial class GpuEngine
         internal HashSet<OperandRef> Reads { get; } = reads;
         internal List<(IntPtr Ptr, long Bytes)> Allocs { get; } = new();
         internal DeviceMatrixView Result { get; set; }
+        internal IReadOnlyList<(OperandRef Operand, int Rows)>? ExpertRows { get; set; }
     }
 
     /// <summary>The parts of a built matrix that say its form (pointers aside).</summary>
@@ -126,6 +127,7 @@ public sealed partial class GpuEngine
         internal GpuEngine? Shadow { get; init; }
         internal List<(IntPtr To, IntPtr From, long Bytes)> Copies { get; init; } = [];
         internal WeightPatch? Patch { get; init; }
+        internal bool OnlyExpertRows { get; init; }
 
         /// <summary>Device buffers the change rewrites, and their bytes.</summary>
         public int Buffers => Copies.Count;
@@ -202,8 +204,11 @@ public sealed partial class GpuEngine
         try
         {
             var copies = new List<(IntPtr, IntPtr, long)>();
+            bool onlyExperts = true;
             foreach (var scope in rebuilt)
             {
+                if (PrepareExpertRows(scope, weights, changed, shadow, copies)) continue;
+                onlyExperts = false;
                 int from = shadow._scopes.Count;
                 shadow.Leaf(weights, scope.Reads, scope.Build);
                 var again = shadow._scopes[from];
@@ -226,7 +231,8 @@ public sealed partial class GpuEngine
             }
             shadow.FinishDeferredReads();
             Check(Native.amqe_sync(shadow._engine), "prepare patch");
-            return new PreparedPatch { Shadow = shadow, Copies = copies, Patch = weights.Patch, Tensors = changed.Count, Built = started.Elapsed };
+            return new PreparedPatch { Shadow = shadow, Copies = copies, Patch = weights.Patch, Tensors = changed.Count,
+                OnlyExpertRows = onlyExperts, Built = started.Elapsed };
         }
         catch
         {
@@ -267,10 +273,14 @@ public sealed partial class GpuEngine
     public TimeSpan ApplyPatch(PreparedPatch prepared)
     {
         var started = Stopwatch.StartNew();
-        if (prepared.Copies.Count > 0) InvalidateNativeCache(prepared.Patch);
-        foreach (var (to, from, bytes) in prepared.Copies)
+        if (prepared.Copies.Count > 0)
         {
-            Check(Native.amqe_copy_async(_engine, to, from, (nuint)Math.Max(16, bytes), 3), "apply patch");
+            if (!prepared.OnlyExpertRows) InvalidateNativeCache(prepared.Patch);
+            // Expert ranges can be smaller than an allocation. Copy their exact
+            // lengths and submit the disjoint ranges together in the device turn.
+            Check(Native.amqe_copy_many(_engine, prepared.Copies.Select(c => c.To).ToArray(),
+                prepared.Copies.Select(c => c.From).ToArray(), prepared.Copies.Select(c => (nuint)c.Bytes).ToArray(),
+                prepared.Copies.Count), "apply patch");
         }
         Check(Native.amqe_sync(_engine), "apply patch");
         _builtPatch = prepared.Patch;

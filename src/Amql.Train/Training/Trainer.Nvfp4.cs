@@ -44,7 +44,7 @@ public sealed partial class Trainer
                 return values;
             });
             return WeightPatchEntry.FromNative(operand, shape, new(codes, raw.Scales, raw.Global, raw.Rows, raw.Cols,
-                unchanged, difference));
+                raw.Elements, difference));
         });
     }
 

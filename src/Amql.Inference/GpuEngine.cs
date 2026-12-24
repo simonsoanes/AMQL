@@ -635,8 +635,13 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>Many small matrices as one, rows end to end (a layer's experts):
     /// what <see cref="Concat"/> gives, uploaded a part at a time so the host never
     /// holds the whole. Parts that are not all 4-bit in one format go the other way.</summary>
-    private DeviceMatrix Stack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts) =>
-        RememberRows(Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildStack(w, cols, parts)), parts);
+    private DeviceMatrix Stack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts)
+    {
+        int before = _scopes.Count;
+        var matrix = Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildStack(w, cols, parts));
+        if (_scopes.Count == before + 1) _scopes[before].ExpertRows = parts;
+        return RememberRows(matrix, parts);
+    }
 
     private DeviceMatrix BuildStack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts)
     {

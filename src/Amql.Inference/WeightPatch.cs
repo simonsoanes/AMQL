@@ -27,7 +27,10 @@ public sealed record WeightPatchEntry(
     }
 
     public sealed record NativeReplacement(byte[] Codes, byte[] Scales, float Global, int Rows, int Cols,
-        bool Unchanged, Lazy<float[]> Difference);
+        byte[] Original, Lazy<float[]> Difference)
+    {
+        public bool Unchanged => ReferenceEquals(Codes, Original) || Codes.AsSpan().SequenceEqual(Original);
+    }
 
     public static WeightPatchEntry FromNative(OperandRef operand, long[] shape, NativeReplacement replacement) =>
         new(operand.ObjectId, operand.TensorName, shape, []) { Native = replacement };
