@@ -151,6 +151,14 @@ public sealed partial class GpuEngine
         Check(Native.amqe_pass_run(_engine, pass), "pass");
     }
 
+    /// <summary>How many stream captures (recorded passes and step graphs) have begun in this process, on any engine.</summary>
+    public static long CapturesBegun => Native.amqe_captures_begun();
+
+    /// <summary>Waits for everything queued on the device, on every stream. A device-wide wait is refused while a
+    /// stream is being captured and makes that capture invalid (CUDA status 900 here, 901 for the capture), so this
+    /// first lets the captures under way end and holds new ones off until it returns (amql_engine.h).</summary>
+    public static void WaitForDevice() => Check(Native.amqe_device_wait(), "device wait");
+
     private IntPtr Record(Action launch)
     {
         Check(Native.amqe_pass_begin(_engine), "capture");

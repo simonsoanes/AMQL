@@ -6,7 +6,9 @@
 // the tests compare the two. Every backward kernel ADDS into its gradient
 // outputs. Entry points are flat C (amqt_*), return 0 on success and a negative
 // CUDA status otherwise, and run on the legacy default stream so a call's
-// results are ordered before the next call's reads.
+// results are ordered before the next call's reads. Nothing here launches on
+// any other stream, so waiting for that stream (amqt_sync) is waiting for all
+// the trainer has queued.
 
 #include "amql_gpu.h"
 #include <cstdint>
@@ -136,7 +138,15 @@ AMQT_EXPORT int amqt_copy(void* dst, const void* src, i64 bytes) { AMQL_BIND_DEV
     return cudaMemcpy(dst, src, (size_t)bytes, cudaMemcpyDeviceToDevice) == cudaSuccess ? 0 : -1;
 }
 
-AMQT_EXPORT int amqt_sync() { AMQL_BIND_DEVICE(); return cudaDeviceSynchronize() == cudaSuccess ? 0 : Status(); }
+// Waits for the legacy default stream, which is every kernel and copy of this file. Not
+// cudaDeviceSynchronize: that is refused (status 900) while any stream of the context is being
+// captured, and invalidates the capture (901), so a trainer in a serving process broke the
+// engine's recorded passes and failed its own step. A wait for the legacy stream is allowed
+// beside a capture of a non-blocking stream, which every engine stream is.
+AMQT_EXPORT int amqt_sync() { AMQL_BIND_DEVICE();
+    cudaError_t e = cudaStreamSynchronize(0);
+    return e == cudaSuccess ? 0 : -(int)e;
+}
 
 AMQT_EXPORT int amqt_mem_info(i64* freeBytes, i64* totalBytes) { AMQL_BIND_DEVICE();
     size_t f = 0, t = 0;

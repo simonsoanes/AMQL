@@ -90,6 +90,31 @@ static int ok(cudaError_t e) { return e == cudaSuccess ? 0 : -(int)e; }
 extern int gPdlWanted;   // amql_engine.cu
 void amql_cache_yield(size_t need);   // amql_engine.cu: cached decoded weights give way to an allocation of `need` bytes
 
+// ── stream captures and device-wide waits (amql_engine.cu) ─────────────────
+//
+// cudaDeviceSynchronize is refused (status 900) while any stream of the context is being
+// captured, on any thread, and the capture is then invalid: its cudaStreamEndCapture answers
+// 901 and the pass it recorded is lost. So a capture and a device-wide wait never overlap:
+// every capture is bracketed by amql_capture_enter / amql_capture_leave, and a device-wide
+// wait is made only while an AmqlNoCapture lives, which first lets the captures under way end
+// and holds new ones off. Work on the legacy default stream needs none of this: the streams
+// captured here are all non-blocking, so the legacy stream does not take them in.
+void amql_capture_enter();   // before cudaStreamBeginCapture, on the capturing thread
+void amql_capture_leave();   // after cudaStreamEndCapture (or a begin that failed), on the same thread
+
+// While it lives no stream is being captured, so cudaDeviceSynchronize may be called. Take it
+// before any mutex a capture under way may need. On a thread with a capture of its own open it
+// holds nothing (the runtime refuses that thread's device-wide wait, as it always did).
+struct AmqlNoCapture
+{
+    AmqlNoCapture();
+    ~AmqlNoCapture();
+    AmqlNoCapture(const AmqlNoCapture&) = delete;
+    AmqlNoCapture& operator=(const AmqlNoCapture&) = delete;
+private:
+    bool held;
+};
+
 static bool pdl_enabled()
 {
     static int forced = -2;

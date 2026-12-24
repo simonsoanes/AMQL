@@ -21,9 +21,68 @@
 #include "amql_engine.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+
+// ── stream captures and device-wide waits (amql_engine.h) ──────────────────
+
+static std::mutex gCaptureMutex;
+static std::condition_variable gCaptureChanged;
+static int gCapturesOpen = 0;                 // captures under way, on any thread
+static int gDeviceWaits = 0;                  // device-wide waits asked for or running
+static std::atomic<long long> gCapturesBegun{0};
+static thread_local int tCapturesOpen = 0;    // this thread's own
+
+void amql_capture_enter()
+{
+    gCapturesBegun++;
+    if (tCapturesOpen++ > 0) return;          // inside a capture of this thread's: already counted
+    std::unique_lock<std::mutex> lock(gCaptureMutex);
+    // A device-wide wait goes first, so captures that follow one another cannot hold it off for ever.
+    gCaptureChanged.wait(lock, [] { return gDeviceWaits == 0; });
+    gCapturesOpen++;
+}
+
+void amql_capture_leave()
+{
+    if (tCapturesOpen == 0) return;           // no capture of this thread's is open
+    if (--tCapturesOpen > 0) return;
+    {
+        std::lock_guard<std::mutex> lock(gCaptureMutex);
+        gCapturesOpen--;
+    }
+    gCaptureChanged.notify_all();
+}
+
+AmqlNoCapture::AmqlNoCapture() : held(tCapturesOpen == 0)
+{
+    if (!held) return;
+    std::unique_lock<std::mutex> lock(gCaptureMutex);
+    gDeviceWaits++;                           // captures that have not begun wait for this to go
+    gCaptureChanged.wait(lock, [] { return gCapturesOpen == 0; });
+}
+
+AmqlNoCapture::~AmqlNoCapture()
+{
+    if (!held) return;
+    {
+        std::lock_guard<std::mutex> lock(gCaptureMutex);
+        gDeviceWaits--;
+    }
+    gCaptureChanged.notify_all();
+}
+
+/// Waits for everything queued on the device, on every stream, without disturbing a capture.
+AMQE_EXPORT int amqe_device_wait(void)
+{ AMQL_BIND_DEVICE();
+    AmqlNoCapture quiet;
+    return ok(cudaDeviceSynchronize());
+}
+
+/// How many stream captures have begun in this process (for tests and diagnostics).
+AMQE_EXPORT long long amqe_captures_begun(void) { return gCapturesBegun.load(); }
 
 static void dense_cache_free(Engine* e);
 static void dense_cache_yield(size_t need);
@@ -239,12 +298,16 @@ AMQE_EXPORT int amqe_capture_begin(Engine* e)
 { AMQL_BIND_DEVICE();
     if (e->exec) { cudaGraphExecDestroy(e->exec); e->exec = nullptr; }
     if (e->graph) { cudaGraphDestroy(e->graph); e->graph = nullptr; }
-    return ok(cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal));
+    amql_capture_enter();
+    int r = ok(cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal));
+    if (r) amql_capture_leave();
+    return r;
 }
 
 AMQE_EXPORT int amqe_capture_end(Engine* e)
 { AMQL_BIND_DEVICE();
     int r = ok(cudaStreamEndCapture(e->stream, &e->graph));
+    amql_capture_leave();
     if (r) return r;
     return ok(cudaGraphInstantiate(&e->exec, e->graph, 0));
 }
@@ -1452,11 +1515,20 @@ static bool dense_cache_room(DenseCache* c, size_t need)
 AMQE_EXPORT int amqe_dense_cache_cap(Engine* e, long long bytes)
 { AMQL_BIND_DEVICE();
     e->denseCap = bytes < 0 ? 0 : (size_t)bytes;
+    {
+        std::lock_guard<std::mutex> lock(gDenseMutex);
+        auto it = gDense.find(e);
+        if (it == gDense.end()) return 0;
+        DenseCache* c = it->second;
+        if (e->denseCap < c->budget) c->budget = e->denseCap;
+        if (c->total <= c->budget) return 0;
+    }
+    // Copies must go. Taken before the cache's mutex, which a capture under way may need before it can end.
+    AmqlNoCapture quiet;
     std::lock_guard<std::mutex> lock(gDenseMutex);
     auto it = gDense.find(e);
     if (it == gDense.end()) return 0;
     DenseCache* c = it->second;
-    if (e->denseCap < c->budget) c->budget = e->denseCap;
     if (c->total > c->budget) cudaDeviceSynchronize();   // a queued kernel may still read a copy
     while (c->total > c->budget && !c->order.empty())
         dense_cache_evict(c, (size_t)rand() % c->order.size());
@@ -1469,6 +1541,14 @@ AMQE_EXPORT int amqe_dense_cache_cap(Engine* e, long long bytes)
 static void dense_cache_yield(size_t need)
 {
     if (gDenseHeld.load() == 0) return;
+    {
+        std::lock_guard<std::mutex> lock(gDenseMutex);
+        bool any = false;
+        for (auto& kv : gDense) any = any || !kv.second->order.empty();
+        if (!any || (need != (size_t)-1 && dense_device_room(need))) return;   // nothing would go
+    }
+    // Copies must go. Taken before the cache's mutex, which a capture under way may need before it can end.
+    AmqlNoCapture quiet;
     std::lock_guard<std::mutex> lock(gDenseMutex);
     bool waited = false;
     for (auto& kv : gDense)

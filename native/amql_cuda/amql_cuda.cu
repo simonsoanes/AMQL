@@ -2071,7 +2071,10 @@ AMQL_EXPORT int amql_cuda_nvfp4_upload(
     }
     tile_fp4_scales<<<(int)((linearScales + 255) / 256), 256>>>(
         (const unsigned char*)gCtx.scratchA, (unsigned char*)dev + offset, rows, cols);
-    if (cudaDeviceSynchronize() != cudaSuccess)
+    // The kernel runs on the legacy default stream: waiting for that stream is waiting for it.
+    // Not cudaDeviceSynchronize, which is refused while another thread captures a stream and
+    // invalidates that capture (a model loading beside one that serves).
+    if (cudaStreamSynchronize(0) != cudaSuccess)
     {
         cudaFree(dev);
         return -5;

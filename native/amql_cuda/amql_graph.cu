@@ -11,7 +11,10 @@ struct Pass
 
 AMQE_EXPORT int amqe_pass_begin(Engine* e)
 { AMQL_BIND_DEVICE();
-    return ok(cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal));
+    amql_capture_enter();   // no device-wide wait while it records (amql_engine.h)
+    int r = ok(cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal));
+    if (r) amql_capture_leave();
+    return r;
 }
 
 /// What was launched since amqe_pass_begin, as a pass that can be run again; *out is
@@ -21,6 +24,7 @@ AMQE_EXPORT int amqe_pass_end(Engine* e, Pass** out)
     *out = nullptr;
     Pass* p = new Pass();
     int r = ok(cudaStreamEndCapture(e->stream, &p->graph));
+    amql_capture_leave();
     if (!r) r = ok(cudaGraphInstantiate(&p->exec, p->graph, 0));
     if (r)
     {

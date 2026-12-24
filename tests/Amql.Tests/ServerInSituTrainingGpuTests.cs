@@ -6,6 +6,7 @@ using Amql.Inference;
 using Amql.Merge;
 using Amql.Safetensors;
 using Amql.Server;
+using Amql.Train;
 using Amql.Vindex3;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -18,8 +19,9 @@ namespace Amql.Tests;
 /// <summary>
 /// Training a loaded model in the server's process on the GPU (docs/remote-training.md, "Training the loaded model"),
 /// with fixtures/qwen-lm-engine served by the device engine and trained with <c>--device cuda</c>: the result goes
-/// into a model stored as BF16 by a swap and comes out again; a LoRA beside it stays; and a model whose weights cannot
-/// be swapped in the form training leaves them is loaded again instead. Skips without a CUDA device.
+/// into a model stored as BF16 by a swap and comes out again; a LoRA beside it stays; a model whose weights cannot be
+/// swapped in the form training leaves them is loaded again instead; and requests to the model go on while the run
+/// trains, with the engine recording new passes meanwhile. Skips without a CUDA device.
 /// </summary>
 [Collection("gpu")]
 public sealed class ServerInSituTrainingGpuTests : IDisposable
@@ -357,5 +359,189 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
         Assert.Equal("reloaded", (string?)discarded["mode"]);
         Assert.Equal(print, await Fingerprint(s));
         Assert.Equal(before, await Replies(s));
+    }
+
+    // ── serving goes on while the trainer runs ────────────────────────────────
+
+    /// <summary>Requests of varied lengths to the model, several at once, until <paramref name="stop"/>: how many
+    /// were answered and what the others said.</summary>
+    private static async Task<(int Ok, List<string> Failed)> Traffic(Served s, int clients, CancellationToken stop)
+    {
+        int ok = 0;
+        var failed = new List<string>();
+        await Task.WhenAll(Enumerable.Range(0, clients).Select(async client =>
+        {
+            for (int i = 0; !stop.IsCancellationRequested; i++)
+            {
+                // Lengths that keep changing: each new shape of batch is a pass the engine records.
+                string prompt = string.Join(' ', Enumerable.Repeat("the cat sat", 1 + (i * 7 + client * 3) % 9));
+                try
+                {
+                    var (status, text) = await Chat(s, prompt, 2 + (i * 5 + client) % 11);
+                    if (status == HttpStatusCode.OK)
+                    {
+                        Interlocked.Increment(ref ok);
+                    }
+                    else
+                    {
+                        lock (failed)
+                        {
+                            failed.Add($"{(int)status}: {text}");
+                        }
+                    }
+                }
+                catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+                {
+                    lock (failed)
+                    {
+                        failed.Add(e.Message);
+                    }
+                }
+            }
+        }));
+        return (ok, failed);
+    }
+
+    /// <summary>
+    /// The trainer's wait for its own work (<c>amqt_sync</c>, at the end of every step and before it frees memory)
+    /// beside an engine that keeps recording passes: neither fails. A device-wide wait there is refused by CUDA while
+    /// a stream is being captured (status 900 for the trainer) and makes the capture invalid (901: the request fails).
+    /// </summary>
+    [Fact]
+    public async Task The_trainers_wait_leaves_the_engines_captures_alone()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        var backend = CudaBackend.TryCreate(out string? why);
+        Assert.True(backend is not null, why);
+        await using var s = await Serve(Container("base", bf16: true));
+        long captures = GpuEngine.CapturesBegun;
+        using var stop = new CancellationTokenSource();
+        var traffic = Traffic(s, 3, stop.Token);
+        int waits = 0;
+        var trainerFailures = new List<string>();
+        var trainer = Task.Run(() =>
+        {
+            // What a training step does to the device between waits, in small: memory taken, kernels and copies on
+            // the trainer's stream, the wait, memory handed back.
+            var values = new float[256 * 256];
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    var x = backend!.Zeros(256, 256);
+                    var y = backend.Alloc(256, 256);
+                    backend.Upload(y, values);
+                    backend.Axpby(1f, x, 0.5f, y);
+                    backend.Synchronize();
+                    backend.Download(y, values);
+                    backend.Release(x);
+                    backend.Release(y);
+                    if (++waits % 64 == 0)
+                    {
+                        backend.Trim();   // frees every kept block, after a wait
+                    }
+                }
+                catch (InvalidOperationException e)
+                {
+                    lock (trainerFailures)
+                    {
+                        trainerFailures.Add(e.Message);
+                    }
+                }
+            }
+        });
+        await Task.Delay(TimeSpan.FromSeconds(6));
+        stop.Cancel();
+        var (ok, failed) = await traffic;
+        await trainer;
+        backend!.Trim();
+        long recorded = GpuEngine.CapturesBegun - captures;
+        Assert.True(failed.Count == 0, $"{failed.Count} of {ok + failed.Count} requests failed beside {waits} trainer waits: {string.Join(" | ", failed.Take(3))}");
+        Assert.True(trainerFailures.Count == 0, $"{trainerFailures.Count} of {waits} trainer waits failed: {string.Join(" | ", trainerFailures.Take(3))}");
+        // The test is of captures and waits that overlap: it must have had plenty of both.
+        Assert.True(recorded >= 50 && waits >= 200 && ok >= 50, $"too little happened to tell: {recorded} captures, {waits} waits, {ok} requests");
+    }
+
+    /// <summary>
+    /// A wait for the whole device (what frees a cached weight copy under memory pressure) beside an engine that keeps
+    /// recording passes: it waits for the capture under way to end and holds the next off, so neither fails.
+    /// </summary>
+    [Fact]
+    public async Task A_device_wide_wait_takes_turns_with_the_engines_captures()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Container("base", bf16: true));
+        long captures = GpuEngine.CapturesBegun;
+        using var stop = new CancellationTokenSource();
+        var traffic = Traffic(s, 3, stop.Token);
+        int waits = 0;
+        var waitFailures = new List<string>();
+        var waiter = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    GpuEngine.WaitForDevice();
+                    waits++;
+                }
+                catch (InvalidOperationException e)
+                {
+                    lock (waitFailures)
+                    {
+                        waitFailures.Add(e.Message);
+                    }
+                }
+            }
+        });
+        await Task.Delay(TimeSpan.FromSeconds(6));
+        stop.Cancel();
+        var (ok, failed) = await traffic;
+        await waiter;
+        long recorded = GpuEngine.CapturesBegun - captures;
+        Assert.True(failed.Count == 0, $"{failed.Count} of {ok + failed.Count} requests failed beside {waits} device-wide waits: {string.Join(" | ", failed.Take(3))}");
+        Assert.True(waitFailures.Count == 0, $"{waitFailures.Count} device-wide waits failed: {string.Join(" | ", waitFailures.Take(3))}");
+        Assert.True(recorded >= 50 && waits >= 200 && ok >= 50, $"too little happened to tell: {recorded} captures, {waits} waits, {ok} requests");
+    }
+
+    /// <summary>
+    /// A run over the loaded model with requests to that model throughout, several at once and of varied lengths: no
+    /// request fails, the run finishes and its result is swapped in, with the engine recording passes all the while.
+    /// </summary>
+    [Fact]
+    public async Task Requests_to_the_model_go_on_while_it_is_trained_on_the_gpu()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Container("base", bf16: true));
+        long captures = GpuEngine.CapturesBegun;
+        using var stop = new CancellationTokenSource();
+        var traffic = Traffic(s, 3, stop.Token);
+        JsonObject info;
+        try
+        {
+            // An eval row longer than every training row, evaluated as the run goes.
+            info = await Train(s, "busy", Arguments(400, "--eval-every", "50", "--save-every", "1000"), eval: Data(rows: 2, words: 20));
+        }
+        finally
+        {
+            stop.Cancel();
+        }
+        var (ok, failed) = await traffic;
+        long recorded = GpuEngine.CapturesBegun - captures;
+        Assert.True(failed.Count == 0, $"{failed.Count} of {ok + failed.Count} requests failed while the run trained: {string.Join(" | ", failed.Take(3))}");
+        var applied = info["applied"]!.AsObject();
+        Assert.True((bool)applied["applied"]!, applied.ToJsonString());
+        Assert.NotEqual("reloaded", (string?)applied["mode"]);
+        Assert.True(recorded >= 20 && ok >= 20, $"too little happened to tell: {recorded} captures and {ok} requests while the run trained");
+        Assert.Equal(HttpStatusCode.OK, (await Chat(s, "the cat", 4)).Status);
     }
 }

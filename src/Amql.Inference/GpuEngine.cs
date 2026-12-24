@@ -5735,6 +5735,8 @@ public sealed partial class GpuEngine : IDisposable
 
         [DllImport(Lib)] public static extern int amqe_set_reach(IntPtr e, IntPtr reach);
         [DllImport(Lib)] public static extern int amqe_pass_begin(IntPtr e);
+        [DllImport(Lib)] public static extern long amqe_captures_begun();
+        [DllImport(Lib)] public static extern int amqe_device_wait();
         [DllImport(Lib)] public static extern int amqe_pass_end(IntPtr e, out IntPtr pass);
         [DllImport(Lib)] public static extern int amqe_pass_run(IntPtr e, IntPtr pass);
         [DllImport(Lib)] public static extern int amqe_pass_free(IntPtr pass);
