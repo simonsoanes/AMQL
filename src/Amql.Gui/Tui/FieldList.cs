@@ -218,10 +218,30 @@ internal sealed class PathField : Field
 
     public bool MustExist { get; init; }
 
+    /// <summary>When set, a Hugging Face dataset may stand in for the file: what its data is for ("to hold out").</summary>
+    public string? DatasetPurpose { get; init; }
+
     public override string Display() => _get() is { Length: > 0 } v ? v : "(none)";
 
     public override bool Edit()
     {
+        if (DatasetPurpose is { } purpose)
+        {
+            bool remote = Amql.Hf.Datasets.DataFiles.IsRemote(_get());
+            if (TuiKit.Choose(Label, new[] { "A file…", "A Hugging Face dataset…" }, remote ? 1 : 0) is not { } kind)
+            {
+                return false;
+            }
+            if (kind == 1)
+            {
+                if (HfDatasetTui.Ask(purpose, remote ? _get() : null) is not { } spec || spec == _get())
+                {
+                    return false;
+                }
+                _set(spec);
+                return true;
+            }
+        }
         if (TuiKit.PickPath(Label, _directory, _get(), MustExist) is not { } path || path == _get())
         {
             return false;

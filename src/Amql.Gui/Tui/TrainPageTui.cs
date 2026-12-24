@@ -195,8 +195,8 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 () => f.DataList.Count switch
                 {
                     0 => "(choose)  ▸",
-                    1 => Path.GetFileName(f.DataList[0]) + "  ▸",
-                    int n => $"{Path.GetFileName(f.DataList[0])} and {n - 1} more  ▸",
+                    1 => Amql.Hf.Datasets.DataFiles.Display(f.DataList[0]) + "  ▸",
+                    int n => $"{Amql.Hf.Datasets.DataFiles.Display(f.DataList[0])} and {n - 1} more  ▸",
                 })
             {
                 IsEnabled = Idle,
@@ -208,7 +208,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 { IsEnabled = Idle, IsVisible = () => f.DataList.Count > 1 && !f.Classifying },
             new PathField("Held-out data (optional)", directory: false, () => f.EvalFile, v => { f.EvalFile = v; DescribeData(); })
             {
-                MustExist = true, IsEnabled = Idle,
+                MustExist = true, IsEnabled = Idle, DatasetPurpose = "to hold out",
                 HelpText = () => (_evalInfo.Length > 0 ? _evalInfo + " " : "") + (f.OnPolicy
                     ? "A second file of prompts that the model is not trained on. Its score is the mean reverse KL to the teacher of the model's own continuations; the weights that scored best are kept. Space clears it."
                     : "A second file of the same kind that the model is not trained on. Its loss shows when the model starts memorising; the weights that scored best are kept. Space clears it."),
@@ -549,7 +549,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         while (true)
         {
             var files = f.DataList;
-            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").ToList();
+            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").Append("Add a Hugging Face dataset…").ToList();
             if (TuiKit.Choose("Training data", items, Math.Min(selected, items.Count - 1),
                     "Trained in this order each epoch. Choose a file to move or remove it.") is not { } index)
             {
@@ -568,7 +568,15 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                     selected = files.Count - 1;
                 }
             }
-            else if (TuiKit.Choose(Path.GetFileName(files[index]), new[] { "Move up", "Move down", "Remove" }) is { } action)
+            else if (index == files.Count + 1)
+            {
+                if (HfDatasetTui.Ask(f.Classifying ? "to classify as the run trains" : "to train on") is { } spec)
+                {
+                    files.Add(spec);
+                    selected = files.Count - 1;
+                }
+            }
+            else if (TuiKit.Choose(Amql.Hf.Datasets.DataFiles.Display(files[index]), new[] { "Move up", "Move down", "Remove" }) is { } action)
             {
                 int j = action == 0 ? index - 1 : index + 1;
                 if (action == 2)
@@ -596,7 +604,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         // Plain data is described as detection reads it (format, columns, rows sampled), each file in turn.
         var files = Form.DataList;
         string dataInfo = data.Length == 0 ? ""
-            : plain ? await Task.Run(() => string.Join(" ", files.Select(d => (files.Count > 1 ? Path.GetFileName(d) + ": " : "") + TrainingData.DescribePlain(d))))
+            : plain ? await Task.Run(() => string.Join(" ", files.Select(d => (files.Count > 1 ? Amql.Hf.Datasets.DataFiles.Display(d) + ": " : "") + TrainingData.DescribePlain(d))))
             : await Task.Run(() => TrainingData.Describe(data, prompts));
         string evalInfo = eval.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(eval, prompts));
         if (data == Form.DataFile && eval == Form.EvalFile)

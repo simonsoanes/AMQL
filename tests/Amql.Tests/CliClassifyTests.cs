@@ -397,7 +397,7 @@ public sealed class CliClassifyTests
     public void Help_HasTheClassifyAndTrainClassifyLines()
     {
         string classify = Amql.Cli.CliHelp.FamilyUsage(Amql.Cli.CliHelp.Text, "classify")!;
-        Assert.Contains("amql-cli classify detect <file> [--rows 50] [--json]", classify);
+        Assert.Contains("amql-cli classify detect <file | hf://datasets/owner/name> [--rows 50] [--json]", classify);
         Assert.Contains("amql-cli classify models --server <url>", classify);
         Assert.Contains("amql-cli classify preview --rules", classify);
         Assert.Contains("amql-cli classify run --rules", classify);

@@ -50,6 +50,7 @@
     <None Update="fixtures\von-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\qwen-cls-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\gated_delta_golden.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="fixtures\parquet\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\qwen-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\qwen-lm-engine\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\arch-zoo\**" CopyToOutputDirectory="PreserveNewest" />
@@ -127,6 +128,7 @@
     <Compile Include="..\..\src\Amql.Gui\Services\PeersModel.cs" Link="Studio\PeersModel.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\RemoteServer.cs" Link="Studio\RemoteServer.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ModelInputs.cs" Link="Studio\ModelInputs.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\HfDatasetForm.cs" Link="Studio\HfDatasetForm.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ContainerTransfer.cs" Link="Studio\ContainerTransfer.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Training.cs" Link="Studio\ServerClient.Training.cs" />
     <Compile Include="..\..\src\Amql.Gui\Training\RemoteTraining.cs" Link="Studio\RemoteTraining.cs" />

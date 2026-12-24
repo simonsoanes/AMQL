@@ -659,7 +659,7 @@ public sealed class TokenizerRemapPlan
         }
         _data = new JsonObject
         {
-            ["files"] = new JsonArray(Options.Data.Select(d => (JsonNode)Path.GetFullPath(d)).ToArray()),
+            ["files"] = new JsonArray(Options.Data.Select(d => (JsonNode)Amql.Hf.Datasets.DataFiles.Full(d)).ToArray()),
             ["bytes"] = bytes,
             ["tokens_before"] = OldTokenizer is null ? null : before,
             ["tokens_after"] = after,
@@ -676,7 +676,7 @@ public sealed class TokenizerRemapPlan
     public JsonArray Recommendations()
     {
         double? affected = Options.Fresh ? 1.0 : (double?)DataReport()?["affected"];
-        var data = Options.Data.Count > 0 ? Options.Data.SelectMany(d => new[] { "--data", Path.GetFullPath(d) }).ToList() : ["--data", "<file>"];
+        var data = Options.Data.Count > 0 ? Options.Data.SelectMany(d => new[] { "--data", Amql.Hf.Datasets.DataFiles.Full(d) }).ToList() : ["--data", "<file>"];
         var list = new JsonArray();
         void Add(int stage, string why, params string[] extra)
         {

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Hf.Datasets;
 using Amql.Hf;
 using Amql.Inference;
 using Amql.Train;
@@ -75,7 +76,7 @@ internal static partial class Program
         var result = new List<TrainSequence>();
         int cut = 0, line = 0;
         int room = seqLen + 1 - maxNew;
-        foreach (var raw in File.ReadLines(path))
+        foreach (var raw in DataFiles.Records(path))
         {
             line++;
             if (raw.Trim().Length == 0)

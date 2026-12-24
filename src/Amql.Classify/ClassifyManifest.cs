@@ -1,3 +1,4 @@
+using Amql.Hf.Datasets;
 using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -6,11 +7,16 @@ using System.Text.Json.Nodes;
 
 namespace Amql.Classify;
 
-/// <summary>An input file as a run saw it: its full path, size and last write time (UTC).</summary>
+/// <summary>An input file as a run saw it: its full path, size and last write time (UTC). A Hugging Face dataset's
+/// file is named pinned to its commit (<c>hf://datasets/owner/name@sha/path</c>), with the epoch for its time.</summary>
 public sealed record ManifestInput(string Path, long Size, DateTime Modified)
 {
     public static ManifestInput Of(string path)
     {
+        if (DataFiles.IsRemote(path))
+        {
+            return new ManifestInput(path, DataFiles.Length(path), DataFiles.Modified(path));
+        }
         var info = new FileInfo(path);
         return new ManifestInput(info.FullName, info.Length, info.LastWriteTimeUtc);
     }

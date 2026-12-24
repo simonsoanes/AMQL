@@ -52,7 +52,7 @@ public static class ClassifyTools
     /// <summary>A name for a new run after the rules and the first data file that no folder in the runs folder has yet.</summary>
     public static string SuggestName(ClassifyRules? rules, string? firstData)
     {
-        string stem = string.Join("-", new[] { rules?.Name, firstData is { Length: > 0 } d ? Path.GetFileNameWithoutExtension(d) : null }
+        string stem = string.Join("-", new[] { rules?.Name, firstData is { Length: > 0 } d ? Amql.Hf.Datasets.DataFiles.Stem(d) : null }
             .Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => Clean(s!)));
         return TrainingRuns.Free(RunsFolder, stem.Length == 0 ? "classify" : stem);
     }
@@ -128,7 +128,8 @@ public static class ClassifyTools
             return (data, null);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException
-                                      or FormatException or InvalidOperationException or ArgumentException)
+                                      or FormatException or InvalidOperationException or ArgumentException
+                                      or HttpRequestException or NotSupportedException)
         {
             return (null, e.Message);
         }

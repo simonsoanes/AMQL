@@ -338,10 +338,10 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
                 () => s.DataList.Count switch
                 {
                     0 => "(choose)  ▸",
-                    1 => Path.GetFileName(s.DataList[0]) + "  ▸",
-                    int n => $"{Path.GetFileName(s.DataList[0])} and {n - 1} more  ▸",
+                    1 => Amql.Hf.Datasets.DataFiles.Display(s.DataList[0]) + "  ▸",
+                    int n => $"{Amql.Hf.Datasets.DataFiles.Display(s.DataList[0])} and {n - 1} more  ▸",
                 }) { IsEnabled = Idle, HelpText = DetectionHelp },
-            new ChoiceField<string>("Read as", new[] { ("Detect the format", "auto"), ("CSV", "csv"), ("TSV", "tsv"), ("JSON lines", "jsonl"), ("JSON document", "json") },
+            new ChoiceField<string>("Read as", new[] { ("Detect the format", "auto"), ("CSV", "csv"), ("TSV", "tsv"), ("JSON lines", "jsonl"), ("JSON document", "json"), ("Parquet", "parquet") },
                 () => _rules.Input.Format.ToLowerInvariant(), v => { _rules.Input.Format = v; InputChanged(); },
                 "Detected from each file's first megabyte unless chosen. Kept in the rules.") { IsEnabled = Idle },
             new TextValueField("Delimiter", () => _rules.Input.Delimiter ?? "", v => { _rules.Input.Delimiter = v.Length == 0 ? null : v; InputChanged(); },
@@ -411,7 +411,7 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
         {
             return "Add the data to classify.";
         }
-        var lines = Saved.DataList.Select(f => Path.GetFileName(f) + ": " + (_detected.TryGetValue(f, out var d)
+        var lines = Saved.DataList.Select(f => Amql.Hf.Datasets.DataFiles.Display(f) + ": " + (_detected.TryGetValue(f, out var d)
             ? d.Data is { } data ? ClassifyText.Detection(data) : "cannot be read: " + d.Error
             : "detecting…"));
         return string.Join("  |  ", lines);
@@ -554,7 +554,7 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
         while (true)
         {
             var files = Saved.DataList;
-            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").ToList();
+            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").Append("Add a Hugging Face dataset…").ToList();
             if (TuiKit.Choose("Data files", items, Math.Min(selected, items.Count - 1), "Read in this order, as one stream. Choose a file to move or remove it.") is not { } index)
             {
                 break;
@@ -572,7 +572,15 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
                     selected = files.Count - 1;
                 }
             }
-            else if (TuiKit.Choose(Path.GetFileName(files[index]), new[] { "Move up", "Move down", "Remove" }) is { } action)
+            else if (index == files.Count + 1)
+            {
+                if (HfDatasetTui.Ask("to classify") is { } spec)
+                {
+                    files.Add(spec);
+                    selected = files.Count - 1;
+                }
+            }
+            else if (TuiKit.Choose(Amql.Hf.Datasets.DataFiles.Display(files[index]), new[] { "Move up", "Move down", "Remove" }) is { } action)
             {
                 int j = action == 0 ? index - 1 : index + 1;
                 if (action == 2)
@@ -604,7 +612,7 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
         var overrides = ClassifyTools.Overrides(_rules);
         foreach (var file in files.Where(f => !_detected.ContainsKey(f)).ToList())
         {
-            var result = File.Exists(file) ? await ClassifyTools.DetectAsync(file, overrides) : (null, "the file does not exist");
+            var result = Amql.Hf.Datasets.DataFiles.Exists(file) ? await ClassifyTools.DetectAsync(file, overrides) : (null, "the file does not exist");
             if (ticket != _detecting)
             {
                 return;
@@ -638,13 +646,13 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
         }
         foreach (var file in Saved.DataList)
         {
-            if (!File.Exists(file))
+            if (!Amql.Hf.Datasets.DataFiles.Exists(file))
             {
                 problems.Add($"{file} does not exist.");
             }
             else if (_detected.TryGetValue(file, out var d) && d.Error is { } error)
             {
-                problems.Add($"{Path.GetFileName(file)} cannot be read: {error}");
+                problems.Add($"{Amql.Hf.Datasets.DataFiles.Display(file)} cannot be read: {error}");
             }
         }
         bool none = _rules.Classifier.IsNone;
@@ -683,7 +691,7 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
         var server = Resolved()!.Value;
         string data = Saved.DataList[0];
         string rules = ClassifyTools.RulesFileFor(_rules);
-        _previewText.Text = $"Classifying the first {Saved.PreviewRows} rows of {Path.GetFileName(data)} with {Saved.Model} on {server.Url}…";
+        _previewText.Text = $"Classifying the first {Saved.PreviewRows} rows of {Amql.Hf.Datasets.DataFiles.Display(data)} with {Saved.Model} on {server.Url}…";
         var (list, result) = await Session.PreviewAsync(rules, data, Saved.PreviewRows, server.ApiKey);
         if (list is null)
         {
@@ -699,7 +707,7 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
     internal static string PreviewTable(IReadOnlyList<ClassifyPreviewRow> rows, string file)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"{rows.Count} row{(rows.Count == 1 ? "" : "s")} of {Path.GetFileName(file)}. Nothing was written.");
+        sb.AppendLine($"{rows.Count} row{(rows.Count == 1 ? "" : "s")} of {Amql.Hf.Datasets.DataFiles.Display(file)}. Nothing was written.");
         sb.AppendLine();
         int label = Math.Clamp(rows.Select(r => (r.Label ?? "").Length).DefaultIfEmpty(5).Max(), 5, 24);
         int rule = Math.Clamp(rows.Select(r => (r.Rule ?? "").Length).DefaultIfEmpty(4).Max(), 4, 24);

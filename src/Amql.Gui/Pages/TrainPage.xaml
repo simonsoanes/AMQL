@@ -233,6 +233,7 @@
                             <TextBlock x:Name="DataLabel" Text="Training data" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
                             <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
                                 <Button Click="OnBrowseData" Content="Add…" Margin="0,0,0,4" ToolTip="Add one or more data files at the end of the list"/>
+                                <Button Click="OnAddDataset" Content="Dataset…" Margin="0,0,0,4" ToolTip="Add a Hugging Face dataset: its files are streamed from the Hub as they are read, never saved on this computer"/>
                                 <Button Click="OnRemoveData" Content="Remove" Margin="0,0,0,4"/>
                                 <Button Click="OnDataUp" Content="Up" Margin="0,0,0,4" ToolTip="Train this file earlier in each epoch"/>
                                 <Button Click="OnDataDown" Content="Down" ToolTip="Train this file later in each epoch"/>
@@ -246,6 +247,8 @@
 
                         <DockPanel Margin="0,2">
                             <TextBlock Text="Held-out data (optional)" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <Button DockPanel.Dock="Right" Click="OnEvalDataset" Margin="6,0,0,0" Content="Dataset…"
+                                    ToolTip="Hold out a Hugging Face dataset: streamed from the Hub, never saved on this computer"/>
                             <Button DockPanel.Dock="Right" Click="OnBrowseEval" Margin="6,0,0,0" Content="Browse…"/>
                             <TextBox x:Name="EvalBox" TextChanged="OnEvalChanged"/>
                         </DockPanel>

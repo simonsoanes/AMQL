@@ -1,11 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    Amql.Classify: plain data (CSV, TSV, JSONL, JSON) streamed to a classifier or
-    decision model an AMQL server serves, rules applied to each decision, and the
-    rows written to output sets in large blocks. No reference to another AMQL
-    project and no package beyond the framework, so the CLI, the trainer, Studio
-    and the tests all take it. See docs/classify.md.
+    Amql.Classify: plain data (CSV, TSV, JSONL, JSON, Parquet) streamed to a
+    classifier or decision model an AMQL server serves, rules applied to each
+    decision, and the rows written to output sets in large blocks. Its inputs are
+    local files or Hugging Face datasets read where they are; for those (and for
+    Parquet) it takes Amql.Hf. No package beyond the framework, so the CLI, the
+    trainer, Studio and the tests all take it. See docs/classify.md.
   -->
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
@@ -15,6 +16,10 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Amql.Hf\Amql.Hf.csproj" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- The dedupe stores and their crash hooks are tested directly. -->

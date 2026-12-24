@@ -270,6 +270,7 @@
                             <TextBlock Text="Data" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
                             <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
                                 <Button Click="OnBrowseData" Content="Add…" Margin="0,0,0,4" ToolTip="Add one or more data files"/>
+                                <Button Click="OnAddDataset" Content="Dataset…" Margin="0,0,0,4" ToolTip="Add a Hugging Face dataset: its files are streamed from the Hub as they are read, never saved on this computer"/>
                                 <Button Click="OnRemoveData" Content="Remove" Margin="0,0,0,4"/>
                                 <Button Click="OnDataUp" Content="Up" Margin="0,0,0,4"/>
                                 <Button Click="OnDataDown" Content="Down"/>

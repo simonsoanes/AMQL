@@ -291,6 +291,10 @@ static class ClassifyRuns { const string PauseFile = "PAUSE"; const string Rules
 
 ### Reading
 
+Any input may be a Hugging Face dataset (`hf://datasets/owner/name…` or its huggingface.co address). It is
+expanded into its files, each pinned to the commit read, and they are streamed from the Hub by range as the
+run goes. The input is never saved. See [hf-datasets.md](hf-datasets.md).
+
 - `RowReader` reads bytes itself, so every row knows the byte offset after it and a reader opened `at` a
   `RowPosition` seeks there (a delimited file reads its header first). A `.gz` input (by its first two bytes, not its
   name) cannot seek: it is read from the start and rows before the ordinal are skipped. Text is UTF-8; a BOM is
@@ -304,10 +308,15 @@ static class ClassifyRuns { const string PauseFile = "PAUSE"; const string Rules
   each record is cut out with `TrySkip` over a buffer that grows to hold the largest record and parsed alone. With no
   `recordPath`, the top-level array, or for an object the first array reached through objects only (`data.items`).
 - A record that is not an object (a string, a number) is one column, `value`.
+- Parquet (`format: "parquet"`): each row is one record, assembled into a JSON object as for JSON lines
+  ([hf-datasets.md](hf-datasets.md#parquet)). A position is the row's ordinal: a reader opened `at` one
+  skips whole row groups to reach it.
 
 ### Detection (`DataFormat.Detect`)
 
-Reads at most 1 MiB (decompressed). `[` first → JSON; `{` first → JSON lines when the first line is a whole JSON value
+A Parquet file (the `.parquet` extension or the `PAR1` magic) is read from its footer and first rows: up to 200
+rows are sampled, and its columns are the top-level fields. Otherwise detection reads at most 1 MiB
+(decompressed). `[` first → JSON; `{` first → JSON lines when the first line is a whole JSON value
 and anything follows it (or the name is not `.json`), else a JSON document. Otherwise delimited text: the delimiter of
 comma, tab, semicolon and pipe that gives the most of the first 200 records one field count of at least two (ties: the
 higher count); `tsv` when it is a tab. Header: the first row's cells are all non-empty, non-numeric, non-boolean,

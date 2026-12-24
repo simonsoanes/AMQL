@@ -121,7 +121,7 @@ public sealed class TokenizerGenerator
         spec ??= new TokenizerSpec();
         if (data is { Count: > 0 })
         {
-            spec.Data = data.Select(Path.GetFullPath).ToList();
+            spec.Data = TokenizerCorpus.Files(data).Select(Amql.Hf.Datasets.DataFiles.Full).ToList();
         }
         spec.SampleBytes = sampleBytes;
         if (options.RunDir is { } run && File.Exists(Path.Combine(run, LogFile)))
@@ -171,7 +171,7 @@ public sealed class TokenizerGenerator
             throw new TokenizerException($"'{run}' has no saved tokenizer run ({TokenizerSpec.FileName} and {StateFile})");
         }
         var spec = TokenizerSpec.Load(specPath);
-        var files = data is { Count: > 0 } ? data.Select(Path.GetFullPath).ToList() : spec.Data;
+        var files = data is { Count: > 0 } ? TokenizerCorpus.Files(data).Select(Amql.Hf.Datasets.DataFiles.Full).ToList() : spec.Data;
         spec.Data = files;
         var (merges, segmentsFrom, stage) = ReadState(statePath);
         var builder = TokenizerBuilder.Open(spec, files, spec.SampleBytes, b => options.OnReading?.Invoke("reading", b));

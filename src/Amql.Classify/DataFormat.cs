@@ -2,6 +2,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Hf.Datasets;
 
 namespace Amql.Classify;
 
@@ -14,7 +15,7 @@ public sealed class DetectedData
 {
     public required string Path { get; init; }
 
-    /// <summary><c>csv</c>, <c>tsv</c>, <c>jsonl</c> or <c>json</c>.</summary>
+    /// <summary><c>csv</c>, <c>tsv</c>, <c>jsonl</c>, <c>json</c> or <c>parquet</c>.</summary>
     public required string Format { get; init; }
 
     /// <summary>The delimiter of delimited text; null for JSON.</summary>
@@ -31,7 +32,8 @@ public sealed class DetectedData
     /// <summary>The file's size in bytes.</summary>
     public long FileBytes { get; init; }
 
-    /// <summary>True when detection read less than the whole file (it reads the first megabyte at most).</summary>
+    /// <summary>True when detection read less than the whole file (it reads the first megabyte at most; of a Parquet
+    /// file, the first rows).</summary>
     public bool Truncated { get; init; }
 
     public required IReadOnlyList<DetectedColumn> Columns { get; init; }
@@ -92,18 +94,26 @@ public static class DataFormat
     /// pipe) that gives the most lines the same number of fields, then the most fields. The first line is a header
     /// when its cells are all non-empty, non-numeric, distinct and short, and the later rows are not like that
     /// (a numeric column, cells much longer than the header's, or fewer than half of the rows that look like names).
+    /// Parquet when the file starts with <c>PAR1</c> (or is named .parquet): its first rows, read through its footer.
     /// <paramref name="overrides"/> pins what the user set (format, delimiter, header, record path).
+    /// <paramref name="path"/> is a local file or one of a Hugging Face dataset (the first, for a dataset that has several).
     /// </summary>
     public static DetectedData Detect(string path, int sampleRows = 50, InputOptions? overrides = null)
     {
         overrides ??= InputOptions.Auto;
         sampleRows = Math.Max(1, sampleRows);
-        long fileBytes = new FileInfo(path).Length;
+        path = DataFiles.Single(path);
+        long fileBytes = DataFiles.Length(path);
         byte[] head;
         bool compressed;
         bool truncated;
-        using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+        string forced = RowReader.Normalise(overrides.Format);
+        using (var file = DataFiles.OpenRead(path, 1 << 16, FileOptions.None))
         {
+            if (forced == "parquet" || (forced == "auto" && LooksLikeParquet(path, file)))
+            {
+                return DetectParquet(path, file, sampleRows, fileBytes);
+            }
             compressed = RowReader.IsGzip(file);
             using Stream stream = compressed ? new GZipStream(file, CompressionMode.Decompress, leaveOpen: true) : file;
             head = new byte[DetectBytes];
@@ -130,7 +140,47 @@ public static class DataFormat
         {
             "json" or "jsonl" => DetectJson(path, head, format, overrides.RecordPath, sampleRows, compressed, fileBytes, truncated),
             "csv" or "tsv" => DetectDelimited(path, head, format, overrides, sampleRows, compressed, fileBytes, truncated),
-            _ => throw new FormatException($"'{overrides.Format}' is not a format this reads: auto, csv, tsv, jsonl or json"),
+            _ => throw new FormatException($"'{overrides.Format}' is not a format this reads: auto, csv, tsv, jsonl, json or parquet"),
+        };
+    }
+
+    /// <summary>A Parquet file by its name, or by its first four bytes.</summary>
+    private static bool LooksLikeParquet(string path, Stream file)
+    {
+        if (Extension(path).Equals(".parquet", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        Span<byte> magic = stackalloc byte[4];
+        int n = file.Read(magic);
+        file.Position = 0;
+        return n == 4 && magic.SequenceEqual("PAR1"u8);
+    }
+
+    private static DetectedData DetectParquet(string path, Stream file, int sampleRows, long fileBytes)
+    {
+        var rows = new List<Row>();
+        long total;
+        using (var reader = RowReader.OverStream(path, file, "parquet", ',', false, null))
+        {
+            foreach (var row in reader)
+            {
+                rows.Add(row);
+                if (rows.Count >= Math.Max(sampleRows, 200))
+                {
+                    break;
+                }
+            }
+            total = reader.ParquetRows ?? rows.Count;
+        }
+        return new DetectedData
+        {
+            Path = path,
+            Format = "parquet",
+            FileBytes = fileBytes,
+            Truncated = total > rows.Count,
+            Columns = Describe(rows),
+            Sample = rows.Take(sampleRows).ToList(),
         };
     }
 

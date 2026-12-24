@@ -337,6 +337,9 @@ are built in. Checkpoints are written only between optimiser steps, atomically; 
 file or `--max-minutes` stop the run at the next such point, and `--resume` continues it exactly.
 The result is a weight patch for `--patch`, or a baked container. `--data` can be given several times: each
 epoch trains the files in that order, each shuffled within itself (`--data-mix` shuffles them together).
+A file may be a Hugging Face dataset (`--data hf://datasets/owner/name?split=train`). It is streamed from the
+Hub as it is read, never saved, and so it is for `classify` and the tokenizer generator too
+([docs](docs/hf-datasets.md)).
 With `--tp`/`--tp-local` the run is split across GPUs and machines, and an `amql-server`
 runs it for a remote client, which AMQL Studio's Train page uses. See
 [Training](docs/training.md) and [remote training](docs/remote-training.md).
@@ -674,6 +677,7 @@ multi-million-element matrix is too small to measure downstream. See
 - [AMQL Studio](docs/amql-studio.md) — the desktop app: serving models, the monitor, playground, training and tools
 - [amql-manager](docs/manager.md) — headless management, a service, and updates
 - [Training](docs/training.md) and [Remote Training](docs/remote-training.md) — full-parameter training, and running it on a server or cluster
+- [Hugging Face Datasets](docs/hf-datasets.md) — streaming a dataset from the Hub into classify, train and the tokenizer generator, and the Parquet reader
 - [Inference Visualiser](docs/inference-visualiser.md) — operator trace format and the map UI
 - [Entail](docs/entail.md) — compiling statements into weights: design and results
 - [The Entail Language](docs/entail-language.md) — language reference

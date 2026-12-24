@@ -11,6 +11,9 @@ namespace Amql.Tests;
 /// anchors answered by the model, the run's records, a paused and resumed run against an unbroken one, what a run
 /// without a persona writes, the options refused, and rule 6's extraction-only folders refused as data.
 /// </summary>
+// With the other tests that call the CLI's commands in this process: --confine is held in a static of Program, which
+// PersonaConfineTests sets too, so the two must not run at once.
+[Collection("classify-cli")]
 public class TrainPersonaCliTests(ITestOutputHelper output)
 {
     private static string Fixture => Path.Combine(AppContext.BaseDirectory, "fixtures", "qwen-lm-tiny");

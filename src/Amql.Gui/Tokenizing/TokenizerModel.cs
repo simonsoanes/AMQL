@@ -671,7 +671,7 @@ public static class TokenizerArguments
         {
             problems.Add("Choose the data the tokenizer is made from.");
         }
-        foreach (var file in s.DataList.Where(f => !File.Exists(f)))
+        foreach (var file in s.DataList.Where(f => !Amql.Hf.Datasets.DataFiles.Exists(f)))
         {
             problems.Add($"The data file does not exist: {file}");
         }
@@ -1995,7 +1995,7 @@ public static class TokenizerRuns
     public static string SuggestName(string runsFolder, string container, string dataFile)
     {
         string model = Path.GetFileName(container.TrimEnd('/', '\\'));
-        string data = Path.GetFileNameWithoutExtension(dataFile);
+        string data = Amql.Hf.Datasets.DataFiles.Stem(dataFile);
         string stem = model.Length > 0 && data.Length > 0 ? model + "-" + data : model + data;
         var invalid = Path.GetInvalidFileNameChars();
         stem = new string(stem.Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) ? '_' : c).ToArray()).Trim('.', '_');

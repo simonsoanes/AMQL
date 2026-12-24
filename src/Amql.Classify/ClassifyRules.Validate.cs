@@ -7,7 +7,7 @@ namespace Amql.Classify;
 
 public sealed partial class ClassifyRules
 {
-    private static readonly string[] Formats = ["auto", "csv", "tsv", "jsonl", "json"];
+    private static readonly string[] Formats = ["auto", "csv", "tsv", "jsonl", "json", "parquet"];
     private static readonly string[] QuestionTypes = ["choice", "noul", "score"];
 
     /// <summary>The name of the folder that holds the rows the classifier could not decide; no output may take it.</summary>
@@ -35,7 +35,7 @@ public sealed partial class ClassifyRules
         // input
         if (!Formats.Contains(RowReader.Normalise(Input.Format)))
         {
-            problems.Add($"The input format must be auto, csv, tsv, jsonl or json (it is \"{Input.Format}\").");
+            problems.Add($"The input format must be auto, csv, tsv, jsonl, json or parquet (it is \"{Input.Format}\").");
         }
         if (!string.IsNullOrEmpty(Input.Delimiter) && Input.DelimiterChar is null)
         {

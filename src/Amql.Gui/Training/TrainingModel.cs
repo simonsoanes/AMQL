@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -718,6 +719,10 @@ public static class TrainingArguments
         {
             problems.Add("Training only some rows (--train-rows) is for runs on this computer for now.");
         }
+        if (s.DataList.Append(s.EvalFile.Trim()).Any(Amql.Hf.Datasets.DataFiles.IsRemote))
+        {
+            problems.Add("A Hugging Face dataset is streamed by runs on this computer: a server takes data files sent to it. Train here, or add files.");
+        }
         foreach (var option in SplitArguments(s.ExtraArguments).Where(a => a.StartsWith("--", StringComparison.Ordinal)))
         {
             if (!RemoteOptions.Contains(option))
@@ -901,11 +906,11 @@ public static class TrainingArguments
         {
             problems.Add("Choose the training data file.");
         }
-        foreach (var file in s.DataList.Where(f => !File.Exists(f)))
+        foreach (var file in s.DataList.Where(f => !Amql.Hf.Datasets.DataFiles.Exists(f)))
         {
             problems.Add($"The training data file does not exist: {file}");
         }
-        if (s.EvalFile.Trim().Length > 0 && !File.Exists(s.EvalFile.Trim()))
+        if (s.EvalFile.Trim().Length > 0 && !Amql.Hf.Datasets.DataFiles.Exists(s.EvalFile.Trim()))
         {
             problems.Add($"The held-out file does not exist: {s.EvalFile.Trim()}");
         }
@@ -1060,7 +1065,8 @@ public static class TrainingArguments
             if (c.Model.Trim().Length > 0) run.Classifier.Model = c.Model.Trim();
             if (c.Batch is { } b && ClassifyBatchOption is not null) run.Classifier.Batch = b;
             if (c.Concurrency is { } n && ClassifyConcurrencyOption is not null) run.Classifier.Concurrency = n;
-            var files = s.DataList.Where(File.Exists).ToList();
+            // Local files only: a dataset is checked when the run starts, not on the Hub at every keystroke.
+            var files = s.DataList.Where(f => !Amql.Hf.Datasets.DataFiles.IsRemote(f) && File.Exists(f)).ToList();
             problems.AddRange(files.Count > 0 ? Amql.Classify.ClassifyPipeline.Problems(run, files) : run.Validate());
             if (!run.Outputs.Values.Any(o => o.Train))
             {
@@ -1935,7 +1941,7 @@ public static class TrainingRuns
     public static string SuggestName(string runsFolder, string container, string dataFile)
     {
         string model = Path.GetFileName(container.TrimEnd('/', '\\'));
-        string data = Path.GetFileNameWithoutExtension(dataFile);
+        string data = Amql.Hf.Datasets.DataFiles.Stem(dataFile);
         string stem = Clean(model.Length > 0 && data.Length > 0 ? model + "-" + data : model + data);
         if (stem.Length == 0)
         {
@@ -2113,7 +2119,8 @@ public static class TrainingData
 {
     public const string FormatHelp =
         "One file: JSONL of {\"prompt\", \"completion\"} (only the completion is learned; render the prompt with the model's chat template first), " +
-        "JSONL of {\"text\"} (every token is learned), or anything else as plain text.";
+        "JSONL of {\"text\"} (every token is learned), Parquet with those columns, or anything else as plain text. " +
+        "Dataset… adds a Hugging Face dataset, streamed from the Hub as the run reads it.";
 
     /// <summary>The data help for a run with a teacher, whose data files are prompts alone.</summary>
     public const string PromptsHelp =
@@ -2132,6 +2139,10 @@ public static class TrainingData
     {
         try
         {
+            if (Amql.Hf.Datasets.DataFiles.IsRemote(path) || Amql.Hf.Datasets.DataFiles.IsParquet(path))
+            {
+                return DescribeRecords(path, prompts);
+            }
             var info = new FileInfo(path);
             if (!info.Exists)
             {
@@ -2190,10 +2201,84 @@ public static class TrainingData
                 _ => "The first line has neither \"text\" nor \"prompt\" and \"completion\".",
             };
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or NotSupportedException or InvalidDataException)
         {
             return $"Could not read the file: {e.Message}";
         }
+    }
+
+    /// <summary>
+    /// A Hugging Face dataset or a Parquet file in words: how many files and bytes, and what its first file holds, read
+    /// from Parquet's footer (its columns and rows) or a JSONL file's first line. Nothing is downloaded but those.
+    /// </summary>
+    private static string DescribeRecords(string path, bool prompts)
+    {
+        string first = path, where = "";
+        if (Amql.Hf.Datasets.DataFiles.IsRemote(path))
+        {
+            var r = Amql.Hf.Datasets.HfDatasets.Resolve(path);
+            if (r.Files.Count == 0)
+            {
+                return "The dataset has no data files for this choice.";
+            }
+            first = r.Files[0].Id;
+            where = $"{(r.Files.Count == 1 ? "1 file" : $"{r.Files.Count:N0} files")} of {r.Ref.Repo}, {Size(r.Files.Sum(f => f.Size))}, " +
+                    "streamed from the Hub (nothing saved): ";
+        }
+        string? kind;
+        string count;
+        if (Amql.Hf.Datasets.DataFiles.IsParquet(first))
+        {
+            using var stream = Amql.Hf.Datasets.DataFiles.OpenRead(first, 1 << 16, FileOptions.RandomAccess);
+            using var reader = Amql.Hf.Parquet.ParquetReader.Open(stream, Amql.Hf.Datasets.DataFiles.Name(first));
+            var columns = reader.Columns.Select(c => c.Split('.')[0]).ToHashSet(StringComparer.Ordinal);
+            kind = prompts ? (columns.Contains("prompt") ? "prompts" : "?")
+                : columns.Contains("text") ? "text"
+                : columns.Contains("prompt") && columns.Contains("completion") ? "pairs" : "?";
+            count = $"{reader.RowCount:N0} rows{(where.Length > 0 ? " in the first file" : "")}";
+            if (kind == "?")
+            {
+                return where + $"Parquet with the columns {string.Join(", ", columns.Take(12))}: " +
+                       (prompts ? "a run with a teacher needs a \"prompt\" column." : "training needs \"text\", or \"prompt\" and \"completion\".");
+            }
+        }
+        else if (Amql.Hf.Datasets.DataFiles.IsRecords(first))
+        {
+            string? line = Amql.Hf.Datasets.DataFiles.ReadLines(first).FirstOrDefault(l => l.Trim().Length > 0);
+            if (line is null)
+            {
+                return where + "The first file is empty.";
+            }
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var o = doc.RootElement;
+                kind = o.ValueKind != JsonValueKind.Object ? "?"
+                    : prompts ? (o.TryGetProperty("prompt", out _) ? "prompts" : "?")
+                    : o.TryGetProperty("text", out _) ? "text"
+                    : o.TryGetProperty("prompt", out _) && o.TryGetProperty("completion", out _) ? "pairs" : "?";
+            }
+            catch (JsonException)
+            {
+                return where + "The first line is not JSON.";
+            }
+            count = "JSON lines";
+            if (kind == "?")
+            {
+                return where + (prompts ? "The first line has no \"prompt\"." : "The first line has neither \"text\" nor \"prompt\" and \"completion\".");
+            }
+        }
+        else
+        {
+            return prompts ? where + "A run with a teacher takes JSONL or Parquet of {\"prompt\"}."
+                : where + "plain text: cut into windows of the sequence length, every token learned.";
+        }
+        return where + kind switch
+        {
+            "prompts" => $"prompts ({count}): the model writes the continuations and the teacher grades them.",
+            "text" => $"text ({count}): every token is learned.",
+            _ => $"prompt and completion ({count}): only the completions are learned.",
+        };
     }
 
     /// <summary>The data help for a run that classifies its data, whose data files are plain data.</summary>
@@ -2209,14 +2294,15 @@ public static class TrainingData
     {
         try
         {
-            if (!File.Exists(path))
+            if (!Amql.Hf.Datasets.DataFiles.Exists(path))
             {
                 return "The file does not exist.";
             }
             var d = Amql.Classify.DataFormat.Detect(path);
             return DescribePlain(d);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException or JsonException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException or JsonException
+                                      or HttpRequestException or NotSupportedException)
         {
             return $"Could not read the file: {e.Message}";
         }
@@ -2231,6 +2317,7 @@ public static class TrainingData
             "tsv" => "TSV",
             "jsonl" => "JSON lines",
             "json" => d.RecordPath is { Length: > 0 } recordPath ? $"a JSON document (records in {recordPath})" : "a JSON document",
+            "parquet" => "Parquet",
             _ => d.Format,
         };
         var head = new StringBuilder(format);

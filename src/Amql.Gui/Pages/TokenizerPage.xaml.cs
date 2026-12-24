@@ -457,14 +457,14 @@ public partial class TokenizerPage : UserControl
 
     // ── data and run name ───────────────────────────────────────────────────
 
-    private const string DataFilter = "Text data (*.txt;*.jsonl;*.json;*.md)|*.txt;*.jsonl;*.json;*.md|All files (*.*)|*.*";
+    private const string DataFilter = "Text data (*.txt;*.jsonl;*.json;*.parquet;*.md)|*.txt;*.jsonl;*.json;*.parquet;*.md|All files (*.*)|*.*";
 
     private void FillDataList(IReadOnlyList<string> files, int select)
     {
         DataList.Items.Clear();
         foreach (var file in files)
         {
-            DataList.Items.Add(new ListBoxItem { Content = Path.GetFileName(file), Tag = file, ToolTip = file });
+            DataList.Items.Add(new ListBoxItem { Content = Amql.Hf.Datasets.DataFiles.Display(file), Tag = file, ToolTip = file });
         }
         if (DataList.Items.Count > 0)
         {
@@ -495,6 +495,18 @@ public partial class TokenizerPage : UserControl
         {
             var files = DataFiles();
             files.AddRange(dlg.FileNames);
+            SetData(files, files.Count - 1);
+        }
+    }
+
+    /// <summary>"Dataset…": a Hugging Face dataset at the end of the list, streamed from the Hub as it is read.</summary>
+    private void OnAddDataset(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Dialogs.HfDatasetDialog("to make the tokenizer from") { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() == true && dlg.Spec is { } spec)
+        {
+            var files = DataFiles();
+            files.Add(spec);
             SetData(files, files.Count - 1);
         }
     }

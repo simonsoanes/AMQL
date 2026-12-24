@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Hf.Datasets;
 using Amql.Hf;
 using Amql.Hf.TokenizerBuild;
 using Amql.Inference;
@@ -135,7 +136,7 @@ internal static partial class Program
         }
         foreach (string file in data)
         {
-            if (!File.Exists(file))
+            if (!DataFiles.Exists(file))
             {
                 throw new CliException($"--data {file}: no such file");
             }

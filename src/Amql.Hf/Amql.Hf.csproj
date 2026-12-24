@@ -10,6 +10,11 @@
     <EmbeddedResource Include="image-roles.json" LogicalName="Amql.Hf.image-roles.json" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The tests put a stand-in for the Hub in place of the network (HfDatasets.UseHandler). -->
+    <InternalsVisibleTo Include="Amql.Tests" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
