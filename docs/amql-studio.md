@@ -328,17 +328,25 @@ line. Choose three things and press **Start training**:
   scored as the run goes, and the weights that scored best are kept.
 
 **Validation** (optional, after *Model and data*) scores a corpus as the run goes, row by row, summed by class
-and by file ([corpus-validation.md](corpus-validation.md)). Add the files (**Add…**, **Remove**), and optionally a
-class field (`--validate-class-field`; empty is `class`, then `label`), a rules file whose classifier sorts the
-rows into classes once (`--validate-classify`; the rules file's own server and model are asked), how often
+and by file ([corpus-validation.md](corpus-validation.md)). Add the files (**Add…**, **Dataset…** for a Hugging
+Face dataset, streamed from the Hub as it is scored, **Remove**), and optionally a class field
+(`--validate-class-field`; empty is `class`, then `label`), a rules file whose classifier sorts the rows into
+classes once (`--validate-classify`), the classifier's server and model (`--validate-classify-server`,
+`--validate-classify-model`; *The rules file's own* leaves them to the rules; a server Studio knows sends its key in
+`AMQL_CLASSIFY_API_KEY`, never on the command line, and it must be the same key as the data's classifier's when a
+run classifies both), how often
 (`--validate-every`; empty is as often as the held-out loss), a limit for failing rows (`--validate-fail-above`)
 and a cap on the rows (`--validate-limit`). Without files it adds nothing. The run panel then shows a
 **Validation** section under the loss chart: a table with one row per class and *All* (rows, loss at step 0, the
 latest loss, the change, bits per byte, failing rows), **Classes** / **Files** to switch to one row per file, and
 a chart of each one's loss over the steps. It reads the `validate` lines of `train.log.jsonl`, so a run started in
-a terminal shows it too. A run on a remote server takes no `--validate` yet: the card is off then, with a note,
-and the files are left out of its command line. The text UI has the same fields under *Validation* and the table
-in a *Validation* tab.
+a terminal shows it too. A run on a remote server validates too: each file is sent beside the data
+(`PUT …/data/validate?index=N&ext=E`, the extension the CLI reads it by), a dataset is named
+(`PUT …/dataset/validate?index=N`, streamed by the server, never sent), the rules go to `…/validate-rules`, the
+other options are in `arguments`, and the classifier's server and key are the start body's `validate` block. The
+run's mirror fetches its `validation/step-*.json` reports with its other results. A run over a loaded model takes
+field classes only (no rules). The text UI has the same fields under *Validation* (with *Add a Hugging Face
+dataset…* in the files list) and the table in a *Validation* tab.
 
 The run is named after the model and the file and goes in the runs folder (`runs/` in the repository, else
 `Documents\AMQL\runs`; **Change folder…** moves it).
@@ -597,15 +605,21 @@ forms, with every option the CLI has:
 Scores a model on files of text with [`amql-cli validate`](corpus-validation.md), without training it: how well it
 fits each class and each file. It sits after Classify in the window's rail, and last in the text UI's list (Alt+V).
 
+- **Run on**: *This computer* (the default), or a remote server Studio knows, as on the Train page. See *On a
+  server* below.
 - **Model and weights**: a model the app knows, and its own weights or a training run's (from the Train page's
   runs folder): the latest checkpoint (`--run`), the best held-out weights (`--best`) or a chosen checkpoint
-  (`--checkpoint`). Choosing a run chooses its model. A weight patch (`--patch`) is optional.
-- **Text to validate**: the files (`--data`, each read as training data is; CSV and TSV one row a line), the text
-  field (`--text-field`), the class field (`--class-field`) and `--eos`.
+  (`--checkpoint`). Choosing a run chooses its model. A weight patch (`--patch`) is optional. On a server: a
+  container of its model store, or one of its training runs (its own container when the model is left empty) and
+  which of its weights; the lists come from the server.
+- **Text to validate**: the files (`--data`, each read as training data is; CSV and TSV one row a line; **Dataset…**
+  adds a Hugging Face dataset, `hf://datasets/…`, streamed from the Hub as it is scored), the text field
+  (`--text-field`), the class field (`--class-field`) and `--eos`.
 - **Classes from a classifier** (optional): a rules file (`--classify`), and the server and model that classify
   (`--classify-server`, `--classify-model`; *The rules file's own* leaves them to the rules). A server Studio
   knows sends its key in `AMQL_CLASSIFY_API_KEY`, never on the command line. `--class-by label` uses the label.
-- **Scoring**: a baseline (`--baseline`, an earlier validation's `report.json`), fail above (`--fail-above`),
+- **Scoring**: a baseline (`--baseline`, an earlier validation's `report.json`; on a server, another of its
+  validations), fail above (`--fail-above`),
   sequence length and batch, rows at most (`--limit`), the device and GPU memory (`--gpu-memory`), extra
   arguments and the folder (`--out`). The folder is named after the model and the time, in `validations/` beside
   the runs folder (**Change…** moves it); each Validate takes a fresh one unless one was typed.
@@ -617,7 +631,22 @@ rows), a table by class (or, with **Files**, by file) with the median and 90th-p
 baseline, the change, and the 50 worst rows from `rows.jsonl`. **Earlier validations** lists the folder: **Open**
 shows one again, **Use as baseline** puts its `report.json` in the form. The text UI has the same settings, and
 the report, worst rows and list in its *Results* and *Earlier* tabs. A validation started here is asked to stop
-when the app closes. It runs on this computer only.
+when the app closes.
+
+**On a server** ([corpus-validation.md](corpus-validation.md), "On a remote server"): the run is named after its
+folder here. Each file is sent with `PUT /amql/validation-runs/{name}/data?index=N&ext=E` (E is the extension the
+CLI reads it by: `jsonl`, `jsonl.gz`, `json`, `ndjson`, `parquet`, `csv`, `csv.gz`, `tsv`, `tsv.gz`, else `txt`; a
+`.gz` of anything else is refused before anything is sent), a dataset is named with `PUT …/dataset?index=N` and
+never sent, and the rules go to `PUT …/rules`. `POST /amql/validation-runs/{name}` starts it with the container,
+the run and its weights, the baseline, the allow-listed options as `arguments` (no path, no key), and the
+classifier's server and key and the Hugging Face token in the body (the token only for a dataset, and only to a
+server set to receive it). The page follows `…/log?from=<local length>` into the folder's `validate.log.jsonl` and
+shows `…/output`; **Stop** is `POST …/stop`. When it ends, `report.json`, `rows.jsonl` and `set.json` are fetched
+through `…/files` into the folder, so the report and the worst rows read as for a validation here (the report names
+the files as the server stored them, `data[-N].E`). The folder's `remote.json` (`{server, run}`) lists it under
+**Earlier validations** and lets **Follow** pick it up again after a restart; a validation on a server goes on
+when the app closes. A weight patch cannot be sent. The text UI has the same *Run on* choice, the server's lists
+and *Add a Hugging Face dataset…* in the files list.
 
 ## Classify
 

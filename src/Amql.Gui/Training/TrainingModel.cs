@@ -423,7 +423,7 @@ public static class TrainingArguments
             if (c.Concurrency is { } concurrency && ClassifyConcurrencyOption is { } concurrencyOption)
                 Add(concurrencyOption, concurrency.ToString(CultureInfo.InvariantCulture));
         }
-        // Corpus validation: nothing without files, nor for a run on a server (it takes no --validate yet).
+        // Corpus validation: nothing without files. A remote run's arguments drop its files, rules and classifier server.
         a.AddRange(ValidationArguments.Train(s));
         switch (s.Scope)
         {
@@ -633,7 +633,7 @@ public static class TrainingArguments
     private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal)
     {
         "--data", "--eval", "--out", "--patch", "--bake", PersonaTrainOptions.Spec, PersonaTrainOptions.Data,
-        "--validate", "--validate-classify",
+        "--validate", "--validate-classify", "--validate-classify-server",
     };
 
     /// <summary>The result options: a server's run keeps its patch alone, and the client asks for the rest when it ends

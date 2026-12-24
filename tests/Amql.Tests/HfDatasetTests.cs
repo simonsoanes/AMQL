@@ -563,6 +563,38 @@ public sealed class HfDatasetTests : IDisposable
         Assert.Contains("30 examples", (string)a[1]!);
     }
 
+    [Fact]
+    public void Validate_Streams_A_Dataset_As_It_Reads_Local_Files_And_Freezes_It()
+    {
+        string fixture = Path.Combine(AppContext.BaseDirectory, "fixtures", "qwen-lm-tiny");
+        using var dir = new TempDir();
+        string container = Path.Combine(dir.Path, "container");
+        Amql.Hf.ModelToContainer.Encode(fixture, container, "qwen-lm-tiny");
+        string a = string.Join("\n", Enumerable.Range(0, 7).Select(i => $"{{\"text\":\"row {i} of the first file\",\"topic\":\"{(i % 2 == 0 ? "x" : "y")}\"}}")) + "\n";
+        string b = "text,topic\n" + string.Join("\n", Enumerable.Range(0, 5).Select(i => $"\"second file row {i}\",z")) + "\n";
+        File.WriteAllText(Path.Combine(dir.Path, "a.jsonl"), a);
+        File.WriteAllText(Path.Combine(dir.Path, "b.csv"), b);
+        var hub = Hub(new StubHub().Add("data/a.jsonl", a).Add("data/b.csv", b));
+        string[] common = ["--class-field", "topic", "--seq-len", "32", "--device", "cpu", "--threads", "2", "--tokenizer", fixture];
+        int Validate(params string[] args) => (int)ClassifyCli.Call("Validate", [typeof(string[])], [args])!;
+
+        string local = Path.Combine(dir.Path, "local");
+        Assert.Equal(0, Validate([container, "--data", Path.Combine(dir.Path, "a.jsonl"), "--data", Path.Combine(dir.Path, "b.csv"), "--out", local, .. common]));
+        string remote = Path.Combine(dir.Path, "remote");
+        Assert.Equal(0, Validate([container, "--data", "hf://datasets/someone/data", "--out", remote, .. common]));
+        var l = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(local, "report.json")))!;
+        var r = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(remote, "report.json")))!;
+        Assert.Equal((double)l["all"]!["loss"]!, (double)r["all"]!["loss"]!, 9);
+        Assert.Equal(12, (int)r["all"]!["rows"]!);
+        Assert.Equal(["a.jsonl", "b.csv"], r["files"]!.AsArray().Select(f => (string)f!["name"]!));
+        Assert.Equal(["x", "y", "z"], r["classes"]!.AsArray().Select(f => (string)f!["name"]!));
+        // The frozen set holds the tokens: validating it again reads nothing from the Hub.
+        int calls = hub.FileCalls, revisions = hub.RevisionCalls;
+        Assert.True(calls > 0);
+        Assert.Equal(0, Validate([container, "--out", remote, .. common]));
+        Assert.Equal((calls, revisions), (hub.FileCalls, hub.RevisionCalls));
+    }
+
     // ── Studio ───────────────────────────────────────────────────────────
 
     [Fact]

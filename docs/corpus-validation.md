@@ -156,11 +156,115 @@ The same object, without `kind`, is the report file.
   its weights), the files, the classes, an optional baseline, and press **Validate**. It shows progress,
   then the per-class and per-file table, with the worst rows. Earlier validations are listed, and any of
   them can be opened or used as the baseline.
+- **Run on**: the Validate page, like the Train page, runs on this computer or on a remote server. On a
+  server it sends the files (a dataset is named, never sent), starts the run, follows its log and fetches
+  the report and rows into the output folder. The weights are a container of the server's store, or one
+  of its training runs. A remote training run's Validation card sends its files and rules the same way.
 - The text UI has the same card and page.
+
+## Hugging Face datasets
+
+A validation file may be a Hugging Face dataset, as `--data` in training takes one (docs/hf-datasets.md):
+`hf://datasets/owner/name[@rev][/files][?config=…&split=…]` or its huggingface.co address. It stands for
+its files, pinned to the commit found when the set is built, and they are read from the Hub as they are
+scored: nothing is downloaded. Each file is a file of the report. The frozen set keeps the tokens, so a
+resume or a later validation from the same folder reads nothing from the Hub again. The token is the
+usual one (`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or the `huggingface-cli` login).
+
+## On a remote server
+
+A server runs validations as it runs training (docs/remote-training.md): `amql-cli validate` in a child
+process, on a container of its model store or a training run of its own, under the same supervisor. That
+means one run of any kind at a time. The server chooses every path. The client sends the files (or names
+datasets the server streams) and the options from an allow-list.
+
+### Validation runs: `/amql/validation-runs`
+
+Runs live in `<--train-runs>/.validation-runs/<name>/`: `input/` holds what was sent, `result/` is the
+`--out` folder. Names, auth and errors are those of training runs.
+
+| Route | Does |
+|---|---|
+| `GET /amql/validation-runs` | `{ object: "list", data: [Info] }` |
+| `PUT /amql/validation-runs/{name}/data?index=N&ext=E` | the body into `input/data[-N].E`. E is `jsonl` (default), `jsonl.gz`, `json`, `ndjson`, `parquet`, `csv`, `csv.gz`, `tsv`, `tsv.gz` or `txt`; N counts from 0, in report order. Answers `{ bytes, sha256 }` |
+| `PUT /amql/validation-runs/{name}/dataset?index=N` | a Hugging Face dataset at place N, in place of a file: body `{ dataset, hfToken? }`. Looked up now (with `hfToken` when sent, else the server's own token); kept as `input/data[-N].hf`, its files pinned to the commit found. Answers `{ dataset, commit, files, bytes, config, splits }`; 400 `dataset_unreadable` |
+| `PUT /amql/validation-runs/{name}/rules` | classify rules for the rows (`input/rules.json`); 400 `invalid_rules` when they do not load |
+| `DELETE …/{name}/data?index=N`, `DELETE …/{name}/rules` | takes back what was sent at place N, or the rules, before the start |
+| `POST /amql/validation-runs/{name}` | starts it (below); 201 with Info |
+| `GET /amql/validation-runs/{name}` | Info |
+| `GET …/{name}/log?from=N` | bytes of `validate.log.jsonl` from offset N (`text/plain`, `X-Log-Length`) |
+| `GET …/{name}/output?from=N` | `{ next, lines[] }` of the process's output |
+| `GET …/{name}/files`, `GET …/{name}/files/{**path}` | `result/`'s `report.json`, `rows.jsonl`, `validate.log.jsonl` and `set.json` (Range supported) |
+| `POST …/{name}/stop` | once scoring has begun, writes `result/STOP`: it stops after the batch in hand and reports the rows it scored. Before that (the set is still being read, classified or the model loaded) there is nothing to report, so the process is ended; `?force=true` ends it at any time |
+| `DELETE …/{name}` | removes a run that is not going |
+
+Start body:
+
+```json
+{ "container": "qwen-small", "run": "docs-run", "weights": "best",
+  "baseline": "earlier-validation", "arguments": ["--class-field", "topic", "--limit", "500"],
+  "classifyServer": "http://10.0.0.5:8080", "classifyKey": "…", "hfToken": "…" }
+```
+
+- `container`: a container of the model store. With `run` it may be left out: the folder the training
+  run trained on is used (`name@N` when it trained on a version of the container), since the newest
+  version may be another base. A `container` given with `run` must be that one.
+- `run`: a training run on this server (`/amql/training/runs/{run}`). `weights` chooses `latest`
+  (default), `best` or a checkpoint's name (`step-0000200`); the server passes `--run`, then `--best` or
+  `--checkpoint`.
+- `baseline`: another validation run of this server; its `result/report.json` becomes `--baseline`.
+- The files are the places 0, 1, … sent; a gap (0 and 2 but no 1) is 400 `invalid_argument`
+  (param `index`) rather than read up to it. A report names each file as stored (`data.jsonl`,
+  `data-1.csv`), in the order sent.
+- `arguments`: `--text-field --class-field --class-by --classify-model --fail-above --seq-len --batch
+  --eos --device --gpu-memory --limit --threads`. Anything else, or anything naming a path, is 400
+  `invalid_argument`.
+- With rules sent, the server passes `--classify input/rules.json`. The classifier is `classifyServer`
+  when given, else the rules' own server. Its host must be one of the server's `--judge-hosts` (400
+  `judge_not_allowed`, as for persona judges); the run gets `--classify-hosts` with the same list and
+  checks every connection again, on the address it connects to. `classifyKey` reaches the child as
+  `AMQL_CLASSIFY_API_KEY` only; the server's own classify key never does. Rules of kind `none` need no
+  server.
+- `hfToken` reaches the child as `HF_TOKEN` (and `HUGGING_FACE_HUB_TOKEN`) only, for the datasets it
+  streams.
+
+Info: `{ name, container, run, weights, baseline, state, exitCode, message, started, rowsDone, rowsOf }`.
+State is `new` (inputs, not started), `running`, `stopping`, `finished`, `stopped` (a STOP file or a
+stop), `failed` (`message` is the CLI's `error:` line) or `interrupted` (the server stopped while it ran).
+`rowsDone`/`rowsOf` come from the log's last progress line. For `failed`, `message` is the CLI's last
+`error:` line, else its last output line, else the exit code. Errors are those of training runs
+(`training_busy`, `run_exists`, `run_not_found`, `no_training`, `container_not_found`) and
+`invalid_argument`, `invalid_rules`, `judge_not_allowed`, `dataset_unreadable`, `no_data`, and 409
+`upload_in_progress` when the rules change while the run starts.
+
+### Validation inside a remote training run
+
+`/amql/training` takes validation files as it takes data files:
+
+- `PUT /amql/training/runs/{name}/data/validate?index=N&ext=E` (E as above) and `PUT
+  /amql/training/runs/{name}/dataset/validate?index=N` (`{ dataset, hfToken? }`), stored as
+  `input/validate[-N].*`.
+- `PUT /amql/training/runs/{name}/validate-rules`: classify rules (`input/validate-rules.json`).
+  `DELETE …/data/validate?index=N` and `DELETE …/validate-rules` take them back.
+- The start passes each file as `--validate` (a dataset as its pinned files), and the rules as
+  `--validate-classify`. The body may hold `validate: { classifyServer?, classifyKey? }`, checked and
+  passed as above (`--validate-classify-server`, `--classify-hosts`, `AMQL_CLASSIFY_API_KEY`).
+- Allowed options gain `--validate-every --validate-fail-above --validate-limit --validate-class-field
+  --validate-text-field --validate-class-by --validate-classify-model`.
+- A resume passes nothing more: the run's `run.json` and frozen set hold the validation.
+- `/files` also lists `validation/step-*.json` and `validation/step-*.rows.jsonl`, so Studio's mirror of
+  the run has every report. The `validate` lines are in `train.log.jsonl`, which the mirror already
+  follows.
+- A run over a loaded model (`over`) validates too. It takes field classes only: rules are 400
+  `invalid_argument` there, since the run is in the server's own process and no key can be kept to it.
 
 ## Not built
 
-- Remote servers. The Validate page runs on this computer, and a remote training run takes no
-  `--validate` yet.
+- The patch a validation of a training run exports (`result/weights.patch.safetensors`) stays in the
+  run's folder until the run is deleted.
+- `/files` of a training run lists its latest checkpoint and `best/`, so a client offers those (and
+  any name it is told) as a remote run's checkpoints.
+
+- A patch file (`--patch`) for a remote validation: validate a training run of the server instead.
 - Generation-based checks (exact match, a grader). Validation scores the likelihood of the given text
   only.

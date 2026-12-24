@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Shapes;
+using Amql.Gui.Classify;
 using Amql.Gui.Training;
 using Amql.Gui.Windows;
 using Microsoft.Win32;
@@ -29,6 +30,8 @@ public partial class TrainPage
         FillValidateList(v.FileList);
         ValidateClassBox.Text = v.ClassField;
         ValidateRulesBox.Text = v.ClassifyRules;
+        FillValidateClassifyServers();
+        ValidateClassifyModelBox.Text = v.ClassifyModel;
         ValidateEveryBox.Text = v.Every is { } every ? Num(every) : "";
         ValidateFailBox.Text = v.FailAbove is { } limit ? Num(limit) : "";
         ValidateLimitBox.Text = v.Limit is { } rows ? Num(rows) : "";
@@ -41,6 +44,9 @@ public partial class TrainPage
         v.Files = ValidateList.Items.Cast<ListBoxItem>().Select(i => (string)i.Tag).ToList();
         v.ClassField = ValidateClassBox.Text.Trim();
         v.ClassifyRules = ValidateRulesBox.Text.Trim();
+        string server = TagOf(ValidateClassifyServerBox, "");
+        v.ClassifyServer = server == ClassifierServers.UrlId ? ValidateClassifyUrlBox.Text.Trim() : server;
+        v.ClassifyModel = ValidateClassifyModelBox.Text.Trim();
         int? Whole(TextBox box, string label, int? current)
         {
             string t = box.Text.Trim();
@@ -66,12 +72,59 @@ public partial class TrainPage
         }
     }
 
-    /// <summary>A run on a server takes no --validate yet: the card is off then, with a note.</summary>
+    /// <summary>The card for a run here or on a server: on a server a note says what is sent.</summary>
     private void ShowValidationCard()
     {
-        bool local = Form.IsLocal;
-        ValidatePanel.IsEnabled = local;
-        ValidateRemoteNote.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
+        ValidateRemoteNote.Visibility = Form.IsLocal ? Visibility.Collapsed : Visibility.Visible;
+        ValidateClassifyUrlPanel.Visibility = TagOf(ValidateClassifyServerBox, "") == ClassifierServers.UrlId ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>The rules file's own server first, then the servers Studio knows, then an address typed in.</summary>
+    private void FillValidateClassifyServers()
+    {
+        bool was = _loading;
+        _loading = true;
+        string server = Form.Validation.ClassifyServer.Trim();
+        ValidateClassifyServerBox.Items.Clear();
+        ValidateClassifyServerBox.Items.Add(new ComboBoxItem { Content = "The rules file's own", Tag = "" });
+        foreach (var (id, label) in ClassifierServers.Choices(server))
+        {
+            ValidateClassifyServerBox.Items.Add(new ComboBoxItem { Content = label, Tag = id });
+        }
+        string select = ValidateClassifyServerBox.Items.Cast<ComboBoxItem>().Any(i => (string)i.Tag == server && server.Length > 0) ? server
+            : ClassifyTrainingSettings.IsAddress(server) ? ClassifierServers.UrlId
+            : "";
+        if (select == ClassifierServers.UrlId)
+        {
+            ValidateClassifyUrlBox.Text = server;
+        }
+        ValidateClassifyServerBox.SelectedItem = ValidateClassifyServerBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == select);
+        _loading = was;
+    }
+
+    private void OnValidateClassifyServerChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        OnSettingChanged(sender, e);
+    }
+
+    /// <summary>"Dataset…": a Hugging Face dataset at the end of the files to validate.</summary>
+    private void OnAddValidateDataset(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Dialogs.HfDatasetDialog("to validate on") { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() == true && dlg.Spec is { } spec)
+        {
+            var files = ValidateList.Items.Cast<ListBoxItem>().Select(i => (string)i.Tag).ToList();
+            if (!files.Contains(spec, StringComparer.Ordinal))
+            {
+                files.Add(spec);
+            }
+            FillValidateList(files);
+            OnSettingChanged(sender, e);
+        }
     }
 
     private void FillValidateList(IReadOnlyList<string> files)

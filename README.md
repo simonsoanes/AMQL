@@ -539,7 +539,8 @@ and Tev1 decision models, and OpenAI-compatible `/v1/embeddings`, `/v1/chat/comp
 (streaming included, with the model's own chat template, tools, reasoning and `previous_response_id`), and
 `/v1/classify` for classifier containers — each endpoint only where the container can serve it.
 `--adapter` runs Entail adapters beside a chat model, so an agent harness can use the model with, for
-example, `stop-circling`. See [Server](docs/server.md).
+example, `stop-circling`. Every operation is also a Model Context Protocol tool at `/mcp`. See
+[Server](docs/server.md) and its [MCP section](docs/server.md#mcp).
 
 Load speech models with `--model` and an image generator with `--image-model [id=]<image-container>`.
 Use `GET /v1/models` to find the model IDs for these requests.

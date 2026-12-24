@@ -78,6 +78,7 @@ public partial class ValidatePage : UserControl
             ChangeFolderButton.Visibility = Visibility.Collapsed;      // a stage's validations live in the pipeline's folder
         }
         WheelScrolling.Attach(PageScroll);
+        FillRunOn();
         LoadForm();
         _loading = false;
         SuggestOut();
@@ -85,6 +86,7 @@ public partial class ValidatePage : UserControl
         UpdateDerived();
         Session.Changed += OnSessionChanged;
         Session.OutputLine += AppendOutput;
+        RemoteServers.Changed += OnServersChanged;
         OutputBox.Text = string.Join(Environment.NewLine, Session.Output);
         Refresh();
         Loaded += async (_, _) =>
@@ -92,6 +94,10 @@ public partial class ValidatePage : UserControl
             await RescanModelsAsync();
             await RefreshRunsAsync();
             RefreshList();
+            if (!Form.IsLocal)
+            {
+                await RefreshRemoteAsync();
+            }
             if (Form.Classify.Enabled)
             {
                 _ = RefreshClassifyModelsAsync();
@@ -156,6 +162,13 @@ public partial class ValidatePage : UserControl
             problems?.Add($"{label}: '{t}' is not a number (write it like 3 or 2.5).");
             return current;
         }
+        f.Target = TagOf(RunOnBox, "");
+        if (!f.IsLocal)
+        {
+            f.RemoteContainer = TagOf(RemoteModelBox, f.RemoteContainer);
+            f.RemoteRun = TagOf(RemoteRunBox, f.RemoteRun);
+            f.RemoteBaseline = TagOf(RemoteBaselineBox, f.RemoteBaseline);
+        }
         f.Container = TagOf(ModelBox, "");
         f.Weights = Enum.TryParse<ValidationWeights>(TagOf(WeightsBox, "Model"), out var w) ? w : ValidationWeights.Model;
         f.RunDirectory = TagOf(RunBox, f.RunDirectory);
@@ -197,6 +210,15 @@ public partial class ValidatePage : UserControl
     private void UpdateDerived()
     {
         var f = Form;
+        bool remote = !f.IsLocal;
+        Visibility Shown(bool on) => on ? Visibility.Visible : Visibility.Collapsed;
+        LocalModelPanel.Visibility = Shown(!remote);
+        RemoteModelPanel.Visibility = Shown(remote);
+        LocalRunPanel.Visibility = Shown(!remote);
+        RemoteRunPanel.Visibility = Shown(remote);
+        PatchPanel.Visibility = Shown(!remote);
+        LocalBaselinePanel.Visibility = Shown(!remote);
+        RemoteBaselinePanel.Visibility = Shown(remote);
         RunPanel.Visibility = f.FromRun ? Visibility.Visible : Visibility.Collapsed;
         CheckpointPanel.Visibility = f.Weights == ValidationWeights.RunCheckpoint ? Visibility.Visible : Visibility.Collapsed;
         ClassifyPanel.Visibility = f.Classify.Enabled ? Visibility.Visible : Visibility.Collapsed;
@@ -211,7 +233,176 @@ public partial class ValidatePage : UserControl
             ValidationSession.ResolveClassifier(shown);     // the address only; the key never reaches the command line
             if (shown.Classify.RulesFile.Length == 0) shown.Classify.RulesFile = "<rules file>";
         }
-        CommandLineText.Text = ValidationArguments.CommandLine(ValidationArguments.Start(shown));
+        CommandLineText.Text = remote && RemoteServers.Find(f.Target) is { } server
+            ? RemoteValidation.CommandLine(server.Label, shown)
+            : ValidationArguments.CommandLine(ValidationArguments.Start(shown));
+    }
+
+    // ── run on ──────────────────────────────────────────────────────────────
+
+    private const string LocalInfo = "amql-cli validate runs here, on this computer's GPU or CPU.";
+
+    /// <summary>The Run on list: this computer first, then each remote server.</summary>
+    private void FillRunOn()
+    {
+        bool was = _loading;
+        _loading = true;
+        RunOnBox.Items.Clear();
+        RunOnBox.Items.Add(new ComboBoxItem { Content = "This computer", Tag = "" });
+        foreach (var server in RemoteServers.All)
+        {
+            RunOnBox.Items.Add(new ComboBoxItem { Content = $"{server.Label}  ·  {server.Settings.Url}", Tag = server.Settings.Id });
+        }
+        Select(RunOnBox, Form.Target);      // a server removed since leaves the choice on this computer
+        _loading = was;
+    }
+
+    private void OnServersChanged()
+    {
+        FillRunOn();
+        ReadForm();
+        UpdateDerived();
+        _ = RefreshRemoteAsync();
+    }
+
+    private void OnRunOnChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        OnSettingChanged(sender, e);
+        SuggestOut();
+        _ = RefreshRemoteAsync();
+    }
+
+    private async void OnRefreshRemote(object sender, RoutedEventArgs e) => await RefreshRemoteAsync();
+
+    private int _describing;
+
+    /// <summary>The server's runs and the files of each (for their checkpoints), by run name.</summary>
+    private readonly Dictionary<string, List<string>> _remoteCheckpoints = new(StringComparer.Ordinal);
+
+    /// <summary>Asks the chosen server for its store, its training runs and its validations, and fills the lists.</summary>
+    private async Task RefreshRemoteAsync()
+    {
+        int ticket = ++_describing;
+        if (Form.IsLocal || RemoteServers.Find(Form.Target) is not { } server)
+        {
+            RunOnInfo.Text = LocalInfo;
+            return;
+        }
+        RunOnInfo.Text = $"Asking {server.Label} what it has…";
+        var client = server.Client;
+        var store = await client.GetStoreAsync();
+        var training = await client.GetTrainingAsync();
+        var validations = await client.GetValidationRunsAsync();
+        if (ticket != _describing)
+        {
+            return;
+        }
+        bool was = _loading;
+        _loading = true;
+        RemoteModelBox.Items.Clear();
+        RemoteModelBox.Items.Add(new ComboBoxItem { Content = "(the run's own)", Tag = "" });
+        foreach (var c in store.Ok ? store.Value!.Containers : [])
+        {
+            RemoteModelBox.Items.Add(new ComboBoxItem
+            {
+                Content = c.Name + (c.Models.Count > 0 ? $"  ·  served as {string.Join(", ", c.Models)}" : ""), Tag = c.Name,
+            });
+        }
+        KeepItem(RemoteModelBox, Form.RemoteContainer);
+        RemoteRunBox.Items.Clear();
+        foreach (var r in training.Ok ? training.Value!.Runs : [])
+        {
+            RemoteRunBox.Items.Add(new ComboBoxItem
+            {
+                Content = $"{r.Name}  ·  {r.State}" + (r.CheckpointStep is { } step ? $" · checkpoint at step {step:N0}" : " · no checkpoint") +
+                          (r.Container is { Length: > 0 } c ? $" · {RemoteTraining.ContainerName(c)}" : ""),
+                Tag = r.Name,
+            });
+        }
+        KeepItem(RemoteRunBox, Form.RemoteRun);
+        RemoteBaselineBox.Items.Clear();
+        RemoteBaselineBox.Items.Add(new ComboBoxItem { Content = "(none)", Tag = "" });
+        foreach (var v in validations.Ok ? validations.Value! : [])
+        {
+            RemoteBaselineBox.Items.Add(new ComboBoxItem { Content = $"{v.Name}  ·  {v.State}" + (v.Container is { Length: > 0 } c ? $" · {RemoteTraining.ContainerName(c)}" : ""), Tag = v.Name });
+        }
+        KeepItem(RemoteBaselineBox, Form.RemoteBaseline);
+        _loading = was;
+        var lines = new List<string>();
+        if (!validations.Ok)
+        {
+            lines.Add(validations.Code == "no_training" ? $"{server.Label} does not run validations: it was started with --no-train."
+                : validations.RouteMissing ? $"{server.Label}'s version cannot run validations: update it."
+                : $"{server.Label}: {validations.Error}");
+        }
+        else
+        {
+            lines.Add($"{server.Label} validates (amql-cli validate there): the files are sent (a dataset is named, never sent), its log is followed here, " +
+                      "and its report and rows are fetched into the folder below.");
+        }
+        if (!store.Ok)
+        {
+            lines.Add($"Its model store did not answer: {store.Error}");
+        }
+        RunOnInfo.Text = string.Join(" ", lines);
+        await RefreshRemoteCheckpointsAsync();
+        ReadForm();
+        UpdateDerived();
+    }
+
+    /// <summary>Selects the item tagged <paramref name="tag"/>, adding it when the server did not list it (it may be gone).</summary>
+    private static void KeepItem(ComboBox box, string tag)
+    {
+        var item = box.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == tag);
+        if (item is null && tag.Length > 0)
+        {
+            item = new ComboBoxItem { Content = tag + "  ·  (not listed by the server)", Tag = tag };
+            box.Items.Add(item);
+        }
+        box.SelectedItem = item ?? (box.Items.Count > 0 ? box.Items[0] : null);
+    }
+
+    private void OnRemoteModelChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        ReadForm();
+        SuggestOut();
+        OnSettingChanged(sender, e);
+    }
+
+    private async void OnRemoteRunChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        ReadForm();
+        SuggestOut();
+        OnSettingChanged(sender, e);
+        await RefreshRemoteCheckpointsAsync();
+    }
+
+    /// <summary>The checkpoints of the chosen remote run, from its files on the server.</summary>
+    private async Task RefreshRemoteCheckpointsAsync()
+    {
+        string run = Form.RemoteRun.Trim();
+        if (Form.IsLocal || run.Length == 0 || RemoteServers.Find(Form.Target) is not { } server)
+        {
+            return;
+        }
+        if (!_remoteCheckpoints.ContainsKey(run))
+        {
+            var files = await server.Client.GetTrainingFilesAsync(run);
+            _remoteCheckpoints[run] = files.Ok ? RemoteValidation.Checkpoints(files.Value!) : [];
+        }
+        FillCheckpoints();
     }
 
     // ── model and weights ───────────────────────────────────────────────────
@@ -355,15 +546,23 @@ public partial class ValidatePage : UserControl
         _loading = true;
         string keep = Form.Checkpoint;
         CheckpointBox.Items.Clear();
-        string run = Form.RunDirectory.Trim();
-        var names = run.Length > 0 ? ValidationFolders.Checkpoints(run) : [];
+        bool remote = !Form.IsLocal;
+        string run = remote ? Form.RemoteRun.Trim() : Form.RunDirectory.Trim();
+        var names = run.Length == 0 ? []
+            : remote ? _remoteCheckpoints.GetValueOrDefault(run) ?? []
+            : ValidationFolders.Checkpoints(run);
         foreach (var name in names)
         {
             CheckpointBox.Items.Add(name);
         }
         CheckpointBox.SelectedItem = names.Contains(keep) ? keep : names.LastOrDefault();
         _loading = was;
-        if (run.Length == 0)
+        if (remote)
+        {
+            RunInfo.Text = run.Length == 0 ? "The server's training runs. Its latest checkpoint, its best weights or a named checkpoint is scored."
+                : $"{names.Count} checkpoint{(names.Count == 1 ? "" : "s")} listed on the server.";
+        }
+        else if (run.Length == 0)
         {
             RunInfo.Text = "Runs with a checkpoint, from the Train page's runs folder. Choosing one chooses its model too.";
         }
@@ -402,6 +601,22 @@ public partial class ValidatePage : UserControl
         files.AddRange(dlg.FileNames.Where(f => !files.Contains(f, StringComparer.OrdinalIgnoreCase)));
         FillDataList(files);
         OnSettingChanged(sender, e);
+    }
+
+    /// <summary>"Dataset…": a Hugging Face dataset at the end of the list, streamed from the Hub as it is scored.</summary>
+    private void OnAddDataset(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Dialogs.HfDatasetDialog("to validate") { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() == true && dlg.Spec is { } spec)
+        {
+            var files = DataList.Items.Cast<ListBoxItem>().Select(i => (string)i.Tag).ToList();
+            if (!files.Contains(spec, StringComparer.Ordinal))
+            {
+                files.Add(spec);
+            }
+            FillDataList(files);
+            OnSettingChanged(sender, e);
+        }
     }
 
     private void OnRemoveData(object sender, RoutedEventArgs e)
@@ -555,7 +770,10 @@ public partial class ValidatePage : UserControl
             return;
         }
         _settingOut = true;
-        OutBox.Text = ValidationFolders.Suggest(ValidationsFolder, TagOf(ModelBox, ""), DateTime.Now);
+        string model = Form.IsLocal ? TagOf(ModelBox, "")
+            : Form.RemoteContainer.Length > 0 ? Form.RemoteContainer
+            : Form.FromRun ? Form.RemoteRun : "";
+        OutBox.Text = ValidationFolders.Suggest(ValidationsFolder, model, DateTime.Now);
         _settingOut = false;
         Form.OutDirectory = OutBox.Text;
     }
@@ -794,11 +1012,23 @@ public partial class ValidatePage : UserControl
             row.Children.Add(button);
         }
         Add("Open folder", v.Directory, () => OpenInShell(v.Directory));
-        if (v.HasReport)
+        if (v.HasReport && Form.IsLocal)
         {
             Add("Use as baseline", "Measure the next validation's change from this one (--baseline " + v.ReportPath + ")", () =>
             {
                 BaselineBox.Text = v.ReportPath;
+                PageScroll.ScrollToTop();
+            });
+        }
+        else if (!Form.IsLocal && v.Remote is { } link && link.Server == Form.Target)
+        {
+            Add("Use as baseline", $"Measure the next validation's change from this one, on the server ({link.Run})", () =>
+            {
+                bool was = _loading;
+                _loading = true;
+                KeepItem(RemoteBaselineBox, link.Run);
+                _loading = was;
+                OnSettingChanged(this, new RoutedEventArgs());
                 PageScroll.ScrollToTop();
             });
         }

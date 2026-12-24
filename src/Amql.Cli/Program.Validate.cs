@@ -28,6 +28,11 @@ internal static partial class Program
         public string? ClassifyServer { get; init; }
         public string? ClassifyModel { get; init; }
         public string? ClassifyApiKey { get; init; }
+
+        /// <summary><c>--classify-hosts</c>: the only hosts the classifier may be reached at (a server's run passes its
+        /// <c>--judge-hosts</c>); every connection is checked on the address it connects to. Null: any.</summary>
+        public Amql.Persona.JudgeHosts? Hosts { get; init; }
+
         public bool ClassByLabel { get; init; }
         public int SeqLen { get; init; }
         public int? Eos { get; init; }
@@ -260,7 +265,9 @@ internal static partial class Program
         }
         set.ClassSource = $"classify:{rules.Name ?? Path.GetFileName(v.RulesPath!)}" + (v.ClassByLabel ? " (label)" : "");
         string classified = Path.Combine(folder, "classified");
-        using var http = ClassifyHttp();
+        using var http = v.Hosts is { } hosts && s_classifyHandler is null
+            ? new HttpClient(hosts.Handler()) { Timeout = Timeout.InfiniteTimeSpan }
+            : ClassifyHttp();
         var pipeline = new ClassifyPipeline(rules, inputs, classified, http, v.ClassifyApiKey, new ClassifyRunOptions());
         try
         {
@@ -328,10 +335,27 @@ internal static partial class Program
             ClassifyServer = OptionValue(args, $"--{prefix}classify-server"),
             ClassifyModel = OptionValue(args, $"--{prefix}classify-model"),
             ClassifyApiKey = ClassifyApiKey(args, $"--{prefix}classify-api-key"),
+            Hosts = ClassifyHosts(args),
             ClassByLabel = classBy == "label",
             SeqLen = seqLen,
             Eos = eos,
         };
+    }
+
+    private static Amql.Persona.JudgeHosts? ClassifyHosts(string[] args)
+    {
+        if (OptionValue(args, "--classify-hosts") is not { } list)
+        {
+            return null;
+        }
+        try
+        {
+            return Amql.Persona.JudgeHosts.Parse(list);
+        }
+        catch (FormatException e)
+        {
+            throw new CliException("--classify-hosts: " + e.Message);
+        }
     }
 
     private static double? PositiveOption(string[] args, string name)

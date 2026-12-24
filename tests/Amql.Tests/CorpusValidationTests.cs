@@ -336,6 +336,35 @@ public sealed class CorpusValidationTests
         Assert.Contains("a positive number", Refused(container, "--data", a, "--fail-above", "-1", "--out", Path.Combine(dir.Path, "v")));
     }
 
+    /// <summary><c>--classify-hosts</c> (what a server passes): a classifier at another host is never connected to,
+    /// whatever the rules say, and the run fails without a report.</summary>
+    [Fact]
+    public void Validate_Reaches_A_Classifier_Only_At_The_Classify_Hosts()
+    {
+        using var dir = new TempDir();
+        string container = Container(dir);
+        string a = Jsonl(dir.Path, "a.jsonl", 3, 1);
+        string rules = Path.Combine(dir.Path, "far.classify.json");
+        File.WriteAllText(rules, """
+            {
+              "version": 1, "name": "far",
+              "input": { "format": "auto" },
+              "classifier": { "kind": "classify", "server": "http://10.9.9.9:8000", "model": "m", "text": "{text}", "retries": 0, "timeoutSeconds": 5 },
+              "rules": [],
+              "otherwise": { "output": "all" },
+              "outputs": { "all": { "format": "jsonl", "record": null } }
+            }
+            """);
+        string out1 = Path.Combine(dir.Path, "far");
+        var e = Assert.ThrowsAny<Exception>(() => Validate([container, "--data", a, "--out", out1, "--classify", rules, "--classify-hosts", "localhost,127.0.0.0/8,::1", .. Device]));
+        Assert.Equal("CliException", e.GetType().Name);
+        _output.WriteLine(e.Message);
+        Assert.False(File.Exists(Path.Combine(out1, "report.json")));
+        Assert.Contains("\"kind\":\"stopped\"", File.ReadAllText(Path.Combine(out1, "validate.log.jsonl")));
+        Assert.Contains("--classify-hosts", Assert.ThrowsAny<Exception>(() =>
+            Validate([container, "--data", a, "--out", Path.Combine(dir.Path, "bad"), "--classify", rules, "--classify-hosts", "not a host!", .. Device])).Message);
+    }
+
     // ── train --validate ──────────────────────────────────────────────────
 
     private static string[] TrainArgs(string container, string data, string run, params string[] extra) =>

@@ -113,6 +113,34 @@ public sealed class ServerTrainingDatasetTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_validation_dataset_is_named_and_kept_pinned_in_place_of_a_file()
+    {
+        using (var upload = await _http.PutAsync("/amql/validation-runs/v/data", new StringContent("{\"text\":\"a\"}\n")))
+        {
+            Assert.Equal(HttpStatusCode.OK, upload.StatusCode);
+        }
+        var (status, body) = await Put("/amql/validation-runs/v/dataset", $$"""{ "dataset": "hf://datasets/someone/data?split=train", "hfToken": "{{UserToken}}" }""");
+        Assert.True(status == HttpStatusCode.OK, body?.ToJsonString());
+        Assert.Equal(2, (int)body!["files"]!);
+        (status, _) = await Put("/amql/validation-runs/v/dataset?index=1", """{ "dataset": "hf://datasets/someone/data/data/test.jsonl" }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        string input = Path.Combine(Runs, ValidationRunRoutes.Folder, "v", "input");
+        Assert.Equal(["data-1.hf", "data.hf"], Directory.GetFiles(input).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        string pin = $"hf://datasets/someone/data@{StubHub.Commit}/data/";
+        Assert.Equal([pin + "train-0.jsonl", pin + "train-1.jsonl"], File.ReadAllLines(Path.Combine(input, "data.hf")));
+        Assert.Equal(UserToken, _hub.TokensSeen.First());
+        Assert.Equal(0, _hub.FileCalls);
+        (status, body) = await Put("/amql/validation-runs/v/dataset", """{ "dataset": "not a dataset" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+
+        // A training run's validation files, likewise.
+        (status, _) = await Put("/amql/training/runs/tv/dataset/validate?index=2", """{ "dataset": "hf://datasets/someone/data?split=test" }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal([pin + "test.jsonl"], File.ReadAllLines(Path.Combine(Runs, "tv", "input", "validate-2.hf")));
+        HoldsNoToken(Runs);
+    }
+
+    [Fact]
     public async Task The_trainer_is_given_the_datasets_files_to_stream()
     {
         if (OperatingSystem.IsWindows())
