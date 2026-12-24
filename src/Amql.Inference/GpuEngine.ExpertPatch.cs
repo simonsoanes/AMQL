@@ -10,6 +10,15 @@ public sealed partial class GpuEngine
     private bool PrepareExpertRows(WeightScope scope, WeightLoader weights, HashSet<OperandRef> changed,
         GpuEngine shadow, List<(IntPtr, IntPtr, long)> copies)
     {
+        var ranges = new List<(IntPtr Target, byte[] Data, int Start, int Length)>();
+        if (!ExpertChanges(scope, weights, changed, ranges)) return false;
+        StageExpertChanges(shadow, copies, ranges);
+        return true;
+    }
+
+    private bool ExpertChanges(WeightScope scope, WeightLoader weights, HashSet<OperandRef> changed,
+        List<(IntPtr Target, byte[] Data, int Start, int Length)> ranges)
+    {
         var matrix = scope.Result;
         if (_shard is not null || _builtSlices is not null || scope.ExpertRows is not { } parts ||
             matrix.Type is not (NVFP4 or BF16) || parts.Sum(p => p.Rows) != matrix.Rows) return false;
@@ -18,7 +27,6 @@ public sealed partial class GpuEngine
         if (!scope.Allocs.Contains((matrix.Ptr, expected))) return false;
 
         var remaining = scope.Reads.Where(changed.Contains).ToHashSet();
-        var ranges = new List<(IntPtr Target, byte[] Data, int Start, int Length)>();
         long first = 0;
         foreach (var (operand, rows) in parts)
         {
@@ -56,7 +64,12 @@ public sealed partial class GpuEngine
             foreach (var (at, size) in ChangedPages(before, after))
                 ranges.Add((matrix.Ptr + (nint)(offset / 2 + at), after, at, size));
         }
-        if (remaining.Count != 0) return false;
+        return remaining.Count == 0;
+    }
+
+    private static void StageExpertChanges(GpuEngine shadow, List<(IntPtr, IntPtr, long)> copies,
+        List<(IntPtr Target, byte[] Data, int Start, int Length)> ranges)
+    {
 
         // Pack adjacent staging data together to avoid an allocation per page.
         for (int i = 0; i < ranges.Count;)
@@ -81,7 +94,6 @@ public sealed partial class GpuEngine
                 at += r.Length;
             }
         }
-        return true;
     }
 
     internal static IEnumerable<(int Offset, int Size)> ChangedPages(byte[] before, byte[] after)

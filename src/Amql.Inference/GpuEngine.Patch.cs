@@ -75,7 +75,7 @@ public sealed partial class GpuEngine
         DeviceMatrix made;
         try
         {
-            made = ShareLeaf(scope) ?? build(this, weights);
+            made = ShareLeaf(scope, weights) ?? build(this, weights);
             scope.Matrix = made;
             scope.Fp4Count = Fp4Matrices - count;
             scope.Fp4Size = Fp4Bytes - size;

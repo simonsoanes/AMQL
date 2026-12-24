@@ -18,14 +18,23 @@ public sealed partial class GpuEngine
     private readonly GpuWeightFormat _loadedFormat = WeightFormat;
 
     public long SharedWeightBytes { get; private set; }
-    public bool SharesLiveWeights => _owners.Values.Any(o => Volatile.Read(ref o.Count) > 1);
+    private Owners? _pageReaders;
+    public bool SharesLiveWeights => (_pageReaders is { } pages && Volatile.Read(ref pages.Count) > 1) ||
+        _owners.Values.Any(o => Volatile.Read(ref o.Count) > 1);
 
     internal long EstimateGenerationBytes(WeightPatch? next)
     {
         var changed = WeightPatch.ChangedBetween(_builtPatch, next)
             .Select(k => new OperandRef(k.ObjectId, k.TensorName)).ToHashSet();
-        return Math.Max(0L, WeightBytes - _scopes.Where(s => !s.Reads.Overlaps(changed))
-            .Sum(s => s.Allocs.Sum(a => a.Bytes)));
+        long extra = WeightBytes;
+        foreach (var s in _scopes)
+        {
+            if (!s.Reads.Overlaps(changed)) extra -= s.Allocs.Sum(a => a.Bytes);
+            else if (_mapExperts && _builtStore is not null && ExpertPages.Contains(s.Result.Ptr) &&
+                s.Result.Type == NVFP4 && PageChanges(s, new WeightLoader(_builtStore, next), changed) is { } pages)
+                extra -= s.Allocs.Sum(a => a.Bytes) - pages.Dirty.Count * ExpertPages.Block;
+        }
+        return Math.Max(0L, extra);
     }
 
     private void StartGeneration(GpuEngine parent, WeightLoader weights)
@@ -39,20 +48,70 @@ public sealed partial class GpuEngine
         _parentWeights = parent;
     }
 
-    private DeviceMatrix? ShareLeaf(WeightScope scope)
+    private sealed record PagePlan(HashSet<long> Dirty, List<(IntPtr Target, byte[] Data, int Start, int Length)> Writes);
+
+    private PagePlan? PageChanges(WeightScope old, WeightLoader loader, HashSet<OperandRef> changed)
+    {
+        var plan = new PagePlan(new(), new());
+        if (!ExpertChanges(old, loader, changed, plan.Writes)) return null;
+        foreach (var r in plan.Writes)
+        {
+            long offset = r.Target.ToInt64() - old.Result.Ptr.ToInt64();
+            for (long at = offset / ExpertPages.Block * ExpertPages.Block; at < offset + r.Length; at += ExpertPages.Block)
+                plan.Dirty.Add(at);
+        }
+        return plan;
+    }
+
+    private unsafe DeviceMatrix? ShareLeaf(WeightScope scope, WeightLoader weights)
     {
         var parent = _parentWeights;
         if (parent is null || _allocHost || _scopes.Count >= parent._scopes.Count) return null;
         var old = parent._scopes[_scopes.Count];
         if (old.Matrix is not { } matrix || old.Build.Method != scope.Build.Method ||
             old.StackFormat != scope.StackFormat ||
-            !old.Inputs.SequenceEqual(scope.Inputs) || old.Reads.Overlaps(_changedWeights!) ||
+            !old.Inputs.SequenceEqual(scope.Inputs) ||
             (old.Allocs.Count == 0 && !_owners.ContainsKey(matrix.Ptr))) return null;
 
         // An alias (e.g. a tied head) is reusable only after its owner.
         if (old.Allocs.Count != 0 && !old.Allocs.Any(a => a.Ptr == matrix.Ptr)) return null;
+        PagePlan? pages = null;
+        if (old.Reads.Overlaps(_changedWeights!))
+        {
+            if (!_mapExperts || !_inExpertStack || !ExpertPages.Contains(matrix.Ptr) ||
+                (pages = parent.PageChanges(old, weights, _changedWeights!)) is null) return null;
+        }
         foreach (var (ptr, bytes) in old.Allocs)
         {
+            if (pages is not null && ptr == matrix.Ptr)
+            {
+                var address = ExpertPages.Map(bytes, ptr, pages.Dirty);
+                if (address == 0) throw new CudaException("Could not map expert generation.");
+                _allocations.Add(address);
+                _weightAllocations.Add((address, bytes));
+                scope.Allocs.Add((address, bytes));
+                _builtBytes += bytes;
+                if (_pageReaders is null)
+                {
+                    _pageReaders = parent._pageReaders ??= new Owners();
+                    Interlocked.Increment(ref _pageReaders.Count);
+                }
+                SharedWeightBytes += bytes;
+                foreach (long at in pages.Dirty)
+                {
+                    long length = Math.Min(ExpertPages.Block, bytes - at);
+                    SharedWeightBytes -= length;
+                    Check(Native.amqe_copy_async(_engine, address + (nint)at, ptr + (nint)at, (nuint)length, 3), "copy expert block");
+                }
+                foreach (var r in pages.Writes)
+                {
+                    fixed (byte* source = r.Data)
+                        Check(Native.amqe_upload(_engine, address + (r.Target - ptr), (nint)(source + r.Start), (nuint)r.Length), "update expert block");
+                }
+                matrix = new DeviceMatrix { Ptr = address, Rows = matrix.Rows, Cols = matrix.Cols, Type = matrix.Type,
+                    Scales = matrix.Scales, RowScale = matrix.RowScale };
+                continue;
+            }
             var owner = parent._owners.GetOrAdd(ptr, static _ => new Owners());
             if (!_owners.TryAdd(ptr, owner)) throw new InvalidOperationException("Duplicate shared matrix allocation.");
             Interlocked.Increment(ref owner.Count);
@@ -76,6 +135,6 @@ public sealed partial class GpuEngine
     private void ReleaseAllocation(IntPtr ptr)
     {
         if (!_owners.TryRemove(ptr, out var owner) || Interlocked.Decrement(ref owner.Count) == 0)
-            Native.amqe_free(ptr);
+            if (!ExpertPages.Free(ptr)) Native.amqe_free(ptr);
     }
 }

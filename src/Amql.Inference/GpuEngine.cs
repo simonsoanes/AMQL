@@ -214,6 +214,8 @@ public sealed partial class GpuEngine : IDisposable
         WeightsVersion = weights.Version;
         _adopt = adopt is null ? null : new Queue<(IntPtr, long)>(adopt);
         _recordingWeights = true;
+        _mapExperts = build == WeightBuild.Serving && shard is null &&
+            Environment.GetEnvironmentVariable("AMQL_EXPERT_VMM") == "1";
         try
         {
             if (previous is not null) StartGeneration(previous, weights);
@@ -641,7 +643,10 @@ public sealed partial class GpuEngine : IDisposable
     private DeviceMatrix Stack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts)
     {
         int before = _scopes.Count;
-        var matrix = Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildStack(w, cols, parts));
+        DeviceMatrix matrix;
+        _inExpertStack = true;
+        try { matrix = Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildStack(w, cols, parts)); }
+        finally { _inExpertStack = false; }
         if (_scopes.Count == before + 1) _scopes[before].ExpertRows = parts;
         return RememberRows(matrix, parts);
     }
@@ -5439,7 +5444,10 @@ public sealed partial class GpuEngine : IDisposable
             // weight buffers and of the leaf's, so a weight swap or patch never copies device bytes onto it.
             return AllocHostWeight(bytes);
         }
-        Check(Native.amqe_alloc(out var ptr, (nuint)Math.Max(16, bytes)), $"allocate {bytes} bytes");
+        IntPtr ptr = _mapExperts && _inExpertStack && _recordingWeights && bytes >= 2 * ExpertPages.Block
+            ? ExpertPages.Map(bytes, IntPtr.Zero, null) : IntPtr.Zero;
+        if (ptr == IntPtr.Zero)
+            Check(Native.amqe_alloc(out ptr, (nuint)Math.Max(16, bytes)), $"allocate {bytes} bytes");
         _allocations.Add(ptr);
         if (_recordingWeights)
         {
@@ -5637,6 +5645,7 @@ public sealed partial class GpuEngine : IDisposable
             ReleaseAllocation(ptr);
         }
         _allocations.Clear();
+        if (_pageReaders is { } readers) Interlocked.Decrement(ref readers.Count);
         ReleaseGrams();
         if (_factor != IntPtr.Zero)
         {
