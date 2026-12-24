@@ -42,8 +42,27 @@ public partial class TokenizerPage : UserControl
     private readonly ObservableCollection<StageRow> _stages = new();
 
     private static TokenizerSession Session => TokenizerTools.Session;
-    private static TokenizerPageSettings Saved => TokenizerTools.Saved;
-    private static TokenizerSettings Form => Saved.Form;
+    private readonly Pipeline.StageBinding? _stage;
+
+    /// <summary>The page's settings: a pipeline stage's when the page was opened for one, else the Tokenizer page's own.</summary>
+    private TokenizerPageSettings Saved => _stage?.Stage.Tokenizer ?? TokenizerTools.Saved;
+
+    /// <summary>Where runs are listed from and new runs go: the stage's folder for a stage, else the training runs' folder.</summary>
+    private string RunsFolder => _stage?.RunsFolder ?? TokenizerTools.RunsFolder;
+
+    /// <summary>Saves the settings where they belong: the pipeline for a stage, else settings.json.</summary>
+    private void SaveSettings()
+    {
+        if (_stage is not null)
+        {
+            _stage.Save();
+        }
+        else
+        {
+            AppSettings.Current.Save();
+        }
+    }
+    private TokenizerSettings Form => Saved.Form;
 
     /// <summary>A row of the stages table.</summary>
     public sealed class StageRow
@@ -53,9 +72,10 @@ public partial class TokenizerPage : UserControl
         public string MaxBytes { get; set; } = "";
     }
 
-    public TokenizerPage(MainWindow main)
+    public TokenizerPage(MainWindow main, Pipeline.StageBinding? stage = null)
     {
         _main = main;
+        _stage = stage;
         InitializeComponent();
         WheelScrolling.Attach(PageScroll);
         BytesSwatch.Fill = TokenizerChart.BytesBrush;
@@ -107,7 +127,7 @@ public partial class TokenizerPage : UserControl
         RunNameBox.Text = f.RunDirectory.Length > 0 ? Path.GetFileName(f.RunDirectory.TrimEnd('/', '\\')) : "";
         if (Saved.AutoName && (f.Container.Length > 0 || f.DataList.Count > 0))
         {
-            RunNameBox.Text = TokenizerRuns.SuggestName(TokenizerTools.RunsFolder, f.Container, f.DataList.FirstOrDefault() ?? "");
+            RunNameBox.Text = TokenizerRuns.SuggestName(RunsFolder, f.Container, f.DataList.FirstOrDefault() ?? "");
         }
         Select(ChangeBox, f.Change.ToString());
         ChangeByBox.Text = Num(f.ChangeBy);
@@ -193,7 +213,7 @@ public partial class TokenizerPage : UserControl
         }
         else
         {
-            f.RunDirectory = name.Length == 0 ? "" : Path.Combine(TokenizerTools.RunsFolder, name);
+            f.RunDirectory = name.Length == 0 ? "" : Path.Combine(RunsFolder, name);
         }
         f.Change = Enum.TryParse<TokenizerChangeKind>(TagOf(ChangeBox, "Grow"), out var change) ? change : TokenizerChangeKind.Grow;
         f.ChangeBy = (int)Whole(ChangeByBox, "Size", f.ChangeBy, f.Mode == TokenizerMode.Adjust && f.Change is TokenizerChangeKind.Grow or TokenizerChangeKind.Shrink or TokenizerChangeKind.ToSize);
@@ -281,7 +301,7 @@ public partial class TokenizerPage : UserControl
         }
         ReadForm();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     private void OnModeChanged(object sender, RoutedEventArgs e)
@@ -294,7 +314,7 @@ public partial class TokenizerPage : UserControl
         _estimate = null;
         UpdateDerived();
         RefreshRun();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     private void OnLevelChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => OnSettingChanged(sender, e);
@@ -450,7 +470,7 @@ public partial class TokenizerPage : UserControl
         ReadForm();
         SuggestRunName();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     private void OnNewEmptyModel(object sender, RoutedEventArgs e) => _main.OpenCommand("create-model");
@@ -484,7 +504,7 @@ public partial class TokenizerPage : UserControl
         ReadForm();
         SuggestRunName();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
         DescribeSelectedData();
     }
 
@@ -563,7 +583,7 @@ public partial class TokenizerPage : UserControl
             return;
         }
         _settingName = true;
-        RunNameBox.Text = TokenizerRuns.SuggestName(TokenizerTools.RunsFolder, Form.Container, Form.DataList.FirstOrDefault() ?? "");
+        RunNameBox.Text = TokenizerRuns.SuggestName(RunsFolder, Form.Container, Form.DataList.FirstOrDefault() ?? "");
         _settingName = false;
         ReadForm();
     }
@@ -666,7 +686,7 @@ public partial class TokenizerPage : UserControl
         Do(() =>
         {
             Saved.Remember(Form);
-            AppSettings.Current.Save();
+            SaveSettings();
             Session.Start(Form.Clone());
         });
         PageScroll.ScrollToTop();
@@ -1386,13 +1406,13 @@ public partial class TokenizerPage : UserControl
 
     private void OnOpenRunsFolder(object sender, RoutedEventArgs e)
     {
-        Do(() => Directory.CreateDirectory(TokenizerTools.RunsFolder));
-        OpenInShell(TokenizerTools.RunsFolder);
+        Do(() => Directory.CreateDirectory(RunsFolder));
+        OpenInShell(RunsFolder);
     }
 
     private async Task RefreshRunsAsync()
     {
-        string folder = TokenizerTools.RunsFolder;
+        string folder = RunsFolder;
         var runs = await Task.Run(() => TokenizerRuns.List(folder));
         if (!_lookedForLiveRun)
         {

@@ -32,8 +32,27 @@ public partial class TrainPage : UserControl
     private TrainingRunInfo? _shown;
 
     private static TrainingSession Session => TrainingSession.Instance;
-    private static TrainingPageSettings Saved => AppSettings.Current.Training;
-    private static TrainingSettings Form => Saved.Form;
+    private readonly Pipeline.StageBinding? _stage;
+
+    /// <summary>The page's settings: a pipeline stage's when the page was opened for one, else the Train page's own.</summary>
+    private TrainingPageSettings Saved => _stage?.Stage.Train ?? AppSettings.Current.Training;
+    private TrainingSettings Form => Saved.Form;
+
+    /// <summary>Where runs are listed from and new runs go: the stage's folder for a stage, else the chosen runs folder.</summary>
+    private string RunsFolder => _stage?.RunsFolder ?? TrainingTools.RunsFolder;
+
+    /// <summary>Saves the settings where they belong: the pipeline for a stage, else settings.json.</summary>
+    private void SaveSettings()
+    {
+        if (_stage is not null)
+        {
+            _stage.Save();
+        }
+        else
+        {
+            AppSettings.Current.Save();
+        }
+    }
 
     private VoiceTrainPanel? _voice;
 
@@ -59,9 +78,19 @@ public partial class TrainPage : UserControl
         }
     }
 
-    public TrainPage()
+    public TrainPage() : this(null)
     {
+    }
+
+    /// <summary>The page for a pipeline stage (<paramref name="stage"/>), or on its own (null).</summary>
+    public TrainPage(Pipeline.StageBinding? stage)
+    {
+        _stage = stage;
         InitializeComponent();
+        if (stage is not null)
+        {
+            ChangeRunsFolderButton.Visibility = Visibility.Collapsed;      // a stage's runs live in the pipeline's folder
+        }
         WheelScrolling.Attach(PageScroll);
         TrainSwatch.Fill = LossChart.TrainBrush;
         EvalSwatch.Fill = LossChart.EvalBrush;
@@ -133,7 +162,7 @@ public partial class TrainPage : UserControl
         SamplesBox.Text = Num(f.Samples);
         MaxNewBox.Text = Num(f.MaxNew);
         SyncEveryBox.Text = Num(f.SyncEvery);
-        string runs = TrainingTools.RunsFolder;
+        string runs = RunsFolder;
         RunNameBox.Text = f.RunDirectory.Length > 0 ? Path.GetFileName(f.RunDirectory.TrimEnd('/', '\\')) : "";
         if (Saved.AutoName && (f.Container.Length > 0 || f.DataFile.Length > 0))
         {
@@ -243,7 +272,7 @@ public partial class TrainPage : UserControl
         _loading = false;
         ReadForm();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     /// <summary>
@@ -282,7 +311,7 @@ public partial class TrainPage : UserControl
         ReadForm();
         UpdateDerived();
         DescribeSelectedData();
-        AppSettings.Current.Save();
+        SaveSettings();
         PageScroll.ScrollToTop();
     }
 
@@ -338,7 +367,7 @@ public partial class TrainPage : UserControl
         }
         else
         {
-            f.RunDirectory = name.Length == 0 ? "" : Path.Combine(TrainingTools.RunsFolder, name);
+            f.RunDirectory = name.Length == 0 ? "" : Path.Combine(RunsFolder, name);
         }
         f.Length = StepsRadio.IsChecked == true ? TrainingLength.Steps : TrainingLength.Epochs;
         f.Epochs = Number(EpochsBox, "Epochs", f.Epochs, f.Length == TrainingLength.Epochs);
@@ -426,7 +455,7 @@ public partial class TrainPage : UserControl
         }
         ReadForm();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     /// <summary>What follows from the settings: which boxes apply, the run's folder, the command line.</summary>
@@ -723,7 +752,7 @@ public partial class TrainPage : UserControl
         ReadForm();
         SuggestRunName();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     private async void OnCheckModel(object sender, RoutedEventArgs e)
@@ -925,7 +954,7 @@ public partial class TrainPage : UserControl
         ReadForm();
         SuggestRunName();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
         DescribeSelectedData();
     }
 
@@ -940,7 +969,7 @@ public partial class TrainPage : UserControl
     }
 
     /// <summary>Says what a data file holds (its kind, how many examples), read off the UI thread.</summary>
-    private static async void DescribeData(TextBox box, TextBlock info)
+    private async void DescribeData(TextBox box, TextBlock info)
     {
         string path = box.Text.Trim();
         bool prompts = Form.OnPolicy;
@@ -966,7 +995,7 @@ public partial class TrainPage : UserControl
             return;
         }
         _settingName = true;
-        RunNameBox.Text = TrainingRuns.SuggestName(TrainingTools.RunsFolder, Form.Container, Form.DataFile);
+        RunNameBox.Text = TrainingRuns.SuggestName(RunsFolder, Form.Container, Form.DataFile);
         _settingName = false;
         ReadForm();
     }
@@ -1207,7 +1236,7 @@ public partial class TrainPage : UserControl
         {
             return;
         }
-        string folder = Form.DataList.Count > 0 ? Path.GetDirectoryName(Form.DataList[0]) ?? "" : TrainingTools.RunsFolder;
+        string folder = Form.DataList.Count > 0 ? Path.GetDirectoryName(Form.DataList[0]) ?? "" : RunsFolder;
         string stem = (made.Name is { Length: > 0 } name ? name : "rules");
         if (AskRulesPath("Save the new rules", Path.Combine(folder, stem + ClassifyRules.Extension)) is { } path && SaveRules(made, path))
         {
@@ -1330,7 +1359,7 @@ public partial class TrainPage : UserControl
         }
         ReadForm();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
         CheckResult.Visibility = Visibility.Collapsed;
         DescribeSelectedData();
         DescribeData(EvalBox, EvalInfo);
@@ -1749,8 +1778,8 @@ public partial class TrainPage : UserControl
 
     private void OnOpenRunsFolder(object sender, RoutedEventArgs e)
     {
-        Do(() => Directory.CreateDirectory(TrainingTools.RunsFolder));
-        OpenInShell(TrainingTools.RunsFolder);
+        Do(() => Directory.CreateDirectory(RunsFolder));
+        OpenInShell(RunsFolder);
     }
 
     private async void OnChangeRunsFolder(object sender, RoutedEventArgs e)
@@ -1764,13 +1793,13 @@ public partial class TrainPage : UserControl
         ReadForm();
         SuggestRunName();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
         await RefreshRunsAsync();
     }
 
     private async Task RefreshRunsAsync()
     {
-        string folder = TrainingTools.RunsFolder;
+        string folder = RunsFolder;
         var runs = await Task.Run(() => TrainingRuns.List(folder));
         if (!_lookedForLiveRun)
         {

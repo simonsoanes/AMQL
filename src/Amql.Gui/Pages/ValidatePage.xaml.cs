@@ -46,13 +46,37 @@ public partial class ValidatePage : UserControl
     private int _listingModels;
 
     private static ValidationSession Session => ValidationSession.Instance;
-    private static ValidatePageSettings Saved => AppSettings.Current.Validate;
-    private static ValidateSettings Form => Saved.Form;
+    private readonly Pipeline.StageBinding? _stage;
 
-    public ValidatePage(MainWindow window)
+    /// <summary>The page's settings: a pipeline stage's when the page was opened for one, else the Validate page's own.</summary>
+    private ValidatePageSettings Saved => _stage?.Stage.Validate ?? AppSettings.Current.Validate;
+    private ValidateSettings Form => Saved.Form;
+
+    /// <summary>Where validations are listed from and new ones go: the stage's folder for a stage, else the chosen folder.</summary>
+    private string ValidationsFolder => _stage?.RunsFolder ?? ValidationSession.Folder;
+
+    /// <summary>Saves the settings where they belong: the pipeline for a stage, else settings.json.</summary>
+    private void SaveSettings()
+    {
+        if (_stage is not null)
+        {
+            _stage.Save();
+        }
+        else
+        {
+            AppSettings.Current.Save();
+        }
+    }
+
+    public ValidatePage(MainWindow window, Pipeline.StageBinding? stage = null)
     {
         _window = window;
+        _stage = stage;
         InitializeComponent();
+        if (stage is not null)
+        {
+            ChangeFolderButton.Visibility = Visibility.Collapsed;      // a stage's validations live in the pipeline's folder
+        }
         WheelScrolling.Attach(PageScroll);
         LoadForm();
         _loading = false;
@@ -167,7 +191,7 @@ public partial class ValidatePage : UserControl
         }
         ReadForm();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     private void UpdateDerived()
@@ -494,7 +518,7 @@ public partial class ValidatePage : UserControl
         {
             Title = "An earlier validation's report",
             Filter = "Validation report (report.json)|report.json|JSON (*.json)|*.json|All files (*.*)|*.*",
-            InitialDirectory = Directory.Exists(ValidationSession.Folder) ? ValidationSession.Folder : null,
+            InitialDirectory = Directory.Exists(ValidationsFolder) ? ValidationsFolder : null,
         };
         if (dlg.ShowDialog(Window.GetWindow(this)) == true)
         {
@@ -531,7 +555,7 @@ public partial class ValidatePage : UserControl
             return;
         }
         _settingOut = true;
-        OutBox.Text = ValidationFolders.Suggest(ValidationSession.Folder, TagOf(ModelBox, ""), DateTime.Now);
+        OutBox.Text = ValidationFolders.Suggest(ValidationsFolder, TagOf(ModelBox, ""), DateTime.Now);
         _settingOut = false;
         Form.OutDirectory = OutBox.Text;
     }
@@ -577,7 +601,7 @@ public partial class ValidatePage : UserControl
             Tell(ex.Message, MessageBoxImage.Warning);
             return;
         }
-        AppSettings.Current.Save();
+        SaveSettings();
         PageScroll.ScrollToTop();
     }
 
@@ -729,8 +753,8 @@ public partial class ValidatePage : UserControl
 
     private void OnOpenFolder(object sender, RoutedEventArgs e)
     {
-        Directory.CreateDirectory(ValidationSession.Folder);
-        OpenInShell(ValidationSession.Folder);
+        Directory.CreateDirectory(ValidationsFolder);
+        OpenInShell(ValidationsFolder);
     }
 
     private void OnChangeFolder(object sender, RoutedEventArgs e)
@@ -739,7 +763,7 @@ public partial class ValidatePage : UserControl
         if (dlg.ShowDialog(Window.GetWindow(this)) == true)
         {
             Saved.Folder = dlg.FolderName;
-            AppSettings.Current.Save();
+            SaveSettings();
             SuggestOut();
             ReadForm();
             UpdateDerived();
@@ -749,7 +773,7 @@ public partial class ValidatePage : UserControl
 
     private async void RefreshList()
     {
-        string folder = ValidationSession.Folder;
+        string folder = ValidationsFolder;
         var list = await Task.Run(() => ValidationFolders.List(folder));
         ListFolderText.Text = list.Count == 0 ? $"None yet in {folder}" : $"{list.Count} in {folder}";
         ListPanel.Children.Clear();

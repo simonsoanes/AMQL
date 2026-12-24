@@ -371,6 +371,25 @@ public partial class MainWindow : Window
         return answer == MessageBoxResult.OK;
     }
 
+    /// <summary>
+    /// A pipeline Studio is running all of: it stops advancing while Studio is closed (the stage running is left to the
+    /// prompts that follow), and carries on when Studio is opened again. False when the user would rather keep it open.
+    /// </summary>
+    private bool ConfirmCloseWhilePipelineRuns()
+    {
+        var runner = Pipeline.PipelineRunner.Instance;
+        if (runner.Pipeline is not { RunAll: true } pipeline || !runner.StudioOrchestrates)
+        {
+            return true;
+        }
+        var answer = MessageBox.Show(this,
+            $"{pipeline.Name} is running all its stages, from this window.\n\n" +
+            "OK: close. No stage starts while Studio is closed; opened again, the pipeline follows the stage left running and carries on.\n" +
+            "Cancel: keep AMQL Studio open.",
+            "AMQL Studio", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
+        return answer == MessageBoxResult.OK;
+    }
+
     protected override void OnClosing(CancelEventArgs e)
     {
         base.OnClosing(e);
@@ -379,7 +398,7 @@ public partial class MainWindow : Window
             e.Cancel = true;
             return;
         }
-        if (!ConfirmCloseWhileTraining() || !ConfirmCloseWhileTokenizing())
+        if (!ConfirmCloseWhilePipelineRuns() || !ConfirmCloseWhileTraining() || !ConfirmCloseWhileTokenizing())
         {
             e.Cancel = true;
             return;
@@ -392,6 +411,7 @@ public partial class MainWindow : Window
         }
         // A validation started here is asked to stop after its batch: it writes its report of the rows scored and exits.
         Training.ValidationSession.Instance.StopOnExit();
+        Pipeline.PipelineRunner.Instance.Save();
         var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
         AppSettings.Current.WindowBounds = new[] { bounds.Left, bounds.Top, bounds.Width, bounds.Height };
         AppSettings.Current.WindowMaximized = WindowState == WindowState.Maximized;

@@ -799,7 +799,7 @@
                 <StackPanel>
                     <DockPanel Margin="0,0,0,6">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <Button Click="OnChangeRunsFolder" Margin="0,0,6,0" Content="Change folder…" ToolTip="Keep runs somewhere else"/>
+                            <Button x:Name="ChangeRunsFolderButton" Click="OnChangeRunsFolder" Margin="0,0,6,0" Content="Change folder…" ToolTip="Keep runs somewhere else"/>
                             <Button Click="OnOpenRunsFolder" Margin="0,0,6,0" Content="Open folder"/>
                             <Button Click="OnRefreshRuns" ToolTip="Read the runs folder again">
                                 <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;"/>

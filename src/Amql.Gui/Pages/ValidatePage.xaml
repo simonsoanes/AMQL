@@ -311,7 +311,7 @@
                     <DockPanel Margin="0,0,0,6">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                             <Button Click="OnOpenFolder" Margin="6,0,0,0" Content="Open folder"/>
-                            <Button Click="OnChangeFolder" Margin="6,0,0,0" Content="Change…" ToolTip="Where validations are kept and listed from"/>
+                            <Button x:Name="ChangeFolderButton" Click="OnChangeFolder" Margin="6,0,0,0" Content="Change…" ToolTip="Where validations are kept and listed from"/>
                             <Button Click="OnRefreshList" Margin="6,0,0,0" ToolTip="List them again">
                                 <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;"/>
                             </Button>

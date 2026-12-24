@@ -110,6 +110,12 @@
     <Compile Include="..\..\src\Amql.Gui\Tokenizing\TokenizerSession.cs" Link="Studio\TokenizerSession.cs" />
   </ItemGroup>
 
+  <!-- Its Pipeline page likewise: the pipeline document, its store, and the rules that read the stages' run folders. -->
+  <ItemGroup>
+    <Compile Include="..\..\src\Amql.Gui\Pipeline\PipelineModel.cs" Link="Studio\PipelineModel.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Pipeline\PipelinePlan.cs" Link="Studio\PipelinePlan.cs" />
+  </ItemGroup>
+
   <!-- Its cluster management likewise: the server client (without the app's controller,
        which ServerClient.Running.cs adds), the page's logic, its settings and the key store;
        and how the app starts a server (its flags, environment and config file). -->

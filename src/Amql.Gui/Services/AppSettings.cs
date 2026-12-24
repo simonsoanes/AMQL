@@ -61,6 +61,9 @@ public sealed class AppSettings
     /// <summary>The Validate page: its form as last left, and where validations are kept.</summary>
     public Training.ValidatePageSettings Validate { get; set; } = new();
 
+    /// <summary>The Pipeline page: where pipelines are kept, the one open and those opened lately.</summary>
+    public Pipeline.PipelinePageSettings Pipeline { get; set; } = new();
+
     /// <summary>The Persona page: the model, the spec, the profiles shown, the judge and where its actions run.</summary>
     public Amql.Gui.Persona.PersonaPageSettings Persona { get; set; } = new();
 

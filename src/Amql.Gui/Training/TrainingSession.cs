@@ -738,16 +738,3 @@ public static class TrainingTools
         return Path.Combine(folder, TrainingRuns.Free(folder, runName));
     }
 }
-
-/// <summary>What the Train page remembers between sessions (in settings.json).</summary>
-public sealed class TrainingPageSettings
-{
-    /// <summary>The form as it was last left.</summary>
-    public TrainingSettings Form { get; set; } = new();
-
-    /// <summary>The folder runs are listed from and new runs go into; empty for the default.</summary>
-    public string RunsFolder { get; set; } = string.Empty;
-
-    /// <summary>False once the run name has been typed by hand, so choosing a model or file no longer renames it.</summary>
-    public bool AutoName { get; set; } = true;
-}

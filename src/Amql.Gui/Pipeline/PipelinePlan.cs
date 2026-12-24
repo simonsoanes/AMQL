@@ -1,0 +1,394 @@
+using System.Globalization;
+using System.IO;
+using Amql.Classify;
+using Amql.Gui.Classify;
+using Amql.Gui.Tokenizing;
+using Amql.Gui.Training;
+
+namespace Amql.Gui.Pipeline;
+
+/// <summary>
+/// The pipeline's rules without any process: which stage is next, what an earlier stage gives a later one, the folder a
+/// stage's next run goes in, and how a run folder reads as a stage's state and results. The runner (PipelineRunner)
+/// starts and follows the runs; this says what they mean.
+/// </summary>
+public static class PipelinePlan
+{
+    /// <summary>The first stage that is on and not completed; null when every stage that is on is done.</summary>
+    public static PipelineStage? Next(PipelineDocument doc) =>
+        doc.Stages.FirstOrDefault(s => s.Enabled && !s.Completed);
+
+    /// <summary>The stages before <paramref name="stage"/> it can take a model from (those that leave one).</summary>
+    public static IEnumerable<PipelineStage> ModelSources(PipelineDocument doc, PipelineStage stage) =>
+        doc.Stages.TakeWhile(s => s != stage).Where(s => s.Kind is PipelineStageKind.Tokenizer or PipelineStageKind.Train);
+
+    /// <summary>The stages before <paramref name="stage"/> it can take data from (classify stages).</summary>
+    public static IEnumerable<PipelineStage> DataSources(PipelineDocument doc, PipelineStage stage) =>
+        doc.Stages.TakeWhile(s => s != stage).Where(s => s.Kind == PipelineStageKind.Classify);
+
+    /// <summary>A stage takes a model (every kind but classify) and data (every kind).</summary>
+    public static bool TakesModel(PipelineStageKind kind) => kind != PipelineStageKind.Classify;
+
+    /// <summary>What stops <paramref name="stage"/> from starting now, in words: an earlier stage it uses that is not
+    /// done or left nothing. Empty when it can start (its own form's problems are the page's to say).</summary>
+    public static List<string> Blockers(PipelineDocument doc, PipelineStage stage)
+    {
+        var problems = new List<string>();
+        void Need(string from, string what)
+        {
+            if (from.Length == 0)
+            {
+                return;
+            }
+            if (doc.Find(from) is not { } source)
+            {
+                problems.Add($"{stage.Title} takes its {what} from a stage that is no longer in the pipeline: choose again.");
+            }
+            else if (!source.Completed)
+            {
+                problems.Add($"{stage.Title} takes its {what} from {source.Title}, which has not completed.");
+            }
+            else if (what == "model" && source.Latest?.OutputModel is not { Length: > 0 })
+            {
+                problems.Add($"{source.Title} left no model for {stage.Title} (a training run that keeps only its patch leaves none).");
+            }
+            else if (what == "data" && source.Latest?.OutputData is not { Count: > 0 })
+            {
+                problems.Add($"{source.Title} left no data to train on: its rules mark no output to train on, or no block was written.");
+            }
+        }
+        Need(stage.ModelFrom, "model");
+        Need(stage.DataFrom, "data");
+        return problems;
+    }
+
+    /// <summary>Puts what earlier stages left into the stage's form: the model and the data files. Nothing changes for
+    /// an input that is not set or not ready (<see cref="Blockers"/> says so).</summary>
+    public static void ApplyInputs(PipelineDocument doc, PipelineStage stage)
+    {
+        stage.EnsureSettings();
+        if (stage.ModelFrom.Length > 0 && doc.Find(stage.ModelFrom)?.Latest?.OutputModel is { Length: > 0 } model)
+        {
+            switch (stage.Kind)
+            {
+                case PipelineStageKind.Train:
+                    stage.Train!.Form.Container = model;
+                    break;
+                case PipelineStageKind.Tokenizer:
+                    stage.Tokenizer!.Form.Container = model;
+                    break;
+                case PipelineStageKind.Validate:
+                    stage.Validate!.Form.Container = model;
+                    break;
+            }
+        }
+        if (stage.DataFrom.Length > 0 && doc.Find(stage.DataFrom)?.Latest?.OutputData is { Count: > 0 } data)
+        {
+            switch (stage.Kind)
+            {
+                case PipelineStageKind.Train:
+                    stage.Train!.Form.DataFiles = data.ToList();
+                    break;
+                case PipelineStageKind.Tokenizer:
+                    stage.Tokenizer!.Form.DataFiles = data.ToList();
+                    break;
+                case PipelineStageKind.Validate:
+                    stage.Validate!.Form.DataFiles = data.ToList();
+                    break;
+                case PipelineStageKind.Classify:
+                    stage.Classify!.DataFiles = data.ToList();
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Points the stage's form at a new run folder inside the stage's folder (<c>&lt;pipeline&gt;/stages/&lt;id&gt;/&lt;name&gt;</c>):
+    /// the name the form gives when that folder is still free, else a fresh one. Every kind's runs folder is the stage's,
+    /// so its page lists the stage's runs. Returns the folder.
+    /// </summary>
+    public static string PrepareRun(PipelineDocument doc, PipelineStage stage, DateTime now)
+    {
+        stage.EnsureSettings();
+        string folder = PipelineStore.StageFolder(doc, stage);
+        string stem = stage.Kind.ToString().ToLowerInvariant() + "-" + now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        string Fresh(string current)
+        {
+            string name = current.Length > 0 ? Path.GetFileName(current.TrimEnd('/', '\\')) : "";
+            if (name.Length == 0 || !string.Equals(Path.GetDirectoryName(Path.GetFullPath(current)), Path.GetFullPath(folder), StringComparison.OrdinalIgnoreCase)
+                || Directory.Exists(Path.Combine(folder, name)))
+            {
+                name = TrainingRuns.Free(folder, stem);
+            }
+            return Path.Combine(folder, name);
+        }
+        switch (stage.Kind)
+        {
+            case PipelineStageKind.Train:
+                stage.Train!.RunsFolder = folder;
+                return stage.Train.Form.RunDirectory = Fresh(stage.Train.Form.RunDirectory);
+            case PipelineStageKind.Tokenizer:
+                return stage.Tokenizer!.Form.RunDirectory = Fresh(stage.Tokenizer.Form.RunDirectory);
+            case PipelineStageKind.Validate:
+                stage.Validate!.Folder = folder;
+                return stage.Validate.Form.OutDirectory = Fresh(stage.Validate.Form.OutDirectory);
+            default:
+                stage.Classify!.RunsFolder = folder;
+                string dir = Fresh(stage.Classify.RunName.Length > 0 ? Path.Combine(folder, stage.Classify.RunName) : "");
+                stage.Classify.RunName = Path.GetFileName(dir);
+                return dir;
+        }
+    }
+
+    /// <summary>The run folder the stage's form names now (where its page would start a run).</summary>
+    public static string FormRunDirectory(PipelineStage stage) => stage.Kind switch
+    {
+        PipelineStageKind.Train => stage.Train?.Form.RunDirectory ?? "",
+        PipelineStageKind.Tokenizer => stage.Tokenizer?.Form.RunDirectory ?? "",
+        PipelineStageKind.Validate => stage.Validate?.Form.OutDirectory ?? "",
+        _ => stage.Classify is { RunName.Length: > 0 } c ? Path.Combine(c.RunsFolder, c.RunName) : "",
+    };
+
+    /// <summary>Records a run the stage started (its page's Start, or the runner) as its latest. The same folder again
+    /// (a resume) is not a new run.</summary>
+    public static PipelineStageRun Started(PipelineStage stage, string directory, DateTime now, string? server = null)
+    {
+        string full = Path.GetFullPath(directory);
+        if (stage.Latest is { } latest && SameFolder(latest.Directory, full))
+        {
+            latest.Status = PipelineStageStatus.Running;
+            latest.Ended = null;
+            latest.Message = null;
+            return latest;
+        }
+        var run = new PipelineStageRun { Directory = full, Started = now, Status = PipelineStageStatus.Running, Server = server };
+        stage.Runs.Add(run);
+        return run;
+    }
+
+    /// <summary>The stage that a run folder belongs to (one of its runs, or the run its form names), or null.</summary>
+    public static PipelineStage? StageOf(PipelineDocument doc, string directory) =>
+        doc.Stages.FirstOrDefault(s => s.Runs.Any(r => SameFolder(r.Directory, directory)))
+        ?? doc.Stages.FirstOrDefault(s => FormRunDirectory(s) is { Length: > 0 } d && SameFolder(d, directory));
+
+    public static bool SameFolder(string a, string b)
+    {
+        if (a.Length == 0 || b.Length == 0)
+        {
+            return false;
+        }
+        return string.Equals(Path.GetFullPath(a).TrimEnd('/', '\\'), Path.GetFullPath(b).TrimEnd('/', '\\'),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
+
+    /// <summary>Takes a reading into the stage's latest run: its state, words, figures and what it left. A run seen to
+    /// end gets its end time once.</summary>
+    public static void Apply(PipelineStageRun run, PipelineReading reading, DateTime now)
+    {
+        run.Status = reading.Status;
+        run.Summary = reading.Summary;
+        run.Message = reading.Message;
+        run.Stats = reading.Stats.ToList();
+        if (reading.OutputModel is not null)
+        {
+            run.OutputModel = reading.OutputModel;
+        }
+        run.OutputData = reading.OutputData.ToList();
+        if (reading.Status is PipelineStageStatus.Completed or PipelineStageStatus.Failed)
+        {
+            run.Ended ??= now;
+        }
+        else
+        {
+            run.Ended = null;
+        }
+    }
+}
+
+/// <summary>A run folder read as a stage's state: what the stage's block and results card show.</summary>
+public sealed record PipelineReading(PipelineStageStatus Status, string Summary, IReadOnlyList<PipelineStat> Stats)
+{
+    public string? Message { get; init; }
+    public string? OutputModel { get; init; }
+    public IReadOnlyList<string> OutputData { get; init; } = [];
+}
+
+/// <summary>Reads a stage's run folder with the page's own readers (TrainingRuns, TokenizerRuns, ClassifyRuns,
+/// ValidationFolders). Never throws: what cannot be read reads as not started.</summary>
+public static class PipelineReadings
+{
+    private static string N(double v, string format = "0.###") => v.ToString(format, CultureInfo.InvariantCulture);
+
+    public static PipelineReading Read(PipelineStage stage, string directory, Func<string, bool>? isBeingWritten = null)
+    {
+        try
+        {
+            return stage.Kind switch
+            {
+                PipelineStageKind.Train => Train(TrainingRuns.Describe(directory, isBeingWritten), stage.Train?.Form),
+                PipelineStageKind.Tokenizer => Tokenizer(TokenizerRuns.Describe(directory, isBeingWritten), stage),
+                PipelineStageKind.Classify => Classify(ClassifyRuns.Describe(directory, isBeingWritten)),
+                _ => Validate(ValidationFolders.Describe(directory, isBeingWritten)),
+            };
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            return new PipelineReading(PipelineStageStatus.NotStarted, "Cannot be read: " + e.Message, []);
+        }
+    }
+
+    /// <summary>A training run. Its model is the one it trains (updated), the new one it makes, or none (patch only).</summary>
+    public static PipelineReading Train(TrainingRunInfo info, TrainingSettings? form)
+    {
+        var status = info.State switch
+        {
+            TrainingRunState.Running => PipelineStageStatus.Running,
+            TrainingRunState.Finished => PipelineStageStatus.Completed,
+            TrainingRunState.Paused => PipelineStageStatus.Paused,
+            TrainingRunState.Interrupted when info.Remote is not null => PipelineStageStatus.Running,     // only its server knows
+            TrainingRunState.Interrupted => info.CanResume ? PipelineStageStatus.Paused : PipelineStageStatus.Failed,
+            _ => PipelineStageStatus.NotStarted,
+        };
+        var stats = new List<PipelineStat>();
+        if (info.Step > 0)
+        {
+            stats.Add(new("Steps", info.TotalSteps > 0 ? $"{info.Step:N0} of {info.TotalSteps:N0}" : $"{info.Step:N0}"));
+        }
+        if (info.Loss is { } loss)
+        {
+            stats.Add(new("Loss", TrainingRuns.Loss(loss)));
+        }
+        if (info.BestEvalLoss is { } best)
+        {
+            stats.Add(new("Best held-out", $"{TrainingRuns.Loss(best)} at step {info.BestEvalStep}"));
+        }
+        if (info.Started is { } started)
+        {
+            stats.Add(new("Started", started.ToString("g", CultureInfo.CurrentCulture)));
+        }
+        string? model = status == PipelineStageStatus.Completed && form is not null ? TrainModel(info, form) : null;
+        string? message = status == PipelineStageStatus.Failed ? info.Summary + ". Run the stage again." : null;
+        if (info.Remote is not null && info.State is TrainingRunState.Interrupted or TrainingRunState.NotStarted)
+        {
+            message = $"It trains on {info.Remote.ServerName ?? info.Remote.Server}: open the stage to follow it there.";
+        }
+        return new PipelineReading(status, info.Summary, stats) { OutputModel = model, Message = message };
+    }
+
+    /// <summary>The model a finished training run leaves: the one it trained (updated in place), the new one its form
+    /// names, or none when it keeps only its patch.</summary>
+    public static string? TrainModel(TrainingRunInfo info, TrainingSettings form) => form.Result switch
+    {
+        TrainingResult.NewModel when form.NewModel.Trim().Length > 0 => form.NewModel.Trim(),
+        TrainingResult.PatchOnly => null,
+        _ => info.Container is { Length: > 0 } c && info.Remote is null ? c : form.Container,
+    };
+
+    /// <summary>A tokenizer run. A new tokenizer for a named model is done once it is in the model (<see cref="PipelineStageRun.Applied"/>).</summary>
+    public static PipelineReading Tokenizer(TokenizerRunInfo info, PipelineStage stage)
+    {
+        var form = stage.Tokenizer?.Form;
+        bool fresh = form is null || form.Mode == TokenizerMode.New;
+        string target = info.Container is { Length: > 0 } c ? c : form?.Container ?? "";
+        bool mustApply = fresh && stage.ApplyTokenizer && target.Length > 0;
+        bool applied = stage.Latest?.Applied == true;
+        var status = info.State switch
+        {
+            TokenizerRunState.Running => PipelineStageStatus.Running,
+            TokenizerRunState.Paused => PipelineStageStatus.Paused,
+            TokenizerRunState.Finished when mustApply && !applied => PipelineStageStatus.Paused,
+            TokenizerRunState.Finished => PipelineStageStatus.Completed,
+            TokenizerRunState.Interrupted => info.CanResume ? PipelineStageStatus.Paused : PipelineStageStatus.Failed,
+            TokenizerRunState.Failed => PipelineStageStatus.Failed,
+            _ => PipelineStageStatus.NotStarted,
+        };
+        var stats = new List<PipelineStat>();
+        if (info.Vocab is { } vocab)
+        {
+            stats.Add(new("Tokens", vocab.ToString("N0", CultureInfo.CurrentCulture)));
+        }
+        if (info.BytesPerToken is { } bpt)
+        {
+            stats.Add(new("Bytes a token", N(bpt, "0.00")));
+        }
+        if (target.Length > 0)
+        {
+            stats.Add(new("Model", Path.GetFileName(target.TrimEnd('/', '\\'))));
+        }
+        string? model = null;
+        if (status == PipelineStageStatus.Completed && target.Length > 0)
+        {
+            model = !fresh && form is { Output: TokenizerOutput.NewModel, NewModel.Length: > 0 } ? form.NewModel : target;
+        }
+        string? message = info.State == TokenizerRunState.Finished && mustApply && !applied
+            ? $"The tokenizer is made but not yet in {Path.GetFileName(target.TrimEnd('/', '\\'))}: continue the stage to put it there."
+            : status == PipelineStageStatus.Failed ? info.Summary + ". Run the stage again." : null;
+        return new PipelineReading(status, info.Summary, stats) { OutputModel = model, Message = message };
+    }
+
+    /// <summary>A classify run. Its data is the blocks of the outputs its rules mark to train on.</summary>
+    public static PipelineReading Classify(ClassifyRunInfo info)
+    {
+        var status = info.State switch
+        {
+            ClassifyRunState.Running => PipelineStageStatus.Running,
+            ClassifyRunState.Finished => PipelineStageStatus.Completed,
+            ClassifyRunState.Paused or ClassifyRunState.Stopped or ClassifyRunState.Interrupted => PipelineStageStatus.Paused,
+            _ => PipelineStageStatus.NotStarted,
+        };
+        var c = info.Counts;
+        var stats = new List<PipelineStat> { new("Rows read", c.Read.ToString("N0", CultureInfo.CurrentCulture)) };
+        foreach (var (name, count) in c.Outputs)
+        {
+            stats.Add(new("→ " + name, count.ToString("N0", CultureInfo.CurrentCulture)));
+        }
+        if (c.Dropped > 0)
+        {
+            stats.Add(new("Dropped", c.Dropped.ToString("N0", CultureInfo.CurrentCulture)));
+        }
+        if (c.Failed > 0)
+        {
+            stats.Add(new("Failed", c.Failed.ToString("N0", CultureInfo.CurrentCulture)));
+        }
+        var data = status == PipelineStageStatus.Completed
+            ? ClassifyTrainOn.TrainOutputs(info.Directory).SelectMany(o => ClassifyTrainOn.Files(info, o)).ToList()
+            : new List<string>();
+        string summary = info.State + " · " + c.Read.ToString("N0", CultureInfo.CurrentCulture) + " rows read" +
+                         (c.Outputs.Count > 0 ? " · " + string.Join(", ", c.Outputs.Select(o => $"{o.Key} {o.Value:N0}")) : "");
+        string? message = info.State == ClassifyRunState.Stopped ? info.Reason ?? "It stopped on errors: continue the stage to resume it." : null;
+        return new PipelineReading(status, summary, stats) { OutputData = data, Message = message };
+    }
+
+    /// <summary>A validation: its report's figures. A stopped one keeps the report of the rows it scored, and counts as done.</summary>
+    public static PipelineReading Validate(ValidationInfo info)
+    {
+        var status = info.State switch
+        {
+            ValidationState.Running => PipelineStageStatus.Running,
+            ValidationState.Finished => PipelineStageStatus.Completed,
+            ValidationState.Stopped when info.Report is not null => PipelineStageStatus.Completed,
+            ValidationState.Stopped or ValidationState.Interrupted => PipelineStageStatus.Failed,
+            _ => PipelineStageStatus.NotStarted,
+        };
+        var stats = new List<PipelineStat>();
+        if (info.Report is { } r)
+        {
+            stats.Add(new("Rows", r.Rows.ToString("N0", CultureInfo.CurrentCulture)));
+            stats.Add(new("Loss", TrainingRuns.Loss(r.All.Loss)));
+            if (r.All.BitsPerByte is { } bpb)
+            {
+                stats.Add(new("Bits a byte", N(bpb, "0.000")));
+            }
+            if (r.All.Failing is { } failing)
+            {
+                stats.Add(new("Failing rows", failing.ToString("N0", CultureInfo.CurrentCulture)));
+            }
+            if (r.All.Change is { } change)
+            {
+                stats.Add(new("Change", ValidationTableRow.Signed(change)));
+            }
+        }
+        string? message = status == PipelineStageStatus.Failed ? info.Summary + ". Run the stage again." : null;
+        return new PipelineReading(status, info.Summary, stats) { Message = message };
+    }
+}

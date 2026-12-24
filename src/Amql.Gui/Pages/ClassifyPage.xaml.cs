@@ -36,13 +36,48 @@ public partial class ClassifyPage : UserControl
     private string? _shownKey;
 
     private static ClassifySession Session => ClassifySession.Instance;
-    private static ClassifyPageSettings Saved => AppSettings.Current.Classify;
+    private readonly Pipeline.StageBinding? _stage;
+
+    /// <summary>The page's settings: a pipeline stage's when the page was opened for one, else the Classify page's own.</summary>
+    private ClassifyPageSettings Saved => _stage?.Stage.Classify ?? AppSettings.Current.Classify;
+
+    /// <summary>Where runs are listed from and new runs go: the stage's folder for a stage, else the chosen runs folder.</summary>
+    private string RunsFolder => _stage?.RunsFolder ?? ClassifyTools.RunsFolderOf(Saved);
+
+    /// <summary>The new run's folder, or empty when it has no name.</summary>
+    private string RunDirectory => Saved.RunName.Trim().Length == 0 ? "" : Path.Combine(RunsFolder, Saved.RunName.Trim());
+
+    /// <summary>Where the working copy of the rules is written for a run: the stage's own for a stage.</summary>
+    private string StagingRules => _stage is null ? ClassifyTools.StagingRulesPath : Path.Combine(_stage.RunsFolder, "working" + ClassifyRules.Extension);
+
+    /// <summary>Saves the settings where they belong: the pipeline for a stage, else settings.json.</summary>
+    private void SaveSettings()
+    {
+        if (_stage is not null)
+        {
+            _stage.Save();
+        }
+        else
+        {
+            AppSettings.Current.Save();
+        }
+    }
     private static ClassifyHistory History => ClassifyHistory.Instance;
 
-    public ClassifyPage(MainWindow window)
+    public ClassifyPage(MainWindow window, Pipeline.StageBinding? stage = null)
     {
         _window = window;
+        _stage = stage;
+        if (stage is not null)
+        {
+            // The runs folder is the stage's, so a run started here is the stage's run.
+            stage.Stage.Classify!.RunsFolder = stage.RunsFolder;
+        }
         InitializeComponent();
+        if (stage is not null)
+        {
+            ChangeRunsFolderButton.Visibility = Visibility.Collapsed;
+        }
         WheelScrolling.Attach(PageScroll);
         EditorHost.Content = _editor;
         LoadForm();
@@ -68,7 +103,7 @@ public partial class ClassifyPage : UserControl
             {
                 UpdateHistory();
             }
-            AppSettings.Current.Save();
+            SaveSettings();
         };
         // And as the app closes with the page still open.
         if (System.Windows.Application.Current is { } app)
@@ -86,7 +121,7 @@ public partial class ClassifyPage : UserControl
     {
         bool was = _loading;
         _loading = true;
-        var rules = ClassifyTools.LoadWorking();
+        var rules = ClassifyTools.LoadWorking(Saved);
         _fileJson = ReadFileJson(Saved.RulesFile);
         _detected.Clear();
         _editor.Load(rules, _columns);
@@ -97,7 +132,7 @@ public partial class ClassifyPage : UserControl
         ModelBox.Text = Saved.Model;
         if (Saved.AutoName && (Saved.DataList.Count > 0 || !string.IsNullOrWhiteSpace(rules.Name)))
         {
-            Saved.RunName = ClassifyTools.SuggestName(rules, Saved.DataList.FirstOrDefault());
+            Saved.RunName = ClassifyTools.SuggestName(Saved, rules, Saved.DataList.FirstOrDefault());
         }
         RunNameBox.Text = Saved.RunName;
         BatchBox.Text = Saved.Batch is { } b ? b.ToString(CultureInfo.InvariantCulture) : "";
@@ -193,7 +228,7 @@ public partial class ClassifyPage : UserControl
         }
         ReadForm();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     /// <summary>The rules changed in the editor: the working copy is kept, and what follows from them is shown again.</summary>
@@ -222,7 +257,7 @@ public partial class ClassifyPage : UserControl
     private void SaveWorking()
     {
         Saved.RulesJson = _editor.Rules.ToJsonText();
-        AppSettings.Current.Save();
+        SaveSettings();
         UpdateRulesFileText();
         UpdateDerived();
     }
@@ -249,9 +284,9 @@ public partial class ClassifyPage : UserControl
     private void UpdateDerived()
     {
         ShowClassifierKind();
-        string dir = ClassifyTools.RunDirectory;
+        string dir = RunDirectory;
         RunPathText.Text = dir.Length == 0
-            ? $"The run's folder (in {ClassifyTools.RunsFolder}) holds a folder of blocks for each output, failed/ for rows that could not be decided, the log and the rules it ran with."
+            ? $"The run's folder (in {RunsFolder}) holds a folder of blocks for each output, failed/ for rows that could not be decided, the log and the rules it ran with."
             : ClassifyRuns.IsRun(dir)
                 ? $"{dir} already holds a run. Resume it from the list of runs, or give this one another name."
                 : $"Each output's blocks, failed/, the log and the rules go in {dir}";
@@ -279,7 +314,7 @@ public partial class ClassifyPage : UserControl
     {
         Rules = rules,
         Data = Saved.DataList,
-        Out = ClassifyTools.RunDirectory,
+        Out = RunDirectory,
         Limit = Saved.Limit,
         Batch = Saved.Batch,
         Concurrency = Saved.Concurrency,
@@ -331,9 +366,9 @@ public partial class ClassifyPage : UserControl
             {
                 problems.Add("The run name is a folder name: it cannot hold \\ / : * ? \" < > |.");
             }
-            else if (ClassifyRuns.IsRun(ClassifyTools.RunDirectory))
+            else if (ClassifyRuns.IsRun(RunDirectory))
             {
-                problems.Add($"{ClassifyTools.RunDirectory} already holds a run: resume it from the list of runs, or give this run another name.");
+                problems.Add($"{RunDirectory} already holds a run: resume it from the list of runs, or give this run another name.");
             }
         }
         return problems.Distinct().ToList();
@@ -372,7 +407,7 @@ public partial class ClassifyPage : UserControl
         History.RecordIfChanged(Saved);
         if (later ? History.Later(Saved) : History.Earlier(Saved))
         {
-            AppSettings.Current.Save();
+            SaveSettings();
             LoadForm();
         }
         UpdateHistory();
@@ -403,7 +438,7 @@ public partial class ClassifyPage : UserControl
         Saved.DataFiles = files;
         SuggestRunName();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
         _ = DetectAllAsync();
     }
 
@@ -931,7 +966,7 @@ public partial class ClassifyPage : UserControl
         string rules;
         try
         {
-            rules = ClassifyTools.RulesFileFor(_editor.Rules);
+            rules = ClassifyTools.RulesFileFor(Saved, _editor.Rules, StagingRules);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -998,7 +1033,7 @@ public partial class ClassifyPage : UserControl
         var server = Resolved()!.Value;
         Do(() =>
         {
-            string rules = ClassifyTools.RulesFileFor(_editor.Rules);
+            string rules = ClassifyTools.RulesFileFor(Saved, _editor.Rules, StagingRules);
             var request = Request(rules);
             History.Record(Saved, $"started run {Saved.RunName}");
             UpdateHistory();
@@ -1201,7 +1236,7 @@ public partial class ClassifyPage : UserControl
             return;
         }
         _settingName = true;
-        Saved.RunName = ClassifyTools.SuggestName(_editor.Rules, Saved.DataList.FirstOrDefault());
+        Saved.RunName = ClassifyTools.SuggestName(Saved, _editor.Rules, Saved.DataList.FirstOrDefault());
         RunNameBox.Text = Saved.RunName;
         _settingName = false;
         UpdateDerived();
@@ -1223,8 +1258,8 @@ public partial class ClassifyPage : UserControl
 
     private void OnOpenRunsFolder(object sender, RoutedEventArgs e)
     {
-        Do(() => Directory.CreateDirectory(ClassifyTools.RunsFolder));
-        OpenInShell(ClassifyTools.RunsFolder);
+        Do(() => Directory.CreateDirectory(RunsFolder));
+        OpenInShell(RunsFolder);
     }
 
     private async void OnChangeRunsFolder(object sender, RoutedEventArgs e)
@@ -1237,13 +1272,13 @@ public partial class ClassifyPage : UserControl
         Saved.RunsFolder = dlg.FolderName;
         SuggestRunName();
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
         await RefreshRunsAsync();
     }
 
     private async Task RefreshRunsAsync()
     {
-        string folder = ClassifyTools.RunsFolder;
+        string folder = RunsFolder;
         var runs = await Task.Run(() => ClassifyRuns.List(folder));
         if (!_lookedForLiveRun)
         {

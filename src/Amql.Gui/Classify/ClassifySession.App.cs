@@ -41,20 +41,27 @@ public static class ClassifyTools
     public static string DefaultRunsFolder() =>
         ToolLocator.RepoRoot is { } repo ? Path.Combine(repo, "classify-runs") : Path.Combine(ToolLocator.Workspace, "classify-runs");
 
-    public static string RunsFolder => Saved.RunsFolder is { Length: > 0 } chosen ? chosen : DefaultRunsFolder();
+    public static string RunsFolder => RunsFolderOf(Saved);
+
+    /// <summary>The runs folder of these settings (the Classify page's, or a pipeline stage's).</summary>
+    public static string RunsFolderOf(ClassifyPageSettings s) => s.RunsFolder is { Length: > 0 } chosen ? chosen : DefaultRunsFolder();
 
     /// <summary>The new run's folder, or empty when it has no name.</summary>
-    public static string RunDirectory => Saved.RunName.Trim().Length == 0 ? "" : Path.Combine(RunsFolder, Saved.RunName.Trim());
+    public static string RunDirectory => RunDirectoryOf(Saved);
+
+    public static string RunDirectoryOf(ClassifyPageSettings s) => s.RunName.Trim().Length == 0 ? "" : Path.Combine(RunsFolderOf(s), s.RunName.Trim());
 
     /// <summary>Where the working copy of the rules is written for a run when it is not saved in a file of its own.</summary>
     public static string StagingRulesPath => Path.Combine(AppSettings.Folder, "classify", "working" + ClassifyRules.Extension);
 
     /// <summary>A name for a new run after the rules and the first data file that no folder in the runs folder has yet.</summary>
-    public static string SuggestName(ClassifyRules? rules, string? firstData)
+    public static string SuggestName(ClassifyRules? rules, string? firstData) => SuggestName(Saved, rules, firstData);
+
+    public static string SuggestName(ClassifyPageSettings settings, ClassifyRules? rules, string? firstData)
     {
         string stem = string.Join("-", new[] { rules?.Name, firstData is { Length: > 0 } d ? Amql.Hf.Datasets.DataFiles.Stem(d) : null }
             .Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => Clean(s!)));
-        return TrainingRuns.Free(RunsFolder, stem.Length == 0 ? "classify" : stem);
+        return TrainingRuns.Free(RunsFolderOf(settings), stem.Length == 0 ? "classify" : stem);
     }
 
     private static string Clean(string name)
@@ -67,16 +74,19 @@ public static class ClassifyTools
     /// The rules file a run or a preview is given: the rules file when the working copy is saved there unchanged,
     /// else the working copy written to <see cref="StagingRulesPath"/>.
     /// </summary>
-    public static string RulesFileFor(ClassifyRules working)
+    public static string RulesFileFor(ClassifyRules working) => RulesFileFor(Saved, working, StagingRulesPath);
+
+    /// <summary><see cref="RulesFileFor(ClassifyRules)"/> for these settings, the working copy written to <paramref name="staging"/>.</summary>
+    public static string RulesFileFor(ClassifyPageSettings s, ClassifyRules working, string staging)
     {
-        string file = Saved.RulesFile.Trim();
+        string file = s.RulesFile.Trim();
         if (file.Length > 0 && File.Exists(file) && !Differs(working, file))
         {
             return Path.GetFullPath(file);
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(StagingRulesPath)!);
-        working.Save(StagingRulesPath);
-        return StagingRulesPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(staging)!);
+        working.Save(staging);
+        return staging;
     }
 
     /// <summary>True when <paramref name="working"/> is not what <paramref name="file"/> holds (or the file cannot be read).</summary>
@@ -93,8 +103,11 @@ public static class ClassifyTools
     }
 
     /// <summary>The working copy of the rules: the one kept in the settings, else the rules file, else new rules.</summary>
-    public static ClassifyRules LoadWorking()
+    public static ClassifyRules LoadWorking() => LoadWorking(Saved);
+
+    public static ClassifyRules LoadWorking(ClassifyPageSettings settings)
     {
+        var Saved = settings;     // the settings read here, by the name the rest of the class reads them by
         if (Saved.RulesJson is { Length: > 0 } json)
         {
             try

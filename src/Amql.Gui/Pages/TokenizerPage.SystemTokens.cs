@@ -46,7 +46,7 @@ public partial class TokenizerPage
             return;
         }
         UpdateDerived();
-        AppSettings.Current.Save();
+        SaveSettings();
     }
 
     private void BuildSystemTokens()
