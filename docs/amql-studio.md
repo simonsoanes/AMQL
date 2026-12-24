@@ -3,7 +3,7 @@
 AMQL Studio (`amql-gui`) is the desktop app for running models locally. It starts and stops
 [`amql-server`](server.md) with the models you choose, shows what the server is doing while it runs, lets you
 chat with a model or send any API request to it, fine-tunes a model on your own examples, makes or changes a
-model's tokenizer, and puts every `amql-cli` command behind a form.
+model's tokenizer, runs the whole training of a model as a pipeline of those stages, and puts every `amql-cli` command behind a form.
 
 It needs nothing set up first. It finds `amql-cli` and `amql-server` itself, finds the containers on disk, and
 remembers what you chose for next time. Everyday choices are up front. Everything else is under **Advanced**.
@@ -308,6 +308,62 @@ shown in italics unless **Show the thinking** is off. A reply cut off by the tok
 **API request** sends any body to `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/classify` or
 `/v1/decisions`, and shows the response and how long it took. Choosing a model or an endpoint fills in a
 working example. A model that does not chat opens this tab.
+
+## Pipeline
+
+A training pipeline is the whole run from corpus to model as one board of stages: make a tokenizer, clean the
+corpus, score it, pre-train, fine-tune, check the result. Each stage is a block showing its state, its key number
+and a tick once it has completed; arrows run from one stage to the next. The pipeline is saved, opened again and
+run from where it was left: all stages one after another (**Run all**), or one at a time (**Continue**, or a
+stage's **Run this stage**).
+
+**New pipeline** starts from that template (the scoring stage is off until switched on); **Empty pipeline**
+starts with none, and **Add a stage** adds a tokenizer, classify, validate or training stage anywhere. A stage's
+options name what it takes from earlier stages: **Model from** (a tokenizer's or a training stage's model) and
+**Data from** (what a classify stage marked to train on), put into its form as it starts.
+
+Click a stage to open it. **Settings** is the stage's own page (Train, Tokenizer, Classify or Validate), the same
+page as in the navigation, holding the stage's settings rather than the page's own: changes are saved with the
+pipeline, and what you set on the page itself is left as it was. A stage's runs go in its folder in the pipeline,
+and its page lists them as its runs. A run started from the stage's page counts as the stage's run too.
+**Results** (where a completed stage opens) shows each run: its state, numbers (steps, loss, best held-out loss,
+rows, scores), the model or data it left, and **Show on the page** to see it there with its chart and log.
+
+A stage left running when Studio closed is followed again when the pipeline is opened. With Run all on, the next
+stage starts when one completes. A paused stage, or one that failed, waits: **Continue** resumes a paused run from
+its checkpoint, **Run again** starts it afresh. A tokenizer stage set to **Put it in the model when made** puts the
+tokenizer into its model before the stage counts as done.
+
+### Where it runs
+
+Each training stage trains where its page's **Run on** says: this computer or a remote server (Classify and
+Validate likewise use the servers their pages name). **Orchestrated from** chooses what starts each stage when the
+one before it completes:
+
+- **AMQL Studio**: Studio does, while it is open. Closing Studio with Run all on asks first; opened again, it
+  carries on.
+- **This computer's server**, or **a remote server**: the training stages that run on remote servers go to it
+  together, a series at a time. Studio sends each stage's data to its server first (as for any run there), then
+  hands the steps to `PUT /amql/pipelines/{name}` on the orchestrating server, which starts each run in turn,
+  bakes and commits its result into the store, and starts the next, with Studio closed. While open, Studio
+  follows it: each stage takes its state from that server, and the run going is shown on the Train page.
+  **Stop on the server** stops the run going there (without saving) and starts no more; **Stop run all** lets the
+  stage going there finish and starts no more. The other stages (tokenizer, classify, validate, training on this
+  computer or over a model a server has loaded) still run from Studio while it is open, between the series.
+
+The keys of the servers a pipeline trains on go to the orchestrating server in the request and stay in its memory:
+what it saves (`<train-runs>/.pipelines/<name>.json`) is the steps' states only. If it restarts, the pipeline reads
+as interrupted there; continue it from Studio to hand what is left over again. A stage paused on its server is
+resumed from Studio (the run is Studio's again, and Studio bakes it). A stage that trains a model made by an
+earlier stage of the same series takes it from the server's store, so it needs no copy on this computer.
+
+What it does not do yet: the text UI has no pipeline page (its stages' pages work as before); a training stage on a
+server whose store does not have the model yet says so, and the model is sent from the stage's page (**Send
+model…**), not by the pipeline.
+
+The pipeline's folder holds `pipeline.json` (its stages, their settings, runs and results) and `stages/<id>/` (each
+stage's runs). New pipelines go in the repository's `pipelines\` folder (as training runs go in `runs\`; `Documents\AMQL\pipelines` when
+Studio is not run from a checkout), or the folder chosen with **Change folder…**.
 
 ## Train
 
@@ -885,4 +941,6 @@ read or change your own settings).
 | The Classify page: data files, rules file and the rules shown, server, model, runs folder, overrides | `settings.json`, as `classify` |
 | The Classify page's history of configurations | `%LOCALAPPDATA%\AMQL Studio\classify-history.json` |
 | Rules shown on the Classify page but not saved, as a run reads them | `%LOCALAPPDATA%\AMQL Studio\classify\working.classify.json` |
+| The Pipeline page: the pipelines folder, the one open, recent ones | `settings.json`, as `pipeline` |
+| A pipeline: its stages, their settings, runs and results | `pipeline.json` in the pipeline's folder |
 | Tool form values and run history | the open project (`%LOCALAPPDATA%\AMQL Studio\Default.amqlproj` unless you chose another) |

@@ -137,6 +137,30 @@ the server does not refuse it, the page warns (GPU memory from `/amql/system`).
 A run here always ends with its patch alone: the server adds `--patch-only` to the command lines above, so
 a container of the store changes only by a commit, never under a model served from it.
 
+## Pipelines: `/amql/pipelines` (src/Amql.Server/PipelineRoutes.cs)
+
+A server can orchestrate a series of training stages handed to it by Studio's Pipeline page
+([amql-studio.md](amql-studio.md), "Pipeline"), so they go on with Studio closed. Each step names the server it trains
+on (this one or another), its run there (Studio has already sent the run's data, as for any remote run), the body
+that starts it, and what is made of its result. The server starts a step's run with `POST /amql/training/runs/{run}`
+on that server, follows it with `GET` every 3 s until it is no longer going, bakes it (`POST …/bake`) and commits a
+staged update (`POST /amql/containers/{name}/commit` with `"update": true`), then starts the next. A run that fails,
+is stopped or pauses ends the series there; a bake refused fails the step. Behind the management key, and the
+training runs folder (501 with `--no-train`).
+
+| Route | Does |
+|---|---|
+| `GET /amql/pipelines` | `{ pipelines: [Pipeline] }` |
+| `PUT /amql/pipelines/{name}` | starts one. Body `{ steps: [{ id, title?, url, key?, run, start, result: update\|new\|none, container?, as?, best? }] }`; 409 `pipeline_busy` while one of that name is going. Answers Pipeline (201) |
+| `GET /amql/pipelines/{name}` | Pipeline: `{ name, state, message, created, updated, steps: [{ id, title, run, url, state, message, started, ended, model, step, totalSteps }] }`; a pipeline is running, pausing, paused, finished, failed, stopped or interrupted, a step waiting, starting, running, baking, done, paused, failed, stopped or interrupted |
+| `POST /amql/pipelines/{name}/pause` | the step going is followed to its end and baked; no more start |
+| `POST /amql/pipelines/{name}/stop` | asks the step's server to stop its run (no save) and ends the pipeline |
+| `DELETE /amql/pipelines/{name}` | forgets one that is not going |
+
+A step's `key` (its server's API key) and `start` (which can hold a Hugging Face token or a validation classifier's
+key) stay in the server's memory: `<train-runs>/.pipelines/<name>.json` holds the steps' states only. A pipeline that
+was going when the server stopped reads back as interrupted, its going step too; Studio hands what is left over again.
+
 ## Training the loaded model
 
 `POST /amql/training/runs/{name}` with `"over": "<model id>"` in place of `"container"` trains a model the server has
