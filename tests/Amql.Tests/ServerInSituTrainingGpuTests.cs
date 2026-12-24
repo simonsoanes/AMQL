@@ -493,9 +493,8 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
     // ── a reply under way when the weights change ─────────────────────────────
 
     /// <summary>
-    /// A reply under way when the weights change goes on, from its next token with the new weights, over rows the old
-    /// weights computed. What it leaves is not kept: the same conversation asked again answers as the model did
-    /// before it was trained, where it used to go on from rows of the trained weights.
+    /// An open lease pins the old generation through publication. Its readers
+    /// finish while new requests can immediately use the restored base.
     /// </summary>
     [Fact]
     public async Task A_reply_under_way_when_the_weights_change_is_not_kept_for_the_next_request()
@@ -510,12 +509,15 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
         int underWay = 0, differed = 0;
         for (int round = 0; round < 6; round++)
         {
-            var info = await Train(s, "r" + round, Arguments(6));
+            var info = await Train(s, "r" + round, Arguments(12, "--train-only", @"_stack/3\."));
             Assert.True((bool)info["applied"]!["applied"]!, info["applied"]!.ToJsonString());
             await Task.Delay(1200);   // idle: what the old weights left has gone
             differed += (await Chat(s, "12+34=", 12)).Text is var _ && (await Chat(s, prompt, 12)).Text != before ? 1 : 0;
             await Task.Delay(1200);   // and what those two left
 
+            var model = s.Registry.Find("m")!;
+            using var lease = await s.Registry.AcquireAsync(model, CancellationToken.None);
+            string original = lease.Host.Fingerprint;
             // Several long replies to the prompt, streamed; the trained weights are taken out while they are written.
             var replies = Enumerable.Range(0, 4).Select(async _ =>
             {
@@ -534,17 +536,73 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
                 Assert.Contains("[DONE]", rest);
             }).ToList();
             await Task.Delay(3);
-            long kept = s.Host.Generator!.Batch!.NotKeptAfterSwap;
-            var (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+            Assert.Same(lease.Host, s.Host);
+            var (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained").WaitAsync(TimeSpan.FromSeconds(10));
             Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
+            Assert.Equal("generation", (string?)discarded["mode"]);
+            Assert.NotSame(lease.Host, s.Host);
+            Assert.Equal(original, lease.Host.Fingerprint);
+            Assert.NotEqual(original, s.Host.Fingerprint);
+            Assert.True(s.Host.Generator!.Batch!.Engine.SharesLiveWeights);
             await Task.WhenAll(replies);
-            // The next request finds out whether any was under way (the batch thread drops what it kept before it admits).
             var (_, after) = await Chat(s, prompt, 12);
-            underWay += s.Host.Generator!.Batch!.NotKeptAfterSwap > kept ? 1 : 0;
             Assert.Equal(before, after);
+            lease.Dispose();
+            Assert.False(s.Host.Generator.Batch.Engine.SharesLiveWeights);
+            underWay++;
         }
         Assert.True(differed > 0, "training never changed the reply: the test showed nothing");
         Assert.True(underWay > 0, "no reply was under way when the weights changed: the test showed nothing");
+    }
+
+    /// <summary>A limit of the request's, the default where it uploads a corpus and names none (NaN here), and no
+    /// check where it says null (negative infinity here).</summary>
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(100.0)]
+    [InlineData(double.NaN)]
+    [InlineData(double.NegativeInfinity)]
+    public async Task Retention_checks_the_selected_weights_and_rollback_restores_the_base(double limit)
+    {
+        if (!Gpu()) return;
+        await using var s = await Serve(Container("base", bf16: true));
+        string original = s.Host.Fingerprint;
+        const string url = "/amql/training/runs/retention";
+        using var train = await s.Http.PutAsync(url + "/data/data", new StringContent(Data()));
+        train.EnsureSuccessStatusCode();
+        using var validation = await s.Http.PutAsync(url + "/data/validate?ext=txt",
+            new StringContent(string.Join('\n', Enumerable.Repeat("9753168420975316842097531684209753168420", 12))));
+        validation.EnsureSuccessStatusCode();
+        var request = new JsonObject { ["over"] = "m", ["arguments"] = Arguments(40) };
+        bool unchecked_ = double.IsNegativeInfinity(limit);
+        if (unchecked_) request["max_validation_loss_increase"] = null;
+        else if (double.IsNaN(limit)) limit = TrainingRoutes.DefaultMaxValidationLossIncrease;
+        else request["max_validation_loss_increase"] = limit;
+        var (status, response) = await Send(s, HttpMethod.Post, url, request);
+        Assert.True(status == HttpStatusCode.OK, response.ToJsonString());
+        var info = await Ended(s, "retention");
+        if (unchecked_)
+        {
+            Assert.True((bool)info["applied"]!["applied"]!, info.ToJsonString());
+            Assert.Null(info["applied"]!["max_validation_loss_increase"]);
+            Assert.Null(info["applied"]!["worst_validation_loss_increase"]);
+            Assert.NotEqual(original, s.Host.Fingerprint);
+            return;
+        }
+        Assert.True(info["applied"]?["worst_validation_loss_increase"] is not null, info.ToJsonString());
+        var record = info["applied"]!;
+        Assert.Equal(limit, (double)record["max_validation_loss_increase"]!);
+        double increase = (double)record["worst_validation_loss_increase"]!;
+        _output.WriteLine(record.ToJsonString());
+        Assert.True(increase > 0, "The unrelated validation corpus did not regress.");
+        Assert.Equal(increase <= limit, (bool)record["applied"]!);
+        if (increase <= limit)
+        {
+            Assert.NotEqual(original, s.Host.Fingerprint);
+            var (code, result) = await Send(s, HttpMethod.Post, "/amql/models/m/trained/rollback");
+            Assert.True(code == HttpStatusCode.OK, result.ToJsonString());
+        }
+        Assert.Equal(original, s.Host.Fingerprint);
     }
 
     // ── frozen lower layers ───────────────────────────────────────────────────
@@ -645,7 +703,7 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
             foreach (var operand in host.Generator.Plan.Layers.Select(l => l.Ffn?.Dense?.Down).OfType<OperandRef>())
             {
                 long[] shape = start.Store.TensorInfo(operand.ObjectId, operand.TensorName).Shape;
-                loans += start.Borrow!(operand, (int)shape[0], (int)shape[1], false) is { } lent && lent.Data != IntPtr.Zero ? 1 : 0;
+                loans += start.Borrow!(operand, (int)shape[0], (int)shape[1], false, null) is { } lent && lent.Data != IntPtr.Zero ? 1 : 0;
             }
             Assert.True(loans > 0, "the run borrowed nothing: the test showed nothing");
             Assert.True(batch.FrozenBorrowed);

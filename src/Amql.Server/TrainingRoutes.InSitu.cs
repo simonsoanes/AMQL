@@ -67,7 +67,14 @@ internal static partial class TrainingRoutes
         return (args, dataArgs);
     }
 
-    private sealed record PromotionPolicy(string Mode, double MinimumGain, double? MaxLossIncrease);
+    /// <summary>The most a run over a loaded model may raise the loss of any group of its validation corpus, in nats
+    /// a token, when the request gives a corpus and no limit of its own (docs/remote-training.md, "Retention check").
+    /// A run that fits its data gently stays well under it; one that has plainly cost the model what the corpus
+    /// holds is not put in place.</summary>
+    internal const double DefaultMaxValidationLossIncrease = 0.5;
+
+    /// <param name="LimitGiven">The request named the limit itself, a number or null (no check).</param>
+    private sealed record PromotionPolicy(string Mode, double MinimumGain, double? MaxLossIncrease, bool LimitGiven = false);
 
     private static PromotionPolicy Promotion(JsonElement body, JsonObject? record = null)
     {
@@ -88,15 +95,24 @@ internal static partial class TrainingRoutes
                 code: "invalid_argument", param: "min_eval_gain");
         const string field = "max_validation_loss_increase";
         double? limit = record?[field]?.GetValue<double>();
+        bool given = false;
         if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty(field, out var cap))
         {
-            if (cap.ValueKind != JsonValueKind.Number || !cap.TryGetDouble(out var value) || !double.IsFinite(value) || value < 0)
-                throw new ApiException(400, $"{field} must be a finite nonnegative number", code: "invalid_argument", param: field);
-            if (record is not null && limit is null)
-                throw new ApiException(400, "Retention checks require a baseline from the start of the run", code: "invalid_argument", param: field);
-            limit = value;
+            given = true;
+            if (cap.ValueKind == JsonValueKind.Null)
+            {
+                limit = null;   // no check, with a corpus too
+            }
+            else
+            {
+                if (cap.ValueKind != JsonValueKind.Number || !cap.TryGetDouble(out var value) || !double.IsFinite(value) || value < 0)
+                    throw new ApiException(400, $"{field} must be a finite nonnegative number, or null for no check", code: "invalid_argument", param: field);
+                if (record is not null && limit is null)
+                    throw new ApiException(400, "Retention checks require a baseline from the start of the run", code: "invalid_argument", param: field);
+                limit = value;
+            }
         }
-        return new(mode, minimum, limit);
+        return new(mode, minimum, limit, given);
     }
 
     private static string ApplyMode(JsonElement body, string? recorded = null)
@@ -179,6 +195,12 @@ internal static partial class TrainingRoutes
         var (data, _) = InputArguments(name, input);
         if (promotion.MaxLossIncrease.HasValue && !data.Contains("--validate"))
             throw new ApiException(400, "Upload a validation corpus for the retention check", code: "invalid_argument", param: "max_validation_loss_increase");
+        if (!promotion.LimitGiven && apply == "memory" && data.Contains("--validate"))
+        {
+            // A corpus and no word on the limit, for a result that goes into the served weights: the check is on,
+            // at the default.
+            promotion = promotion with { MaxLossIncrease = DefaultMaxValidationLossIncrease };
+        }
         if (promotion.Mode != "latest" && !data.Contains("--eval"))
             throw new ApiException(400, "Upload held-out eval data before requesting best or validated promotion",
                 code: "invalid_argument", param: "promotion");

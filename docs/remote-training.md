@@ -238,23 +238,46 @@ server restart loses them, as does a container update, which brings new weights.
 trains from them, and its result replaces the tensors it trained. `DELETE /amql/models/{id}/trained` takes them
 out.
 
-**Checkpoint I/O.** Set `AMQL_CHECKPOINT_ASYNC_MB=64` on the training process to queue up to 64 MiB
-of snapshot chunks for a background writer. The default is zero (synchronous). This applies to resident,
-single-model full checkpoints. Tensor downloads still happen on the training thread. A full queue slows
-the producer, and pause and completion wait for publication. Best-only, distributed and streamed saves
-keep their existing paths.
+**Checkpoint I/O.** A full checkpoint of a resident, single-model run is copied on the training thread
+and written by a background writer, through a queue of up to 64 MiB of snapshot chunks.
+`AMQL_CHECKPOINT_ASYNC_MB` on the training process sets the queue's size; `0` writes on the training
+thread as before. Tensor downloads still happen on the training thread. A full queue slows the
+producer, and pause and completion wait for publication. Best-only, distributed and streamed saves keep
+their existing paths. On an RTX 5090 with Qwen 3.5 0.8B trained whole (6 GB a checkpoint, one every four
+steps), 24 steps took 58 s through the queue against 62 to 71 s without it; the files are the same
+bytes either way (`TrainCheckpointWriterTests`).
 
 Each checkpoint is independently readable. Once a periodic checkpoint written by this run ages out of
 retention, its tensor files become scratch space for the next save. The writer compares 1 MiB blocks and
-skips identical writes. Check `reusedBytes` in the checkpoint log. This trades reads for fewer writes and
-may cost more on slow storage or when most parameters change.
+skips identical writes. Check `reusedBytes` in the checkpoint log: a run that trains every weight reuses
+none, and reads the old file for nothing (no slower in the run above). A run that is killed leaves the
+scratch folder (`checkpoints/.reuse-*.partial`) behind; the next run over the folder removes it.
 
 **Retention check.** Upload a separate regression corpus to the run's `data/validate` endpoint before
-starting. Set `"max_validation_loss_increase": 0.02` in the start request to allow at most 0.02 nats per
-token of loss increase versus step zero, both overall and in each validation file and class. The limit
-is optional and survives resume. A new best checkpoint gets its own validation even between scheduled
-checks. Missing or incomparable scores prevent publication. The exported patch remains available.
+starting. The run's result is then put in place only when no group of the corpus (the whole, each file,
+each class) lost more than a limit, in nats per token of loss against step zero. The limit is
+`"max_validation_loss_increase"` in the start request, 0.5 when the request names none (and the result is
+to go into the served weights: `"apply": "memory"`), and `"max_validation_loss_increase": null` turns the
+check off. It survives resume. A new best checkpoint
+gets its own validation even between scheduled checks. Missing or incomparable scores prevent
+publication. The exported patch remains available.
 See `worst_validation_group` and `worst_validation_loss_increase` in the application record.
+
+How much a run costs is not what the held-out loss shows. Qwen 3.5 0.8B trained whole on this
+repository's documents for 60 steps, with 15K tokens of a novel, a licence text and unrelated C# as the
+corpus (RTX 5090, one run each):
+
+| `--lr` | held-out loss (3.746 before) | whole corpus | worst file |
+|---|---|---|---|
+| 1e-5 | 2.967 | +0.06 | +0.32 |
+| 3e-5 | 2.930 | +0.28 | +0.89 |
+| 1e-4 | 3.098 | +1.09 | +2.46 |
+| 3e-4 | 3.573 | +2.61 | +4.09 |
+
+Every one of them beats the starting weights on held-out data, so `validated` promotion alone would
+publish all four. The default limit passes the first and refuses the rest. The worst group is usually a
+small one the model knew nearly by heart (the licence here: 0.52 nats a token before): give a larger
+limit, or a larger corpus, where that is too strict.
 
 **Rollback.** `GET /amql/models/{id}/trained` returns `generation` and `previous_generation`. Managers can
 `POST /amql/models/{id}/trained/rollback` to exchange them, including a return to the untrained base.

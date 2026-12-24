@@ -46,6 +46,13 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 ## Work log
 
+- **Defaults after measurement (2026-12-24, RTX 5090).** #12, #15 and #17 are now on by default.
+  - #12: expert stacks are mapped in shared blocks unless `AMQL_EXPERT_VMM=0`. Qwen4 35B, loaded in turn six times each way in one process: prompts 10,025 tok/s both ways, decode 168.3 against 167.4, load 27.3 s against 26.3 s, the same bits. A generation with one expert changed in each of 40 layers needs 647 MiB of its own against 5,847 MiB, which does not fit beside the model on a 32 GB card.
+  - Found on the way and fixed: a generation read the n-gram table from the container again and held a second copy, and its unchanged expert stacks went to host memory for want of the device's reserve. The fork above took 35 to 63 s; it takes 0.5 s. A generation now reads its parent's table where the rows are unchanged, and shared stacks stay on the device. The mapping calls bind the device first, so a release from another thread cannot leave blocks held.
+  - #17: `AMQL_CHECKPOINT_ASYNC_MB` defaults to 64; `0` is the old path. See `docs/remote-training.md`, "Checkpoint I/O". A killed run's scratch folder is removed by the next run. Not tested: a disk that fails mid-write.
+  - #15: a run over a loaded model with a validation corpus is checked at 0.5 nats a token unless the request gives a limit, or null for none. See "Retention check" for the measurements behind the figure.
+  - Not measured on a DGX: the mapping on unified memory falls back to ordinary buffers where the driver refuses it.
+
 - #17 **Bounded asynchronous incremental checkpoints**. Set AMQL_CHECKPOINT_ASYNC_MB=64 to opt in. Resident single-model snapshots are copied on the training thread and queued to a writer. Skip matching 1 MiB blocks in files recycled from expired checkpoints of this run. Final save and pause wait for completion. Best-only, streamed and distributed saves are unchanged. Verify resume equivalence, write failures, pruning, pause and reusedBytes before relying on it. #15 committed as dd84195. Static review only.
 
 - #15 **Guard against forgetting**. Opt in at start with max_validation_loss_increase and a separate validate corpus. Compare the actual selected checkpoint with step zero overall, per file and per class. Missing or mismatched scores block promotion. The limit is in nats/token. The export remains available. #14 committed as 1fa9b04. Static review only.
