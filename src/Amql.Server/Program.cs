@@ -557,6 +557,9 @@ for (int i = 0; i < args.Length; i++)
             }
             dynamicAdapters = dynamicAdapters with { BakeShare = bakeShare };
             break;
+        case "--training-ungoverned":
+            TrainingRoutes.Ungoverned = true;
+            break;
         case "--training-share" or "--training-slowdown" or "--training-pause" or "--token-target" or "--first-token-target":
         {
             string flag = args[i];
@@ -740,6 +743,7 @@ for (int i = 0; i < args.Length; i++)
                                 (default 0.5); it is cut below that when tokens slow down, and stops for speech and long prompts
                   --training-slowdown F  how much slower tokens may come beside training before it is cut (default 1.25)
                   --training-pause S  the longest long prompts or speech keep training from a small step (default 30; 0 no limit)
+                  --training-ungoverned  training over a loaded model takes the GPU as it would alone (for comparison)
                   --token-target MS, --first-token-target MS   cut training too when a token, or a short prompt's first
                                 token, takes longer than this (default 0: only the slowdown counts)
                   --max-tokens  default token limit per reply: 1024, or 4096 with --think

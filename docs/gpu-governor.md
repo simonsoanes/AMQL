@@ -49,6 +49,26 @@ longest single kernel, whichever is longer.
 
 Bakes of dynamic adapters take turns between the batch's steps and keep their own `--dynamic-bake-share`.
 
+## How training follows it
+
+A run over a loaded model (`POST /amql/training/runs/{name}` with `"over"`) on the GPU owns one pacer. Every kernel,
+copy and fill the CUDA training backend queues is a point (`CudaBackend.Check`): forward, backward, the optimiser,
+evaluation and checkpoints alike. The drain is `amqt_sync`, a wait for the stream the trainer queues on and no other.
+The run's stop ends a wait within 50 ms, so a pause is not held up behind the foreground; what the run does after its
+stop (the rest of the step, its checkpoint, the export) is no longer held back. Only the thread that set the pacer is
+paced. When the governor asks for memory the run hands back the blocks it keeps for reuse.
+
+Pacing decides when work is queued, never what it computes: over the same steps the trained weights are bit for bit
+those of an unpaced run (`TrainPacingTests`). A run bounded by time (`--max-minutes`, `--save-minutes`) is not: the
+waits count against its clock, so it ends, or saves, at another step.
+
+`--training-ungoverned` turns it off, for comparison. A run of `amql-cli train` from the command line, or on the CPU, is
+never paced.
+
+`amql-cli train --profile` prints the longest single call of each kernel (from the end of the call before, so at most
+its time). A kernel that has started runs to its end, so the longest ones are part of what a request can wait behind,
+whatever the unit.
+
 ## Weight publication
 
 A swap that needs a second copy of the weights sets that memory aside first. If it fits only without the kept
@@ -61,6 +81,12 @@ come, the room left, the memory held, the time to first token and the slowdown.
 
 ## What is not covered
 
-- **The trainer does not call the pacer yet.** Until it does, a run over a loaded model competes as before.
+- Training shares the legacy stream with nothing else of its own, but queues there at normal priority: a stream of its
+  own at the lowest priority waits on the fault described in commit 17ad420.
+- A streamed run (`--stream`), and work a run queues from threads other than its own, are paced only at its own
+  thread's kernels.
+- Work that does not go through the training backend is not paced: an on-policy run's teacher and sampler run on a
+  device engine of their own. The pacer measures a unit by wall time since its last drain, so after such a stretch,
+  or a checkpoint written to disk between two copies, the wait it owes is that much longer.
 - Training in a process of its own (a run over a container) is not governed.
 - Work on other nodes of a cluster is not governed.

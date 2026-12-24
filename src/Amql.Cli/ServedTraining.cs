@@ -78,6 +78,10 @@ public sealed class ServedTrainSource
 
     /// <summary>Asks the run to pause at its next safe point (the end of a step), saving a checkpoint.</summary>
     public CancellationToken Stop { get; init; }
+
+    /// <summary>The governor of the GPU the model serves from (docs/gpu-governor.md): a run on that GPU stops between
+    /// its kernels for as long as it says. Null: the run takes the device as a command-line run does.</summary>
+    public Amql.Inference.Scheduling.GpuGovernor? Governor { get; init; }
 }
 
 /// <summary><c>amql-cli train</c> run in another program's process (amql-server's training over a loaded model).</summary>

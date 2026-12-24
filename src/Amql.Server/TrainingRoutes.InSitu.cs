@@ -25,6 +25,10 @@ internal static partial class TrainingRoutes
 
     private static readonly string[] ApplyModes = ["memory", "none"];
 
+    /// <summary><c>--training-ungoverned</c>: runs over a loaded model take the GPU as a command-line run does, not as
+    /// the governor allows (docs/gpu-governor.md); for comparing the two.</summary>
+    internal static bool Ungoverned { get; set; }
+
     /// <summary>The run's data and eval files as <c>--data</c>/<c>--eval</c> arguments (datasets expanded to their
     /// files), and how many <c>--data</c> there are.</summary>
     private static (List<string> Args, int DataArgs) InputArguments(string name, string input)
@@ -224,7 +228,8 @@ internal static partial class TrainingRoutes
                 {
                     int code;
                     Amql.Inference.WeightPatch? trained = null;
-                    var source = start.Source(cancel.Token, promotion.Mode, promotion.MinimumGain);
+                    var source = start.Source(cancel.Token, promotion.Mode, promotion.MinimumGain,
+                        Ungoverned ? null : Amql.Inference.Scheduling.GpuGovernor.Shared);
                     using (HfDatasets.UseToken(token))
                     {
                         try

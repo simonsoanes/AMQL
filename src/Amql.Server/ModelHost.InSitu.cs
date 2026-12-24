@@ -65,9 +65,10 @@ internal sealed record TrainedChange(WeightSwap? Swap, bool Reload, TrainedWeigh
 internal sealed record InSituStart(string Path, Vindex3Container Container, OperandStore Store, WeightPatch? Served, WeightPatch? Loras, int Version)
 {
     internal Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
-    public ServedTrainSource Source(CancellationToken stop, string promotion, double minimumGain) => new()
+    public ServedTrainSource Source(CancellationToken stop, string promotion, double minimumGain,
+        Amql.Inference.Scheduling.GpuGovernor? governor = null) => new()
     {
-        Container = Container, Store = Store, Start = Served, Stop = stop, Borrow = Borrow,
+        Container = Container, Store = Store, Start = Served, Stop = stop, Borrow = Borrow, Governor = governor,
         Promotion = promotion, MinimumGain = minimumGain,
     };
 }

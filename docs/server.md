@@ -2065,6 +2065,7 @@ It is off by default, and the adapters people maintain (`adapters`, `loras`, the
 | `--training-share F` | 0.5 | the most of the GPU's time training in the server's process may take while replies run; see [gpu-governor.md](gpu-governor.md) |
 | `--training-slowdown F` | 1.25 | how much slower tokens may come beside training before its share is cut |
 | `--training-pause S` | 30 | the longest long prompts or speech keep training from a small step; 0 is no limit |
+| `--training-ungoverned` | off | training over a loaded model takes the GPU as it would alone, without the governor: for comparison |
 | `--token-target MS`, `--first-token-target MS` | 0 | also cut training when a token, or a short prompt's first token, takes longer than this; 0 is off |
 
 **Where it is kept.** A model's store is `DIR/{id}` with `--dynamic-adapters-dir`, else `adapters/models/{id}/dynamic-adapters` in

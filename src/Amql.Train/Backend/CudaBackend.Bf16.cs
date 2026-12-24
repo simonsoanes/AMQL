@@ -5,7 +5,7 @@ public sealed partial class CudaBackend
     public bool Bf16 { get; set; }
 
     // Use the existing nearest-even BF16 codec. Its BF16 branch needs no quantisation maps.
-    private static void ConvertBf16(long count, IntPtr wide, IntPtr packed, bool encode) =>
+    private void ConvertBf16(long count, IntPtr wide, IntPtr packed, bool encode) =>
         Check(TrainNativeNvfp4.amqt_state_code(count, wide, packed, (int)StateFormat.Bf16,
             IntPtr.Zero, 0, encode ? 1 : 0), encode ? "pack bf16" : "widen bf16");
 

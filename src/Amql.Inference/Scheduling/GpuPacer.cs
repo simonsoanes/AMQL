@@ -13,7 +13,7 @@ public sealed class GpuPacer : IDisposable
     private readonly CancellationToken _stop;
     private int _points, _every = 1, _seen;
     private double _started;
-    private bool _running;
+    private bool _running, _disposed;
 
     public GpuPacer(GpuGovernor governor, CancellationToken stop = default)
     {
@@ -33,7 +33,8 @@ public sealed class GpuPacer : IDisposable
     /// <summary>A place the work can stop. <paramref name="drain"/> waits for the work queued so far, and no other's.</summary>
     public void Point(Action drain)
     {
-        if (++_points < _every && _governor.Changes == _seen)
+        // After the work has ended (a last free or copy), a point would mark batch work running again for good.
+        if (_disposed || (++_points < _every && _governor.Changes == _seen))
         {
             return;
         }
@@ -94,5 +95,9 @@ public sealed class GpuPacer : IDisposable
     }
 
     /// <summary>The work has ended.</summary>
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        _disposed = true;
+        Stop();
+    }
 }

@@ -151,7 +151,7 @@ public sealed partial class CudaBackend : IBackend
 
     private static bool s_profile;
     private static long s_last;
-    private static readonly Dictionary<string, (long Ticks, long Calls)> s_times = new();
+    private static readonly Dictionary<string, (long Ticks, long Calls, long Longest)> s_times = new();
 
     /// <summary>
     /// When set, the device is synchronised after every kernel and the time since
@@ -173,7 +173,14 @@ public sealed partial class CudaBackend : IBackend
         s_times.Select(e => (e.Key, e.Value.Ticks / (double)System.Diagnostics.Stopwatch.Frequency, e.Value.Calls))
             .OrderByDescending(e => e.Item2).ToList();
 
-    private static void Check(int rc, string what)
+    /// <summary>The longest single call of each kernel since <see cref="Profile"/> was set, in seconds, longest first.
+    /// Measured as <see cref="Profile"/> measures: from the end of the previous call to the end of this one, so the
+    /// host's time between the two (data, files) counts too and each is at most the call's.</summary>
+    public static IReadOnlyList<(string Kernel, double Seconds)> ProfileLongest() =>
+        s_times.Select(e => (e.Key, e.Value.Longest / (double)System.Diagnostics.Stopwatch.Frequency))
+            .OrderByDescending(e => e.Item2).ToList();
+
+    private void Check(int rc, string what)
     {
         if (rc != 0)
         {
@@ -184,8 +191,65 @@ public sealed partial class CudaBackend : IBackend
             TrainNative.amqt_sync();
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
             s_times.TryGetValue(what, out var t);
-            s_times[what] = (t.Ticks + now - s_last, t.Calls + 1);
+            s_times[what] = (t.Ticks + now - s_last, t.Calls + 1, Math.Max(t.Longest, now - s_last));
             s_last = now;
+        }
+        Paced();
+        if (s_profile)
+        {
+            // A stop's wait is not the next kernel's time.
+            s_last = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+    }
+
+    // ── pacing (docs/gpu-governor.md) ────────────────────────────────────
+
+    private Amql.Inference.Scheduling.GpuPacer? _pacer;
+    private int _pacedThread;
+    private int _noStops;
+
+    /// <summary>
+    /// Batch work's pacer, when the run shares the GPU with serving: every kernel, copy and fill this backend queues
+    /// is a place it may stop (<see cref="Amql.Inference.Scheduling.GpuPacer.Point"/>), where it waits for the work
+    /// queued so far (the trainer's stream) and then for as long as the governor says. Only the thread that set it is
+    /// paced. Waiting changes when work is queued, never what it computes. Null (the command line): never stops.
+    /// </summary>
+    public Amql.Inference.Scheduling.GpuPacer? Pacer
+    {
+        get => _pacer;
+        set
+        {
+            _pacedThread = Environment.CurrentManagedThreadId;
+            _pacer = value;
+        }
+    }
+
+    private void Drain()
+    {
+        int rc = TrainNative.amqt_sync();
+        if (rc != 0)
+        {
+            throw new InvalidOperationException($"CUDA sync failed ({rc})");
+        }
+    }
+
+    private Action? _drain;
+
+    private void Paced()
+    {
+        // Not from inside a stop (what it frees may queue work of its own), and not from another thread's work.
+        if (_pacer is not { } pacer || _noStops > 0 || Environment.CurrentManagedThreadId != _pacedThread)
+        {
+            return;
+        }
+        _noStops++;
+        try
+        {
+            pacer.Point(_drain ??= Drain);
+        }
+        finally
+        {
+            _noStops--;
         }
     }
 

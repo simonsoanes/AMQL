@@ -818,6 +818,17 @@ internal static partial class Program
             cuda.Bf16 = true;
             Console.WriteLine("precision: bf16 (f32 accumulation)");
         }
+        // Over a served model, on its GPU: the run queues its work a unit at a time, as the server's governor allows
+        // (docs/gpu-governor.md). Its stop ends a wait at once, so a pause is not held up behind the foreground.
+        using var pacer = served?.Governor is { } governor && backend is CudaBackend
+            ? new Amql.Inference.Scheduling.GpuPacer(governor, served.Stop) : null;
+        if (pacer is not null)
+        {
+            var paced = (CudaBackend)backend;
+            paced.Pacer = pacer;
+            // Asked for memory: the blocks kept for reuse go back to the driver (safe there: the run is drained).
+            pacer.ReleaseMemory = paced.Trim;
+        }
         var selection = TrainSelection.From(o.TrainPatterns, o.FreezePatterns);
         Console.WriteLine($"container: {containerDir} ({container.Index.Model})");
         Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} {(objectiveData is not null ? ObjectiveNoun(o) : onPolicy ? "prompts" : "sequences")}" : "")}");
@@ -1105,13 +1116,17 @@ internal static partial class Program
             if (HasOption(args, "--profile"))
             {
                 Console.WriteLine();
-                Console.WriteLine("kernel                     seconds   calls   share");
+                Console.WriteLine("kernel                     seconds   calls   share  longest ms");
                 var rows = CudaBackend.ProfileReport();
+                var longest = CudaBackend.ProfileLongest().ToDictionary(r => r.Kernel, r => r.Seconds);
                 double total = rows.Sum(r => r.Seconds);
                 foreach (var (kernel, seconds, calls) in rows.Take(24))
                 {
-                    Console.WriteLine($"{kernel,-24} {seconds,9:F2} {calls,7} {seconds / Math.Max(total, 1e-9),7:P1}");
+                    Console.WriteLine($"{kernel,-24} {seconds,9:F2} {calls,7} {seconds / Math.Max(total, 1e-9),7:P1} {longest[kernel] * 1000,11:F2}");
                 }
+                // A kernel that has started runs to its end: the longest ones are part of how long a request can wait
+                // behind training, whatever its pacing (docs/gpu-governor.md). Each is at most its call's time.
+                Console.WriteLine("longest:  " + string.Join(", ", CudaBackend.ProfileLongest().Take(6).Select(r => $"{r.Kernel} {r.Seconds * 1000:F2} ms")));
             }
             if (!final.Finished)
             {
