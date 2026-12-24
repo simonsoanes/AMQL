@@ -189,6 +189,7 @@ public partial class TrainPage : UserControl
         PersonaShareBox.Text = p.Share is { } share ? Num(share) : "";
         PersonaGateCheck.IsChecked = p.Gate;
         ShowPersona();
+        LoadValidation();
     }
 
     private void ShowPersona()
@@ -414,6 +415,7 @@ public partial class TrainPage : UserControl
         p.Data = PersonaDataBox.Text.Trim();
         p.Share = PersonaShareBox.Text.Trim().Length == 0 ? null : Number(PersonaShareBox, "Persona share", p.Share ?? 0, p.Enabled);
         p.Gate = PersonaGateCheck.IsChecked == true;
+        ReadValidation(problems);
     }
 
     private void OnSettingChanged(object sender, RoutedEventArgs e)
@@ -510,6 +512,7 @@ public partial class TrainPage : UserControl
             ? "Optional: each copy's share of a step's sequences, the training machine's own first, such as 2,1,1 when it is twice as fast as two others. Empty gives every copy the same."
             : "Optional: how much memory each node may use, in GB, the training machine's own first. Empty lets each node say what it has.";
         ShowDevicesHelp();
+        ShowValidationCard();
         SendModelButton.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
         LoadedPanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
         LoadedModelPanel.Visibility = loaded ? Visibility.Visible : Visibility.Collapsed;
@@ -1617,6 +1620,7 @@ public partial class TrainPage : UserControl
         HistoryPanel.IsEnabled = !active;
         NotesText.Text = string.Join(Environment.NewLine, p.Notes.TakeLast(3));
         NotesText.Visibility = p.Notes.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ShowValidationResults(p);
 
         MessageText.Text = s.Message ?? "";
         MessageText.Visibility = s.Message is { Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;

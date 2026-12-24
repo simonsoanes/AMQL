@@ -327,6 +327,19 @@ line. Choose three things and press **Start training**:
 - **Held-out data** (optional): a second file of the same kind that the model is not trained on. Its loss is
   scored as the run goes, and the weights that scored best are kept.
 
+**Validation** (optional, after *Model and data*) scores a corpus as the run goes, row by row, summed by class
+and by file ([corpus-validation.md](corpus-validation.md)). Add the files (**Add…**, **Remove**), and optionally a
+class field (`--validate-class-field`; empty is `class`, then `label`), a rules file whose classifier sorts the
+rows into classes once (`--validate-classify`; the rules file's own server and model are asked), how often
+(`--validate-every`; empty is as often as the held-out loss), a limit for failing rows (`--validate-fail-above`)
+and a cap on the rows (`--validate-limit`). Without files it adds nothing. The run panel then shows a
+**Validation** section under the loss chart: a table with one row per class and *All* (rows, loss at step 0, the
+latest loss, the change, bits per byte, failing rows), **Classes** / **Files** to switch to one row per file, and
+a chart of each one's loss over the steps. It reads the `validate` lines of `train.log.jsonl`, so a run started in
+a terminal shows it too. A run on a remote server takes no `--validate` yet: the card is off then, with a note,
+and the files are left out of its command line. The text UI has the same fields under *Validation* and the table
+in a *Validation* tab.
+
 The run is named after the model and the file and goes in the runs folder (`runs/` in the repository, else
 `Documents\AMQL\runs`; **Change folder…** moves it).
 
@@ -579,6 +592,33 @@ forms, with every option the CLI has:
 
 `create-model` takes `--tokenizer`.
 
+## Validate
+
+Scores a model on files of text with [`amql-cli validate`](corpus-validation.md), without training it: how well it
+fits each class and each file. It sits after Classify in the window's rail, and last in the text UI's list (Alt+V).
+
+- **Model and weights**: a model the app knows, and its own weights or a training run's (from the Train page's
+  runs folder): the latest checkpoint (`--run`), the best held-out weights (`--best`) or a chosen checkpoint
+  (`--checkpoint`). Choosing a run chooses its model. A weight patch (`--patch`) is optional.
+- **Text to validate**: the files (`--data`, each read as training data is; CSV and TSV one row a line), the text
+  field (`--text-field`), the class field (`--class-field`) and `--eos`.
+- **Classes from a classifier** (optional): a rules file (`--classify`), and the server and model that classify
+  (`--classify-server`, `--classify-model`; *The rules file's own* leaves them to the rules). A server Studio
+  knows sends its key in `AMQL_CLASSIFY_API_KEY`, never on the command line. `--class-by label` uses the label.
+- **Scoring**: a baseline (`--baseline`, an earlier validation's `report.json`), fail above (`--fail-above`),
+  sequence length and batch, rows at most (`--limit`), the device and GPU memory (`--gpu-memory`), extra
+  arguments and the folder (`--out`). The folder is named after the model and the time, in `validations/` beside
+  the runs folder (**Change…** moves it); each Validate takes a fresh one unless one was typed.
+
+**Validate** runs the command line shown under the form; **Stop** writes a `STOP` file and the validation ends
+after its batch, with a report of the rows scored. Progress comes from the `progress` lines of
+`validate.log.jsonl`. When it is done the page shows the whole set (loss, bits per byte, perplexity, failing
+rows), a table by class (or, with **Files**, by file) with the median and 90th-percentile row loss and, with a
+baseline, the change, and the 50 worst rows from `rows.jsonl`. **Earlier validations** lists the folder: **Open**
+shows one again, **Use as baseline** puts its `report.json` in the form. The text UI has the same settings, and
+the report, worst rows and list in its *Results* and *Earlier* tabs. A validation started here is asked to stop
+when the app closes. It runs on this computer only.
+
 ## Classify
 
 Sorts plain data (CSV, TSV, JSON lines or a JSON document, plain or gzip, of any size) with a classifier or
@@ -738,7 +778,7 @@ tensors open in a value grid. **Run and display inference…** runs a prompt and
 ## Text UI (Linux, DGX Spark)
 
 `amql-gui` built for Linux has no WPF window, so it always opens the text UI. It has the same pages and options,
-on the same settings and project files: Home, Server, Playground, Train, Tokenizer, Classify, Tools and Explorer, plus the Monitor and the
+on the same settings and project files: Home, Server, Playground, Train, Tokenizer, Classify, Validate, Tools and Explorer, plus the Monitor and the
 inference Visualiser, which are windows of their own on the desktop and pages here. On Windows, `amql-gui --tui`
 (or `AMQL_STUDIO_UI=tui`) opens it in a console window of its own.
 

@@ -461,4 +461,52 @@ public sealed class CorpusValidationTests
         Assert.Equal([0, 4, 6, 7], steps);
         Assert.True(File.Exists(ValidationRun.ReportPath(folder, 6)));
     }
+
+    /// <summary>Studio's two front ends against the real command line: the Train page's settings run a training that
+    /// validates, its progress reads the validations back; the Validate page's settings validate that run's checkpoint
+    /// by name, and the page reads the report, the progress and the worst rows.</summary>
+    [Fact]
+    public void Studio_Arguments_Run_And_Studio_Reads_What_The_Command_Wrote()
+    {
+        using var dir = new TempDir();
+        string container = Container(dir);
+        string train = Jsonl(dir.Path, "train.jsonl", 24, 5);
+        string held = Jsonl(dir.Path, "held.jsonl", 9, 6);
+        string run = Path.Combine(dir.Path, "run");
+        var ts = new Amql.Gui.Training.TrainingSettings
+        {
+            Container = container, DataFiles = [train], RunDirectory = run, Length = Amql.Gui.Training.TrainingLength.Steps, Steps = 4,
+            Batch = 2, SeqLen = 32, Result = Amql.Gui.Training.TrainingResult.PatchOnly,
+            ExtraArguments = $"--warmup 0 --save-every 2 --device cpu --threads 2 --tokenizer \"{Fixture}\"",
+        };
+        ts.Validation.Files = [held];
+        ts.Validation.ClassField = "topic";
+        ts.Validation.Every = 2;
+        var trainArgs = Amql.Gui.Training.TrainingArguments.Start(ts);
+        _output.WriteLine(string.Join(' ', trainArgs));
+        Assert.Equal(0, Train([.. trainArgs]));
+        var progress = Amql.Gui.Training.TrainingProgress.FromLog(Path.Combine(run, "train.log.jsonl"));
+        Assert.Equal([0, 2, 4], progress.Validations.Select(v => v.Step ?? -1));
+        Assert.Equal(["pets", "places"], progress.Validations[0].Classes.Select(c => c.Name));
+
+        var vs = new Amql.Gui.Training.ValidateSettings
+        {
+            Container = container, DataFiles = [held], OutDirectory = Path.Combine(dir.Path, "validation"), ClassField = "topic", SeqLen = 32,
+            Device = "cpu", Weights = Amql.Gui.Training.ValidationWeights.RunCheckpoint, RunDirectory = run, Checkpoint = "step-0000004",
+            ExtraArguments = $"--threads 2 --tokenizer \"{Fixture}\"",
+        };
+        Assert.Empty(Amql.Gui.Training.ValidationArguments.Problems(vs));
+        var args = Amql.Gui.Training.ValidationArguments.Start(vs);
+        _output.WriteLine(string.Join(' ', args));
+        Assert.Equal(0, Validate([.. args]));
+        var report = Amql.Gui.Training.ValidationReportView.Load(Path.Combine(vs.OutDirectory, "report.json"))!;
+        Assert.Equal(progress.Validations[2].All.Loss, report.All.Loss, 5);
+        var log = Amql.Gui.Training.ValidationProgress.FromLog(Path.Combine(vs.OutDirectory, "validate.log.jsonl"));
+        Assert.Equal((9L, 9L), (log.RowsDone, log.RowsOf));
+        Assert.NotNull(log.Report);
+        var worst = Amql.Gui.Training.ValidationRowView.Worst(Path.Combine(vs.OutDirectory, "rows.jsonl"));
+        Assert.Equal(9, worst.Count);
+        Assert.True(worst[0].Loss >= worst[^1].Loss);
+        Assert.False(string.IsNullOrEmpty(worst[0].Preview));
+    }
 }

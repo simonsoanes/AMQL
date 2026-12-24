@@ -37,6 +37,7 @@ public partial class MainWindow : Window
             new("train", "", "Train", () => new TrainPage()),
             new("tokenizer", "\uE8D2", "Tokenizer", () => new TokenizerPage(this)),
             new("classify", "\uE71C", "Classify", () => new ClassifyPage(this)),
+            new("validate", "\uE9D9", "Validate", () => new ValidatePage(this)),
             new("persona", "\uE77B", "Persona", () => new PersonaPage(this)),
             new("tools", "", "Tools", () => new ToolsPage()),
             new("explorer", "", "Explorer", () => new ExplorerPage(this)),
@@ -389,6 +390,8 @@ public partial class MainWindow : Window
         {
             classify.PauseOnExit();
         }
+        // A validation started here is asked to stop after its batch: it writes its report of the rows scored and exits.
+        Training.ValidationSession.Instance.StopOnExit();
         var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
         AppSettings.Current.WindowBounds = new[] { bounds.Left, bounds.Top, bounds.Width, bounds.Height };
         AppSettings.Current.WindowMaximized = WindowState == WindowState.Maximized;
