@@ -961,6 +961,11 @@ takes its place at once. Up to 64 requests per model are accepted; past 8 they w
   draft beside the context's on a twin sequence, off by default ([details](batched-speculation.md#copy-drafts-and-draft-branches-2026-12-07)).
   `GET /v1/models/{id}` reports the counts under `speculative_steps`. See [GPU inference performance](gpu-performance.md#speculative-decoding).
   A [distributed model](#clusters) speculates the same way, its drafter on the coordinator.
+- **Expert memory.** For a mixture of experts on a GPU, `GET /v1/models/{id}` reports `expert_memory`:
+  `device_stacks` and `host_stacks` with their bytes, `mapping` (whether the engine asks for mapped blocks;
+  `AMQL_EXPERT_VMM=0` turns it off), and `mapped_allocations` and `mapped_bytes`, what is in mapped 16 MiB
+  blocks that a new generation of the weights shares. `mapping` true with nothing mapped means the driver
+  refused and the stacks are ordinary buffers.
 - **4-bit weights.** Point a model's `path` at a container compiled with `amql-cli quantise --format nvfp4` (or
   `mxfp4`) and the GPU engine runs its projections at 4 bits. On Qwen 3.5 4B decode is ~1.6x faster, and perplexity
   rises ~4% (NVFP4). Entail adapters are unaffected: they run their own programs over the tokens.

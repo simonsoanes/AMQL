@@ -7,6 +7,23 @@ public sealed partial class GpuEngine
 {
     private readonly bool _mapExperts;
     private bool _inExpertStack;
+    private int _mappedAllocations;
+    private long _mappedBytes;
+
+    /// <summary>Whether this engine asks for its expert stacks in mapped blocks (a serving build, not one
+    /// node's part of a model, and not turned off).</summary>
+    public bool MapsExperts => _mapExperts;
+
+    /// <summary>The expert allocations this engine holds in mapped blocks and their bytes, its own and those
+    /// it shares with the engine it was built beside. Zero when mapping is off, the driver refused it (the
+    /// stacks are then ordinary buffers) or no stack is large enough to map.</summary>
+    public (int Allocations, long Bytes) ExpertMappedCounts => (_mappedAllocations, Interlocked.Read(ref _mappedBytes));
+
+    private void CountMapped(long bytes)
+    {
+        _mappedAllocations++;
+        Interlocked.Add(ref _mappedBytes, bytes);
+    }
 
     // CUDA virtual memory keeps the contiguous ABI used by the expert kernels.
     // Each successful mapping owns a driver reference, independent of its parent.

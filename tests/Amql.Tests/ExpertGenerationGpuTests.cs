@@ -49,6 +49,12 @@ public sealed class ExpertGenerationGpuTests(ITestOutputHelper output)
         double fork = time.Elapsed.TotalMilliseconds;
         output.WriteLine($"load_ms={load:F1} fork_ms={fork:F1} shared={child.SharedWeightBytes} private={child.WeightBytes - child.SharedWeightBytes}");
         Assert.True(child.SharesLiveWeights);
+        // What the status API reports: mapped allocations when mapping is on, none when it is off.
+        bool mapping = Environment.GetEnvironmentVariable("AMQL_EXPERT_VMM") != "0";
+        Assert.Equal(mapping, parent.MapsExperts);
+        Assert.Equal(mapping, parent.ExpertMappedCounts.Allocations > 0);
+        Assert.Equal(mapping, child.ExpertMappedCounts.Allocations > 0);
+        output.WriteLine($"mapped parent={parent.ExpertMappedCounts} child={child.ExpertMappedCounts}");
         Assert.Equal(original, parent.Prefill(parent.NewSequence(), prompt));
         var digests = child.WeightDigests();
         Assert.False(parent.WeightDigests().SequenceEqual(digests));

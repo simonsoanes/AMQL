@@ -5448,6 +5448,8 @@ public sealed partial class GpuEngine : IDisposable
             ? ExpertPages.Map(bytes, IntPtr.Zero, null) : IntPtr.Zero;
         if (ptr == IntPtr.Zero)
             Check(Native.amqe_alloc(out ptr, (nuint)Math.Max(16, bytes)), $"allocate {bytes} bytes");
+        else
+            CountMapped(bytes);
         _allocations.Add(ptr);
         if (_recordingWeights)
         {

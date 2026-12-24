@@ -129,6 +129,7 @@ public sealed partial class GpuEngine
                 _weightAllocations.Add((address, bytes));
                 scope.Allocs.Add((address, bytes));
                 _builtBytes += bytes;
+                CountMapped(bytes);
                 if (_pageReaders is null)
                 {
                     _pageReaders = parent._pageReaders ??= new Owners();
@@ -158,6 +159,7 @@ public sealed partial class GpuEngine
             scope.Allocs.Add((ptr, bytes));
             _builtBytes += bytes;
             SharedWeightBytes += bytes;
+            if (ExpertPages.Contains(ptr)) CountMapped(bytes);
         }
         if (old.Allocs.Count != 0)
         {
