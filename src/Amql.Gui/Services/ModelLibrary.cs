@@ -199,6 +199,7 @@ public static class ModelLibrary
 
     private static bool HasChatTemplate(string path) =>
         File.Exists(System.IO.Path.Combine(path, "chat_template.jinja")) ||
+        File.Exists(System.IO.Path.Combine(path, "chat_template.json")) ||   // as the server's ChatTemplate reads it
         (File.Exists(System.IO.Path.Combine(path, "tokenizer_config.json")) &&
          File.ReadAllText(System.IO.Path.Combine(path, "tokenizer_config.json")).Contains("chat_template", StringComparison.Ordinal));
 

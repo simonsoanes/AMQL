@@ -114,6 +114,11 @@ public static class ModelToContainer
             File.Copy(Path.Combine(tokenizerDir, "tokenizer.json"), Path.Combine(containerOut, "tokenizer.json"), overwrite: false);
             tokenizerCopied = true;
         }
+        else if (SlowTokenizerFiles.HasOnlySlow(modelDir) && SlowTokenizerFiles.Write(modelDir, containerOut, out _))
+        {
+            // A checkpoint that ships only the slow files (vocab.json, merges.txt): its tokenizer.json is made from them.
+            tokenizerCopied = true;
+        }
 
         // The chat template and the processor configs travel with it too.
         // Without them a container re-exports as a checkpoint that can
