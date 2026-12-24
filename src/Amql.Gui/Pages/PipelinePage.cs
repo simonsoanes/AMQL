@@ -605,8 +605,35 @@ public sealed class PipelinePage : UserControl
             grid.Children.Add(Tick());
         }
         card.Child = grid;
-        card.MouseLeftButtonUp += (_, _) => OpenStage(stage, results: stage.Completed);
-        return card;
+        // A button drawn as the card alone: it opens with a click, Enter or Space, and reads as one to screen readers.
+        var open = new Button
+        {
+            Content = card, Template = CardTemplate, Cursor = Cursors.Hand, ToolTip = card.ToolTip, Focusable = true,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top,
+        };
+        card.ToolTip = null;
+        System.Windows.Automation.AutomationProperties.SetName(open,
+            $"{stage.Title}, {PipelineText.KindTitle(stage.Kind)}, {(stage.Enabled ? PipelineText.Status(stage.Status) : "Off")}");
+        open.Click += (_, _) => OpenStage(stage, results: stage.Completed);
+        return open;
+    }
+
+    /// <summary>A button's template that draws only its content, with a focus ring when it has keyboard focus.</summary>
+    private static readonly ControlTemplate CardTemplate = MakeCardTemplate();
+
+    private static ControlTemplate MakeCardTemplate()
+    {
+        var ring = new FrameworkElementFactory(typeof(Border), "Ring");
+        ring.SetValue(Border.CornerRadiusProperty, new CornerRadius(14));
+        ring.SetValue(Border.BorderThicknessProperty, new Thickness(2));
+        ring.SetValue(Border.BorderBrushProperty, Brushes.Transparent);
+        ring.SetValue(Border.PaddingProperty, new Thickness(1));
+        ring.AppendChild(new FrameworkElementFactory(typeof(ContentPresenter)));
+        var template = new ControlTemplate(typeof(Button)) { VisualTree = ring };
+        var focused = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
+        focused.Setters.Add(new Setter(Border.BorderBrushProperty, PurpleBrush, "Ring"));
+        template.Triggers.Add(focused);
+        return template;
     }
 
     /// <summary>The completed tick: a green disc with a check, in the card's corner.</summary>

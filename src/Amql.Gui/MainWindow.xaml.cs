@@ -34,6 +34,7 @@ public partial class MainWindow : Window
             new("dashboard", "", "Dashboard", () => new DashboardPage(this)),
             new("server", "", "Server", () => new ServerPage(this)),
             new("chat", "", "Playground", () => new PlaygroundPage(this)),
+            new("pipeline", "\uE9D5", "Pipeline", () => new PipelinePage(this)),
             new("train", "", "Train", () => new TrainPage()),
             new("tokenizer", "\uE8D2", "Tokenizer", () => new TokenizerPage(this)),
             new("classify", "\uE71C", "Classify", () => new ClassifyPage(this)),
