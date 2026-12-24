@@ -407,6 +407,25 @@ static inline void amql_bind_device()
 
 #define AMQL_BIND_DEVICE() amql_bind_device()
 
+// ── stream priority (both platforms) ───────────────────────────────────────
+// Streams that serve requests are made at the device's highest priority, the
+// trainer's (amql_train.cu) at its lowest, so a request's waiting blocks are
+// scheduled before training's as SMs come free. On CUDA a stream made without
+// one gets the lowest, the same as the trainer's (HIP's default is in the
+// middle of its range). A priority orders only waiting blocks:
+// one that has started runs to its end. Where the device has no range the
+// stream is made as before.
+static inline cudaError_t amql_serving_stream(cudaStream_t* s)
+{
+    int least = 0, greatest = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess)
+    {
+        (void)cudaGetLastError();
+        greatest = 0;
+    }
+    return cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, greatest);
+}
+
 // ── tensor-core fragments ──────────────────────────────────────────────────
 // mma.sync m16n8k16 (FP16 in, f32 accumulate) and the FP16 pair it takes; on
 // HIP the same product from the same fragment layout, with shuffles.

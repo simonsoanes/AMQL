@@ -141,6 +141,9 @@ public class TrainPacingTests
         var (priority, least, greatest) = gpu.StreamPriority();
         Assert.Equal(least, priority);
         Assert.True(least >= greatest, $"range {least}..{greatest}");
+        // An engine's stream is made at the highest: where the device has a range, the GPU schedules its waiting blocks
+        // before the trainer's (a lower number is a higher priority).
+        Assert.Equal(greatest, GpuEngine.ServingStreamPriority());
     }
 
     // ── memory (GovernedMemory) ──────────────────────────────────────────

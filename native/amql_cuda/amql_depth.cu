@@ -2648,7 +2648,7 @@ int side_for(Engine* e)
     if (gSide.e == e && gSide.s) return 0;
     if (gSide.s == nullptr)
     {
-        TRY(cudaStreamCreateWithFlags(&gSide.s, cudaStreamNonBlocking));
+        TRY(amql_serving_stream(&gSide.s));
         TRY(cudaEventCreateWithFlags(&gSide.fork, cudaEventDisableTiming));
         TRY(cudaEventCreateWithFlags(&gSide.join, cudaEventDisableTiming));
     }

@@ -120,7 +120,7 @@ static int ctx_ensure()
     {
         return -15;
     }
-    if (cudaStreamCreateWithFlags(&gCtx.stream, cudaStreamNonBlocking) != cudaSuccess)
+    if (amql_serving_stream(&gCtx.stream) != cudaSuccess)
     {
         return -2;
     }
