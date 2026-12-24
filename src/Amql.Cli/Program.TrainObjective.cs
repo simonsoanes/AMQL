@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Hf.Datasets;
 using Amql.Hf;
 using Amql.Inference;
 using Amql.Train;
@@ -140,11 +141,12 @@ internal static partial class Program
         Console.WriteLine($"rollout {r.Step,5}  {r.Sequences} seqs  {r.Tokens:N0} tokens (mean {r.MeanLength:F0}, {r.Stopped:P0} stopped)  " +
                           $"sample {r.SampleSeconds:F1} s  score {r.ScoreSeconds:F1} s" + (r.SyncSeconds > 0 ? $"  sync {r.SyncSeconds:F1} s" : ""));
 
-    /// <summary>The lines of a JSONL file as objects, blank ones left out, with their line numbers.</summary>
+    /// <summary>The lines of a JSONL file (or the rows of a Parquet file, local or a dataset's) as objects, blank
+    /// ones left out, with their line numbers.</summary>
     private static IEnumerable<(int Line, JsonObject Object)> JsonLines(string path)
     {
         int line = 0;
-        foreach (var raw in File.ReadLines(path))
+        foreach (var raw in DataFiles.Records(path))
         {
             line++;
             if (raw.Trim().Length == 0)

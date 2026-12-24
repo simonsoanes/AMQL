@@ -145,6 +145,7 @@
                             <TextBlock Text="Data files" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
                             <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
                                 <Button Click="OnAddData" Content="Add…" Margin="0,0,0,4" ToolTip="Add one or more data files at the end of the list"/>
+                                <Button Click="OnAddDataset" Content="Dataset…" Margin="0,0,0,4" ToolTip="Add a Hugging Face dataset: its files are streamed from the Hub as they are read, never saved on this computer"/>
                                 <Button Click="OnRemoveData" Content="Remove" Margin="0,0,0,4"/>
                                 <Button Click="OnDataUp" Content="Up" Margin="0,0,0,4" ToolTip="Read this file earlier"/>
                                 <Button Click="OnDataDown" Content="Down" ToolTip="Read this file later"/>
@@ -165,6 +166,7 @@
                                     <ComboBoxItem Content="TSV" Tag="tsv"/>
                                     <ComboBoxItem Content="JSON lines" Tag="jsonl"/>
                                     <ComboBoxItem Content="JSON document" Tag="json"/>
+                                    <ComboBoxItem Content="Parquet" Tag="parquet"/>
                                 </ComboBox>
                                 <TextBlock Text="Delimiter" VerticalAlignment="Center" Margin="0,0,6,4"/>
                                 <TextBox x:Name="DelimiterBox" Width="50" TextChanged="OnInputChanged" Margin="0,0,12,4"

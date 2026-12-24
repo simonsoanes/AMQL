@@ -189,8 +189,8 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
                 () => f.DataList.Count switch
                 {
                     0 => "(choose)  ▸",
-                    1 => Path.GetFileName(f.DataList[0]) + "  ▸",
-                    int n => $"{Path.GetFileName(f.DataList[0])} and {n - 1} more  ▸",
+                    1 => Amql.Hf.Datasets.DataFiles.Display(f.DataList[0]) + "  ▸",
+                    int n => $"{Amql.Hf.Datasets.DataFiles.Display(f.DataList[0])} and {n - 1} more  ▸",
                 }) { IsEnabled = Idle, HelpText = () => _dataInfo },
             new TextValueField("Run name", () => RunName, v =>
             {
@@ -386,7 +386,7 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
         while (true)
         {
             var files = f.DataList;
-            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").ToList();
+            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").Append("Add a Hugging Face dataset…").ToList();
             if (TuiKit.Choose("Data", items, Math.Min(selected, items.Count - 1), "Choose a file to move or remove it.") is not { } index)
             {
                 break;
@@ -404,7 +404,15 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
                     selected = files.Count - 1;
                 }
             }
-            else if (TuiKit.Choose(Path.GetFileName(files[index]), new[] { "Move up", "Move down", "Remove" }) is { } action)
+            else if (index == files.Count + 1)
+            {
+                if (HfDatasetTui.Ask("to make the tokenizer from") is { } spec)
+                {
+                    files.Add(spec);
+                    selected = files.Count - 1;
+                }
+            }
+            else if (TuiKit.Choose(Amql.Hf.Datasets.DataFiles.Display(files[index]), new[] { "Move up", "Move down", "Remove" }) is { } action)
             {
                 int j = action == 0 ? index - 1 : index + 1;
                 if (action == 2)

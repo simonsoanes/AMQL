@@ -736,7 +736,7 @@ public partial class TrainPage : UserControl
 
     // ── data and run name ───────────────────────────────────────────────────
 
-    private const string DataFilter = "Training data (*.jsonl;*.json;*.txt;*.md)|*.jsonl;*.json;*.txt;*.md|All files (*.*)|*.*";
+    private const string DataFilter = "Training data (*.jsonl;*.json;*.parquet;*.txt;*.md)|*.jsonl;*.json;*.parquet;*.txt;*.md|All files (*.*)|*.*";
 
     private void Browse(TextBox box, string title, string filter)
     {
@@ -752,7 +752,7 @@ public partial class TrainPage : UserControl
         DataList.Items.Clear();
         foreach (var file in files)
         {
-            DataList.Items.Add(new ListBoxItem { Content = Path.GetFileName(file), Tag = file, ToolTip = file });
+            DataList.Items.Add(new ListBoxItem { Content = Amql.Hf.Datasets.DataFiles.Display(file), Tag = file, ToolTip = file });
         }
         if (DataList.Items.Count > 0)
         {
@@ -770,7 +770,7 @@ public partial class TrainPage : UserControl
     }
 
     private const string PlainDataFilter =
-        "Plain data (*.csv;*.tsv;*.jsonl;*.json;*.gz)|*.csv;*.tsv;*.jsonl;*.json;*.gz|All files (*.*)|*.*";
+        "Plain data (*.csv;*.tsv;*.jsonl;*.json;*.parquet;*.gz)|*.csv;*.tsv;*.jsonl;*.json;*.parquet;*.gz|All files (*.*)|*.*";
 
     private void OnBrowseData(object sender, RoutedEventArgs e)
     {
@@ -784,6 +784,18 @@ public partial class TrainPage : UserControl
         {
             var files = DataFiles();
             files.AddRange(dlg.FileNames);
+            SetData(files, files.Count - 1);
+        }
+    }
+
+    /// <summary>"Dataset…": a Hugging Face dataset at the end of the list, streamed from the Hub as it is read.</summary>
+    private void OnAddDataset(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Dialogs.HfDatasetDialog(Form.Classifying ? "to classify as the run trains" : "to train on") { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() == true && dlg.Spec is { } spec)
+        {
+            var files = DataFiles();
+            files.Add(spec);
             SetData(files, files.Count - 1);
         }
     }
@@ -831,12 +843,23 @@ public partial class TrainPage : UserControl
         string text = await Task.Run(() => plain ? TrainingData.DescribePlain(path) : TrainingData.Describe(path, prompts));
         if (((DataList.SelectedItem as ListBoxItem)?.Tag as string) == path)
         {
-            DataInfo.Text = (DataList.Items.Count > 1 ? Path.GetFileName(path) + ": " : "") + text;
+            DataInfo.Text = (DataList.Items.Count > 1 ? Amql.Hf.Datasets.DataFiles.Display(path) + ": " : "") + text;
             DataInfo.Visibility = Visibility.Visible;
         }
     }
 
     private void OnBrowseEval(object sender, RoutedEventArgs e) => Browse(EvalBox, "Held-out data", DataFilter);
+
+    /// <summary>"Dataset…" beside the held-out data: a Hugging Face dataset in place of a file.</summary>
+    private void OnEvalDataset(object sender, RoutedEventArgs e)
+    {
+        string current = EvalBox.Text.Trim();
+        var dlg = new Dialogs.HfDatasetDialog("to hold out", Amql.Hf.Datasets.DataFiles.IsRemote(current) ? current : null) { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() == true && dlg.Spec is { } spec)
+        {
+            EvalBox.Text = spec;
+        }
+    }
 
     private void OnBrowsePatch(object sender, RoutedEventArgs e) =>
         Browse(StartPatchBox, "A weight patch to start from", "Weight patch (*.safetensors)|*.safetensors|All files (*.*)|*.*");

@@ -317,7 +317,9 @@ line. Choose three things and press **Start training**:
 - **Model**: any container the app knows. Training never changes it; the result is a new model.
   **Check model** runs `train check` first, so a model with a part that cannot be trained yet is reported
   before a run is started, in the CLI's own words.
-- **Training data**: one file or several (**Add…**, **Remove**, **Up**, **Down**). Each epoch trains the files in
+- **Training data**: one file or several (**Add…**, **Dataset…**, **Remove**, **Up**, **Down**). **Dataset…** adds a
+  Hugging Face dataset, streamed from the Hub as the run reads it and never saved ([hf-datasets.md](hf-datasets.md));
+  a run on a server refuses one. Each epoch trains the files in
   the list's order, each shuffled within itself; **Mix the files** (`--data-mix`) shuffles them all together
   instead. One file gives exactly the command line it always did. Each file is JSONL of `{"prompt", "completion"}` (only the completion is learned; render the
   prompt with the model's chat template first), JSONL of `{"text"}`, or anything else as plain text. Once
@@ -434,7 +436,7 @@ Choose a mode at the top:
   adjustment asks first, naming the files that will be rewritten and saying that Undo restores them.
 
 **Data** is one file or several, of the kinds `train` takes (plain text, `{"text"}` or `{"prompt",
-"completion"}` JSONL): use what the model will be trained on. The run is named after the model and the data
+"completion"}` JSONL or Parquet), or a Hugging Face dataset added with **Dataset…** and streamed from the Hub: use what the model will be trained on. The run is named after the model and the data
 and goes in the Train page's runs folder.
 
 **Settings** has the choices that matter first. **Level** is a slider from *Bytes* to *Phrases*, with a line
@@ -586,6 +588,8 @@ blocks you can train on. It runs [`amql-cli classify run`](classify.md) and foll
 **Data:**
 
 - Add one file or several (**Add…**, **Remove**, **Up**, **Down**). They are read in order as one stream.
+  **Dataset…** adds a Hugging Face dataset in place of a file: its files are streamed from the Hub as the run goes,
+  so only the outputs take disk ([hf-datasets.md](hf-datasets.md)).
 - Each file is detected: its format, delimiter, header, columns with their kinds and fill rate, and size. The
   selected file's first rows are shown in a grid.
 - **Read as**, **Delimiter**, **Header** and **Record path** override detection when it guesses wrong. They are

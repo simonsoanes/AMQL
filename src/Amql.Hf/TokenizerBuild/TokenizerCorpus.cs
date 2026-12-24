@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Hf.Datasets;
+using Amql.Hf.Parquet;
 
 namespace Amql.Hf.TokenizerBuild;
 
@@ -79,8 +81,10 @@ public sealed class CorpusCounts
 
 /// <summary>
 /// Reads training data as documents, streaming: plain text in chunks cut after a run of hard
-/// splitters, JSONL lines of <c>{"text"}</c> or <c>{"prompt","completion"}</c> (both fields count,
-/// as <c>train</c> reads them). <c>--sample-bytes</c> reads windows spread evenly over the files.
+/// splitters, JSONL lines or Parquet rows of <c>{"text"}</c> or <c>{"prompt","completion"}</c> (both fields
+/// count, as <c>train</c> reads them). <c>--sample-bytes</c> reads windows spread evenly over the files (row
+/// groups spread evenly over a Parquet file). A Hugging Face dataset (<c>hf://datasets/...</c>) stands for its
+/// files, which are streamed from the Hub as they are read and never saved.
 /// </summary>
 public static class TokenizerCorpus
 {
@@ -91,39 +95,95 @@ public static class TokenizerCorpus
     public static bool IsJsonl(string path) =>
         path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The files the inputs name: local paths as given, each dataset as its files pinned to a commit.</summary>
+    public static List<string> Files(IEnumerable<string> inputs)
+    {
+        try
+        {
+            return DataFiles.Expand(inputs);
+        }
+        catch (HfDatasetException e)
+        {
+            throw new TokenizerException(e.Message);
+        }
+    }
+
     /// <summary>The documents of the files, in order. A plain-text document is a chunk of about 1 MiB
     /// ending after a run of hard splitters (so no piece is cut), or the whole file when it is smaller.</summary>
-    public static IEnumerable<string> Documents(IReadOnlyList<string> files, long? sampleBytes, IReadOnlyList<string> hardSplitters)
+    public static IEnumerable<string> Documents(IReadOnlyList<string> inputs, long? sampleBytes, IReadOnlyList<string> hardSplitters)
     {
+        var files = Files(inputs);
         foreach (var f in files)
         {
-            if (!File.Exists(f))
+            if (!DataFiles.Exists(f))
             {
                 throw new TokenizerException($"data file '{f}' does not exist");
             }
         }
-        long total = files.Sum(f => new FileInfo(f).Length);
+        long total = files.Sum(DataFiles.Length);
         bool sample = sampleBytes is { } s && s < total;
         foreach (var file in files)
         {
             IEnumerable<string> texts;
+            bool parquet = DataFiles.IsParquet(file);
+            bool gzip = DataFiles.Name(file).EndsWith(".gz", StringComparison.OrdinalIgnoreCase);
+            bool records = parquet || IsJsonl(gzip ? DataFiles.Name(file)[..^3] : DataFiles.Name(file));
             if (sample)
             {
-                long size = new FileInfo(file).Length;
+                long size = DataFiles.Length(file);
                 long budget = Math.Max(1, (long)((double)sampleBytes!.Value * size / Math.Max(1, total)));
-                texts = Windows(file, size, budget);
-                if (IsJsonl(file))
+                if (parquet)
                 {
-                    texts = texts.SelectMany(w => JsonlDocuments(w.Split('\n'), file));
+                    // Row groups spread evenly over the file, about the budget's share of them.
+                    texts = JsonlDocuments(ParquetRows(file, (int)Math.Clamp((size + budget - 1) / budget, 1, int.MaxValue)), file);
+                }
+                else if (gzip)
+                {
+                    // A compressed file cannot be entered part way: its start, up to the budget.
+                    texts = Budgeted(records ? JsonlDocuments(DataFiles.ReadLines(file), file) : TextChunks(file, hardSplitters), budget);
+                }
+                else
+                {
+                    texts = Windows(file, size, budget);
+                    if (records)
+                    {
+                        texts = texts.SelectMany(w => JsonlDocuments(w.Split('\n'), file));
+                    }
                 }
             }
             else
             {
-                texts = IsJsonl(file) ? JsonlDocuments(File.ReadLines(file), file) : TextChunks(file, hardSplitters);
+                texts = records ? JsonlDocuments(DataFiles.Records(file), file) : TextChunks(file, hardSplitters);
             }
             foreach (var text in texts)
             {
                 yield return text;
+            }
+        }
+    }
+
+    /// <summary>A Parquet file's rows as JSON objects, from every <paramref name="everyNth"/>th row group.</summary>
+    private static IEnumerable<string> ParquetRows(string file, int everyNth)
+    {
+        using var stream = DataFiles.OpenRead(file, 1 << 16, FileOptions.RandomAccess);
+        using var reader = ParquetReader.Open(stream, DataFiles.Name(file));
+        foreach (var (json, _) in reader.Records(0, everyNth))
+        {
+            yield return Encoding.UTF8.GetString(json.Span);
+        }
+    }
+
+    /// <summary>Documents until about <paramref name="budget"/> UTF-8 bytes have been taken.</summary>
+    private static IEnumerable<string> Budgeted(IEnumerable<string> documents, long budget)
+    {
+        long taken = 0;
+        foreach (var doc in documents)
+        {
+            yield return doc;
+            taken += Encoding.UTF8.GetByteCount(doc);
+            if (taken >= budget)
+            {
+                yield break;
             }
         }
     }
@@ -165,7 +225,7 @@ public static class TokenizerCorpus
     {
         var hard = new HashSet<char>(hardSplitters.Where(h => h.Length > 0).Select(h => h[^1]));
         var hardStart = new HashSet<char>(hardSplitters.Where(h => h.Length > 0).Select(h => h[0]));
-        using var reader = new StreamReader(file, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        using var reader = new StreamReader(DataFiles.OpenText(file), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         var buffer = new char[64 << 10];
         var sb = new StringBuilder();
         int read;
@@ -222,7 +282,7 @@ public static class TokenizerCorpus
     {
         int count = (int)Math.Clamp(budget / WindowBytes, 1, 4096);
         long length = Math.Max(1, budget / count);
-        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = DataFiles.OpenRead(file, 1 << 16, FileOptions.RandomAccess);
         long lastEnd = 0;
         for (int w = 0; w < count; w++)
         {
@@ -299,7 +359,7 @@ public static class TokenizerCorpus
         return new CorpusCounts
         {
             Units = BpeUnits.FromCounts(counts),
-            Files = files.Count,
+            Files = Files(files).Count,
             Documents = documents,
             Bytes = bytes,
             Pieces = pieces,

@@ -22,6 +22,11 @@ public sealed class RemoteServerSettings
     /// joins, its listen address and key are set on its own machine.</summary>
     public ClusterSettings Cluster { get; set; } = new();
 
+    /// <summary>Whether runs on it that stream a Hugging Face dataset are sent this computer's Hugging Face token
+    /// (HF_TOKEN, HUGGING_FACE_HUB_TOKEN or the huggingface-cli login), so it reads gated and private datasets as you
+    /// can, with no token set where it runs. Off by default: the token leaves this computer only when this is on.</summary>
+    public bool SendHfToken { get; set; }
+
     [JsonIgnore]
     public string Label => string.IsNullOrWhiteSpace(Name) ? Url : Name.Trim();
 }
@@ -63,6 +68,10 @@ public sealed class RemoteServer
 
     /// <summary>A client over the saved URL and key.</summary>
     public ServerClient Client => new(Settings.Url, Key ?? "");
+
+    /// <summary>The Hugging Face token to send with a run that streams a dataset: this computer's, when
+    /// <see cref="RemoteServerSettings.SendHfToken"/> is on and one is set; else null (the server reads with its own).</summary>
+    public string? HubToken => Settings.SendHfToken ? Amql.Hf.Datasets.HfDatasets.Token() : null;
 
     /// <summary>The API key in clear, read once from the store.</summary>
     public string? Key

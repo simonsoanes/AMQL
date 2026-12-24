@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
+using Amql.Hf.Datasets;
 
 namespace Amql.Classify;
 
@@ -115,7 +116,15 @@ public sealed class ClassifyPipeline
             throw new ClassifyException("Give at least one data file to classify.");
         }
         _rules = rules;
-        _inputs = inputs.Select(Path.GetFullPath).ToList();
+        try
+        {
+            // A Hugging Face dataset is its files, pinned to the commit read, so a resume reads the same bytes.
+            _inputs = DataFiles.Expand(inputs).Select(DataFiles.Full).ToList();
+        }
+        catch (HfDatasetException e)
+        {
+            throw new ClassifyException(e.Message, e);
+        }
         _folder = Path.GetFullPath(folder);
         _options = options ?? new ClassifyRunOptions();
         try
@@ -227,15 +236,35 @@ public sealed class ClassifyPipeline
     /// <summary>
     /// Every reason the rules cannot run on these inputs, as sentences: the rules' own problems
     /// (<see cref="ClassifyRules.Validate"/>) against each input's detected columns, and inputs that do not exist or
-    /// cannot be read. Empty when the run can start.
+    /// cannot be read. Empty when the run can start. A Hugging Face dataset is listed, and its first file detected (its
+    /// files share their columns).
     /// </summary>
     public static List<string> Problems(ClassifyRules rules, IEnumerable<string> inputs)
     {
         var problems = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var path in inputs)
+        var datasets = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var input in inputs)
         {
-            if (!File.Exists(path))
+            string path = input;
+            if (DataFiles.IsRemote(input))
+            {
+                // One file of each dataset is enough: a resolved dataset gives many files of one commit.
+                if (HfDatasetRef.TryParse(input) is { IsPinned: true } pinned && !datasets.Add(pinned.Repo + "@" + pinned.Revision))
+                {
+                    continue;
+                }
+                try
+                {
+                    path = DataFiles.Single(input);
+                }
+                catch (HfDatasetException e)
+                {
+                    problems.Add($"The dataset {input} cannot be read: {e.Message}");
+                    continue;
+                }
+            }
+            else if (!File.Exists(path))
             {
                 problems.Add($"The data file {path} does not exist.");
                 continue;
@@ -245,7 +274,8 @@ public sealed class ClassifyPipeline
             {
                 found = DataFormat.Detect(path, 50, rules.Input.ToOptions());
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException
+                                          or NotSupportedException or HttpRequestException)
             {
                 problems.Add($"The data file {path} cannot be read: {e.Message}");
                 continue;
@@ -253,7 +283,7 @@ public sealed class ClassifyPipeline
             foreach (var p in rules.Validate(found.Columns.Select(c => c.Name).ToList()))
             {
                 string text = found.Columns.Count > 0 && p.Contains("which is not a column of the data", StringComparison.Ordinal)
-                    ? $"{Path.GetFileName(path)}: {p}"
+                    ? $"{DataFiles.Name(path)}: {p}"
                     : p;
                 if (seen.Add(text))
                 {
@@ -276,6 +306,7 @@ public sealed class ClassifyPipeline
         bool none = rules.Classifier.IsNone;
         var read = new List<(Row Row, RuleMatch? Match)>();
         using var deduper = rules.Dedupe is { } dedupe ? new Deduper(dedupe, null) : null;
+        path = DataFiles.Single(path);
         using (var reader = RowReader.Open(path, rules.Input.ToOptions()))
         {
             foreach (var row in reader)
@@ -376,7 +407,7 @@ public sealed class ClassifyPipeline
         }
         foreach (var path in _inputs)
         {
-            if (!File.Exists(path))
+            if (!DataFiles.Exists(path))
             {
                 throw new ClassifyException($"The data file {path} does not exist.");
             }
@@ -472,7 +503,7 @@ public sealed class ClassifyPipeline
         {
             var now = ManifestInput.Of(_inputs[i]);
             var then = old.Inputs[i];
-            if (!string.Equals(Path.GetFullPath(then.Path), now.Path, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(DataFiles.Full(then.Path), now.Path, StringComparison.OrdinalIgnoreCase))
             {
                 return $"Data file {i + 1} was {then.Path}; this resume gives {now.Path}.";
             }
@@ -630,7 +661,8 @@ public sealed class ClassifyPipeline
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
             }
-            catch (Exception e) when (e is IOException or FormatException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            catch (Exception e) when (e is IOException or FormatException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException
+                                          or NotSupportedException or HttpRequestException)
             {
                 Fatal($"A data file cannot be read: {e.Message}", run);
             }

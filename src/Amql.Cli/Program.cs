@@ -3446,9 +3446,10 @@ internal static partial class Program
                                | --input "text" | --jsonl <path | ->)
                               [--format labels|json|jsonl|csv] [--max-tokens 4096] [--patch <p>]
                               run a sequence-classification head (template → pool → score)
-              amql-cli classify detect <file> [--rows 50] [--json]
-                              the layout of a file of plain data (CSV, TSV, JSON lines, JSON, .gz): format,
-                              delimiter, header, columns and their kinds, a sample
+              amql-cli classify detect <file | hf://datasets/owner/name> [--rows 50] [--json]
+                              the layout of a file of plain data (CSV, TSV, JSON lines, JSON, Parquet, .gz): format,
+                              delimiter, header, columns and their kinds, a sample. Every classify --data may be a
+                              Hugging Face dataset: its files are streamed from the Hub, never saved (docs/hf-datasets.md)
               amql-cli classify models --server <url> [--api-key <key>] [--json]
                               the models a server serves that can classify or decide
               amql-cli classify preview --rules <file.classify.json> --data <file> [--rows 20] [--server <url>] [--model <id>] [--json]
@@ -3610,8 +3611,10 @@ internal static partial class Program
                               (a new container with random weights, for train; --tokenizer takes the vocabulary size from
                               the folder and puts its tokenizer files in the container; the same options as a spec file
                               with train --new, which creates and trains in one command)
-              amql-cli train <container-dir> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
+              amql-cli train <container-dir> --data <train.jsonl|.parquet|.txt> --out <run-dir> (--steps N | --epochs N)
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
+                              (a file may be a Hugging Face dataset, hf://datasets/owner/name[@rev][/files][?config=…&split=…],
+                              streamed from the Hub as it is read and never saved; --eval too)
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
                               [--optimizer adamw|sven|soap-muon|rowan|sgd] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
@@ -3719,6 +3722,7 @@ internal static partial class Program
                               the server keeps the voice, its speed and a report; --server defaults to
                               $AMQL_SERVER, else http://127.0.0.1:8000)
               amql-cli tokenizer generate [<container-dir>] --data <file> [--data <more> …] --out <run-dir> [settings] [--resume [--force]] [--json] [--apply]
+                              (--data: text, JSONL or Parquet, or a Hugging Face dataset hf://datasets/owner/name… streamed from the Hub)
                               settings: [--level bytes|characters|subwords|words|phrases (words)] [--vocab N|auto (auto)]
                               [--min-vocab N] [--max-vocab 262144] [--split modern|whitespace|none|regex:<pattern> (modern)]
                               [--digit-group 3] [--splitter <text>]… [--hard-splitter <text>]… (\n) [--no-hard-splitters]

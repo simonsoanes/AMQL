@@ -2,11 +2,13 @@ using System.Buffers;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
+using Amql.Hf.Datasets;
+using Amql.Hf.Parquet;
 
 namespace Amql.Classify;
 
 /// <summary>
-/// How an input is read. <see cref="Format"/> is <c>auto</c>, <c>csv</c>, <c>tsv</c>, <c>jsonl</c> or <c>json</c>;
+/// How an input is read. <see cref="Format"/> is <c>auto</c>, <c>csv</c>, <c>tsv</c>, <c>jsonl</c>, <c>json</c> or <c>parquet</c>;
 /// <c>auto</c> detects (<see cref="DataFormat.Detect"/>). <see cref="Delimiter"/> and <see cref="Header"/> override
 /// detection for delimited text; <see cref="RecordPath"/> names the array of a JSON document (<c>data.items</c>)
 /// when it is not the top-level value.
@@ -24,8 +26,10 @@ public sealed record InputOptions
 /// <summary>
 /// Streams the rows of one input file: CSV and TSV (RFC 4180: quoted fields, doubled quotes, line breaks inside
 /// quotes; a UTF-8 BOM skipped), JSONL (one JSON value a line) and JSON documents (the records of an array read one
-/// at a time with <see cref="Utf8JsonReader"/> over a buffer that refills). A .gz input (by its first bytes) is read
-/// through <see cref="GZipStream"/>. Nothing reads the whole file. Enumerate it once.
+/// at a time with <see cref="Utf8JsonReader"/> over a buffer that refills) and Parquet (a row group at a time, each
+/// record as a JSON object: <see cref="ParquetReader"/>). A .gz input (by its first bytes) is read through
+/// <see cref="GZipStream"/>. The input is a local file or a Hugging Face dataset's file (<see cref="DataFiles"/>), read
+/// over range requests where it is. Nothing reads the whole file. Enumerate it once.
 /// <para>A JSON object flattens one level: <c>{"a":{"b":1}}</c> gives the column <c>a.b</c>; anything deeper keeps
 /// its JSON text. A record that is not an object is one column, <c>value</c>. Delimited text without a header names
 /// its columns <c>column1</c>, <c>column2</c>…; a row with more fields than the header names the extra ones the same
@@ -56,7 +60,7 @@ public sealed class RowReader : IEnumerable<Row>, IDisposable
 
     public string Path { get; }
 
-    /// <summary>The format read: <c>csv</c>, <c>tsv</c>, <c>jsonl</c> or <c>json</c>.</summary>
+    /// <summary>The format read: <c>csv</c>, <c>tsv</c>, <c>jsonl</c>, <c>json</c> or <c>parquet</c>.</summary>
     public string Format { get; }
 
     public char Delimiter { get; }
@@ -70,13 +74,16 @@ public sealed class RowReader : IEnumerable<Row>, IDisposable
     public IReadOnlyList<string>? HeaderColumns { get; private set; }
 
     /// <summary>Bytes of the file read so far (of the compressed file for a .gz input): for time remaining.</summary>
-    public long FileBytesRead => _file.CanSeek ? _file.Position : 0;
+    public long FileBytesRead => _parquet is { } pq ? pq.BytesRead : _file.CanSeek ? _file.Position : 0;
+
+    private ParquetReader? _parquet;
 
     /// <summary>The file's length in bytes.</summary>
     public long FileLength => _file.CanSeek ? _file.Length : 0;
 
     /// <summary>Opens an input. With <paramref name="at"/> the reader carries on from a saved position: it seeks to
-    /// the offset in a plain file, and reads and skips rows up to the ordinal in a .gz file.</summary>
+    /// the offset in a plain file, reads and skips rows up to the ordinal in a .gz file, and skips whole row groups
+    /// (then rows) in a Parquet file.</summary>
     public static RowReader Open(string path, InputOptions? options = null, RowPosition? at = null)
     {
         options ??= InputOptions.Auto;
@@ -93,9 +100,13 @@ public sealed class RowReader : IEnumerable<Row>, IDisposable
             recordPath ??= found.RecordPath;
         }
         delimiter ??= format == "tsv" ? '\t' : ',';
-        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, BufferSize, FileOptions.SequentialScan);
+        var file = DataFiles.OpenRead(path, BufferSize);
         try
         {
+            if (format == "parquet")
+            {
+                return new RowReader(path, file, file, false, format, ',', false, null, at);
+            }
             bool gz = IsGzip(file);
             Stream stream = gz ? new GZipStream(file, CompressionMode.Decompress, leaveOpen: true) : file;
             return new RowReader(path, file, stream, gz, format, delimiter.Value, header ?? true, recordPath, at);
@@ -106,6 +117,9 @@ public sealed class RowReader : IEnumerable<Row>, IDisposable
             throw;
         }
     }
+
+    /// <summary>The rows of a Parquet file, once reading has started; null for other formats.</summary>
+    public long? ParquetRows => _parquet?.RowCount;
 
     /// <summary>Reads rows from a stream already open (detection reads a prefix this way).</summary>
     internal static RowReader OverStream(string path, Stream stream, string format, char delimiter, bool header, string? recordPath) =>
@@ -143,7 +157,8 @@ public sealed class RowReader : IEnumerable<Row>, IDisposable
             "csv" or "tsv" => ReadDelimited(),
             "jsonl" => ReadLines(),
             "json" => ReadDocument(),
-            _ => throw new FormatException($"'{Format}' is not a format this reads: csv, tsv, jsonl or json"),
+            "parquet" => ReadParquet(),
+            _ => throw new FormatException($"'{Format}' is not a format this reads: csv, tsv, jsonl, json or parquet"),
         };
         if (_start is { } start && Compressed)
         {
@@ -330,6 +345,24 @@ public sealed class RowReader : IEnumerable<Row>, IDisposable
                 row = flat.Row(parsed.RootElement, ordinal, end);
             }
             ordinal++;
+            yield return row;
+        }
+    }
+
+    // ── Parquet ──────────────────────────────────────────────────────────
+
+    private IEnumerable<Row> ReadParquet()
+    {
+        var parquet = _parquet = ParquetReader.Open(_file, Path);
+        long start = _start?.Ordinal ?? 0;
+        var flat = new Flattener();
+        foreach (var (json, ordinal) in parquet.Records(start))
+        {
+            Row row;
+            using (var doc = JsonDocument.Parse(json, DocumentOptions))
+            {
+                row = flat.Row(doc.RootElement, ordinal, parquet.BytesRead);
+            }
             yield return row;
         }
     }

@@ -200,11 +200,14 @@ existing token's is skipped.
 
 ### The corpus
 
-`--data` takes plain text and JSONL (`.jsonl` or `.json`: `{"text"}`, or `{"prompt","completion"}` with
-both fields counted), several files in order. Plain text is read in chunks of about 1 MiB, each cut just
+`--data` takes plain text, JSONL (`.jsonl` or `.json`: `{"text"}`, or `{"prompt","completion"}` with
+both fields counted) and Parquet (rows read as JSONL lines), several files in order. A file may be a
+Hugging Face dataset (`hf://datasets/owner/name…`). It is streamed from the Hub, never saved, and its files
+are recorded pinned to their commit ([hf-datasets.md](hf-datasets.md)). Plain text is read in chunks of about 1 MiB, each cut just
 after a run of hard splitters (so no hard splitter run is split); a chunk with no hard splitter is cut at
 8 MiB, which can split a piece there. `--sample-bytes n` reads at most `n` bytes as 64 KiB windows spread
-evenly through each file, each starting after a line break. The corpus hash is the first 16 hex digits of a
+evenly through each file, each starting after a line break. For a Parquet file it reads every kth row
+group, k being the file's size over its share. For a gzipped file it reads the start, up to the share. The corpus hash is the first 16 hex digits of a
 SHA-256 over the documents read; `--resume` refuses a changed corpus unless `--force`.
 
 Added tokens (system tokens, user tokens, reserved slots) found in the text are carved out first, never merged

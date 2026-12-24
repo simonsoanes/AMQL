@@ -199,6 +199,7 @@ public sealed class PersonaSession
         string run = $"persona-{command}-{DateTime.Now:yyyyMMdd-HHmmss}";
         var token = _cancel!.Token;
         PersonaUpload? upload = null;
+        string? hubToken = null;
         try
         {
             if (specPath is { Length: > 0 } && command != "profile")
@@ -226,16 +227,33 @@ public sealed class PersonaSession
             }
             if (command == "flag")
             {
-                if (data is not { Length: > 0 } || !File.Exists(data))
+                if (data is not { Length: > 0 } || !Amql.Hf.Datasets.DataFiles.Exists(data))
                 {
                     End($"{what}: choose the data file to flag");
                     return null;
                 }
+                if (Amql.Hf.Datasets.DataFiles.IsRemote(data))
+                {
+                    // The server streams the dataset from the Hub itself: its name goes, not its rows.
+                    hubToken = server.HubToken;
+                    Line($"naming {data} to {server.Label} (it streams the dataset from the Hub{(hubToken is null ? "" : ", read with your Hugging Face token")})…");
+                    var named = await client.PutPersonaDatasetAsync(run, data, hubToken, token);
+                    if (!named.Ok)
+                    {
+                        End($"{what}: {server.Label} cannot read {data}: {named.Error}" + (named.Code == "dataset_unreadable"
+                            ? " (for a gated or private dataset, turn on \"Send my Hugging Face token\" for the server, or set HF_TOKEN where it runs)" : ""));
+                        return null;
+                    }
+                    Line($"{named.Value!.Dataset}: {named.Value.Files} file(s) at {named.Value.Commit[..Math.Min(12, named.Value.Commit.Length)]}, streamed by the server, not stored");
+                }
+                else
+                {
                 var put = await client.PutPersonaInputAsync(run, data.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) ? "data.jsonl.gz" : "data.jsonl", data, token);
                 if (!put.Ok)
                 {
                     End($"{what}: {server.Label} did not take the data: {put.Error}");
                     return null;
+                }
                 }
             }
             else if (command == "profile")
@@ -246,7 +264,7 @@ public sealed class PersonaSession
                 await client.PutPersonaInputAsync(run, "profile.txt", marker, token);
             }
             string storeName = PersonaCommands.ModelName(container);
-            var started = await client.StartPersonaRunAsync(run, command, storeName, arguments, judge?.Text, judgeKey, token);
+            var started = await client.StartPersonaRunAsync(run, command, storeName, arguments, judge?.Text, judgeKey, token, hubToken);
             if (!started.Ok)
             {
                 End($"{what}: {server.Label} did not start it: {started.Error}");

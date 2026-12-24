@@ -92,10 +92,23 @@ public static class PersonaFlag
     /// scored). Both paths are refused when they lie in a folder marked extraction-only (rule 6).
     /// </summary>
     public static FlagCounts FlagFile(IPersonaModel model, string dataPath, string outPath, IReadOnlyList<FlagTrait> traits, string rows, bool proxy,
+        string promptColumn = "prompt", string replyColumn = "completion", string? systemColumn = null, Action<long>? progress = null) =>
+        FlagFiles(model, [dataPath], outPath, traits, rows, proxy, promptColumn, replyColumn, systemColumn, progress);
+
+    /// <summary>
+    /// <see cref="FlagFile"/> over several inputs in order, into one output: local files, or files of a Hugging Face
+    /// dataset, read by range as the rows go (nothing of them is written but the output). The first input's format and
+    /// columns are checked, and each is read in its own detected format.
+    /// </summary>
+    public static FlagCounts FlagFiles(IPersonaModel model, IReadOnlyList<string> dataPaths, string outPath, IReadOnlyList<FlagTrait> traits, string rows, bool proxy,
         string promptColumn = "prompt", string replyColumn = "completion", string? systemColumn = null, Action<long>? progress = null)
     {
-        ExtractionOnly.RefuseAsTrainingData(dataPath);
+        foreach (string p in dataPaths.Where(p => !Amql.Hf.Datasets.DataFiles.IsRemote(p)))
+        {
+            ExtractionOnly.RefuseAsTrainingData(p);
+        }
         ExtractionOnly.RefuseAsTrainingData(outPath);
+        string dataPath = dataPaths[0];
         var detected = DataFormat.Detect(dataPath);
         var columns = detected.Columns.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
         if (!columns.Contains(promptColumn))
@@ -116,9 +129,10 @@ public static class PersonaFlag
         if (dir is not null) Directory.CreateDirectory(dir);
         string tmp = outPath + ".tmp";
         var json = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-        using (var reader = RowReader.Open(dataPath, detected.Options))
         using (var writer = new StreamWriter(tmp, false, new UTF8Encoding(false)))
+        foreach (string path in dataPaths)
         {
+            using var reader = RowReader.Open(path, path == dataPath ? detected.Options : null);
             foreach (var row in reader)
             {
                 read++;

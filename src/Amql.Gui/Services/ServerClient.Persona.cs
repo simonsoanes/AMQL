@@ -15,9 +15,17 @@ public sealed partial class ServerClient
     public Task<ApiResult<StoredData>> PutPersonaInputAsync(string run, string relative, string file, CancellationToken cancel = default) =>
         PutFileAsync($"{PersonaRunPath(run)}/input/{string.Join('/', relative.Split('/').Select(Uri.EscapeDataString))}", file, cancel);
 
+    /// <summary><c>PUT /amql/persona-runs/{name}/dataset</c>: flag's data as a Hugging Face dataset, which the server
+    /// streams from the Hub (with <paramref name="hfToken"/> when one is sent); nothing is uploaded.</summary>
+    public async Task<ApiResult<StoredDataset>> PutPersonaDatasetAsync(string run, string dataset, string? hfToken, CancellationToken cancel = default)
+    {
+        var r = await SendJsonAsync(HttpMethod.Put, PersonaRunPath(run) + "/dataset", DatasetBody(dataset, hfToken), DatasetTimeout, cancel);
+        return r.Map(n => StoredDataset.From(n, dataset));
+    }
+
     /// <summary><c>POST /amql/persona-runs/{name}</c>: starts the action on the store's <paramref name="container"/>.</summary>
     public async Task<ApiResult<PersonaRemoteRun>> StartPersonaRunAsync(string run, string command, string container, IEnumerable<string> arguments,
-        string? judge, string? judgeKey, CancellationToken cancel = default)
+        string? judge, string? judgeKey, CancellationToken cancel = default, string? hfToken = null)
     {
         var body = new JsonObject
         {
@@ -27,6 +35,7 @@ public sealed partial class ServerClient
         };
         if (judge is { Length: > 0 }) body["judge"] = judge;
         if (judgeKey is { Length: > 0 }) body["judgeKey"] = judgeKey;
+        if (hfToken is { Length: > 0 }) body["hfToken"] = hfToken;
         var r = await SendJsonAsync(HttpMethod.Post, PersonaRunPath(run), body, ProbeTimeout, cancel);
         return r.Map(n => PersonaRemoteRun.From(n as JsonObject ?? new JsonObject()));
     }

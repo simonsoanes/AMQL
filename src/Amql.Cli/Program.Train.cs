@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Hf;
+using Amql.Hf.Datasets;
 using Amql.Inference;
 using Amql.Train;
 using Amql.Vindex3;
@@ -61,8 +62,9 @@ internal static partial class Program
     // ── data ─────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Training text as sequences: JSONL of <c>{"prompt", "completion"}</c> (only the
-    /// completion is learned) or <c>{"text"}</c> (all of it), or a plain-text file. Text
+    /// Training text as sequences: JSONL or Parquet of <c>{"prompt", "completion"}</c> (only the
+    /// completion is learned) or <c>{"text"}</c> (all of it), or a plain-text file. A Hugging Face
+    /// dataset's file is streamed, never saved. Text
     /// longer than a sequence is cut into windows that share one token, so every token
     /// is predicted once; a prompt that does not fit loses its start, never the completion.
     /// </summary>
@@ -70,15 +72,15 @@ internal static partial class Program
     {
         var result = new List<TrainSequence>();
         int cut = 0, examples = 0;
-        if (!path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) && !path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        if (!DataFiles.IsRecords(path))
         {
-            var tokens = tokenizer.EncodeToIds(File.ReadAllText(path)).ToArray();
+            var tokens = tokenizer.EncodeToIds(DataFiles.ReadAllText(path)).ToArray();
             TrainWindows(result, tokens, Enumerable.Repeat(true, tokens.Length).ToArray(), seqLen);
             summary = $"{tokens.Length:N0} tokens of text in {result.Count} windows";
             return result;
         }
         int line = 0;
-        foreach (var raw in File.ReadLines(path))
+        foreach (var raw in DataFiles.Records(path))
         {
             line++;
             if (raw.Trim().Length == 0)
@@ -186,6 +188,22 @@ internal static partial class Program
             JsonValue v => (int)v,
             _ => null,
         };
+    }
+
+    /// <summary>
+    /// <c>--data</c> and <c>--eval</c> inputs as files: local paths as given, and each Hugging Face dataset as the files
+    /// it holds, pinned to the commit read (a note on the console says how many and how large).
+    /// </summary>
+    private static List<string> ExpandData(IEnumerable<string> inputs)
+    {
+        try
+        {
+            return DataFiles.Expand(inputs, note: n => Console.Error.WriteLine(n));
+        }
+        catch (HfDatasetException e)
+        {
+            throw new CliException(e.Message);
+        }
     }
 
     private static string HashOf(params string?[] files)
@@ -522,7 +540,9 @@ internal static partial class Program
             throw new CliException("--lora-rank takes 1 to 256");
         }
         // Repeated, not comma-separated: a path may hold a comma.
-        var dataPaths = args.SkipLast(1).Select((a, i) => (a, i)).Where(p => p.a == "--data").Select(p => args[p.i + 1]).ToList();
+        // A Hugging Face dataset (hf://datasets/...) stands for its files, each pinned to the commit read, so a resume
+        // reads the same rows; they are streamed as they are read, never saved.
+        var dataPaths = ExpandData(args.SkipLast(1).Select((a, i) => (a, i)).Where(p => p.a == "--data").Select(p => args[p.i + 1]));
         bool dataMix = HasOption(args, "--data-mix");
         bool resume = HasOption(args, "--resume");
         string? latest = Trainer.LatestCheckpoint(outDir);
@@ -548,12 +568,12 @@ internal static partial class Program
             if (dataPaths.Count == 0)
             {
                 // "data" is one path (runs before several files) or the list of them, in order.
-                dataPaths = saved["data"] switch
+                dataPaths = ExpandData(saved["data"] switch
                 {
                     JsonArray list => list.Select(n => n!.GetValue<string>()).ToList(),
                     JsonValue one => [one.GetValue<string>()],
                     _ => [],
-                };
+                });
                 dataMix = saved["dataMix"]?.GetValue<bool>() == true;
             }
         }
@@ -567,7 +587,7 @@ internal static partial class Program
         }
         if (dataPaths.Count == 0)
         {
-            throw new CliException("train requires '--data <file>' (repeat it for several files, trained in that order): JSONL of {\"prompt\",\"completion\"} or {\"text\"}, or a .txt file");
+            throw new CliException("train requires '--data <file>' (repeat it for several files, trained in that order): JSONL or Parquet of {\"prompt\",\"completion\"} or {\"text\"}, a .txt file, or a Hugging Face dataset (hf://datasets/owner/name)");
         }
         var o = state.Options;
         bool onPolicy = o.Teacher is not null;
@@ -592,7 +612,7 @@ internal static partial class Program
         var classify = ClassifyTrainingFrom(args, outDir, resume, dataPaths, o);
         PersonaRefusals(args, o, streamed, classify is not null);   // --persona (Program.TrainPersona.cs)
         // Replies written only to extract a trait (docs/persona-vectors.md, rule 6) are never training data.
-        foreach (string path in dataPaths.Append(OptionValue(args, "--eval")).OfType<string>())
+        foreach (string path in dataPaths.Concat(RepeatedValues(args, "--eval")).Where(p => !DataFiles.IsRemote(p)))
         {
             try
             {
@@ -620,22 +640,32 @@ internal static partial class Program
                 : ReadTrainSequences(path, tokenizer, o.SeqLen, eos, out partSummary);
             train.AddRange(part);
             groups.Add(part.Count);
-            summaries.Add(dataPaths.Count == 1 ? partSummary : $"{Path.GetFileName(path)}: {partSummary}");
+            summaries.Add(dataPaths.Count == 1 ? partSummary : $"{DataFiles.Name(path)}: {partSummary}");
         }
         string trainSummary = string.Join("; ", summaries) +
                               (dataPaths.Count > 1 ? dataMix ? " (all files shuffled together)" : " (files in this order, each shuffled within itself)" : "");
         if (classify is not null) trainSummary = classify.Summary;
-        string? evalPath = OptionValue(args, "--eval");
-        if (resume && evalPath is null)
+        // --eval may be repeated, and may be a dataset: all its files are the evaluation set, recorded pinned.
+        var evalGiven = RepeatedValues(args, "--eval");
+        if (resume && evalGiven.Count == 0)
         {
-            evalPath = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eval"]?.GetValue<string>();
+            evalGiven = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eval"] switch
+            {
+                JsonArray list => list.Select(n => n!.GetValue<string>()).ToList(),
+                JsonValue one => [one.GetValue<string>()],
+                _ => [],
+            };
         }
-        var eval = evalPath is null ? new List<TrainSequence>()
-            : objectiveData is not null ? ReadObjectiveData(evalPath, objectiveData, eval: true, o, tokenizer, eos, out _)
-            : onPolicy ? ReadPromptSequences(evalPath, tokenizer, o.SeqLen, o.OnPolicy!.MaxNewTokens, out _)
-            : ReadTrainSequences(evalPath, tokenizer, o.SeqLen, eos, out _);
+        var evalFiles = ExpandData(evalGiven);
+        var eval = new List<TrainSequence>();
+        foreach (string evalFile in evalFiles)
+        {
+            eval.AddRange(objectiveData is not null ? ReadObjectiveData(evalFile, objectiveData, eval: true, o, tokenizer, eos, out _)
+                : onPolicy ? ReadPromptSequences(evalFile, tokenizer, o.SeqLen, o.OnPolicy!.MaxNewTokens, out _)
+                : ReadTrainSequences(evalFile, tokenizer, o.SeqLen, eos, out _));
+        }
         // One file hashes as it always did; several also record how they are ordered.
-        string dataHash = HashOf([.. dataPaths]) + "-" + o.SeqLen + (dataPaths.Count > 1 && !dataMix ? "-seq" : "");
+        string dataHash = DataFiles.Hash(dataPaths) + "-" + o.SeqLen + (dataPaths.Count > 1 && !dataMix ? "-seq" : "");
         if (classify is not null) dataHash = classify.DataHash(o.SeqLen);
         if (resume && state.DataHash != dataHash && !HasOption(args, "--force"))
         {
@@ -694,9 +724,14 @@ internal static partial class Program
             {
                 ["container"] = Path.GetFullPath(containerDir),
                 ["model"] = container.Index.Model,
-                ["data"] = dataPaths.Count == 1 ? Path.GetFullPath(dataPaths[0]) : new JsonArray(dataPaths.Select(d => (JsonNode)Path.GetFullPath(d)).ToArray()),
+                ["data"] = dataPaths.Count == 1 ? DataFiles.Full(dataPaths[0]) : new JsonArray(dataPaths.Select(d => (JsonNode)DataFiles.Full(d)).ToArray()),
                 ["dataMix"] = dataPaths.Count > 1 ? dataMix : null,
-                ["eval"] = evalPath is null ? null : Path.GetFullPath(evalPath),
+                ["eval"] = evalFiles.Count switch
+                {
+                    0 => null,
+                    1 => DataFiles.Full(evalFiles[0]),
+                    _ => new JsonArray(evalFiles.Select(e => (JsonNode)DataFiles.Full(e)).ToArray()),
+                },
                 ["eos"] = eos is not null,
                 ["tokenizerHash"] = tokenizerHash,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,

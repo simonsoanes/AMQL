@@ -325,7 +325,7 @@ internal static partial class Program
         var bans = RepeatedValues(args, "--ban").Select(TokenizerSpec.Unescape).ToList();
         var pins = RepeatedValues(args, "--pin").Select(TokenizerSpec.Unescape).ToList();
         spec.Ban = [.. spec.Ban, .. bans.Where(b => !spec.Ban.Contains(b))];
-        spec.Data = data.Select(Path.GetFullPath).ToList();
+        spec.Data = TokenizerCorpus.Files(data).Select(Amql.Hf.Datasets.DataFiles.Full).ToList();
         spec.SampleBytes = LongOptionOrNull(args, "--sample-bytes");
         TokenizerModelFacts model;
         try

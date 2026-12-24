@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Hf.Datasets;
 using Amql.Classify;
 using Amql.Train;
 
@@ -38,6 +39,12 @@ internal static partial class Program
             var text = new StringBuilder(Hash);
             foreach (var input in Inputs)
             {
+                if (DataFiles.IsRemote(input))
+                {
+                    // A dataset's file is pinned to a commit: its id and size stand for its bytes.
+                    text.Append('\n').Append(input).Append(' ').Append(DataFiles.Length(input).ToString(CultureInfo.InvariantCulture));
+                    continue;
+                }
                 var info = new FileInfo(input);
                 text.Append('\n').Append(info.Length.ToString(CultureInfo.InvariantCulture))
                     .Append(' ').Append(info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture));
@@ -176,7 +183,7 @@ internal static partial class Program
         {
             RulesPath = rulesPath,
             Rules = rules,
-            Inputs = dataPaths.Select(Path.GetFullPath).ToList(),
+            Inputs = dataPaths.Select(DataFiles.Full).ToList(),
             Folder = folder,
             Ahead = ahead,
             ServerOverride = server,

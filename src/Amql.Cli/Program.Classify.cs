@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Classify;
+using Amql.Hf.Datasets;
 
 namespace Amql.Cli;
 
@@ -63,8 +64,8 @@ internal static partial class Program
 
     private static int ClassifyDetect(string[] args, TextWriter w)
     {
-        string path = FirstPositional(args, "--rows") ?? throw new CliException("classify detect needs a data file: amql-cli classify detect <file>");
-        if (!File.Exists(path))
+        string path = FirstPositional(args, "--rows") ?? throw new CliException("classify detect needs a data file: amql-cli classify detect <file | hf://datasets/owner/name>");
+        if (!DataFiles.Exists(path))
         {
             throw new CliException($"{path}: no such file");
         }
@@ -74,7 +75,8 @@ internal static partial class Program
         {
             found = DataFormat.Detect(path, rows);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException
+                                      or NotSupportedException or HttpRequestException)
         {
             throw new CliException($"{path} cannot be read: {e.Message}");
         }
@@ -91,7 +93,7 @@ internal static partial class Program
             _ => "",
         };
         w.WriteLine($"format:    {found.Format}{layout}");
-        w.WriteLine($"sampled:   {found.Sample.Count} rows{(found.Truncated ? " (detection read the first megabyte only)" : "")}");
+        w.WriteLine($"sampled:   {found.Sample.Count} rows{(found.Truncated ? found.Format == "parquet" ? " (the file holds more)" : " (detection read the first megabyte only)" : "")}");
         w.WriteLine($"columns:   {found.Columns.Count}");
         int width = Math.Max(6, found.Columns.Select(c => c.Name.Length).DefaultIfEmpty(0).Max());
         w.WriteLine($"  {"name".PadRight(width)}  kind     filled");
@@ -252,7 +254,7 @@ internal static partial class Program
             return ExitOk;
         }
         w.WriteLine($"rules:   {rules.Name ?? "(unnamed)"} ({rules.Hash()[..12]}), {DescribeClassifier(rules)}");
-        w.WriteLine($"data:    {Path.GetFullPath(data)}, the first {routed.Count} rows");
+        w.WriteLine($"data:    {DataFiles.Full(data)}, the first {routed.Count} rows");
         w.WriteLine($"  {"row",5}  {"label",-16} {"conf.",6}  {"rule",-20} {"output",-14} record");
         foreach (var r in routed)
         {
@@ -309,7 +311,7 @@ internal static partial class Program
         {
             ["rules"] = rules.Name,
             ["rulesHash"] = rules.Hash(),
-            ["data"] = Path.GetFullPath(data),
+            ["data"] = DataFiles.Full(data),
             ["rows"] = new JsonArray(routed.Select(r => (JsonNode?)new JsonObject
             {
                 ["row"] = r.Row.Ordinal + 1,
@@ -386,6 +388,11 @@ internal static partial class Program
         ClassifyPipeline pipeline;
         try
         {
+            // A dataset's files are streamed from the Hub as the run reads them; nothing is saved but the output.
+            if (data.Any(DataFiles.IsRemote))
+            {
+                DataFiles.Expand(data, note: n => w.WriteLine($"dataset:   {n}"));
+            }
             pipeline = new ClassifyPipeline(rules, data, folder, http, ClassifyApiKey(args), new ClassifyRunOptions
             {
                 Resume = resume,
@@ -393,13 +400,13 @@ internal static partial class Program
                 Limit = limit,
             });
         }
-        catch (ClassifyException e)
+        catch (Exception e) when (e is ClassifyException or HfDatasetException)
         {
             throw new CliException(e.Message);
         }
         w.WriteLine($"rules:     {rules.Name ?? "(unnamed)"} ({rules.Hash()[..12]}), {DescribeClassifier(rules)}" +
                     (rules.Classifier.IsNone ? "" : $", {rules.Classifier.RowsPerRequest} rows a request, {rules.Classifier.Concurrency} at once"));
-        w.WriteLine($"data:      {string.Join(", ", data.Select(Path.GetFullPath))}");
+        w.WriteLine($"data:      {string.Join(", ", data.Select(DataFiles.Full))}");
         if (rules.Dedupe is { } dedupe)
         {
             w.WriteLine($"dedupe:    {DescribeDedupe(dedupe)}");

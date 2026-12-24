@@ -171,7 +171,12 @@ One file, chosen by its extension (or plain data sorted by a classifier as the r
   `--seq-len` loses its start; a completion never is cut (a completion longer than a sequence is refused).
 - **JSONL of `{"text"}`.** Every token is learned. Text longer than a sequence is cut into windows that
   share one token, so every token is predicted exactly once.
+- **Parquet** rows are read as the JSONL lines above (a `"text"` column, or `"prompt"` and `"completion"`).
 - **Anything else** is read as plain text and windowed the same way.
+
+A file may be a Hugging Face dataset, `--data hf://datasets/owner/name[?config=…&split=…]`, and so may
+`--eval`. The dataset's files are streamed from the Hub as they are read, never saved, and `run.json`
+records each one pinned to its commit so a resume reads the same bytes ([hf-datasets.md](hf-datasets.md)).
 
 `--eos` ends each example with the end-of-sequence token from `generation_config.json`, so the model
 learns to stop. `--eval` takes a file of the same kind, scored every `--eval-every` steps; the best

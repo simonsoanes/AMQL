@@ -298,13 +298,13 @@ public partial class ClassifyPage : UserControl
         }
         foreach (var file in data)
         {
-            if (!File.Exists(file))
+            if (!Amql.Hf.Datasets.DataFiles.Exists(file))
             {
                 problems.Add($"{file} does not exist.");
             }
             else if (_detected.TryGetValue(file, out var d) && d.Error is { } error)
             {
-                problems.Add($"{Path.GetFileName(file)} cannot be read: {error}");
+                problems.Add($"{Amql.Hf.Datasets.DataFiles.Display(file)} cannot be read: {error}");
             }
         }
         bool none = _editor.Rules.Classifier.IsNone;
@@ -380,14 +380,14 @@ public partial class ClassifyPage : UserControl
 
     // ── data ────────────────────────────────────────────────────────────────
 
-    private const string DataFilter = "Plain data (*.csv;*.tsv;*.jsonl;*.json;*.gz;*.txt)|*.csv;*.tsv;*.jsonl;*.json;*.gz;*.txt|All files (*.*)|*.*";
+    private const string DataFilter = "Plain data (*.csv;*.tsv;*.jsonl;*.json;*.parquet;*.gz;*.txt)|*.csv;*.tsv;*.jsonl;*.json;*.parquet;*.gz;*.txt|All files (*.*)|*.*";
 
     private void FillDataList(IReadOnlyList<string> files, int select)
     {
         DataList.Items.Clear();
         foreach (var file in files)
         {
-            DataList.Items.Add(new ListBoxItem { Content = Path.GetFileName(file), Tag = file, ToolTip = file });
+            DataList.Items.Add(new ListBoxItem { Content = Amql.Hf.Datasets.DataFiles.Display(file), Tag = file, ToolTip = file });
         }
         if (DataList.Items.Count > 0)
         {
@@ -414,6 +414,18 @@ public partial class ClassifyPage : UserControl
         {
             var files = DataFiles();
             files.AddRange(dlg.FileNames);
+            SetData(files, files.Count - 1);
+        }
+    }
+
+    /// <summary>"Dataset…": a Hugging Face dataset at the end of the list, streamed from the Hub as it is read.</summary>
+    private void OnAddDataset(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Dialogs.HfDatasetDialog("to classify") { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() == true && dlg.Spec is { } spec)
+        {
+            var files = DataFiles();
+            files.Add(spec);
             SetData(files, files.Count - 1);
         }
     }
@@ -477,7 +489,7 @@ public partial class ClassifyPage : UserControl
         var overrides = ClassifyTools.Overrides(_editor.Rules);
         foreach (var file in files.Where(f => !_detected.ContainsKey(f)).ToList())
         {
-            var result = File.Exists(file) ? await ClassifyTools.DetectAsync(file, overrides) : (null, "the file does not exist");
+            var result = Amql.Hf.Datasets.DataFiles.Exists(file) ? await ClassifyTools.DetectAsync(file, overrides) : (null, "the file does not exist");
             if (ticket != _detecting)
             {
                 return;
@@ -521,13 +533,13 @@ public partial class ClassifyPage : UserControl
         DetectText.Visibility = Visibility.Visible;
         if (d.Data is not { } data)
         {
-            DetectText.Text = $"{Path.GetFileName(path)} cannot be read: {d.Error}";
+            DetectText.Text = $"{Amql.Hf.Datasets.DataFiles.Display(path)} cannot be read: {d.Error}";
             DetectText.Foreground = (Brush)FindResource("WarnBrush");
             SampleTitle.Visibility = SampleGrid.Visibility = Visibility.Collapsed;
             return;
         }
         DetectText.ClearValue(TextBlock.ForegroundProperty);
-        DetectText.Text = (DataList.Items.Count > 1 ? Path.GetFileName(path) + ": " : "") + ClassifyText.Detection(data);
+        DetectText.Text = (DataList.Items.Count > 1 ? Amql.Hf.Datasets.DataFiles.Display(path) + ": " : "") + ClassifyText.Detection(data);
         SampleGrid.Columns.Clear();
         var names = data.Columns.Select(c => c.Name).ToList();
         for (int i = 0; i < names.Count; i++)
@@ -929,7 +941,7 @@ public partial class ClassifyPage : UserControl
         int rows = Saved.PreviewRows;
         PreviewButton.IsEnabled = false;
         PreviewText.Visibility = Visibility.Visible;
-        PreviewText.Text = $"Classifying the first {rows} rows of {Path.GetFileName(data)} with {Saved.Model} on {server.Url}…";
+        PreviewText.Text = $"Classifying the first {rows} rows of {Amql.Hf.Datasets.DataFiles.Display(data)} with {Saved.Model} on {server.Url}…";
         PreviewText.ClearValue(TextBlock.ForegroundProperty);
         try
         {
@@ -1336,7 +1348,7 @@ public partial class ClassifyPage : UserControl
         text.Children.Add(title);
         var facts = new List<string>();
         if (run.RulesName is { Length: > 0 } rules) facts.Add("rules " + rules);
-        if (run.Inputs.Count > 0) facts.Add(Path.GetFileName(run.Inputs[0].Path) + (run.Inputs.Count > 1 ? $" and {run.Inputs.Count - 1} more" : ""));
+        if (run.Inputs.Count > 0) facts.Add(Amql.Hf.Datasets.DataFiles.Display(run.Inputs[0].Path) + (run.Inputs.Count > 1 ? $" and {run.Inputs.Count - 1} more" : ""));
         if (run.Blocks.Count > 0) facts.Add($"{run.Blocks.Count:N0} blocks");
         if (run.Started is { } started) facts.Add("started " + started.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
         text.Children.Add(new TextBlock

@@ -21,7 +21,7 @@ public static partial class WebHost
     {
         app.MapGet("/api/remotes", () => Results.Json(RemoteServers.All.Select(r => new
         {
-            id = r.Settings.Id, name = r.Settings.Name, url = r.Settings.Url, label = r.Label, hasKey = r.Settings.ProtectedKey is not null,
+            id = r.Settings.Id, name = r.Settings.Name, url = r.Settings.Url, label = r.Label, hasKey = r.Settings.ProtectedKey is not null, sendHfToken = r.Settings.SendHfToken,
         }), Json));
 
         // Checks an address and key without saving anything (the connect dialog's Test).
@@ -43,17 +43,18 @@ public static partial class WebHost
             if (url is null) return Results.BadRequest(new { error = problem });
             string name = Str(b, "name"), key = Str(b, "key");
             bool clearKey = b?["clearKey"]?.GetValue<bool>() == true;
+            bool sendHfToken = b?["sendHfToken"]?.GetValue<bool>() == true;
             RemoteServer server;
             if (Str(b, "id") is { Length: > 0 } id)
             {
                 server = RemoteServers.Find(id) ?? throw new BadHttpRequestException("no such server", 404);
                 if (key.Length == 0 && !clearKey) key = server.Key ?? "";
-                OnUi(() => RemoteServers.Update(server, name, url, key));
+                OnUi(() => RemoteServers.Update(server, name, url, key, sendHfToken));
             }
             else
             {
                 server = null!;
-                OnUi(() => server = RemoteServers.Add(name, url, key));
+                OnUi(() => server = RemoteServers.Add(name, url, key, sendHfToken));
             }
             return Results.Json(new { id = server.Settings.Id }, Json);
         });

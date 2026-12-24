@@ -24,9 +24,9 @@ public static class RemoteServers
         AppSettings.Current.RemoteServers.FirstOrDefault(s => s.Id == id) is { } settings ? Get(settings) : null;
 
     /// <summary>Saves a new remote server and answers it.</summary>
-    public static RemoteServer Add(string name, string url, string key)
+    public static RemoteServer Add(string name, string url, string key, bool sendHfToken = false)
     {
-        var settings = new RemoteServerSettings();
+        var settings = new RemoteServerSettings { SendHfToken = sendHfToken };
         AppSettings.Current.RemoteServers.Add(settings);
         var server = Get(settings);
         server.Update(name, url, key);
@@ -34,8 +34,12 @@ public static class RemoteServers
         return server;
     }
 
-    public static void Update(RemoteServer server, string name, string url, string key)
+    public static void Update(RemoteServer server, string name, string url, string key, bool? sendHfToken = null)
     {
+        if (sendHfToken is { } send)
+        {
+            server.Settings.SendHfToken = send;   // saved by the Update below
+        }
         server.Update(name, url, key);
         Changed?.Invoke();
     }

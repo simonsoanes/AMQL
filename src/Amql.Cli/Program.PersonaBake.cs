@@ -294,20 +294,37 @@ internal static partial class Program
         File.WriteAllText(path, o.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }) + "\n");
     }
 
-    // persona flag <data> --spec <file> --container <dir> [--out <file.jsonl>] [--trait a,b] [--tap <id>] [--proxy]
+    // persona flag <data> [--data <more>…] --spec <file> --container <dir> [--out <file.jsonl>] [--trait a,b] [--tap <id>] [--proxy]
+    //   (<data> and each --data: a file, or a Hugging Face dataset streamed from the Hub; all are flagged into one --out)
     //   [--prompt prompt] [--reply completion] [--system <column>] [--max-tokens 96] [--force] [--think] [--effort none]
     private static int PersonaFlagCommand(string[] args)
     {
         string data = Arg(args, 0) ?? throw new CliException("persona flag requires a data file");
         string specPath = OptionValue(args, "--spec") ?? throw new CliException("--spec <file.persona.json> is required");
         string dir = OptionValue(args, "--container") ?? throw new CliException("--container <dir> is required (the model whose vectors the spec holds)");
-        if (!File.Exists(data)) throw new CliException($"no data file at {data}");
+        List<string> files;
+        try
+        {
+            files = Amql.Hf.Datasets.DataFiles.Expand([data, .. RepeatedValues(args, "--data")], n => Console.Error.WriteLine("dataset: " + n));
+        }
+        catch (Amql.Hf.Datasets.HfDatasetException e)
+        {
+            throw new CliException(e.Message);
+        }
+        if (files.FirstOrDefault(f => !Amql.Hf.Datasets.DataFiles.Exists(f)) is { } missing) throw new CliException($"no data file at {missing}");
+        if (files.Count == 0) throw new CliException($"{data} has no data files");
         string outPath = OptionValue(args, "--out") ?? DefaultFlagOut(data);
-        if (Path.GetFullPath(outPath) == Path.GetFullPath(data)) throw new CliException("--out must not be the data file itself");
+        if (files.Any(f => !Amql.Hf.Datasets.DataFiles.IsRemote(f) && Path.GetFullPath(outPath) == Path.GetFullPath(f)))
+        {
+            throw new CliException("--out must not be a data file itself");
+        }
         bool proxy = HasOption(args, "--proxy");
         try
         {
-            ExtractionOnly.RefuseAsTrainingData(data);
+            foreach (string f in files.Where(f => !Amql.Hf.Datasets.DataFiles.IsRemote(f)))
+            {
+                ExtractionOnly.RefuseAsTrainingData(f);
+            }
             ExtractionOnly.RefuseAsTrainingData(outPath);
         }
         catch (PersonaSpecException e)
@@ -352,7 +369,7 @@ internal static partial class Program
         FlagCounts counts;
         try
         {
-            counts = PersonaFlag.FlagFile(model, data, outPath, traits, spec.Rows, proxy, OptionValue(args, "--prompt") ?? "prompt",
+            counts = PersonaFlag.FlagFiles(model, files, outPath, traits, spec.Rows, proxy, OptionValue(args, "--prompt") ?? "prompt",
                 OptionValue(args, "--reply") ?? "completion", OptionValue(args, "--system"), n => { if (n % 100 == 0) Console.WriteLine($"rows: {n}"); });
         }
         catch (PersonaSpecException e)
@@ -367,6 +384,10 @@ internal static partial class Program
     /// <summary>data.jsonl → data.flagged.jsonl beside it (a .gz and the format's extension taken off first).</summary>
     private static string DefaultFlagOut(string data)
     {
+        if (Amql.Hf.Datasets.DataFiles.IsRemote(data))
+        {
+            return Amql.Hf.Datasets.DataFiles.Stem(data) + ".flagged.jsonl";   // a dataset has no folder here: the current one
+        }
         string name = Path.GetFileName(data);
         if (name.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)) name = name[..^3];
         string stem = Path.GetFileNameWithoutExtension(name);

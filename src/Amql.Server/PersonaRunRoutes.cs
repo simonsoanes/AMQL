@@ -118,6 +118,30 @@ internal static class PersonaRunRoutes
             return Results.Json(await TrainingRoutes.ReceiveInto(ctx, final), Json);
         });
 
+        // flag's data as a Hugging Face dataset: looked up now (with the client's token when it sends one), its files
+        // pinned to the commit found kept in input/data.hf, and streamed by the run from the Hub; nothing is uploaded or stored.
+        app.MapPut("/amql/persona-runs/{name}/dataset", async (HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: false);
+            if (File.Exists(Path.Combine(dir, RequestFile)))
+            {
+                throw new ApiException(409, $"run '{name}' has run: its files are what it ran with (delete it to start again)", code: "run_exists");
+            }
+            using var doc = await ManagementRoutes.Body(ctx, required: true);
+            string text = Text(doc!.RootElement, "dataset") ?? throw new ApiException(400,
+                "'dataset' names a Hugging Face dataset: hf://datasets/owner/name[@rev][/files][?config=…&split=…]", code: "invalid_argument", param: "dataset");
+            var resolved = await TrainingRoutes.ResolveDataset(doc.RootElement, text, ctx.RequestAborted);
+            using var upload = RunGates.Upload(Key(name), () => runs.IsGoing(Key(name)), name);
+            string input = Path.Combine(dir, InputFolder);
+            Directory.CreateDirectory(input);
+            foreach (string f in DataNames.Select(f => Path.Combine(input, f)).Where(File.Exists))
+            {
+                File.Delete(f);
+            }
+            File.WriteAllLines(Path.Combine(input, "data" + TrainingRoutes.DatasetExtension), resolved.Files.Select(f => f.Id));
+            return Results.Json(TrainingRoutes.DatasetAnswer(resolved), Json);
+        });
+
         app.MapPost("/amql/persona-runs/{name}", async (HttpContext ctx, string name) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: true);
@@ -131,6 +155,7 @@ internal static class PersonaRunRoutes
             var extra = CheckArguments(body, AllowedOptions[command]);
             string? judge = Judge(body);
             string? judgeKey = Text(body, "judgeKey");
+            string? hubToken = TrainingRoutes.HubToken(body);
             if (judgeKey is not null && (judgeKey.Length > 4096 || judgeKey.IndexOfAny(['\0', '\r', '\n']) >= 0))
             {
                 throw new ApiException(400, "'judgeKey' is one line of text", code: "invalid_argument", param: "judgeKey");
@@ -151,8 +176,13 @@ internal static class PersonaRunRoutes
                     args.AddRange([container, "--spec", spec!, "--out", Path.Combine(result, "persona.safetensors")]);
                     break;
                 case "flag":
-                    string data = Data(input);
-                    args.AddRange([data, "--spec", spec!, "--container", container, "--out", Path.Combine(result, "flagged.jsonl")]);
+                    // A dataset is its pinned files, streamed: the first in the data's place, the rest each a --data.
+                    var data = TrainingRoutes.DataArguments(Data(input));
+                    args.AddRange([data[0], "--spec", spec!, "--container", container, "--out", Path.Combine(result, "flagged.jsonl")]);
+                    foreach (string more in data.Skip(1))
+                    {
+                        args.AddRange(["--data", more]);
+                    }
                     break;
             }
             if (judge is not null)
@@ -197,8 +227,13 @@ internal static class PersonaRunRoutes
                 Directory.CreateDirectory(result);
                 try
                 {
-                    runs.Start(Key(name), dir, containerName, args, null, null,
-                        judgeKey is { Length: > 0 } ? new Dictionary<string, string> { ["AMQL_JUDGE_API_KEY"] = judgeKey } : null);
+                    var env = judgeKey is { Length: > 0 } ? new Dictionary<string, string> { ["AMQL_JUDGE_API_KEY"] = judgeKey } : null;
+                    if (hubToken is not null)
+                    {
+                        env ??= new Dictionary<string, string>();
+                        env["HF_TOKEN"] = env["HUGGING_FACE_HUB_TOKEN"] = hubToken;
+                    }
+                    runs.Start(Key(name), dir, containerName, args, null, null, env);
                 }
                 catch
                 {
@@ -368,17 +403,19 @@ internal static class PersonaRunRoutes
         };
     }
 
-    /// <summary>flag's data file: <c>input/data.jsonl</c> (or <c>.jsonl.gz</c>).</summary>
+    /// <summary>flag's data as the run holds it: an uploaded file, or a dataset's pinned files (<c>data.hf</c>).</summary>
+    private static readonly string[] DataNames = ["data.jsonl", "data.jsonl.gz", "data" + TrainingRoutes.DatasetExtension];
+
     private static string Data(string input)
     {
-        foreach (string f in new[] { "data.jsonl", "data.jsonl.gz" })
+        foreach (string f in DataNames)
         {
             if (File.Exists(Path.Combine(input, f)))
             {
                 return Path.Combine(input, f);
             }
         }
-        throw new ApiException(400, "flag needs its data: PUT it to …/input/data.jsonl first", code: "no_data", param: "data");
+        throw new ApiException(400, "flag needs its data: PUT it to …/input/data.jsonl, or name a dataset with PUT …/dataset, first", code: "no_data", param: "data");
     }
 
     /// <summary>What a client fetches: the files under <c>result/</c>.</summary>
