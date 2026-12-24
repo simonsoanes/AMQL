@@ -838,8 +838,10 @@ internal static partial class Program
         }
         var sw = Stopwatch.StartNew();
         // On-policy, a sequence is a prompt and the student's continuation, up to the whole sequence length.
-        // With a persona, its anchors take up to a whole sequence too.
-        int maxSeq = onPolicy || objectiveData is not null || classify is not null || o.Persona is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
+        // With a persona, its anchors take up to a whole sequence too. Otherwise the longest row the run will see,
+        // training or held out: an evaluation row may be longer than every training row.
+        int maxSeq = onPolicy || objectiveData is not null || classify is not null || o.Persona is not null ? o.SeqLen
+            : Math.Min(o.SeqLen, Math.Max(train.Max(s => s.Tokens.Length), eval.Count == 0 ? 0 : eval.Max(s => s.Tokens.Length)));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
         var nativeSettings = o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null;
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware,

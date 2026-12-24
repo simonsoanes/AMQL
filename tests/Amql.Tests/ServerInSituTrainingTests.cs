@@ -55,6 +55,25 @@ public sealed class ServerInSituTrainingTests : IDisposable
         Assert.Throws<InvalidDataException>(() => WeightPatch.Sum(a, WeightPatch.FromEntries([Entry("o", "x", 1)])));
     }
 
+    /// <summary>
+    /// A held-out row longer than every training row: the run sizes itself for it and evaluates it, where the length
+    /// was taken from the training rows alone and the first evaluation failed the run. The weights it trains are those
+    /// of the same run without the held-out rows, bit for bit.
+    /// </summary>
+    [Fact]
+    public void A_held_out_row_longer_than_every_training_row_is_evaluated()
+    {
+        string container = Container("base");
+        string data = Path.Combine(_dir.Path, "short.jsonl"), eval = Path.Combine(_dir.Path, "long.jsonl");
+        File.WriteAllLines(data, Enumerable.Range(0, 8).Select(i => new JsonObject { ["text"] = i % 2 == 0 ? "the cat sat" : "a mat and" }.ToJsonString()));
+        File.WriteAllLines(eval, [new JsonObject { ["text"] = "the cat sat on a mat and then ran off and then sat on the mat" }.ToJsonString()]);
+        string with = Path.Combine(_dir.Path, "with-eval"), without = Path.Combine(_dir.Path, "without-eval");
+        Assert.Equal(0, (int)ClassifyCli.Call("TrainRun", [typeof(string[])], [Args(container, data, with, "--eval", eval, "--eval-every", "1")])!);
+        Assert.Contains("\"eval\"", File.ReadAllText(Path.Combine(with, "train.log.jsonl")), StringComparison.Ordinal);
+        Assert.Equal(0, (int)ClassifyCli.Call("TrainRun", [typeof(string[])], [Args(container, data, without)])!);
+        Assert.Equal(File.ReadAllBytes(Path.Combine(without, "patch.safetensors")), File.ReadAllBytes(Path.Combine(with, "patch.safetensors")));
+    }
+
     private string Container(string name)
     {
         string container = Path.Combine(_dir.Path, "store", name);
