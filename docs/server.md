@@ -1010,7 +1010,8 @@ prefills only the rest.
   known by all the tokens up to its end; a block that is there already is not stored again, and the room a cache keeps
   for growth is given back. That is done where at least 4,096 tokens are shared or 256 MiB of such room is freed. The
   next turn copies the rows back into a cache of its own first, inside the device's memory; a peer can be sent one that
-  waits in blocks. The recurrent state is each conversation's own and is not shared, nor are conversations with images
+  waits in blocks. On a DGX Spark, four conversations of 25,750 tokens that share the first 23,100 went from 3.2 GB to
+  0.64 GB, in 15 to 46 ms each, and one was back in its own cache in 40 ms. The recurrent state is each conversation's own and is not shared, nor are conversations with images
   or a LoRA beside the weights, windowed caches and models split across servers. `--no-kv-share` turns it off. The log says what is shared
   (`kv: moved … to shared blocks`).
 
@@ -1161,6 +1162,15 @@ layers' cache rows and state, and the sequence is the one this server would have
   The time lost is the waiting. A peer that failed is left alone for a while, as with conversations.
 - **Which prompts:** not those with images, a LoRA of their own or a kept hidden state, nor on models that are split
   across servers, run in loops or have sliding windows. Block drafters are unaffected: the split lies below the layers they read.
+- **What it gives** (Qwen4-35B-A3B, two DGX Sparks on their direct link, time to the first token; 124K tokens: one run each):
+
+  | Prompt | One server, 16-bit | One, [4-bit](nvfp4-moe-perf.md#as-a-model-setting-2026-12-24) | Two, 16-bit | Two, 4-bit |
+  |---|---|---|---|---|
+  | 23K tokens | 10.8 s | | | 7.0 s |
+  | 31.5K | 14.4 s | 12.9 s | 9.7 s | 8.9 s |
+  | 124K | 58.5 s | 53.5 s | | 31.5 s |
+
+  With a request sent to the helper two seconds in, that request had its first token after 0.65 s, and the 23K prompt took 8.6 s.
 - **The log:** `split: read 122880 of 124100 tokens with http://…`, with the speed and the time spent waiting.
 
 Measured: two DGX Sparks over their 100 Gbit/s link moved 900 MiB of random bytes with this code in 0.4-0.5 s (1.8-2.3

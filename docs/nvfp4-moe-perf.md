@@ -596,6 +596,15 @@ Neither differs from 16-bit by more than chance (sign tests, p = 0.28 and 0.24),
 the first kind would not show in this many. The wording changes: 16-bit repeats its own text exactly, and the others give the same text
 in about half of the short replies and a fifth of the long ones.
 
+Prompt speed on a DGX Spark (tokens a second to the first token, medians of 3, arms taking turns; one run each at 124K):
+
+| Prompt | 16-bit | 4-bit experts | 4-bit everywhere |
+|---|---|---|---|
+| 4.2K tokens | 2,161 | 2,341 (+8%) | 2,470 (+14%) |
+| 16.8K | 2,229 | 2,418 (+8%) | 2,502 (+12%) |
+| 31.5K (2 runs) | 2,184 | | 2,443 (+12%) |
+| 124K | 2,119 | | 2,315 (+9%) |
+
 ## The prompt rows' router, tiled — three ways (2026-12-22)
 
 One block a row re-reads the whole router from L2 for every row: a 1,024-row
