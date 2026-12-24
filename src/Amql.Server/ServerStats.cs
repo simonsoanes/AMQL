@@ -178,7 +178,7 @@ public static class ServerStats
     }
 
     private static bool IsPoll(string path) =>
-        path.StartsWith("/amql", StringComparison.Ordinal) || path == "/health" || path == "/v1/models" ||
+        path.StartsWith("/amql", StringComparison.Ordinal) || path == McpRoutes.Path || path == "/health" || path == "/v1/models" ||
         path == "/v1/cluster" || path == "/v1/cluster/probe";
 
     private sealed class ModelCounters

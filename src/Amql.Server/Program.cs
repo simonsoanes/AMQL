@@ -1165,6 +1165,7 @@ if (vote is not null)
     Console.WriteLine($"vote:      replies that reason get {AnswerVote.Describe(vote)}, forked where the reasoning closes; the majority answer is returned");
 }
 app.Urls.Add(urls);
+Console.WriteLine($"mcp:       every operation is a tool at {McpRoutes.Path} (?groups=inference,models or ?read_only=true for fewer)");
 Console.WriteLine($"listening on {urls}{(apiKey is null ? " (no API key — requests are not authenticated)" : "")}");
 using var memoryLog = TestMemoryLog.Start();   // AMQL_TEST_MEMORY_LOG_SECONDS: a test hook, off unless set
 // A self-update successor (AMQL_BIND_RETRY) waits for the draining predecessor to release the port

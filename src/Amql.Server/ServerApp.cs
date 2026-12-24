@@ -149,6 +149,7 @@ public sealed class ResponseStore
 /// <item><c>POST /v1/chat/completions</c>, <c>POST /v1/responses</c> — OpenAI chat and
 /// Responses, streaming or not (generative decoders with a chat template).</item>
 /// <item><c>GET /v1/models</c>, <c>GET /health</c>.</item>
+/// <item><c>POST /mcp</c>: every operation as a Model Context Protocol tool (<see cref="McpRoutes"/>).</item>
 /// </list>
 /// </summary>
 public static partial class ServerApp
@@ -185,6 +186,7 @@ public static partial class ServerApp
         // a self-update hands the socket on to its successor, so keep the path first.
         SelfUpdate.NotifySocket ??= Environment.GetEnvironmentVariable("NOTIFY_SOCKET");
         builder.Services.AddSystemd();
+        McpRoutes.AddServices(builder.Services);
         // A conversation carries its images in every request, as text.
         builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 256L << 20);
         var app = builder.Build();
@@ -195,6 +197,9 @@ public static partial class ServerApp
         var nativeImages = images as NativeImageBackend;
         if (nativeImages != null) app.Lifetime.ApplicationStopped.Register(nativeImages.Dispose);
         bool AdvertiseImages() => images != null && models.Find(images.Id) == null;
+
+        // Before everything else, so an MCP tool call passes through all of what follows (docs/server.md, "MCP").
+        McpRoutes.UseMcp(app);
 
         // One line per request, whatever its path: a client calling the wrong URL shows up here.
         app.Use(async (ctx, next) =>
@@ -218,7 +223,7 @@ public static partial class ServerApp
             {
                 if (settings.ApiKey is { } key &&
                     (ctx.Request.Path.StartsWithSegments("/v1") || ctx.Request.Path.StartsWithSegments("/api") ||
-                     ctx.Request.Path.StartsWithSegments("/amql")))
+                     ctx.Request.Path.StartsWithSegments("/amql") || ctx.Request.Path.StartsWithSegments(McpRoutes.Path)))
                 {
                     string auth = ctx.Request.Headers.Authorization.ToString();
                     if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
@@ -227,6 +232,7 @@ public static partial class ServerApp
                         throw new ApiException(401, "Incorrect API key provided.", "invalid_request_error", "invalid_api_key");
                     }
                 }
+                McpRoutes.CheckOrigin(ctx, settings);
                 await next(ctx);
             }
             catch (ApiException e) when (!ctx.Response.HasStarted)
@@ -349,6 +355,7 @@ public static partial class ServerApp
         app.MapPost("/v1/chat/completions", (HttpContext ctx) => ChatCompletions(ctx, models, settings));
         var responses = new ResponseStore();
         app.MapPost("/v1/responses", (HttpContext ctx) => Responses(ctx, models, settings, responses));
+        McpRoutes.Map(app);
         return app;
     }
 
