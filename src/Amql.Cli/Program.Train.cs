@@ -1124,7 +1124,7 @@ internal static partial class Program
             {
                 final = trainer.Run(pause);
                 if (model.FrozenLayers > 0)
-                    Console.WriteLine($"frozen:    {model.FrozenLayers} lower layers, {model.FrozenHits} batch cache hits");
+                    Console.WriteLine($"frozen:    {model.FrozenLayers} lower layers, {model.FrozenHits} example cache hits");
             }
             catch (Amql.Inference.Distributed.TpException e) when (nodes is not null || replicas is not null)
             {
