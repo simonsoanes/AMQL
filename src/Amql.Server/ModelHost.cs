@@ -2986,6 +2986,10 @@ internal sealed partial class BatchScheduler : IDisposable
 
     // Set (in the device turn) when the weights were replaced: the batch thread then drops what it kept.
     private volatile bool _weightsChanged;
+    private long _notKeptAfterSwap;
+
+    /// <summary>Replies that were under way at a weight swap, whose sequences were therefore not kept (for tests and status).</summary>
+    internal long NotKeptAfterSwap => Interlocked.Read(ref _notKeptAfterSwap);
     private readonly List<IDisposable> _retired = new();
 
     /// <summary>Why the engine's weights cannot be swapped in place, or null.</summary>
@@ -3028,7 +3032,7 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             using (prepared)
             {
-                var held = Device(() =>
+                var held = WeightTurn(() =>
                 {
                     var took = _engine.ApplyPatch(prepared);
                     _engine.RefreshVision(store);
@@ -3070,7 +3074,7 @@ internal sealed partial class BatchScheduler : IDisposable
         }
         try
         {
-            var held = Device(() =>
+            var held = WeightTurn(() =>
             {
                 var took = staged is not null ? _engine.ApplyWeights(staged) : _engine.OverwriteWeights(weights);
                 _engine.RefreshVision(store);
@@ -3093,7 +3097,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private WeightSwap SwapAcrossNodes(WeightLoader weights, Action? applied)
     {
         using var prepared = _engine.PrepareClusterPatch(weights);
-        var held = Device(() =>
+        var held = WeightTurn(() =>
         {
             var took = _engine.ApplyClusterPatch(prepared);
             _weightsChanged = true;
@@ -3115,6 +3119,15 @@ internal sealed partial class BatchScheduler : IDisposable
         foreach (var seq in _free.ToList())
         {
             Evict(seq, "the weights changed", page: false);
+        }
+        // What is left are the sequences of replies under way: they go on, from their next token with the new weights,
+        // over rows the old weights computed. Such a sequence is not kept when its reply ends (Return keeps only
+        // what is in this table), or a later request for the same conversation would go on from those rows.
+        if (_held.Count > 0)
+        {
+            _log?.Invoke($"weights replaced in place: {_held.Count} repl{(_held.Count == 1 ? "y" : "ies")} under way will not be kept for reuse");
+            Interlocked.Add(ref _notKeptAfterSwap, _held.Count);
+            _held.Clear();
         }
         // The disk tiers hold states of the old weights under the old container's key: off until the model is loaded again.
         if (_store is { } pages)

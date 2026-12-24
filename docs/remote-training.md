@@ -157,7 +157,8 @@ When the run finishes with `apply: "memory"`, its patch goes into the served wei
 
 - **A swap, preferred.** On a model served by the batch scheduler (a GPU), the new weights are built beside the old
   ones when the device has room and copied over between two steps, as a LoRA change is. Requests go on, from their
-  next token with the trained weights. The device is held only for the copy, unless there is no room beside: then
+  next token with the trained weights; what such a reply leaves is not kept for the conversation's next request,
+  which reads its prompt afresh. The device is held only for the copy, unless there is no room beside: then
   they are built over the old ones, holding the device for the build.
   The trained weights are held on the device in the form the model's own are: a matrix stored as BF16 is rounded
   to BF16 once its trained change is added, as under a LoRA, so every device buffer keeps its size. (The run's

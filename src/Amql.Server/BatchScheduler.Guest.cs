@@ -29,6 +29,7 @@ internal sealed partial class BatchScheduler
     private int _guestsWaiting;
     private long _guestTurns, _iterations, _trainingTicks;
     private volatile bool _busy;
+    private volatile int _iterationOwner;   // the thread that holds the iteration lock (0: none), so a turn inside a turn does not wait for itself
     private List<Job>? _running;   // the batch loop's active replies, read by a guest only while it holds the iteration lock
 
     /// <summary>The longest one side waits for the other before it goes on anyway (a guard, never the rule).</summary>
@@ -107,6 +108,26 @@ internal sealed partial class BatchScheduler
         return freed;
     }
 
+    /// <summary>
+    /// The turn in which new weights go into the engine: under the iteration lock as a guest's is, then the device
+    /// gate. The gate alone keeps the batch thread's device calls out, but between two of them it goes on choosing
+    /// kept sequences and returning finished ones, and a swap that landed there let a request just being admitted go
+    /// on from a kept state of the old weights. Between two iterations nothing is being admitted or returned, and the
+    /// batch thread drops what it kept (<see cref="DropAfterWeightSwap"/>) before it does either again. A caller that
+    /// holds the iteration lock already (a guest's turn) runs it there; a scheduler that has stopped has no batch
+    /// thread to keep out.
+    /// </summary>
+    private T WeightTurn<T>(Func<T> put)
+    {
+        if (_iterationOwner == Environment.CurrentManagedThreadId || _waiting.IsAddingCompleted)
+        {
+            return Device(put);
+        }
+        T result = default!;
+        Guest(() => result = Device(put), 1.0);
+        return result;
+    }
+
     // A guest's turn: work (which takes the device gate itself, around each device call) under the iteration lock.
     private void Guest(Action work, double share)
     {
@@ -131,11 +152,13 @@ internal sealed partial class BatchScheduler
         var took = System.Diagnostics.Stopwatch.StartNew();
         try
         {
+            _iterationOwner = Environment.CurrentManagedThreadId;
             DetachReplies();
             work();
         }
         finally
         {
+            _iterationOwner = 0;
             _iteration.Release();
             lock (_turns)
             {
@@ -204,12 +227,14 @@ internal sealed partial class BatchScheduler
             }
         }
         _iteration.Wait();
+        _iterationOwner = Environment.CurrentManagedThreadId;
     }
 
     // The batch thread, after an iteration: whether it still has replies running; one more iteration counted.
     private void ExitIteration(bool running)
     {
         _busy = running;
+        _iterationOwner = 0;
         _iteration.Release();
         lock (_turns)
         {
@@ -222,6 +247,7 @@ internal sealed partial class BatchScheduler
     private bool TakeIdle(out Job job, int timeout)
     {
         _busy = false;
+        _iterationOwner = 0;
         _iteration.Release();
         try
         {

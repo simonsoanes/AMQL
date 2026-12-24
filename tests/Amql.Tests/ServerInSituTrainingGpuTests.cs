@@ -361,6 +361,63 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
         Assert.Equal(before, await Replies(s));
     }
 
+    // ── a reply under way when the weights change ─────────────────────────────
+
+    /// <summary>
+    /// A reply under way when the weights change goes on, from its next token with the new weights, over rows the old
+    /// weights computed. What it leaves is not kept: the same conversation asked again answers as the model did
+    /// before it was trained, where it used to go on from rows of the trained weights.
+    /// </summary>
+    [Fact]
+    public async Task A_reply_under_way_when_the_weights_change_is_not_kept_for_the_next_request()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Container("base", bf16: true));
+        const string prompt = "the cat";
+        var (_, before) = await Chat(s, prompt, 12);
+        int underWay = 0, differed = 0;
+        for (int round = 0; round < 6; round++)
+        {
+            var info = await Train(s, "r" + round, Arguments(6));
+            Assert.True((bool)info["applied"]!["applied"]!, info["applied"]!.ToJsonString());
+            await Task.Delay(1200);   // idle: what the old weights left has gone
+            differed += (await Chat(s, "12+34=", 12)).Text is var _ && (await Chat(s, prompt, 12)).Text != before ? 1 : 0;
+            await Task.Delay(1200);   // and what those two left
+
+            // Several long replies to the prompt, streamed; the trained weights are taken out while they are written.
+            var replies = Enumerable.Range(0, 4).Select(async _ =>
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/chat/completions")
+                {
+                    Content = Body(new JsonObject
+                    {
+                        ["model"] = "m", ["max_tokens"] = 400, ["temperature"] = 0, ["stream"] = true,
+                        ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = prompt }),
+                    }),
+                };
+                using var reply = await s.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.OK, reply.StatusCode);
+                using var reader = new StreamReader(await reply.Content.ReadAsStreamAsync());
+                string rest = await reader.ReadToEndAsync();
+                Assert.Contains("[DONE]", rest);
+            }).ToList();
+            await Task.Delay(3);
+            long kept = s.Host.Generator!.Batch!.NotKeptAfterSwap;
+            var (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+            Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
+            await Task.WhenAll(replies);
+            // The next request finds out whether any was under way (the batch thread drops what it kept before it admits).
+            var (_, after) = await Chat(s, prompt, 12);
+            underWay += s.Host.Generator!.Batch!.NotKeptAfterSwap > kept ? 1 : 0;
+            Assert.Equal(before, after);
+        }
+        Assert.True(differed > 0, "training never changed the reply: the test showed nothing");
+        Assert.True(underWay > 0, "no reply was under way when the weights changed: the test showed nothing");
+    }
+
     // ── serving goes on while the trainer runs ────────────────────────────────
 
     /// <summary>Requests of varied lengths to the model, several at once, until <paramref name="stop"/>: how many
