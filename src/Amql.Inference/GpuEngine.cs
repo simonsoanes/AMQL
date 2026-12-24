@@ -205,7 +205,7 @@ public sealed partial class GpuEngine : IDisposable
     /// <param name="adopt">With <see cref="WeightBuild.Adopt"/>: the device memory the weights are written into,
     /// in the order the build allocates it, instead of allocating its own.</param>
     private GpuEngine(ComponentOpPlan plan, WeightLoader weights, ShardRole? shard, WeightBuild build,
-        IReadOnlyList<(IntPtr Ptr, long Bytes)>? adopt)
+        IReadOnlyList<(IntPtr Ptr, long Bytes)>? adopt, GpuEngine? previous = null)
     {
         _plan = plan;
         _shard = shard;
@@ -216,6 +216,7 @@ public sealed partial class GpuEngine : IDisposable
         _recordingWeights = true;
         try
         {
+            if (previous is not null) StartGeneration(previous, weights);
             BeginDeferredReads();
             if (build == WeightBuild.Replay)
             {
@@ -323,6 +324,8 @@ public sealed partial class GpuEngine : IDisposable
             PlaceExpertStacks();
             FinishDeferredReads();
             PlaceNgramTables();
+            _parentWeights = null;
+            _changedWeights = null;
             _recordingWeights = false;
             CapDenseCache();
             StopProbing(weights);
@@ -685,7 +688,10 @@ public sealed partial class GpuEngine : IDisposable
 
     /// <summary>The engine for this plan, or null with the reason it cannot
     /// run it. Building uploads every weight.</summary>
-    public static GpuEngine? TryCreate(ComponentOpPlan plan, WeightLoader weights, out string? reason)
+    public static GpuEngine? TryCreate(ComponentOpPlan plan, WeightLoader weights, out string? reason) =>
+        TryCreate(plan, weights, out reason, null);
+
+    internal static GpuEngine? TryCreate(ComponentOpPlan plan, WeightLoader weights, out string? reason, GpuEngine? previous)
     {
         reason = Unsupported(plan);
         if (reason is not null)
@@ -697,7 +703,7 @@ public sealed partial class GpuEngine : IDisposable
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
             bool timed = Timing || Environment.GetEnvironmentVariable("AMQL_LOAD_TIMING") is "1";
             double since = timed ? (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalSeconds : 0;
-            var engine = new GpuEngine(plan, weights);
+            var engine = new GpuEngine(plan, weights, null, WeightBuild.Serving, null, previous);
             foreach (var placed in engine.NgramPlacements)
             {
                 Console.Error.WriteLine($"gpu: n-gram table in {placed}");
@@ -5476,7 +5482,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             return;   // adopted memory: the serving engine's, never freed here
         }
-        Native.amqe_free(ptr);
+        ReleaseAllocation(ptr);
     }
 
     private static void Check(int status, string what)
@@ -5628,7 +5634,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         foreach (var ptr in _allocations)
         {
-            Native.amqe_free(ptr);
+            ReleaseAllocation(ptr);
         }
         _allocations.Clear();
         ReleaseGrams();

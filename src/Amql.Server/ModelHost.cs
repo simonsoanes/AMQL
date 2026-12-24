@@ -229,10 +229,31 @@ public sealed partial class ModelHost : IDisposable
     /// under their patch; here they are read again for the model's list and its fingerprint.</param>
     public static ModelHost Load(string id, string path, IReadOnlyList<string>? adapters = null, ModelDefaults? defaults = null, string? kvDir = null,
         ContextExtension? context = null, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions = null,
-        IReadOnlyList<LoraSpec>? loras = null, TrainedWeights? trained = null)
+        IReadOnlyList<LoraSpec>? loras = null, TrainedWeights? trained = null) =>
+        LoadGeneration(id, path, adapters, defaults, kvDir, context, sessions, loras, trained, null);
+
+    private static ModelHost LoadGeneration(string id, string path, IReadOnlyList<string>? adapters, ModelDefaults? defaults,
+        string? kvDir, ContextExtension? context, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions,
+        IReadOnlyList<LoraSpec>? loras, TrainedWeights? trained, GpuEngine? previousEngine)
     {
         bool distributed = sessions is not null;
-        var host = LoadEngines(id, path, adapters, context, sessions, loras, distributed ? null : trained);
+        var host = LoadEngines(id, path, adapters, context, sessions, loras, distributed ? null : trained, previousEngine);
+        try
+        {
+            return ConfigureHost(host, id, path, adapters, defaults, kvDir, context, distributed, loras,
+                persistent: previousEngine is null && trained is null);
+        }
+        catch
+        {
+            host.Dispose();
+            throw;
+        }
+    }
+
+    private static ModelHost ConfigureHost(ModelHost host, string id, string path, IReadOnlyList<string>? adapters,
+        ModelDefaults? defaults, string? kvDir, ContextExtension? context, bool distributed, IReadOnlyList<LoraSpec>? loras,
+        bool persistent)
+    {
         void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {id}: {line}");
         var library = host.Generator is { } g
             ? new NGramLibrary(path, TokenizerFingerprint(g.Tokenizer), Log)
@@ -243,7 +264,7 @@ public sealed partial class ModelHost : IDisposable
             // A distributed engine's saved state is a record here and each node's part on that node's
             // own disk (docs/tensor-parallel.md, "KV paging across nodes"); its geometry names the
             // cluster's formation, so records of an earlier formation are deleted as stale at load.
-            var store = paging.DiskDir is { } dir
+            var store = persistent && paging.DiskDir is { } dir
                 ? new KvPageStore(dir, KvPageStore.Fingerprint(path, batch.MarkGeometry + LoraKey(loras)), paging.DiskBudget, paging.ExpireSeconds, Log)
                 : null;
             batch.Configure(paging, store, Log);
@@ -263,7 +284,7 @@ public sealed partial class ModelHost : IDisposable
                                : $"prompt state pages out to {store.Folder} after {paging.IdleFor(disk: true):F0} s idle ") +
                                $"(up to {paging.DiskBudget / (1024.0 * 1024 * 1024):F1} GiB, deleted after {paging.ExpireSeconds:F0} s)");
             }
-            if (OpenPrefixStore(id, path, batch, adapters, paging, LoraKey(loras), distributed, Log) is { } prefixNote && host.Notes is List<string> prefixNotes)
+            if (persistent && OpenPrefixStore(id, path, batch, adapters, paging, LoraKey(loras), distributed, Log) is { } prefixNote && host.Notes is List<string> prefixNotes)
             {
                 prefixNotes.Add(prefixNote);
             }
@@ -355,7 +376,7 @@ public sealed partial class ModelHost : IDisposable
     }
 
     private static ModelHost LoadEngines(string id, string path, IReadOnlyList<string>? adapters, ContextExtension? context,
-        Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions, IReadOnlyList<LoraSpec>? loraSpecs, TrainedWeights? trained = null)
+        Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions, IReadOnlyList<LoraSpec>? loraSpecs, TrainedWeights? trained, GpuEngine? previousEngine)
     {
         var loras = (loraSpecs ?? []).Select(l => (LoraAdapter.Load(l.Path, TextGenerator.LiveAdapterName(l.Path)), l.Weight)).ToList();
         WeightPatch? patch = null;
@@ -368,6 +389,9 @@ public sealed partial class ModelHost : IDisposable
         }
         DecodeSession Session(ComponentOpPlan plan, OperandStore store) => sessions?.Invoke(plan, store) ?? new DecodeSession(plan, store, patch);
         var container = Vindex3Container.Open(path, context);
+        OperandStore? openingStore = null;
+        DecodeSession? openingSession = null;
+        TextGenerator? openingGenerator = null;
         var notes = new List<string>(container.ContextNotes);
         try
         {
@@ -471,7 +495,7 @@ public sealed partial class ModelHost : IDisposable
                 return new ModelHost(id, path, container, null, null, null, null, null, notes);
             }
             var tokenizer = HfTokenizer.FromTokenizerFile(tokenizerPath);
-            var store = container.CreateOperandStore();
+            var store = openingStore = container.CreateOperandStore();
             ComponentOpPlan plan;
             try
             {
@@ -551,9 +575,10 @@ public sealed partial class ModelHost : IDisposable
             var prior = tokenizer.AddedTokenId("<|im_start|>") is { } start && tokenizer.AddedTokenId("<|im_end|>") is { } end
                 ? ChatPrior.ForChatMl(t => tokenizer.EncodeToIds(t), ids => tokenizer.DecodeText(ids, skipSpecialTokens: false), start, end)
                 : null;
-            var session = Session(plan, store);
+            var session = openingSession = Session(plan, store);
             ApplyCap(session, plan, sessions is not null, notes);   // --cap: before the generator opens the device engine
-            var generator = new TextGenerator(session, loaded, prior, tokenizer, template,
+            if (previousEngine is not null) session.OpenGeneration(previousEngine);
+            var generator = openingGenerator = new TextGenerator(session, loaded, prior, tokenizer, template,
                 StopTokens.Resolve(path, tokenizer, template), (int)(surface?.ContextLength ?? int.MaxValue), loadedDirs);
             if (sessions is not null)
             {
@@ -591,6 +616,9 @@ public sealed partial class ModelHost : IDisposable
         }
         catch
         {
+            if (openingGenerator is not null) openingGenerator.Dispose();
+            else openingSession?.Dispose();
+            openingStore?.Dispose();
             container.Dispose();
             throw;
         }
@@ -3050,6 +3078,8 @@ internal sealed partial class BatchScheduler : IDisposable
     /// (<see cref="WeightsMixedException"/>).</para>
     public WeightSwap SwapWeights(WeightLoader weights, OperandStore store, Action? applied = null, bool overwrite = true)
     {
+        if (_engine.SharesLiveWeights)
+            throw new ApiException(409, "The previous generation still has readers.", code: "generation_busy");
         if (FrozenBorrowed)
             throw new ApiException(409, "Training is using frozen weights. Retry after the run pauses or finishes.", code: "training_busy");
         using var publishing = Governor.Hold(GpuHold.Publication, 0);   // batch work waits until the weights are in place
@@ -3197,6 +3227,8 @@ internal sealed partial class BatchScheduler : IDisposable
     }
 
     // On the batch thread: kept states were computed with the old weights.
+    internal void RetirePromptStates() => WeightTurn(() => { DropAfterWeightSwap(); return 0; });
+
     private void DropAfterWeightSwap()
     {
         if (!_weightsChanged)

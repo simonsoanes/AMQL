@@ -167,11 +167,13 @@ process, so it trains in a process of its own over `container`), a model that is
 
 When the run finishes with `apply: "memory"`, its patch goes into the served weights:
 
-- **A swap, preferred.** On a model served by the batch scheduler (a GPU), the new weights are built beside the old
-  ones when the device has room and copied over between two steps, as a LoRA change is. Requests go on, from their
-  next token with the trained weights; what such a reply leaves is not kept for the conversation's next request,
-  which reads its prompt afresh. The device is held only for the copy, unless there is no room beside: then
-  they are built over the old ones, holding the device for the build.
+- **Overlapping generations.** With active requests and sufficient GPU memory, a compatible local batch engine
+  shares unchanged device matrices with a second engine. Existing requests finish on the old host. New requests
+  acquire the new host after publication. Each host owns its KV, speculative state and graph captures. The old
+  engine retires when its last request ends. Disk KV and prefix stores stay disabled on the new host because
+  their keys omit the trained patch. The run reports `mode: "generation"` and `shared_weight_bytes`.
+- **An exclusive swap.** Without overlap, the server pauses admission and waits up to five minutes for existing
+  requests to finish. It then patches or replaces the buffers and drops old prompt states before admitting work.
   The trained weights are held on the device in the form the model's own are: a matrix stored as BF16 is rounded
   to BF16 once its trained change is added, as under a LoRA, so every device buffer keeps its size. (The run's
   `patch.safetensors` stays exact f32.)
@@ -194,7 +196,7 @@ When the run finishes with `apply: "memory"`, its patch goes into the served wei
 
 The weights must not have changed since the run started, by a LoRA change, a container update or another run
 applied first. Otherwise nothing is applied (`weights_changed`), and the patch stays in the run. `<run>/applied.json`
-and the run's `applied` say what happened: `{ applied, mode: "patched"|"staged"|"overwritten"|"reloaded", held_ms,
+and the run's `applied` report `{ applied, mode: "generation"|"patched"|"staged"|"overwritten"|"reloaded", held_ms,
 tensors, not_swapped?, reason?, code? }`. `RunInfo` also gains `over` and `apply`, and `container` names the model's container.
 
 The trained weights are kept as a patch over the container, beside the LoRAs; a later LoRA change keeps them. The
@@ -202,6 +204,11 @@ model's fingerprint changes with them, and an unload (for being idle, say) and t
 server restart loses them, as does a container update, which brings new weights. A second run over the model
 trains from them, and its result replaces the tensors it trained. `DELETE /amql/models/{id}/trained` takes them
 out.
+
+**Rollback.** `GET /amql/models/{id}/trained` returns `generation` and `previous_generation`. Managers can
+`POST /amql/models/{id}/trained/rollback` to exchange them, including a return to the untrained base.
+Use `?reload=true` to allow a GPU reload. Only one previous patch is retained in host memory.
+An unload or a changed fingerprint can make rollback unavailable (409 `no_previous_generation`).
 
 **Saving them to the container**: `POST /amql/containers/{name}/fold` with `{"model": "<id>", "trained": true}`
 writes them into a staged update of the container. Adapters may be named with them; see server.md, "Folding

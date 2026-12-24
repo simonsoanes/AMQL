@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Amql.Tests" />
+    <InternalsVisibleTo Include="amql-server" />
   </ItemGroup>
 
   <!-- The locally built NVIDIA backend (native/amql_cuda, gitignored) beside the

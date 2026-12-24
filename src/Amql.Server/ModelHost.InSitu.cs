@@ -176,7 +176,7 @@ public sealed partial class ModelHost
     {
         lock (_hotLock)
         {
-            if (Disposed)
+            if (Disposed || _publishing)
             {
                 throw new ApiException(409, $"{Id} is being unloaded", code: "model_not_loaded", param: "over");
             }
@@ -271,7 +271,7 @@ public sealed partial class ModelHost
     /// <summary>The fingerprint's adapter list: the LoRAs, and the trained weights as one more (by run and patch).</summary>
     private static IEnumerable<(string Name, string? Sha256, double Weight)> Prints(List<(LoraAdapter Adapter, double Weight)> loras, WeightPatch? trained, string? run) =>
         loras.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight))
-            .Concat(trained is null ? [] : [("trained:" + run, (string?)("patch-" + trained.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)), 1.0)]);
+            .Concat(trained is null ? [] : [("trained:" + run, (string?)trained.ContentId, 1.0)]);
 
     /// <summary>
     /// Puts a run's result in place of the served weights: <paramref name="trained"/> is what the run wrote, measured

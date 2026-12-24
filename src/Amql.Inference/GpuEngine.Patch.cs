@@ -21,10 +21,15 @@ namespace Amql.Inference;
 public sealed partial class GpuEngine
 {
     /// <summary>One leaf call of the weight build: what it read, what it allocated, and how to build it again.</summary>
-    private sealed class WeightScope(Func<GpuEngine, WeightLoader, DeviceMatrix> build, HashSet<OperandRef> reads)
+    private sealed class WeightScope(Func<GpuEngine, WeightLoader, DeviceMatrix> build, OperandRef[] inputs)
     {
         internal Func<GpuEngine, WeightLoader, DeviceMatrix> Build { get; } = build;
-        internal HashSet<OperandRef> Reads { get; } = reads;
+        internal OperandRef[] Inputs { get; } = inputs;
+        internal HashSet<OperandRef> Reads { get; } = new(inputs);
+        internal DeviceMatrix? Matrix { get; set; }
+        internal GpuWeightFormat? StackFormat { get; init; }
+        internal int Fp4Count;
+        internal long Fp4Size;
         internal List<(IntPtr Ptr, long Bytes)> Allocs { get; } = new();
         internal DeviceMatrixView Result { get; set; }
         internal IReadOnlyList<(OperandRef Operand, int Rows)>? ExpertRows { get; set; }
@@ -63,12 +68,17 @@ public sealed partial class GpuEngine
         {
             return build(this, weights);   // not building weights, or inside another leaf (a stack's concat): its scope's
         }
-        var scope = new WeightScope(build, new HashSet<OperandRef>(operands));
+        var scope = new WeightScope(build, operands.ToArray()) { StackFormat = _stackFormat };
+        int count = Fp4Matrices;
+        long size = Fp4Bytes;
         _openScope = scope;
         DeviceMatrix made;
         try
         {
-            made = build(this, weights);
+            made = ShareLeaf(scope) ?? build(this, weights);
+            scope.Matrix = made;
+            scope.Fp4Count = Fp4Matrices - count;
+            scope.Fp4Size = Fp4Bytes - size;
             scope.Result = ViewOf(made);
         }
         finally
@@ -272,6 +282,7 @@ public sealed partial class GpuEngine
     /// </summary>
     public TimeSpan ApplyPatch(PreparedPatch prepared)
     {
+        if (SharesLiveWeights) throw new InvalidOperationException("Shared weights are immutable.");
         var started = Stopwatch.StartNew();
         if (prepared.Copies.Count > 0)
         {

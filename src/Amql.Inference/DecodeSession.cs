@@ -241,6 +241,10 @@ public sealed class DecodeSession : IDisposable
     /// same uploaded weights, and can step together in one batch.</summary>
     public GpuEngine? DeviceEngine() => Gpu();
 
+    /// <summary>Build a new generation over the same base model. The caller
+    /// pins the previous engine and excludes changes during construction.</summary>
+    internal GpuEngine? OpenGeneration(GpuEngine previous) => Gpu(previous);
+
     /// <summary>The weights the session reads (and its device engine was built from).</summary>
     public WeightLoader Weights => _runtime.Weights;
 
@@ -256,7 +260,7 @@ public sealed class DecodeSession : IDisposable
     /// managed path: no CUDA device, <c>AMQL_GPU_ENGINE=0</c>, a compact
     /// working set (MXFP4, disk), a plan the engine does not cover, or a trace,
     /// capture or patch on the runtime, which only the managed path has.</summary>
-    private GpuEngine? Gpu()
+    private GpuEngine? Gpu(GpuEngine? previous = null)
     {
         if (_runtime.HasObservers)
         {
@@ -281,7 +285,7 @@ public sealed class DecodeSession : IDisposable
             GpuRefusal = EngineRefusal();
             if (GpuRefusal is null)
             {
-                _gpu = GpuEngine.TryCreate(_runtime.Plan, _runtime.Weights, out var reason);
+                _gpu = GpuEngine.TryCreate(_runtime.Plan, _runtime.Weights, out var reason, previous);
                 GpuRefusal = reason;
             }
             _gpuRefused = _gpu is null;

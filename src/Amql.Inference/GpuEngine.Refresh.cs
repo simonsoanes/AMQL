@@ -59,6 +59,7 @@ public sealed partial class GpuEngine
     // still change device buffers beside expert stacks in host memory: those have no buffers in their
     // leaf, so a change that reaches them is refused there.
     private string? BufferRefusal =>
+        SharesLiveWeights ? "another generation still reads these weights" :
         _shard is not null ? "a node of a distributed model (its slices are the cluster's)"
         : _disposed ? "the engine is disposed"
         : _weightAllocations.Count == 0 ? "the engine recorded no weight buffers"
@@ -132,6 +133,7 @@ public sealed partial class GpuEngine
     /// step on every kernel reads them. Call it between steps (the device turn): nothing may run on this engine meanwhile.</summary>
     public TimeSpan ApplyWeights(StagedWeights staged)
     {
+        if (SharesLiveWeights) throw new InvalidOperationException("Shared weights are immutable.");
         var started = Stopwatch.StartNew();
         var shadow = staged.Shadow;
         CheckLayout(shadow._weightAllocations);

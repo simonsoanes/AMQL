@@ -67,6 +67,34 @@ public sealed class WeightPatch
     /// that load the same tensor unpatched (or under another patch).</summary>
     public long Id { get; } = Interlocked.Increment(ref s_nextId);
 
+    private string? _contentId;
+    public string ContentId => _contentId ??= HashContent();
+
+    private string HashContent()
+    {
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        void Add(ReadOnlySpan<byte> bytes)
+        {
+            hash.AppendData(BitConverter.GetBytes(bytes.Length));
+            hash.AppendData(bytes);
+        }
+        Add(BitConverter.GetBytes(KeepStoredPrecision));
+        foreach (var entry in Entries.OrderBy(e => e.Key, StringComparer.Ordinal))
+        {
+            Add(System.Text.Encoding.UTF8.GetBytes(entry.Key));
+            Add(System.Runtime.InteropServices.MemoryMarshal.AsBytes(entry.Shape.AsSpan()));
+            Add(BitConverter.GetBytes(entry.Native is not null));
+            if (entry.Native is { } native)
+            {
+                Add(BitConverter.GetBytes(native.Global));
+                Add(native.Codes);
+                Add(native.Scales);
+            }
+            else Add(System.Runtime.InteropServices.MemoryMarshal.AsBytes(entry.Delta.AsSpan()));
+        }
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
     private WeightPatch(IEnumerable<WeightPatchEntry> entries, string? model)
     {
         Model = model;

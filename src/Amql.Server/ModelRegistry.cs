@@ -148,6 +148,8 @@ public sealed class ServedModel
 
     /// <summary>Requests holding it now.</summary>
     public int InFlight { get; internal set; }
+    internal ModelHost? Retired;
+    internal int RetiredReaders;
 
     /// <summary>Its container is a micromodel (<see cref="MicroModelContainer"/>): loading it opens it in the registry's
     /// <see cref="ModelRegistry.MicroHost"/>, and the inference endpoints refuse it.
@@ -248,7 +250,7 @@ public sealed class ModelLease : IDisposable
     {
         if (Interlocked.Exchange(ref _released, 1) == 0)
         {
-            _registry.Release(Model);
+            _registry.Release(Model, Host);
         }
     }
 }
@@ -798,7 +800,7 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
                 {
                     m.Held = null;
                 }
-                if (drained is not null && ReferenceEquals(m.Drained, drained))
+                if (m.State == ModelState.Loaded && drained is not null && ReferenceEquals(m.Drained, drained))
                 {
                     m.Drained = null;
                 }
@@ -1096,9 +1098,26 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         }
     }
 
-    internal void Release(ServedModel m)
+    internal void Release(ServedModel m, ModelHost host)
     {
         lock (m.Sync)
+        {
+            if (!ReferenceEquals(m.Retired, host) || --m.RetiredReaders != 0)
+            {
+                Finish();
+                return;
+            }
+        }
+        // Keep this lease counted until teardown completes so unload waits too.
+        try { host.Dispose(); }
+        catch (Exception ex) { ServerApp.Log($"retiring {m.Id}: {ex.Message}"); }
+        lock (m.Sync)
+        {
+            m.Retired = null;
+            Finish();
+        }
+
+        void Finish()
         {
             m.InFlight--;
             m.LastUsedUtc = DateTime.UtcNow;
@@ -1561,7 +1580,9 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
     private void BeginUnload(ServedModel m, string? failure)
     {
         m.State = ModelState.Unloading;
-        m.Drained = m.InFlight > 0 ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+        // A concurrent idle change may already be waiting on the same readers.
+        m.Drained = m.InFlight == 0 ? null : m.Drained is { Task.IsCompleted: false } pending
+            ? pending : new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var drained = m.Drained?.Task ?? Task.CompletedTask;
         m.Transition = Task.Run(() => UnloadCore(m, drained, failure));
     }

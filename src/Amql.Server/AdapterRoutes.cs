@@ -43,6 +43,7 @@ internal static class AdapterRoutes
 
     // One change at a time per model: a LoRA change rebuilds the weights.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> Locks = new(StringComparer.Ordinal);
+    internal static SemaphoreSlim ChangesFor(string id) => Locks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
 
     public static void Map(WebApplication app, ModelRegistry registry, ServerSettings settings)
     {

@@ -11,7 +11,7 @@ Shared handoff. Numbers follow the original architecture review. Update your own
 | 5 | Publish changed expert blocks | Codex | Implemented, static review only |
 | 6 | Separate completion from promotion | Codex | Implemented held-out checkpoint selection, static review only |
 | 7 | Preserve exact training state across runs | Codex | Implemented for hot-run checkpoint continuation, static review only |
-| 8 | Immutable weight generations | Codex | Next, after the separate commit for 7 |
+| 8 | Immutable weight generations | Codex | Implemented for hot promotion, discard and rollback, static review only |
 
 ## Promotion API
 
@@ -38,6 +38,11 @@ Keep `training-start.safetensors` with the run when it exists. A new hot run sav
 Resume restores the overlay before the mutable tensors and optimiser moments. A changed served overlay disables borrowing and promotion. A missing or altered required snapshot, incompatible base, or missing resident optimiser file for a stateful optimiser stops the resume. Older runs without an origin can be upgraded on the original serving fingerprint. Use resume to continue optimiser history. Independent new runs start a new optimiser.
 
 ## Work log
+
+- #8 shares reference-counted, unchanged matrix allocations between compatible local GPU hosts. One prior host can drain while new requests use the promoted host. Each has its own scheduler, KV, captures and speculative state. Disk KV and prefix reuse are off for trained or overlapping loads. The fallback waits up to five minutes for readers before swapping. Existing reload opt-in still applies.
+- GET `/amql/models/{id}/trained` shows the current and previous fingerprints. POST `/amql/models/{id}/trained/rollback` exchanges them. History holds one patch in memory and expires on unload. Trained fingerprints now use patch content, so older trained fingerprints may fail the resume promotion guard. See `docs/remote-training.md`.
+- #8 static review only. When permitted, verify concurrent streams, reader retirement, low memory, cancellation, changed adapters, rollback to base, repeated swaps and unload. The old mid-reply swap test expects the previous scheduler's discard counter and needs review for the new behavior.
+- #7 committed as `09a8913`.
 
 - #7 static review only. When permitted, compare uninterrupted and resumed weights, loss and moments with a frozen LoRA, prior native patch and tied embedding. Exercise changed adapters and missing snapshots.
 

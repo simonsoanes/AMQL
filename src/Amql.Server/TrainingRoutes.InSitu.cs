@@ -323,8 +323,7 @@ internal static partial class TrainingRoutes
             try
             {
                 // On the run's own thread: waiting here holds nothing but the run's end.
-                var change = host.ApplyTrained(name, trained!, start, reload);
-                var how = PutInPlace(registry, over, change).GetAwaiter().GetResult();
+                var (change, how) = PublishAsync(registry, host, reload, start, name, trained).GetAwaiter().GetResult();
                 record["applied"] = !change.Restored;
                 foreach (var (key, value) in how)
                 {
@@ -373,6 +372,18 @@ internal static partial class TrainingRoutes
             var host = LoadedHost(registry, id);
             return Microsoft.AspNetCore.Http.Results.Json(TrainedJson(id, host), Json);
         }));
+        app.MapPost("/amql/models/{id}/trained/rollback", async (Microsoft.AspNetCore.Http.HttpContext ctx, string id) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            string? asked = ctx.Request.Query["reload"];
+            if (asked is not (null or "" or "true" or "false"))
+                throw new ApiException(400, "'reload' is true or false", code: "invalid_argument", param: "reload");
+            var (change, how) = await PublishAsync(registry, LoadedHost(registry, id), asked == "true", rollback: true);
+            if (change.Restored) throw new ApiException(500, "Rollback failed. Original weights restored.", code: "swap_failed");
+            var result = TrainedJson(id, LoadedHost(registry, id));
+            result["mode"] = how["mode"]?.DeepClone();
+            return Microsoft.AspNetCore.Http.Results.Json(result, Json);
+        });
         app.MapDelete("/amql/models/{id}/trained", async (Microsoft.AspNetCore.Http.HttpContext ctx, string id) =>
         {
             ManagementRoutes.Manager(ctx, settings);
@@ -384,13 +395,12 @@ internal static partial class TrainingRoutes
             {
                 throw new ApiException(400, "'reload' is true or false", code: "invalid_argument", param: "reload");
             }
-            var change = host.DiscardTrained(allowReload: asked == "true");
-            var how = change is null ? null : await PutInPlace(registry, id, change);
+            var (change, how) = await PublishAsync(registry, host, asked == "true");
             if (change is { Restored: true })
             {
                 throw new ApiException(500, $"{id}: taking its trained weights out failed part-way and it was loaded again with them: {change.NotSwapped}", code: "swap_failed");
             }
-            if (change is not null)
+            if (how.Count != 0)
             {
                 ServerApp.Log($"training: {id} no longer serves the weights run '{run}' trained");
             }
@@ -400,6 +410,48 @@ internal static partial class TrainingRoutes
             o["held_ms"] = how?["held_ms"]?.DeepClone();
             return Microsoft.AspNetCore.Http.Results.Json(o, Json);
         });
+    }
+
+    private static async Task<(TrainedChange Change, JsonObject How)> PublishAsync(ModelRegistry registry,
+        ModelHost host, bool reload, InSituStart? start = null, string? run = null,
+        Amql.Inference.WeightPatch? patch = null, bool rollback = false)
+    {
+        var id = host.Id;
+        var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+        var gate = AdapterRoutes.ChangesFor(id);
+        await gate.WaitAsync();
+        bool acquired = false, retired = false;
+        try
+        {
+            host.Publishing(true);
+            acquired = true;
+            var plan = host.PreparePublication(start, run, patch, rollback);
+            if (plan is null) return (new TrainedChange(null, false, null), new JsonObject());
+            var change = registry.TryPublish(model, host, plan);
+            retired = change is not null;
+            change ??= await registry.ChangeWhenIdleAsync(model, TimeSpan.FromMinutes(5), current =>
+            {
+                lock (model.Sync)
+                {
+                    if (current != host || model.Host != host || model.State != ModelState.Loaded || model.Removed)
+                        throw host.Changed();
+                    model.InFlight++;
+                }
+                using var pin = new ModelLease(registry, model, current);
+                return Task.FromResult(host.Exclusive(plan, reload));
+            }, CancellationToken.None);
+            var how = await PutInPlace(registry, id, change);
+            var published = LoadedHost(registry, id);
+            if (change.Reload && !change.Restored) published.Remember(plan.Before);
+            how["generation"] = published.Fingerprint;
+            if (change.Swap is { Mode: "generation" } swap) how["shared_weight_bytes"] = swap.Bytes;
+            return (change, how);
+        }
+        finally
+        {
+            if (acquired && !retired) host.Publishing(false);
+            gate.Release();
+        }
     }
 
     /// <summary>Finishes a change of trained weights: a swap made already, or a model loaded again with them (an outage:
@@ -427,14 +479,17 @@ internal static partial class TrainingRoutes
 
     private static JsonObject TrainedJson(string id, ModelHost host)
     {
-        var patch = host.TrainedPatch;
+        var state = host.GenerationStatus();
+        var patch = state.Patch;
         return new JsonObject
         {
             ["object"] = "model.trained",
+            ["generation"] = state.Current,
+            ["previous_generation"] = state.Previous,
             ["model"] = id,
             ["trained"] = patch is null ? null : new JsonObject
             {
-                ["run"] = host.TrainedRun,
+                ["run"] = state.Run,
                 ["tensors"] = new JsonArray(patch.Entries.Select(e => (JsonNode?)e.Key).OrderBy(k => (string)k!, StringComparer.Ordinal).ToArray()),
             },
             ["training"] = host.TrainsInSitu,

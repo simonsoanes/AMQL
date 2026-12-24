@@ -95,7 +95,7 @@ public sealed partial class ModelHost
     {
         lock (_hotLock)
         {
-            if (Disposed)
+            if (Disposed || _publishing)
             {
                 throw new ApiException(409, $"{Id} is being unloaded", code: "model_not_loaded", param: "over");
             }
