@@ -8,6 +8,7 @@ namespace Amql.Train;
 public sealed class ValidationRun
 {
     public const string Folder = "validation";
+    public bool GuardPromotion { get; set; }
 
     public required ValidationSet Set { get; init; }
 

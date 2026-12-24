@@ -80,7 +80,7 @@ public sealed partial class Trainer
         }
         if (State.Step == 0 && Validation is { } v0)
         {
-            v0.Run(_model, 0, _log);
+            ValidateAt(v0, 0);
         }
         while (State.Step < O.Steps)
         {
@@ -122,12 +122,13 @@ public sealed partial class Trainer
                 {
                     State.BestEval = eval;
                     State.BestStep = last;
+                    if (Validation is { GuardPromotion: true } guard) ValidateAt(guard, last);
                     SaveWeightsOnly(Path.Combine(_outDir, "best"));
                 }
             }
             if (Validation is { } validation && validation.DueIn(first, last, O.Steps))
             {
-                validation.Run(_model, last, _log);
+                ValidateAt(validation, last);
             }
             for (int j = 0; j < k; j++)
             {

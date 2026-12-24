@@ -827,6 +827,7 @@ internal static partial class Program
         // model is built, which is sized for its sequences too.
         var validateNotes = new List<string>();
         var validation = ValidationForTraining(args, outDir, resume, o, tokenizer, eos, m => { Console.WriteLine("  validate note: " + m); validateNotes.Add(m); });
+        if (served?.MaxValidationLossIncrease is not null && validation is not null) validation.GuardPromotion = true;
 
         var backend = TrainDevice(args);
         if (o.Precision == "bf16")

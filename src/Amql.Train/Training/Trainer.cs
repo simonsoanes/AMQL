@@ -642,7 +642,7 @@ public sealed partial class Trainer
         }
         if (State.Step == 0 && Validation is { } v0)
         {
-            v0.Run(_model, 0, _log);
+            ValidateAt(v0, 0);
         }
 
         while (State.Step < O.Steps)
@@ -807,12 +807,13 @@ public sealed partial class Trainer
                 {
                     State.BestEval = eval;
                     State.BestStep = step;
+                    if (Validation is { GuardPromotion: true } guard) ValidateAt(guard, step);
                     SaveWeightsOnly(Path.Combine(_outDir, "best"));
                 }
             }
             if (Validation is { } validation && validation.Due(step, O.Steps))
             {
-                validation.Run(_model, step, _log);
+                ValidateAt(validation, step);
             }
             if (_model.PolicyLogRatios is { Count: > 0 } ratios)
             {

@@ -213,6 +213,13 @@ server restart loses them, as does a container update, which brings new weights.
 trains from them, and its result replaces the tensors it trained. `DELETE /amql/models/{id}/trained` takes them
 out.
 
+**Retention check.** Upload a separate regression corpus to the run's `data/validate` endpoint before
+starting. Set `"max_validation_loss_increase": 0.02` in the start request to allow at most 0.02 nats per
+token of loss increase versus step zero, both overall and in each validation file and class. The limit
+is optional and survives resume. A new best checkpoint gets its own validation even between scheduled
+checks. Missing or incomparable scores prevent publication. The exported patch remains available.
+See `worst_validation_group` and `worst_validation_loss_increase` in the application record.
+
 **Rollback.** `GET /amql/models/{id}/trained` returns `generation` and `previous_generation`. Managers can
 `POST /amql/models/{id}/trained/rollback` to exchange them, including a return to the untrained base.
 Use `?reload=true` to allow a GPU reload. Only one previous patch is retained in host memory.

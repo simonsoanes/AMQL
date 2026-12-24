@@ -39,6 +39,8 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 ## Work log
 
+- #15 **Guard against forgetting**. Opt in at start with max_validation_loss_increase and a separate validate corpus. Compare the actual selected checkpoint with step zero overall, per file and per class. Missing or mismatched scores block promotion. The limit is in nats/token. The export remains available. #14 committed as 1fa9b04. Static review only.
+
 - #14 **Generation-aware disk KV and frequent prefixes**. Supersedes #8's disk bypass. Trained stores have fingerprint-specific directories and record keys. Idle swaps drain old writers before reopening, and rollback can reuse saved state. Base folders stay compatible. Budgets are per folder, so retained generations can increase disk usage. #11 committed as 300d964. Static review only.
 
 - #11 **Preserve streamed and packed NVFP4 patches**. Streamed 2D weights read checksummed codes directly. Resident packed 3D experts carry per-expert factors through training origins, managed execution and CUDA visit loads. Scales and globals must match at use. The portable F32 export remains. This does not add streamed training of packed 3D models. #10 committed as 4e5659d. Static review only.

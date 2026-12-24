@@ -235,6 +235,8 @@ public sealed class TrainState
     public double? LastLoss { get; set; }
     /// <summary>Step-zero held-out score, retained across pauses for promotion decisions.</summary>
     public double? InitialEval { get; set; }
+    public RetentionScore? InitialRetention { get; set; }
+    public RetentionScore? Retention { get; set; }
     public double? BestEval { get; set; }
     public int? BestStep { get; set; }
     public bool Finished { get; set; }

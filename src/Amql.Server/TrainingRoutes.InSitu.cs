@@ -67,7 +67,7 @@ internal static partial class TrainingRoutes
         return (args, dataArgs);
     }
 
-    private sealed record PromotionPolicy(string Mode, double MinimumGain);
+    private sealed record PromotionPolicy(string Mode, double MinimumGain, double? MaxLossIncrease);
 
     private static PromotionPolicy Promotion(JsonElement body, JsonObject? record = null)
     {
@@ -86,7 +86,17 @@ internal static partial class TrainingRoutes
         if (!double.IsFinite(minimum) || minimum < 0 || (minimum > 0 && mode != "validated"))
             throw new ApiException(400, "min_eval_gain requires validated promotion and a finite nonnegative number",
                 code: "invalid_argument", param: "min_eval_gain");
-        return new(mode, minimum);
+        const string field = "max_validation_loss_increase";
+        double? limit = record?[field]?.GetValue<double>();
+        if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty(field, out var cap))
+        {
+            if (cap.ValueKind != JsonValueKind.Number || !cap.TryGetDouble(out var value) || !double.IsFinite(value) || value < 0)
+                throw new ApiException(400, $"{field} must be a finite nonnegative number", code: "invalid_argument", param: field);
+            if (record is not null && limit is null)
+                throw new ApiException(400, "Retention checks require a baseline from the start of the run", code: "invalid_argument", param: field);
+            limit = value;
+        }
+        return new(mode, minimum, limit);
     }
 
     private static string ApplyMode(JsonElement body, string? recorded = null)
@@ -167,6 +177,8 @@ internal static partial class TrainingRoutes
         }
         string input = Path.Combine(dir, InputFolder);
         var (data, _) = InputArguments(name, input);
+        if (promotion.MaxLossIncrease.HasValue && !data.Contains("--validate"))
+            throw new ApiException(400, "Upload a validation corpus for the retention check", code: "invalid_argument", param: "max_validation_loss_increase");
         if (promotion.Mode != "latest" && !data.Contains("--eval"))
             throw new ApiException(400, "Upload held-out eval data before requesting best or validated promotion",
                 code: "invalid_argument", param: "promotion");
@@ -261,6 +273,7 @@ internal static partial class TrainingRoutes
                 metadata["reload"] = reload;
                 metadata["promotion"] = promotion.Mode;
                 metadata["min_eval_gain"] = promotion.MinimumGain;
+                metadata["max_validation_loss_increase"] = promotion.MaxLossIncrease;
                 string path = Path.Combine(dir, InSituFile);
                 File.WriteAllText(path + ".tmp", metadata.ToJsonString(Json));
                 File.Move(path + ".tmp", path, overwrite: true);
@@ -270,7 +283,7 @@ internal static partial class TrainingRoutes
                     int code;
                     Amql.Inference.WeightPatch? trained = null;
                     var source = start.Source(cancel.Token, promotion.Mode, promotion.MinimumGain,
-                        Ungoverned ? null : Amql.Inference.Scheduling.GpuGovernor.Shared);
+                        Ungoverned ? null : Amql.Inference.Scheduling.GpuGovernor.Shared, promotion.MaxLossIncrease);
                     using (HfDatasets.UseToken(token))
                     {
                         try
@@ -312,6 +325,9 @@ internal static partial class TrainingRoutes
             ["promotion"] = source.Promotion, ["selected_step"] = source.SelectedStep,
             ["baseline"] = source.Baseline, ["best_eval"] = source.BestScore, ["eval_gain"] = source.Gain,
             ["min_eval_gain"] = source.MinimumGain,
+            ["max_validation_loss_increase"] = source.MaxValidationLossIncrease,
+            ["worst_validation_loss_increase"] = source.WorstLossIncrease,
+            ["worst_validation_group"] = source.WorstGroup,
         };
         if (source.Refusal is not null || (apply == "memory" && trained is null))
         {

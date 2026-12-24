@@ -22,6 +22,38 @@ public sealed class ServedTrainSource
     internal bool SelectedBest => Promotion != "latest" && SelectedStep.HasValue;
     public string Promotion { get; init; } = "latest";
     public double MinimumGain { get; init; }
+    public double? MaxValidationLossIncrease { get; init; }
+    public double? WorstLossIncrease { get; private set; }
+    public string? WorstGroup { get; private set; }
+
+    private void CheckRetention(Amql.Train.TrainState candidate)
+    {
+        if (MaxValidationLossIncrease is not { } limit) return;
+        if (candidate.InitialRetention is not { Step: 0 } baseline || candidate.Retention is not { } current ||
+            current.Step != candidate.Step || current.Step <= 0 || current.Corpus != baseline.Corpus ||
+            current.Groups.Length == 0 || current.Groups.Length != baseline.Groups.Length)
+        {
+            Refusal = "Missing or mismatched validation scores for the selected checkpoint.";
+            return;
+        }
+        foreach (var (before, after) in baseline.Groups.Zip(current.Groups))
+        {
+            double change = after.Loss - before.Loss;
+            if (before.Name != after.Name || before.Rows != after.Rows || before.Tokens != after.Tokens ||
+                before.Tokens <= 0 || !double.IsFinite(change))
+            {
+                Refusal = "The validation groups cannot be compared with the starting weights.";
+                return;
+            }
+            if (WorstLossIncrease is null || change > WorstLossIncrease.Value)
+            {
+                WorstLossIncrease = change;
+                WorstGroup = after.Name;
+            }
+        }
+        if (WorstLossIncrease > limit)
+            Refusal = $"Validation loss increased by {WorstLossIncrease:G6} nats/token for {WorstGroup}, above {limit:G6}.";
+    }
     public string? Refusal { get; private set; }
     public int? SelectedStep { get; private set; }
     public double? Baseline { get; private set; }
@@ -36,6 +68,7 @@ public sealed class ServedTrainSource
         if (Promotion == "latest")
         {
             SelectedStep = state.Step;
+            CheckRetention(state);
             return latest;
         }
         string best = Path.Combine(dir, "best");
@@ -64,6 +97,7 @@ public sealed class ServedTrainSource
                 else
                 {
                     SelectedStep = saved.Step;
+                    CheckRetention(saved);
                     return best;
                 }
             }

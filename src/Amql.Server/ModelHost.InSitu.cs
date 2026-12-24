@@ -100,10 +100,10 @@ internal sealed record InSituStart(string Path, Vindex3Container Container, Oper
     internal (string Name, string? Hash, double Weight)[] Adapters { get; init; } = [];
     internal Func<OperandRef, int, int, bool, WeightPatchEntry?, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
     public ServedTrainSource Source(CancellationToken stop, string promotion, double minimumGain,
-        Amql.Inference.Scheduling.GpuGovernor? governor = null) => new()
+        Amql.Inference.Scheduling.GpuGovernor? governor = null, double? maxValidationLossIncrease = null) => new()
     {
         Container = Container, Store = Store, Start = Served, Stop = stop, Borrow = Borrow, Governor = governor,
-        Promotion = promotion, MinimumGain = minimumGain,
+        Promotion = promotion, MinimumGain = minimumGain, MaxValidationLossIncrease = maxValidationLossIncrease,
         Fingerprint = Fingerprint, OriginalGeneration = Version >= 0,
     };
 }
