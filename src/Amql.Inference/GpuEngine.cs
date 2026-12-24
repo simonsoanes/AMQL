@@ -215,7 +215,7 @@ public sealed partial class GpuEngine : IDisposable
         _adopt = adopt is null ? null : new Queue<(IntPtr, long)>(adopt);
         _recordingWeights = true;
         _mapExperts = build == WeightBuild.Serving && shard is null &&
-            Environment.GetEnvironmentVariable("AMQL_EXPERT_VMM") == "1";
+            Environment.GetEnvironmentVariable("AMQL_EXPERT_VMM") != "0";
         try
         {
             if (previous is not null) StartGeneration(previous, weights);
