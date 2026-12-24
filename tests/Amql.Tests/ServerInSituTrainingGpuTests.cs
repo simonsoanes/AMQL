@@ -20,13 +20,16 @@ namespace Amql.Tests;
 /// Training a loaded model in the server's process on the GPU (docs/remote-training.md, "Training the loaded model"),
 /// with fixtures/qwen-lm-engine served by the device engine and trained with <c>--device cuda</c>: the result goes
 /// into a model stored as BF16 by a swap and comes out again; a LoRA beside it stays; a model whose weights cannot be
-/// swapped in the form training leaves them is loaded again instead; and requests to the model go on while the run
+/// swapped in the form training leaves them is loaded again only when the request allowed it; and requests to the model go on while the run
 /// trains, with the engine recording new passes meanwhile. Skips without a CUDA device.
 /// </summary>
 [Collection("gpu")]
 public sealed class ServerInSituTrainingGpuTests : IDisposable
 {
     private readonly TempDir _dir = new();
+    private readonly Xunit.Abstractions.ITestOutputHelper _output;
+
+    public ServerInSituTrainingGpuTests(Xunit.Abstractions.ITestOutputHelper output) => _output = output;
 
     public void Dispose() => _dir.Dispose();
 
@@ -542,6 +545,74 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
         }
         Assert.True(differed > 0, "training never changed the reply: the test showed nothing");
         Assert.True(underWay > 0, "no reply was under way when the weights changed: the test showed nothing");
+    }
+
+    // ── frozen lower layers ───────────────────────────────────────────────────
+
+    /// <summary>
+    /// A run that trains the top layer alone reads the layers below without a tape and keeps their output per batch
+    /// (on by default for a run over a loaded model; <c>AMQL_FROZEN_CACHE_MB=0</c> turns it off). The same run with
+    /// it off and on trains the same weights: the two patches are compared, and the replies of the model with each.
+    /// (<see cref="TrainFrozenReuseTests"/> compares single steps across architectures.)
+    /// </summary>
+    [Fact]
+    public async Task A_run_over_frozen_lower_layers_trains_the_same_with_and_without_their_reuse()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Container("base", bf16: true));
+        string before = await Replies(s);
+        string? env = Environment.GetEnvironmentVariable("AMQL_FROZEN_CACHE_MB");
+        var patches = new List<WeightPatch>();
+        var replies = new List<string>();
+        var frozen = new List<string?>();
+        try
+        {
+            foreach (string? setting in new[] { "0", null })
+            {
+                Environment.SetEnvironmentVariable("AMQL_FROZEN_CACHE_MB", setting);
+                string run = setting is null ? "reuse" : "plain";
+                // 16 rows in batches of 2: 24 steps go over the data three times, and the eval rows are read 4 times.
+                var info = await Train(s, run, Arguments(24, "--train-only", @"_stack/3\.", "--eval-every", "6", "--save-every", "1000"), eval: Data(rows: 4, words: 10));
+                Assert.True((bool)info["applied"]!["applied"]!, info["applied"]!.ToJsonString());
+                replies.Add(await Replies(s));
+                patches.Add(WeightPatch.Load(Path.Combine(_dir.Path, "runs", run, "patch.safetensors")));
+                var (_, output) = await Send(s, HttpMethod.Get, $"/amql/training/runs/{run}/output?from=0");
+                frozen.Add(output["lines"]!.AsArray().Select(l => (string?)l).FirstOrDefault(l => l?.StartsWith("frozen:", StringComparison.Ordinal) == true && l.Contains("lower layers", StringComparison.Ordinal)));
+                var (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+                Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
+                Assert.Equal(before, await Replies(s));
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AMQL_FROZEN_CACHE_MB", env);
+        }
+        Assert.Null(frozen[0]);                                             // off: no layer read that way
+        Assert.StartsWith("frozen:    3 lower layers, ", frozen[1]);        // on: the three layers below the trained one
+        long hits = long.Parse(frozen[1]!.Split(' ', StringSplitOptions.RemoveEmptyEntries)[4], System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(hits > 0, frozen[1]);                                   // and batches were found kept
+        Assert.NotEqual(before, replies[0]);                                // the run trained something
+        var plain = patches[0].Entries.ToDictionary(e => e.Key);
+        Assert.Equal(plain.Keys.Order(), patches[1].Entries.Select(e => e.Key).Order());
+        Assert.All(plain.Keys, k => Assert.Contains("_stack/3.", k));
+        double worst = 0, largest = 0;
+        foreach (var entry in patches[1].Entries)
+        {
+            float[] a = plain[entry.Key].Delta, b = entry.Delta;
+            Assert.Equal(a.Length, b.Length);
+            for (int i = 0; i < a.Length; i++)
+            {
+                largest = Math.Max(largest, Math.Abs(a[i]));
+                worst = Math.Max(worst, Math.Abs(a[i] - b[i]));
+            }
+        }
+        Assert.True(largest > 0);
+        Assert.True(worst <= 1e-4 * largest, $"the trained change differs by {worst:G4} with the reuse, where the largest change is {largest:G4} ({frozen[1]})");
+        Assert.Equal(replies[0], replies[1]);
+        _output.WriteLine($"{frozen[1]}; worst difference in the trained change {worst:G4} of a largest {largest:G4}");
     }
 
     // ── an unload under a run that does not pause ─────────────────────────────

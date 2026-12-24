@@ -142,6 +142,16 @@ for being idle while the run goes. On a GPU the trainer still holds its own copy
 their gradients and optimiser state, beside the ones the model serves. Full training needs that copy; a LoRA run
 with `"hot": true` (`/amql/adapter-runs`) is the way to train on the served engine itself.
 
+Two things spare a run work and memory, both on by default and both only for a run over a loaded model. Frozen
+matrices the engine holds in a form the trainer can read are read in place, not copied (`AMQL_SHARE_FROZEN=0` on
+the server turns that off). And when the lowest weight the run trains is in layer k, the layers below are run
+without keeping anything for a backward pass, and their output is kept in host memory per batch of token ids, so a
+batch seen again (a later epoch, the eval rows) skips them (`AMQL_FROZEN_CACHE_MB`, 256 by default; 0 turns it
+off, and the run then takes the ordinary path through every layer). The run's output says `frozen: <n> lower
+layers, <m> batch cache hits`. Not used when the embedding or anything else outside the layers is trained below
+them, nor by a looped stack. Tests compare steps and a whole run with it off and on
+(`TrainFrozenReuseTests`): the same on the CPU, and within run-to-run differences on a GPU.
+
 The trainer and the engine share the device and take turns on it by its own scheduling, so requests are slower
 while a run goes, and the run is slower for them. The trainer waits only for its own work (its stream), never for
 the whole device: CUDA refuses a device-wide wait while the engine is recording a pass, and the pass is then
