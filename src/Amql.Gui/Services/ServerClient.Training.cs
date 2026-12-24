@@ -133,12 +133,16 @@ public sealed partial class ServerClient
     /// then <c>memory</c> (the result goes into it when the run finishes) or <c>none</c>.</param>
     public async Task<ApiResult<RemoteTrainingRun>> StartTrainingAsync(string run, string container, IEnumerable<string> arguments,
         JsonObject? tp, CancellationToken cancel = default, bool persona = false, JsonObject? dp = null, string? hfToken = null,
-        string? over = null, string apply = "memory")
+        string? over = null, string apply = "memory", JsonObject? validate = null)
     {
         var body = new JsonObject
         {
             ["arguments"] = new JsonArray(arguments.Select(a => (JsonNode?)a).ToArray()),
         };
+        if (validate is not null)
+        {
+            body["validate"] = validate.DeepClone();    // the validation classifier's server and key (the key: the child's environment only)
+        }
         if (over is not null)
         {
             body["over"] = over;
@@ -231,9 +235,13 @@ public sealed partial class ServerClient
         (await SendJsonAsync(HttpMethod.Delete, RunPath(run), null, ChangeTimeout, cancel)).Map(_ => true);
 
     /// <summary><c>GET …/output?from=N</c>: the process's output lines from line N, and the number to ask from next.</summary>
-    public async Task<ApiResult<TrainingOutput>> GetTrainingOutputAsync(string run, long from, CancellationToken cancel = default)
+    public Task<ApiResult<TrainingOutput>> GetTrainingOutputAsync(string run, long from, CancellationToken cancel = default) =>
+        GetRunOutputAsync(RunPath(run), from, cancel);
+
+    /// <summary><c>GET {runPath}/output?from=N</c>, as <see cref="GetTrainingOutputAsync"/>.</summary>
+    internal async Task<ApiResult<TrainingOutput>> GetRunOutputAsync(string runPath, long from, CancellationToken cancel = default)
     {
-        var r = await SendJsonAsync(HttpMethod.Get, $"{RunPath(run)}/output?from={from}", null, ProbeTimeout, cancel);
+        var r = await SendJsonAsync(HttpMethod.Get, $"{runPath}/output?from={from}", null, ProbeTimeout, cancel);
         return r.Map(n =>
         {
             var o = n as JsonObject ?? new JsonObject();
@@ -243,13 +251,17 @@ public sealed partial class ServerClient
     }
 
     /// <summary><c>GET …/log?from=N</c>: the bytes of <c>train.log.jsonl</c> from byte N, and the file's whole length.</summary>
-    public async Task<ApiResult<TrainingLogPiece>> GetTrainingLogAsync(string run, long from, CancellationToken cancel = default)
+    public Task<ApiResult<TrainingLogPiece>> GetTrainingLogAsync(string run, long from, CancellationToken cancel = default) =>
+        GetRunLogAsync(RunPath(run), from, cancel);
+
+    /// <summary><c>GET {runPath}/log?from=N</c>, as <see cref="GetTrainingLogAsync"/>.</summary>
+    internal async Task<ApiResult<TrainingLogPiece>> GetRunLogAsync(string runPath, long from, CancellationToken cancel = default)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         cts.CancelAfter(ProbeTimeout);
         try
         {
-            using var request = Request(HttpMethod.Get, $"{RunPath(run)}/log?from={from}");
+            using var request = Request(HttpMethod.Get, $"{runPath}/log?from={from}");
             using var response = await _http.SendAsync(request, cts.Token);
             byte[] bytes = await response.Content.ReadAsByteArrayAsync(cts.Token);
             if (!response.IsSuccessStatusCode)
@@ -271,9 +283,13 @@ public sealed partial class ServerClient
     }
 
     /// <summary><c>GET …/files</c>: the run's result files (never the optimiser's moments).</summary>
-    public async Task<ApiResult<IReadOnlyList<RemoteRunFile>>> GetTrainingFilesAsync(string run, CancellationToken cancel = default)
+    public Task<ApiResult<IReadOnlyList<RemoteRunFile>>> GetTrainingFilesAsync(string run, CancellationToken cancel = default) =>
+        GetRunFilesAsync(RunPath(run), cancel);
+
+    /// <summary><c>GET {runPath}/files</c>, as <see cref="GetTrainingFilesAsync"/>.</summary>
+    internal async Task<ApiResult<IReadOnlyList<RemoteRunFile>>> GetRunFilesAsync(string runPath, CancellationToken cancel = default)
     {
-        var r = await SendJsonAsync(HttpMethod.Get, RunPath(run) + "/files", null, ProbeTimeout, cancel);
+        var r = await SendJsonAsync(HttpMethod.Get, runPath + "/files", null, ProbeTimeout, cancel);
         return r.Map(n =>
         {
             var items = n as JsonArray ?? (n is JsonObject o ? ClusterJson.Get(o, "files") as JsonArray ?? ClusterJson.Get(o, "data") as JsonArray : null) ?? [];

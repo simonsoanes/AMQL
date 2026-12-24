@@ -48,6 +48,9 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
 
     /// <summary>The classifier server chosen: a ClassifierServers id, or <c>url</c> with the address in the settings.</summary>
     private string _classifyChoice = "";
+
+    /// <summary>The validation classifier's server chosen: "" for the rules file's own, a ClassifierServers id, or <c>url</c>.</summary>
+    private string _validateClassifyChoice = "";
     private bool _scanned, _wasActive, _lookedForLiveRun;
     private TrainingState _lastState;
 
@@ -178,6 +181,12 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             : ClassifyTrainingSettings.IsAddress(c.Server) ? ClassifierServers.UrlId
             : _classifyChoice == ClassifierServers.UrlId ? ClassifierServers.UrlId
             : "";
+        var v = f.Validation;
+        var validateServers = new[] { ("The rules file's own", "") }.Concat(ClassifierServers.Choices(v.ClassifyServer).Select(s => (s.Label, s.Id))).ToArray();
+        _validateClassifyChoice = v.ClassifyServer.Length == 0 ? ""
+            : validateServers.Any(s => s.Item2 == v.ClassifyServer) ? v.ClassifyServer
+            : ClassifyTrainingSettings.IsAddress(v.ClassifyServer) ? ClassifierServers.UrlId
+            : "";
         bool passed = TrainingArguments.ClassifyOverridesPassed;
         _fields.SetFields(new Field[]
         {
@@ -265,33 +274,50 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 { IsEnabled = Idle, IsVisible = () => !f.IsLocal && f.TrainLoaded && f.Result == TrainingResult.UpdateModel },
 
             new HeaderField("Validation", "A corpus scored row by row, by class and by file, before the first step, every so many steps and at the end (train --validate). None: no validation."),
-            new InfoField("On a server", () => "not taken yet: the files are kept, and left out of the run",
-                "A run on a remote server does not take --validate yet.") { IsVisible = () => !f.IsLocal },
+            new InfoField("On a server", () => "the files and rules are sent with the data; a dataset is named, never sent",
+                "A remote run validates as one here: its files are sent beside its data (a Hugging Face dataset is streamed by the server), " +
+                "its rules too, and the classifier's key goes in the start, never on a command line.") { IsVisible = () => !f.IsLocal },
             new ActionField("Files to validate", EditValidateFiles,
                 "--validate: the files scored as the run goes. JSON lines, JSON and Parquet are read as training data is; CSV and TSV one row a line; anything else as one row. " +
-                "It never picks the weights: the held-out file does that. Enter adds or removes them.",
+                "It never picks the weights: the held-out file does that. Enter adds a file or a Hugging Face dataset, or removes one.",
                 () => f.Validation.FileList.Count switch
                 {
                     0 => "(none)  ▸",
                     1 => Amql.Hf.Datasets.DataFiles.Display(f.Validation.FileList[0]) + "  ▸",
                     int n => $"{Amql.Hf.Datasets.DataFiles.Display(f.Validation.FileList[0])} and {n - 1} more  ▸",
                 })
-                { IsEnabled = () => Idle() && f.IsLocal },
-            new TextValueField("Class field", () => f.Validation.ClassField, v => f.Validation.ClassField = v.Trim(),
+                { IsEnabled = Idle },
+            new TextValueField("Class field", () => f.Validation.ClassField, x => f.Validation.ClassField = x.Trim(),
                 "--validate-class-field: the column or field that holds a row's class. Empty: class, then label.")
-                { IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled, Placeholder = "class, then label" },
-            new PathField("Rules to classify", directory: false, () => f.Validation.ClassifyRules, v => f.Validation.ClassifyRules = v,
-                "--validate-classify: a rules file (*.classify.json) whose classifier sorts the rows into classes once, before they are scored. The rules file's own server and model are asked. Space clears it.")
-                { MustExist = true, IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled },
-            new TextValueField("Validate every (steps)", () => f.Validation.Every is { } e ? Num(e) : "", v => f.Validation.Every = v.Trim().Length == 0 ? null : I(v),
+                { IsEnabled = Idle, IsVisible = () => f.Validation.Enabled, Placeholder = "class, then label" },
+            new PathField("Rules to classify", directory: false, () => f.Validation.ClassifyRules, x => f.Validation.ClassifyRules = x,
+                "--validate-classify: a rules file (*.classify.json) whose classifier sorts the rows into classes once, before they are scored. Space clears it.")
+                { MustExist = true, IsEnabled = Idle, IsVisible = () => f.Validation.Enabled },
+            new ChoiceField<string>("Classifier server", validateServers, () => _validateClassifyChoice, x =>
+                {
+                    _validateClassifyChoice = x;
+                    f.Validation.ClassifyServer = x == ClassifierServers.UrlId ? (ClassifyTrainingSettings.IsAddress(f.Validation.ClassifyServer) ? f.Validation.ClassifyServer : "") : x;
+                },
+                "--validate-classify-server: the rules file's own, a server Studio knows (its key goes in an environment variable, or a remote run's start, never on a command line), or an address.")
+                { IsEnabled = Idle, IsVisible = () => f.Validation.Enabled && f.Validation.Classifies },
+            new TextValueField("Classifier address", () => ClassifyTrainingSettings.IsAddress(f.Validation.ClassifyServer) ? f.Validation.ClassifyServer : "", x => f.Validation.ClassifyServer = x.Trim(),
+                "http://host:port of an AMQL server.")
+            {
+                IsEnabled = Idle, IsVisible = () => f.Validation.Enabled && f.Validation.Classifies && _validateClassifyChoice == ClassifierServers.UrlId, Placeholder = "http://host:port",
+                Validate = x => x.Trim().Length == 0 || ClassifyTrainingSettings.IsAddress(x) ? null : "Write the address as http://host:port or https://host:port.",
+            },
+            new TextValueField("Classifier model", () => f.Validation.ClassifyModel, x => f.Validation.ClassifyModel = x.Trim(),
+                "--validate-classify-model: the model on that server that classifies. Empty: the rules file's own.")
+                { IsEnabled = Idle, IsVisible = () => f.Validation.Enabled && f.Validation.Classifies, Placeholder = "the rules file's own" },
+            new TextValueField("Validate every (steps)", () => f.Validation.Every is { } e ? Num(e) : "", x => f.Validation.Every = x.Trim().Length == 0 ? null : I(x),
                 "--validate-every: steps between validations. Empty: as often as the held-out loss.")
-                { IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled, Placeholder = "as often as the held-out loss", Validate = TextValueField.OptionalInt },
-            new TextValueField("Fail above (nats)", () => f.Validation.FailAbove is { } l ? Num(l) : "", v => f.Validation.FailAbove = v.Trim().Length == 0 ? null : D(v),
+                { IsEnabled = Idle, IsVisible = () => f.Validation.Enabled, Placeholder = "as often as the held-out loss", Validate = TextValueField.OptionalInt },
+            new TextValueField("Fail above (nats)", () => f.Validation.FailAbove is { } l ? Num(l) : "", x => f.Validation.FailAbove = x.Trim().Length == 0 ? null : D(x),
                 "--validate-fail-above: rows whose mean loss per token is above this are counted as failing. Empty: no limit.")
-                { IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled, Placeholder = "no limit", Validate = TextValueField.OptionalNumber },
-            new TextValueField("Rows at most", () => f.Validation.Limit is { } r ? Num(r) : "", v => f.Validation.Limit = v.Trim().Length == 0 ? null : I(v),
+                { IsEnabled = Idle, IsVisible = () => f.Validation.Enabled, Placeholder = "no limit", Validate = TextValueField.OptionalNumber },
+            new TextValueField("Rows at most", () => f.Validation.Limit is { } r ? Num(r) : "", x => f.Validation.Limit = x.Trim().Length == 0 ? null : I(x),
                 "--validate-limit: score only the first rows of the set, to keep each validation short. Empty: every row.")
-                { IsEnabled = () => Idle() && f.IsLocal, IsVisible = () => f.Validation.Enabled, Placeholder = "every row", Validate = TextValueField.OptionalInt },
+                { IsEnabled = Idle, IsVisible = () => f.Validation.Enabled, Placeholder = "every row", Validate = TextValueField.OptionalInt },
 
             new HeaderField("On-policy distillation (teacher)", "Empty trains on your examples as usual."),
             new PathField("Teacher (optional)", directory: true, () => f.Teacher, v => { f.Teacher = v; DescribeData(); },
@@ -545,7 +571,13 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     }
 
     /// <summary>What Start runs: amql-cli train here, or the same on the chosen server.</summary>
-    private static string CommandLine(TrainingSettings f) =>
+    private static string CommandLine(TrainingSettings f)
+    {
+        ValidationSession.ResolveTrainingClassifier(f.Validation);     // the validation classifier's address; its key is never shown
+        return CommandLineOf(f);
+    }
+
+    private static string CommandLineOf(TrainingSettings f) =>
         !f.IsLocal && RemoteServers.Find(f.Target) is { } server
             ? TrainingSession.RemoteCommandLine(server.Label, Path.GetFileName(f.Container.TrimEnd('/', '\\')),
                 TrainingArguments.RemoteArguments(f), TrainingArguments.RemoteTp(f), TrainingArguments.RemoteDp(f),
@@ -600,13 +632,21 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         while (true)
         {
             var files = v.FileList;
-            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").ToList();
+            var items = files.Select((d, i) => $"{i + 1}. {Amql.Hf.Datasets.DataFiles.Display(d)}").Append("Add a file…").Append("Add a Hugging Face dataset…").ToList();
             if (TuiKit.Choose("Files to validate", items, Math.Min(selected, items.Count - 1),
                     "Scored row by row as the run goes. Choose a file to remove it.") is not { } index)
             {
                 break;
             }
-            if (index == files.Count)
+            if (index == files.Count + 1)
+            {
+                if (HfDatasetTui.Ask("to validate on") is { } spec)
+                {
+                    files.Add(spec);
+                    selected = files.Count - 1;
+                }
+            }
+            else if (index == files.Count)
             {
                 if (TuiKit.PickPath("A file to validate", directory: false, files.LastOrDefault() ?? "") is { Length: > 0 } path)
                 {
@@ -886,6 +926,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private void Start()
     {
         TrainingSession.ResolveClassifier(Form);       // a server Studio knows by its id, as its address
+        ValidationSession.ResolveTrainingClassifier(Form.Validation);
         var problems = TrainingArguments.Problems(Form);
         if (problems.Count > 0)
         {

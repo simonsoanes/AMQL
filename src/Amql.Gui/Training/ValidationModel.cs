@@ -25,8 +25,33 @@ public sealed class ValidationTrainingSettings
     public string ClassField { get; set; } = string.Empty;
 
     /// <summary>--validate-classify: a rules file whose classifier sorts the rows into classes before they are scored;
-    /// empty for none. The rules file's own server and model are asked.</summary>
+    /// empty for none.</summary>
     public string ClassifyRules { get; set; } = string.Empty;
+
+    /// <summary>--validate-classify-server: the classifier's server, the id of one Studio knows (ClassifierServers) or
+    /// an http(s) address; empty for the rules file's own. Its key reaches amql-cli in AMQL_CLASSIFY_API_KEY, or a
+    /// remote server in the start body, never on a command line.</summary>
+    public string ClassifyServer { get; set; } = string.Empty;
+
+    /// <summary>--validate-classify-model: the model on that server that classifies; empty for the rules file's own.</summary>
+    public string ClassifyModel { get; set; } = string.Empty;
+
+    /// <summary>The address <see cref="ClassifyServer"/> stands for, filled in by the session layer when it is the id of
+    /// a server Studio knows (never saved).</summary>
+    [JsonIgnore]
+    public string? ClassifyServerUrl { get; set; }
+
+    /// <summary>The address --validate-classify-server is given: <see cref="ClassifyServerUrl"/>, else
+    /// <see cref="ClassifyServer"/> when it is an address; null when neither is.</summary>
+    [JsonIgnore]
+    public string? ResolvedClassifyServer =>
+        ClassifyServerUrl is { Length: > 0 } url ? url.Trim()
+        : ClassifyTrainingSettings.IsAddress(ClassifyServer) ? ClassifyServer.Trim()
+        : null;
+
+    /// <summary>True when the rows are classified by a rules file first.</summary>
+    [JsonIgnore]
+    public bool Classifies => ClassifyRules.Trim().Length > 0;
 
     /// <summary>--validate-every: steps between validations; null for the held-out interval (--eval-every).</summary>
     public int? Every { get; set; }
@@ -75,6 +100,24 @@ public enum ValidationWeights
 /// </summary>
 public sealed class ValidateSettings
 {
+    /// <summary>Where it runs: empty for this computer, else the id of a remote server Studio knows (RemoteServers),
+    /// which runs it through <c>/amql/validation-runs</c> (docs/corpus-validation.md, "On a remote server").</summary>
+    public string Target { get; set; } = string.Empty;
+
+    /// <summary>On a server: the container of its model store whose model is scored; may be left empty for one of its
+    /// training runs, whose own container is used.</summary>
+    public string RemoteContainer { get; set; } = string.Empty;
+
+    /// <summary>On a server: the name of its training run whose weights are scored, for any <see cref="Weights"/> but Model.</summary>
+    public string RemoteRun { get; set; } = string.Empty;
+
+    /// <summary>On a server: another validation run of that server whose report the change is measured from; empty for none.</summary>
+    public string RemoteBaseline { get; set; } = string.Empty;
+
+    /// <summary>True when it runs on this computer.</summary>
+    [JsonIgnore]
+    public bool IsLocal => Target.Trim().Length == 0;
+
     /// <summary>The container whose model is scored.</summary>
     public string Container { get; set; } = string.Empty;
 
@@ -182,13 +225,14 @@ public static class ValidationArguments
 
     /// <summary>
     /// The <c>--validate*</c> options a training run is given: one <c>--validate</c> per file, then what was set. Nothing
-    /// without files, and nothing for a run on a remote server, which takes no --validate yet.
+    /// without files. A remote run's arguments leave out the files, the rules and the classifier's server
+    /// (<see cref="TrainPathOptions"/>): they are sent, or go in the start body.
     /// </summary>
     public static List<string> Train(TrainingSettings s)
     {
         var a = new List<string>();
         var v = s.Validation;
-        if (!v.Enabled || !s.IsLocal)
+        if (!v.Enabled)
         {
             return a;
         }
@@ -198,7 +242,12 @@ public static class ValidationArguments
         }
         if (v.Every is { } every) a.AddRange(["--validate-every", Int(every)]);
         if (v.ClassField.Trim().Length > 0) a.AddRange(["--validate-class-field", v.ClassField.Trim()]);
-        if (v.ClassifyRules.Trim().Length > 0) a.AddRange(["--validate-classify", v.ClassifyRules.Trim()]);
+        if (v.Classifies)
+        {
+            a.AddRange(["--validate-classify", v.ClassifyRules.Trim()]);
+            if (v.ResolvedClassifyServer is { } server) a.AddRange(["--validate-classify-server", server]);
+            if (v.ClassifyModel.Trim().Length > 0) a.AddRange(["--validate-classify-model", v.ClassifyModel.Trim()]);
+        }
         if (v.FailAbove is { } limit) a.AddRange(["--validate-fail-above", Num(limit)]);
         if (v.Limit is { } rows) a.AddRange(["--validate-limit", Int(rows)]);
         return a;
@@ -214,24 +263,24 @@ public static class ValidationArguments
             case "--validate-every": v.Every = int.Parse(next(), NumberStyles.Integer, CultureInfo.InvariantCulture); return true;
             case "--validate-class-field": v.ClassField = next(); return true;
             case "--validate-classify": v.ClassifyRules = next(); return true;
+            case "--validate-classify-server": v.ClassifyServer = next(); return true;
+            case "--validate-classify-model": v.ClassifyModel = next(); return true;
             case "--validate-fail-above": v.FailAbove = double.Parse(next(), NumberStyles.Float, CultureInfo.InvariantCulture); return true;
             case "--validate-limit": v.Limit = int.Parse(next(), NumberStyles.Integer, CultureInfo.InvariantCulture); return true;
             default: return false;
         }
     }
 
-    /// <summary>The <c>--validate*</c> options that name files (left out of a remote run's arguments with the other paths).</summary>
-    public static readonly IReadOnlyList<string> TrainPathOptions = ["--validate", "--validate-classify"];
+    /// <summary>The <c>--validate*</c> options left out of a remote run's arguments with the other paths: the files and
+    /// the rules are sent (<c>…/data/validate</c>, <c>…/validate-rules</c>), and the classifier's server goes in the start
+    /// body's <c>validate</c> block.</summary>
+    public static readonly IReadOnlyList<string> TrainPathOptions = ["--validate", "--validate-classify", "--validate-classify-server"];
 
-    /// <summary>What is wrong with the Validation card, for a run on this computer (empty when it is fine, or off).</summary>
+    /// <summary>What is wrong with the Validation card (empty when it is fine, or off). A dataset is never a missing file.</summary>
     public static List<string> TrainProblems(TrainingSettings s)
     {
         var problems = new List<string>();
         var v = s.Validation;
-        if (!s.IsLocal)
-        {
-            return problems;        // not passed to a server: the card says so
-        }
         foreach (var file in v.FileList.Where(f => !Amql.Hf.Datasets.DataFiles.Exists(f)))
         {
             problems.Add($"The validation file does not exist: {file}");
@@ -248,6 +297,25 @@ public static class ValidationArguments
         if (rules.Length > 0 && !File.Exists(rules))
         {
             problems.Add($"The validation rules file does not exist: {rules}");
+        }
+        if (rules.Length == 0 && (v.ClassifyServer.Trim().Length > 0 || v.ClassifyModel.Trim().Length > 0))
+        {
+            problems.Add("Validation names a classifier server or model but no rules file: choose the rules, or clear them.");
+        }
+        if (rules.Length > 0 && v.ClassifyServer.Trim().Length > 0 && v.ResolvedClassifyServer is null)
+        {
+            problems.Add($"The validation classifier's server '{v.ClassifyServer.Trim()}' is not one Studio knows any more, nor an http:// or https:// address: choose it again.");
+        }
+        if (!s.IsLocal)
+        {
+            foreach (var file in v.FileList.Where(f => !Amql.Hf.Datasets.DataFiles.IsRemote(f) && RemoteValidation.Ext(f) is null))
+            {
+                problems.Add($"A server does not take {Path.GetFileName(file)} as a validation file: it takes {string.Join(", ", RemoteValidation.Extensions)}.");
+            }
+            if (rules.Length > 0 && s.TrainLoaded)
+            {
+                problems.Add("Training the loaded model validates by field classes only: a server keeps no classifier key for a run in its own process. Clear the validation rules, or train its container.");
+            }
         }
         if (v.Every is < 1)
         {
@@ -318,7 +386,12 @@ public static class ValidationArguments
     {
         var problems = new List<string>();
         string container = s.Container.Trim();
-        if (container.Length == 0)
+        if (!s.IsLocal)
+        {
+            // The container and the run are the server's, named; whether it has them is asked of it.
+            problems.AddRange(RemoteValidation.WeightProblems(s));
+        }
+        else if (container.Length == 0)
         {
             problems.Add("Choose the model to validate.");
         }
@@ -326,7 +399,7 @@ public static class ValidationArguments
         {
             problems.Add($"{container} is not a container (it has no index.json).");
         }
-        if (s.FromRun)
+        if (s.FromRun && s.IsLocal)
         {
             string run = s.RunDirectory.Trim();
             if (run.Length == 0)
@@ -366,7 +439,18 @@ public static class ValidationArguments
         {
             problems.Add($"The file to validate does not exist: {file}");
         }
-        if (s.Patch.Trim().Length > 0 && !File.Exists(s.Patch.Trim()))
+        if (!s.IsLocal)
+        {
+            foreach (var file in s.DataList.Where(f => !Amql.Hf.Datasets.DataFiles.IsRemote(f) && RemoteValidation.Ext(f) is null))
+            {
+                problems.Add($"A server does not take {Path.GetFileName(file)} as a file to validate: it takes {string.Join(", ", RemoteValidation.Extensions)}.");
+            }
+        }
+        if (s.Patch.Trim().Length > 0 && !s.IsLocal)
+        {
+            problems.Add("A server does not take a weight patch: validate one of its training runs instead, or clear the patch.");
+        }
+        else if (s.Patch.Trim().Length > 0 && !File.Exists(s.Patch.Trim()))
         {
             problems.Add($"The weight patch does not exist: {s.Patch.Trim()}");
         }
@@ -400,7 +484,7 @@ public static class ValidationArguments
             }
         }
         string baseline = s.Baseline.Trim();
-        if (baseline.Length > 0 && !File.Exists(baseline))
+        if (s.IsLocal && baseline.Length > 0 && !File.Exists(baseline))
         {
             problems.Add($"The baseline report does not exist: {baseline}");
         }
@@ -432,6 +516,10 @@ public static class ValidationArguments
         if (output.Length == 0)
         {
             problems.Add("Give the validation a folder.");
+        }
+        else if (!s.IsLocal && !RemoteValidation.IsRunName(RemoteValidation.RunName(output)))
+        {
+            problems.Add($"A validation on a server is named after its folder, with letters, digits, '.', '_' and '-' only (64 at most): '{RemoteValidation.RunName(output)}' is not.");
         }
         else if (ValidationFolders.IsValidation(output))
         {
@@ -922,6 +1010,9 @@ public sealed class ValidationInfo
     public DateTime? Started { get; init; }
     public string? EndReason { get; init; }
 
+    /// <summary>The server it runs on, for a validation run there; null for one run on this computer.</summary>
+    public RemoteValidationLink? Remote { get; init; }
+
     /// <summary>report.json, when it is there.</summary>
     public string ReportPath => Path.Combine(Directory, ValidationFolders.ReportFile);
 
@@ -934,6 +1025,7 @@ public sealed class ValidationInfo
         {
             string head = State switch
             {
+                ValidationState.Running when Remote is not null => $"On {Remote.ServerName ?? Remote.Server}, not known to have ended",
                 ValidationState.Running => "Running",
                 ValidationState.Finished => "Finished",
                 ValidationState.Stopped => "Stopped" + (EndReason is { Length: > 0 } why ? $" ({why})" : ""),
@@ -947,7 +1039,8 @@ public sealed class ValidationInfo
                         (r.All.Failing is { } failing ? $" · {failing:N0} failing" : "") +
                         (r.All.Change is { } change ? $" · change {ValidationTableRow.Signed(change)}" : "");
             }
-            return head + (Container is { Length: > 0 } c ? $" · {Path.GetFileName(c.TrimEnd('/', '\\'))}" : "");
+            return head + (Container is { Length: > 0 } c ? $" · {RemoteTraining.ContainerName(c)}" : "") +
+                   (Remote is not null && State != ValidationState.Running ? $" · on {Remote.ServerName ?? Remote.Server}" : "");
         }
     }
 }
@@ -960,12 +1053,16 @@ public static class ValidationFolders
     public const string SetFile = "set.json";
     public const string StopFile = "STOP";
 
+    /// <summary>In the folder of a validation that runs on a server: which server, and the run's name there.</summary>
+    public const string RemoteFile = "remote.json";
+
     /// <summary>A training run's validation folder (<c>&lt;run&gt;/validation</c>).</summary>
     public const string RunFolder = "validation";
 
     /// <summary>True when the folder holds a validation (a log or a report).</summary>
     public static bool IsValidation(string directory) =>
-        File.Exists(Path.Combine(directory, ValidationLog.FileName)) || File.Exists(Path.Combine(directory, ReportFile));
+        File.Exists(Path.Combine(directory, ValidationLog.FileName)) || File.Exists(Path.Combine(directory, ReportFile)) ||
+        File.Exists(Path.Combine(directory, RemoteFile));
 
     /// <summary>Where validations go by default: beside the runs folder (<c>…/validations</c> next to <c>…/runs</c>).</summary>
     public static string BesideRuns(string runsFolder)
@@ -1019,7 +1116,11 @@ public static class ValidationFolders
         string log = Path.Combine(directory, ValidationLog.FileName);
         var progress = ValidationProgress.FromLog(log);
         var report = ValidationReportView.Load(Path.Combine(directory, ReportFile)) ?? progress.Report;
-        bool writing = (isBeingWritten ?? TrainingRuns.IsBeingWritten)(log);
+        var remote = RemoteValidation.ReadLink(directory);
+        // A validation on a server is going until its mirrored log says it ended (Follow asks the server).
+        bool writing = remote is not null
+            ? progress.End == ValidationEnd.None && report is null
+            : (isBeingWritten ?? TrainingRuns.IsBeingWritten)(log);
         var state = writing ? ValidationState.Running
             : progress.End == ValidationEnd.Finished ? ValidationState.Finished
             : progress.End == ValidationEnd.Stopped ? ValidationState.Stopped
@@ -1045,6 +1146,7 @@ public static class ValidationFolders
             Container = progress.Container,
             Started = started,
             EndReason = progress.EndReason,
+            Remote = remote,
         };
     }
 

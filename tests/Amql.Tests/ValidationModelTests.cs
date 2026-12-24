@@ -78,13 +78,18 @@ public sealed class ValidationModelTests : IDisposable
     }
 
     [Fact]
-    public void Train_OnARemoteServer_LeavesValidationOut()
+    public void Train_OnARemoteServer_SendsTheFilesAndKeepsTheOptions()
     {
         var s = new TrainingSettings { Container = "c", DataFile = "d.jsonl", RunDirectory = "runs/x", Target = "server-1" };
-        s.Validation.Files = ["corpus/a.jsonl"];
+        s.Validation.Files = [File_("corpus/a.jsonl", "{\"text\":\"x\"}\n")];
         s.Validation.Every = 10;
-        Assert.Empty(ValidationArguments.Train(s));
-        Assert.DoesNotContain(TrainingArguments.RemoteArguments(s), a => a.StartsWith("--validate", StringComparison.Ordinal));
+        s.Validation.ClassifyRules = File_("rules/t.classify.json", "{}");
+        s.Validation.ClassifyServer = "http://10.0.0.5:8080";
+        s.Validation.ClassifyModel = "jev-1";
+        // The files, the rules and the classifier's server are sent or go in the body; the rest are allowed options.
+        Assert.Equal(new[] { "--validate-every", "10", "--validate-classify-model", "jev-1" },
+            TrainingArguments.RemoteArguments(s).Where(a => a.StartsWith("--validate", StringComparison.Ordinal) || a is "10" or "jev-1"));
+        Assert.DoesNotContain(TrainingArguments.RemoteArguments(s), a => a.Contains('/') || a.Contains('\\'));
         Assert.Empty(ValidationArguments.TrainProblems(s));
     }
 

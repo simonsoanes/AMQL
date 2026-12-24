@@ -19,11 +19,16 @@ public static class RemoteTraining
     /// A server log shorter than the mirror's (the run was started again under the same name) replaces it. Answers the
     /// bytes written.
     /// </summary>
-    public static async Task<ApiResult<long>> AppendLogAsync(ServerClient client, string run, string directory, CancellationToken cancel = default)
+    public static Task<ApiResult<long>> AppendLogAsync(ServerClient client, string run, string directory, CancellationToken cancel = default) =>
+        AppendAsync((from, c) => client.GetTrainingLogAsync(run, from, c), directory, Path.Combine(directory, TrainLog.FileName), cancel);
+
+    /// <summary>Appends to the local file <paramref name="path"/> what <paramref name="get"/> answers beyond its length; a
+    /// log on the server shorter than it (started again under the same name) replaces it. Answers the bytes written.</summary>
+    internal static async Task<ApiResult<long>> AppendAsync(Func<long, CancellationToken, Task<ApiResult<TrainingLogPiece>>> get, string directory,
+        string path, CancellationToken cancel)
     {
-        string path = Path.Combine(directory, TrainLog.FileName);
         long have = File.Exists(path) ? new FileInfo(path).Length : 0;
-        var piece = await client.GetTrainingLogAsync(run, have, cancel);
+        var piece = await get(have, cancel);
         if (!piece.Ok)
         {
             return piece.Map(_ => 0L);
@@ -31,7 +36,7 @@ public static class RemoteTraining
         var value = piece.Value!;
         if (value.Length < have)
         {
-            piece = await client.GetTrainingLogAsync(run, 0, cancel);
+            piece = await get(0, cancel);
             if (!piece.Ok)
             {
                 return piece.Map(_ => 0L);

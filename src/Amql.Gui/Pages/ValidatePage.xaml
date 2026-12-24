@@ -130,6 +130,14 @@
                     <StackPanel>
                         <TextBlock Text="Model and weights" Style="{StaticResource SectionTitle}"/>
                         <DockPanel Margin="0,2">
+                            <TextBlock Text="Run on" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <ComboBox x:Name="RunOnBox" SelectionChanged="OnRunOnChanged" MinWidth="320" HorizontalAlignment="Left"
+                                      ToolTip="This computer, or a remote server (Connect to remote server adds one): it validates a model of its store or one of its training runs"/>
+                        </DockPanel>
+                        <TextBlock x:Name="RunOnInfo" Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="amql-cli validate runs here, on this computer's GPU or CPU."/>
+                        <StackPanel x:Name="LocalModelPanel">
+                        <DockPanel Margin="0,2">
                             <TextBlock Text="Model" Style="{StaticResource FieldLabel}" Width="188"/>
                             <Button DockPanel.Dock="Right" Click="OnBrowseModel" Margin="6,0,0,0" Content="Browse…" ToolTip="Choose a container folder that is not in the list"/>
                             <Button DockPanel.Dock="Right" Click="OnRescanModels" Margin="6,0,0,0" ToolTip="Look for models again">
@@ -139,6 +147,19 @@
                         </DockPanel>
                         <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                    Text="The models AMQL Studio knows (the Server page sets where it looks). Validation reads the model; it changes nothing."/>
+                        </StackPanel>
+                        <StackPanel x:Name="RemoteModelPanel" Visibility="Collapsed">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Model in its store" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <Button DockPanel.Dock="Right" Click="OnRefreshRemote" Margin="6,0,0,0" ToolTip="Ask the server again for its store, its training runs and its validations">
+                                    <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;"/>
+                                </Button>
+                                <ComboBox x:Name="RemoteModelBox" SelectionChanged="OnRemoteModelChanged" HorizontalAlignment="Stretch"
+                                          ToolTip="container: a container of the server's model store (Send model… on the Train page puts one there)"/>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                       Text="For a training run's weights the run's own container is used when this is left empty."/>
+                        </StackPanel>
                         <DockPanel Margin="0,2">
                             <TextBlock Text="Weights" Style="{StaticResource FieldLabel}" Width="188"/>
                             <ComboBox x:Name="WeightsBox" SelectionChanged="OnWeightsChanged" MinWidth="320" HorizontalAlignment="Left">
@@ -149,11 +170,16 @@
                             </ComboBox>
                         </DockPanel>
                         <StackPanel x:Name="RunPanel" Visibility="Collapsed">
-                            <DockPanel Margin="0,2">
+                            <DockPanel x:Name="LocalRunPanel" Margin="0,2">
                                 <TextBlock Text="Training run" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <Button DockPanel.Dock="Right" Click="OnBrowseRun" Margin="6,0,0,0" Content="Browse…" ToolTip="A run folder that is not in the Train page's runs folder"/>
                                 <ComboBox x:Name="RunBox" SelectionChanged="OnRunChanged" HorizontalAlignment="Stretch"
                                           ToolTip="--run: the run whose weights are scored, from the Train page's runs folder"/>
+                            </DockPanel>
+                            <DockPanel x:Name="RemoteRunPanel" Margin="0,2" Visibility="Collapsed">
+                                <TextBlock Text="Its training run" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <ComboBox x:Name="RemoteRunBox" SelectionChanged="OnRemoteRunChanged" HorizontalAlignment="Stretch"
+                                          ToolTip="run: one of the server's training runs, whose weights are scored"/>
                             </DockPanel>
                             <DockPanel x:Name="CheckpointPanel" Margin="0,2" Visibility="Collapsed">
                                 <TextBlock Text="Checkpoint" Style="{StaticResource FieldLabel}" Width="188"/>
@@ -162,7 +188,7 @@
                             </DockPanel>
                             <TextBlock x:Name="RunInfo" Style="{StaticResource HelpText}" Margin="200,0,0,6"/>
                         </StackPanel>
-                        <DockPanel Margin="0,2">
+                        <DockPanel x:Name="PatchPanel" Margin="0,2">
                             <TextBlock Text="Weight patch (optional)" Style="{StaticResource FieldLabel}" Width="188"/>
                             <Button DockPanel.Dock="Right" Click="OnBrowsePatch" Margin="6,0,0,0" Content="Browse…"/>
                             <TextBox x:Name="PatchBox" TextChanged="OnSettingChanged" ToolTip="--patch: a weight patch to start from, as train --patch does"/>
@@ -178,6 +204,7 @@
                             <TextBlock Text="Files" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
                             <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
                                 <Button Click="OnAddData" Content="Add…" Margin="0,0,0,4" ToolTip="--data: add one or more files"/>
+                                <Button Click="OnAddDataset" Content="Dataset…" Margin="0,0,0,4" ToolTip="Add a Hugging Face dataset: its files are streamed from the Hub as they are scored, never saved (on a server, the server streams it)"/>
                                 <Button Click="OnRemoveData" Content="Remove"/>
                             </StackPanel>
                             <ListBox x:Name="DataList" MinHeight="60" MaxHeight="160"/>
@@ -242,7 +269,12 @@
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <TextBlock Text="Scoring" Style="{StaticResource SectionTitle}"/>
-                        <DockPanel Margin="0,2">
+                        <DockPanel x:Name="RemoteBaselinePanel" Margin="0,2" Visibility="Collapsed">
+                            <TextBlock Text="Baseline (optional)" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <ComboBox x:Name="RemoteBaselineBox" SelectionChanged="OnSettingChanged" HorizontalAlignment="Stretch"
+                                      ToolTip="baseline: an earlier validation on the same server, whose report each class's change is measured from"/>
+                        </DockPanel>
+                        <DockPanel x:Name="LocalBaselinePanel" Margin="0,2">
                             <TextBlock Text="Baseline (optional)" Style="{StaticResource FieldLabel}" Width="188"/>
                             <Button DockPanel.Dock="Right" Click="OnClearBaseline" Margin="6,0,0,0" Content="Clear"/>
                             <Button DockPanel.Dock="Right" Click="OnBrowseBaseline" Margin="6,0,0,0" Content="Browse…"/>

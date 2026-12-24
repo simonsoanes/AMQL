@@ -325,12 +325,13 @@
                     <StackPanel>
                         <TextBlock Text="Validation" Style="{StaticResource SectionTitle}"/>
                         <TextBlock x:Name="ValidateRemoteNote" Style="{StaticResource HelpText}" Margin="200,0,0,6" Visibility="Collapsed"
-                                   Text="A run on a server does not take validation files yet: they are kept here, and left out of its command line."/>
+                                   Text="On a server, the files and the rules are sent with the run's data (a dataset is named, never sent), and the classifier's key goes in the start, never on a command line."/>
                         <StackPanel x:Name="ValidatePanel">
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Files to validate (optional)" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
                                 <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
                                     <Button Click="OnAddValidate" Content="Add…" Margin="0,0,0,4" ToolTip="--validate: add one or more files to score as the run goes"/>
+                                    <Button Click="OnAddValidateDataset" Content="Dataset…" Margin="0,0,0,4" ToolTip="Add a Hugging Face dataset to validate on: its files are streamed from the Hub as they are read, never saved on this computer (on a server, the server streams it)"/>
                                     <Button Click="OnRemoveValidate" Content="Remove"/>
                                 </StackPanel>
                                 <ListBox x:Name="ValidateList" MinHeight="44" MaxHeight="120"/>
@@ -346,7 +347,21 @@
                                 <TextBlock Text="Rules to classify (optional)" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <Button DockPanel.Dock="Right" Click="OnBrowseValidateRules" Margin="6,0,0,0" Content="Browse…"/>
                                 <TextBox x:Name="ValidateRulesBox" TextChanged="OnSettingChanged"
-                                         ToolTip="--validate-classify: a rules file (*.classify.json) whose classifier sorts the rows into classes once, before they are scored. The rules file's own server and model are asked."/>
+                                         ToolTip="--validate-classify: a rules file (*.classify.json) whose classifier sorts the rows into classes once, before they are scored."/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Classifier server" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <ComboBox x:Name="ValidateClassifyServerBox" SelectionChanged="OnValidateClassifyServerChanged" MinWidth="320" HorizontalAlignment="Left"
+                                          ToolTip="--validate-classify-server: the server whose model classifies the rows; the rules file's own when left so. Its key goes in an environment variable (or a remote run's start), never on a command line."/>
+                            </DockPanel>
+                            <DockPanel x:Name="ValidateClassifyUrlPanel" Margin="0,2" Visibility="Collapsed">
+                                <TextBlock Text="Server address" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="ValidateClassifyUrlBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}" ToolTip="http://host:port of an AMQL server"/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Classifier model" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="ValidateClassifyModelBox" Width="320" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                         ToolTip="--validate-classify-model: the model on that server that classifies. Empty: the rules file's own."/>
                             </DockPanel>
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Validate every (steps)" Style="{StaticResource FieldLabel}" Width="188"/>

@@ -30,6 +30,7 @@ public sealed partial class TrainingSession
         RequireIdle();
         var server = RemoteServers.Find(settings.Target.Trim())
                      ?? throw new InvalidOperationException("The server chosen under Run on is no longer in the list of remote servers. Choose where to train again.");
+        string? validateKey = ValidationSession.ResolveTrainingClassifier(settings.Validation);
         var problems = TrainingArguments.Problems(settings);
         problems.AddRange(TrainingArguments.RemoteProblems(settings));
         if (problems.Count > 0)
@@ -47,7 +48,7 @@ public sealed partial class TrainingSession
         {
             ServerName = server.Label, Container = containerName, Tp = tp, Dp = dp, Result = settings.Result,
             NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
-            Datasets = settings.DataList.Append(settings.EvalFile.Trim()).Any(Amql.Hf.Datasets.DataFiles.IsRemote),
+            Datasets = settings.DataList.Append(settings.EvalFile.Trim()).Concat(settings.Validation.FileList).Any(Amql.Hf.Datasets.DataFiles.IsRemote),
             SaveTrained = settings.TrainLoaded && settings.Result == TrainingResult.UpdateModel && settings.SaveLoaded,
         };
         bool trainLoaded = settings.TrainLoaded;
@@ -68,6 +69,9 @@ public sealed partial class TrainingSession
         Raise();
         var data = settings.DataList;
         string eval = settings.EvalFile.Trim();
+        var validation = settings.Validation.Enabled ? RemoteValidation.Uploads(settings.Validation.FileList) : [];
+        string? validateRules = settings.Validation.Enabled && settings.Validation.Classifies ? settings.Validation.ClassifyRules.Trim() : null;
+        var validateBlock = RemoteValidation.TrainingBlock(settings.Validation, validateKey);
         _ = Task.Run(async () =>
         {
             var client = server.Client;
@@ -142,6 +146,39 @@ public sealed partial class TrainingSession
                         return;
                     }
                 }
+                // The files the run validates on, beside its data: a dataset named, a file sent; then their rules.
+                foreach (var u in validation)
+                {
+                    if (u.Dataset)
+                    {
+                        Say(generation, $"Naming {u.Source} to {server.Label} to validate on (it streams the dataset from the Hub)…");
+                        var named = await client.PutTrainingValidateDatasetAsync(name, u.Index, u.Source, hubToken, kill.Token);
+                        if (!named.Ok)
+                        {
+                            Fail(generation, $"{server.Label} cannot read the validation dataset {u.Source}: {named.Error}" + Hint(named));
+                            return;
+                        }
+                        Say(generation, "to validate: " + DatasetLine(named.Value!));
+                        continue;
+                    }
+                    Say(generation, $"Sending {Path.GetFileName(u.Source)} to {server.Label} to validate on…");
+                    var sent = await client.PutTrainingValidateDataAsync(name, u.Index, u.Source, u.Ext!, kill.Token);
+                    if (!sent.Ok)
+                    {
+                        Fail(generation, $"{server.Label} did not take the validation file {Path.GetFileName(u.Source)}: {sent.Error}" + Hint(sent));
+                        return;
+                    }
+                }
+                if (validateRules is { Length: > 0 })
+                {
+                    Say(generation, $"Sending the validation rules {Path.GetFileName(validateRules)} to {server.Label}…");
+                    var put = await client.PutTrainingValidateRulesAsync(name, validateRules, kill.Token);
+                    if (!put.Ok)
+                    {
+                        Fail(generation, $"{server.Label} did not take the validation rules: {put.Error}" + Hint(put));
+                        return;
+                    }
+                }
                 bool persona = settings.Persona.Enabled;
                 if (persona)
                 {
@@ -165,7 +202,7 @@ public sealed partial class TrainingSession
                     }
                 }
                 var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona, dp, hubToken,
-                    over, link.Result == TrainingResult.UpdateModel ? "memory" : "none");
+                    over, link.Result == TrainingResult.UpdateModel ? "memory" : "none", validateBlock);
                 if (!started.Ok)
                 {
                     Fail(generation, $"{server.Label} did not start the run: {started.Error}" + Hint(started));
@@ -630,6 +667,8 @@ public sealed partial class TrainingSession
         "run_exists" => " The server already holds a run of that name: give this one another name.",
         "no_checkpoint" => " The run has no checkpoint on the server to continue from.",
         "no_cluster_key" => " Cluster partners need the server's cluster key: set it on the server's page (Cluster).",
+        "invalid_rules" => " The server could not load the validation rules.",
+        "judge_not_allowed" => " The validation classifier's host is not one of the server's --judge-hosts: add it there, or choose another classifier.",
         _ when r.RouteMissing => " The server's version has no training routes: update it.",
         _ => "",
     };

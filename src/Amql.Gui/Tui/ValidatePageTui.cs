@@ -148,11 +148,29 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
             : servers.Any(s => s.Item2 == c.Server) ? c.Server
             : ClassifyTrainingSettings.IsAddress(c.Server) ? ClassifierServers.UrlId
             : "";
+        var targets = new[] { ("This computer", "") }
+            .Concat(RemoteServers.All.Select(r => ($"{r.Label}  ·  {r.Settings.Url}", r.Settings.Id))).ToArray();
+        if (!targets.Any(t => t.Item2 == f.Target))
+        {
+            f.Target = "";      // a server removed since
+        }
         _fields.SetFields(new Field[]
         {
             new HeaderField("Model and weights"),
+            new ChoiceField<string>("Run on", targets, () => f.Target, v =>
+                {
+                    f.Target = v;
+                    SuggestOut();
+                },
+                "This computer, or a remote server (Connect to remote server adds one). On a server it validates a model of its store or one of its training runs: " +
+                "the files are sent (a dataset is named, never sent), its log is followed here, and its report and rows are fetched into the folder.")
+                { IsEnabled = Idle },
             new ActionField("Model", ChooseModel, "The model to validate. Validation reads it and changes nothing.",
-                () => f.Container.Length == 0 ? "(choose)  ▸" : Name(f.Container) + "  ▸") { IsEnabled = Idle },
+                () => f.Container.Length == 0 ? "(choose)  ▸" : Name(f.Container) + "  ▸") { IsEnabled = Idle, IsVisible = () => f.IsLocal },
+            new ActionField("Model in its store", () => TuiKit.GuardAsync(ChooseRemoteModelAsync),
+                "container: a container of the server's model store. For a training run's weights, empty uses the run's own container.",
+                () => (f.RemoteContainer.Length == 0 ? f.FromRun ? "(the run's own)" : "(choose)" : f.RemoteContainer) + "  ▸")
+                { IsEnabled = Idle, IsVisible = () => !f.IsLocal },
             new ChoiceField<ValidationWeights>("Weights", new[]
                 {
                     ("The model's own", ValidationWeights.Model),
@@ -164,12 +182,14 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
                 "--run: score a training run's weights in place of the model's own: its latest checkpoint, its best held-out weights (--best) or a named checkpoint (--checkpoint).")
                 { IsEnabled = Idle },
             new ActionField("Training run", ChooseRun, "--run: a run from the Train page's runs folder. Choosing one chooses its model too.",
-                () => f.RunDirectory.Length == 0 ? "(choose)  ▸" : Name(f.RunDirectory) + "  ▸") { IsEnabled = Idle, IsVisible = () => f.FromRun },
-            new ActionField("Checkpoint", ChooseCheckpoint, "--checkpoint: one of the run's saved checkpoints.",
+                () => f.RunDirectory.Length == 0 ? "(choose)  ▸" : Name(f.RunDirectory) + "  ▸") { IsEnabled = Idle, IsVisible = () => f.FromRun && f.IsLocal },
+            new ActionField("Its training run", () => TuiKit.GuardAsync(ChooseRemoteRunAsync), "run: one of the server's training runs, whose weights are scored.",
+                () => f.RemoteRun.Length == 0 ? "(choose)  ▸" : f.RemoteRun + "  ▸") { IsEnabled = Idle, IsVisible = () => f.FromRun && !f.IsLocal },
+            new ActionField("Checkpoint", () => TuiKit.GuardAsync(ChooseCheckpointAsync), "--checkpoint: one of the run's saved checkpoints.",
                 () => f.Checkpoint.Length == 0 ? "(choose)  ▸" : f.Checkpoint + "  ▸")
                 { IsEnabled = Idle, IsVisible = () => f.Weights == ValidationWeights.RunCheckpoint },
             new PathField("Weight patch (optional)", directory: false, () => f.Patch, v => f.Patch = v,
-                "--patch: a weight patch to start from, as train --patch does. Space clears it.") { MustExist = true, IsEnabled = Idle },
+                "--patch: a weight patch to start from, as train --patch does. Space clears it.") { MustExist = true, IsEnabled = Idle, IsVisible = () => f.IsLocal },
 
             new HeaderField("Text to validate"),
             new ActionField("Files", EditDataFiles,
@@ -213,7 +233,10 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
             new HeaderField("Scoring"),
             new PathField("Baseline (optional)", directory: false, () => f.Baseline, v => f.Baseline = v,
                 "--baseline: an earlier validation's report.json; each class's change is measured from it. Earlier ▸ Use as baseline fills it in. Space clears it.")
-                { MustExist = true, IsEnabled = Idle },
+                { MustExist = true, IsEnabled = Idle, IsVisible = () => f.IsLocal },
+            new ActionField("Baseline (optional)", () => TuiKit.GuardAsync(ChooseRemoteBaselineAsync),
+                "baseline: an earlier validation on the same server, whose report each class's change is measured from.",
+                () => (f.RemoteBaseline.Length == 0 ? "(none)" : f.RemoteBaseline) + "  ▸") { IsEnabled = Idle, IsVisible = () => !f.IsLocal },
             new TextValueField("Fail above (nats)", () => f.FailAbove is { } l ? Num(l) : "", v => f.FailAbove = v.Trim().Length == 0 ? null : D(v),
                 "--fail-above: rows whose mean loss per token is above this are counted as failing.")
                 { IsEnabled = Idle, Placeholder = "no limit", Validate = TextValueField.OptionalNumber },
@@ -248,8 +271,14 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
         ValidationSession.ResolveClassifier(shown);
         if (shown.Container.Length == 0) shown.Container = "<model>";
         if (shown.DataList.Count == 0) shown.DataFiles = ["<files>"];
-        return ValidationArguments.CommandLine(ValidationArguments.Start(shown));
+        return !shown.IsLocal && RemoteServers.Find(shown.Target) is { } server
+            ? RemoteValidation.CommandLine(server.Label, shown)
+            : ValidationArguments.CommandLine(ValidationArguments.Start(shown));
     }
+
+    /// <summary>The model the folder is named after: the container here, or the store's container or run on a server.</summary>
+    private static string ModelForName =>
+        Form.IsLocal ? Form.Container : Form.RemoteContainer.Length > 0 ? Form.RemoteContainer : Form.FromRun ? Form.RemoteRun : "";
 
     private void Changed()
     {
@@ -261,7 +290,81 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
     {
         if (Saved.AutoName || Form.OutDirectory.Trim().Length == 0)
         {
-            Form.OutDirectory = ValidationFolders.Suggest(ValidationSession.Folder, Form.Container, DateTime.Now);
+            Form.OutDirectory = ValidationFolders.Suggest(ValidationSession.Folder, ModelForName, DateTime.Now);
+        }
+    }
+
+    // ── on a server ─────────────────────────────────────────────────────────
+
+    private static RemoteServer? Server => Form.IsLocal ? null : RemoteServers.Find(Form.Target);
+
+    private async Task ChooseRemoteModelAsync()
+    {
+        if (Server is not { } server)
+        {
+            return;
+        }
+        var store = await server.Client.GetStoreAsync();
+        if (!store.Ok)
+        {
+            TuiKit.Info("Validate", $"{server.Label} did not list its model store: {store.Error}");
+            return;
+        }
+        var names = new List<string> { "" }.Concat(store.Value!.Containers.Select(c => c.Name)).ToList();
+        var items = names.Select(n => n.Length == 0 ? "(the run's own, for a training run's weights)" : n).ToList();
+        if (TuiKit.Choose($"A model of {server.Label}'s store", items, Math.Max(0, names.IndexOf(Form.RemoteContainer))) is { } index)
+        {
+            Form.RemoteContainer = names[index];
+            SuggestOut();
+            Changed();
+        }
+    }
+
+    private async Task ChooseRemoteRunAsync()
+    {
+        if (Server is not { } server)
+        {
+            return;
+        }
+        var training = await server.Client.GetTrainingAsync();
+        if (!training.Ok)
+        {
+            TuiKit.Info("Validate", $"{server.Label} did not list its training runs: {training.Error}");
+            return;
+        }
+        var runs = training.Value!.Runs.ToList();
+        if (runs.Count == 0)
+        {
+            TuiKit.Info("Validate", $"{server.Label} has no training runs.");
+            return;
+        }
+        var items = runs.Select(r => $"{r.Name}  ·  {r.State}" + (r.CheckpointStep is { } step ? $" · checkpoint at step {step:N0}" : " · no checkpoint")).ToList();
+        if (TuiKit.Choose($"A training run on {server.Label}", items, Math.Max(0, runs.FindIndex(r => r.Name == Form.RemoteRun))) is { } index)
+        {
+            Form.RemoteRun = runs[index].Name;
+            SuggestOut();
+            Changed();
+        }
+    }
+
+    private async Task ChooseRemoteBaselineAsync()
+    {
+        if (Server is not { } server)
+        {
+            return;
+        }
+        var list = await server.Client.GetValidationRunsAsync();
+        if (!list.Ok)
+        {
+            TuiKit.Info("Validate", $"{server.Label} did not list its validations: {list.Error}");
+            return;
+        }
+        var names = new List<string> { "" }.Concat(list.Value!.Select(v => v.Name)).ToList();
+        var items = new List<string> { "(none)" }.Concat(list.Value!.Select(v => $"{v.Name}  ·  {v.State}")).ToList();
+        if (TuiKit.Choose($"A validation on {server.Label} to measure from", items, Math.Max(0, names.IndexOf(Form.RemoteBaseline))) is { } index)
+        {
+            Form.RemoteBaseline = names[index];
+            Changed();
         }
     }
 
@@ -321,9 +424,18 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
         SuggestOut();
     }
 
-    private void ChooseCheckpoint()
+    private async Task ChooseCheckpointAsync()
     {
-        var names = ValidationFolders.Checkpoints(Form.RunDirectory);
+        List<string> names;
+        if (Server is { } server)
+        {
+            var files = Form.RemoteRun.Length == 0 ? null : await server.Client.GetTrainingFilesAsync(Form.RemoteRun);
+            names = files is { Ok: true } ? RemoteValidation.Checkpoints(files.Value!) : [];
+        }
+        else
+        {
+            names = ValidationFolders.Checkpoints(Form.RunDirectory);
+        }
         if (names.Count == 0)
         {
             TuiKit.Info("Validate", "The run has no checkpoint (choose the run first).");
@@ -332,6 +444,7 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
         if (TuiKit.Choose("Checkpoint", names, Math.Max(0, names.IndexOf(Form.Checkpoint))) is { } index)
         {
             Form.Checkpoint = names[index];
+            Changed();
         }
     }
 
@@ -342,12 +455,20 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
         while (true)
         {
             var files = f.DataList;
-            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").ToList();
+            var items = files.Select((d, i) => $"{i + 1}. {Amql.Hf.Datasets.DataFiles.Display(d)}").Append("Add a file…").Append("Add a Hugging Face dataset…").ToList();
             if (TuiKit.Choose("Files to validate", items, Math.Min(selected, items.Count - 1), "Choose a file to remove it.") is not { } index)
             {
                 break;
             }
-            if (index == files.Count)
+            if (index == files.Count + 1)
+            {
+                if (HfDatasetTui.Ask("to validate") is { } spec)
+                {
+                    files.Add(spec);
+                    selected = files.Count - 1;
+                }
+            }
+            else if (index == files.Count)
             {
                 if (TuiKit.PickPath("A file to validate", directory: false, files.LastOrDefault() ?? "") is { Length: > 0 } path)
                 {
@@ -376,7 +497,7 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
     {
         if (Saved.AutoName)
         {
-            Form.OutDirectory = ValidationFolders.Suggest(ValidationSession.Folder, Form.Container, DateTime.Now);
+            Form.OutDirectory = ValidationFolders.Suggest(ValidationSession.Folder, ModelForName, DateTime.Now);
         }
         ValidationSession.ResolveClassifier(Form);
         var problems = ValidationArguments.Problems(Form);
@@ -559,6 +680,18 @@ internal sealed class ValidatePageTui : ITuiPage, IDisposable
     {
         if (Selected is not { } v)
         {
+            return;
+        }
+        if (!Form.IsLocal)
+        {
+            if (v.Remote is not { } link || link.Server != Form.Target)
+            {
+                TuiKit.Info("Validate", "A baseline on a server is one of its own validations: choose one that ran there, or choose it under Settings.");
+                return;
+            }
+            Form.RemoteBaseline = link.Run;
+            Changed();
+            TuiKit.Say($"The next validation measures its change from {link.Run} on the server.");
             return;
         }
         if (!v.HasReport)
