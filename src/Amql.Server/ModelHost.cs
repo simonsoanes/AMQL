@@ -3193,6 +3193,9 @@ internal sealed partial class BatchScheduler : IDisposable
                 }
                 else if (active.Count == 0 && TakeIdle(out var first, _free.Count > 0 || !_dropped.IsEmpty ? 1000 : _peers is null ? Timeout.Infinite : 10_000))   // a peer may leave one here meanwhile
                 {
+                    // The weights may have been replaced while this thread waited (the wait holds no lock): what was
+                    // kept goes before the request is admitted, or it would go on from a state of the old weights.
+                    DropAfterWeightSwap();
                     // Whatever else is already waiting comes in with it, read in shared passes.
                     var together = new List<Job> { first };
                     while (_awaitingRoom.Count == 0 && together.Sum(RowsFor) < GpuEngine.MaxBatch && TakeWaiting(together, out var also))
