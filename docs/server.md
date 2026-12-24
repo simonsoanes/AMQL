@@ -987,7 +987,10 @@ prefills only the rest.
   pick up where they left off, until it has sat unused for `--kv-idle` seconds or the device
   needs the memory. Left unset, the idle time is 300 seconds with the disk tier (`--kv-disk`), where the state then
   moves to disk, and `--kv-expire`'s 1,800 without it, where there is nowhere for it to go: at 300 a conversation
-  picked up after six minutes read every token again, whatever memory was free. By default the cache is **dynamic**: it grows into whatever GPU memory is free beyond
+  picked up after six minutes read every token again, whatever memory was free. Where a limit holds for the whole
+  machine's memory (below) and there is no disk tier, the time alone releases nothing: a conversation past it leaves only once less than
+  15% of the memory is free, so one can be taken up hours later. Giving `--kv-idle` or `--kv-expire` brings the
+  time back. A model that is loaded makes room first. By default the cache is **dynamic**: it grows into whatever GPU memory is free beyond
   `--kv-gpu-reserve` GiB kept for active work, and releases least-recently-used sequences as active
   work takes it — so a server with memory to spare (a DGX) keeps many more prompts warm, and one under load
   gives the memory back. The reserve defaults to a quarter of the memory free once the model loaded, at least
@@ -1000,6 +1003,17 @@ prefills only the rest.
   next turn (an agent session past about 185,000 tokens on that card spent most of each turn doing so),
   though the turn needs the same memory either way. A kept sequence also drops its verify snapshots (several copies of
   every Gated DeltaNet layer's state, most of a hybrid model's sequence) until it generates again.
+
+  **Common rows are kept once.** Conversations that wait for their next turn and begin with the same tokens (a system
+  prompt and tools, an earlier copy of the same conversation) share the memory of what they have in common. After 20
+  seconds unused, and only while no reply runs, a sequence's cache rows are moved into blocks of 1,024 positions, each
+  known by all the tokens up to its end; a block that is there already is not stored again, and the room a cache keeps
+  for growth is given back. That is done where at least 4,096 tokens are shared or 256 MiB of such room is freed. The
+  next turn copies the rows back into a cache of its own first, inside the device's memory; a peer can be sent one that
+  waits in blocks. On a DGX Spark, four conversations of 25,750 tokens that share the first 23,100 went from 3.2 GB to
+  0.64 GB, in 15 to 46 ms each, and one was back in its own cache in 40 ms. The recurrent state is each conversation's own and is not shared, nor are conversations with images
+  or a LoRA beside the weights, windowed caches and models split across servers. `--no-kv-share` turns it off. The log says what is shared
+  (`kv: moved … to shared blocks`).
 
   **Outdated copies.** A conversation taken up again takes its kept sequence with it, so one server holds one
   copy. A copy is left behind when the conversation goes on at a [peer](#conversations-on-every-peer), or its history
@@ -1133,6 +1147,31 @@ network instead of being read again, so requests can be spread round robin, or o
 - **The network:** the state goes over plain HTTP to the address in the peer list, under the API key. It is the
   conversation in recoverable form, so give peers each other's addresses on a private link, which is also the fast one.
 - `GET /amql/status` has the counts, and each peer's speed, last error and remaining rest, in `kv_peers`.
+
+<a id="long-prompts-on-two-servers"></a>
+**Long prompts on two servers** (the model setting `split_prompts`; off unless set). A prompt with 16,384 tokens or more
+left to read can be read by two servers at once. A peer that serves the same model, has the setting on and has nothing to do reads
+its chunks through the lower half of the layers and sends each chunk's rows (32 KiB a token for Qwen4-35B-A3B); this
+server reads them through the upper half while the peer is at the next chunk. At the end the peer sends its
+layers' cache rows and state, and the sequence is the one this server would have made alone, bit for bit where the chunks are the same.
+
+- **The peer is never relied on.** It helps for as long as it can. When it gets work of its own it stops after the
+  chunk it is at and hands over what it has. When it fails, or keeps this server waiting longer than its
+  help is worth (2 seconds, and as long as this server has itself spent reading), it is let go: this server reads the
+  peer's layers for the chunks it has had, keeps everything it did itself, and goes on with another free peer or alone.
+  The time lost is the waiting. A peer that failed is left alone for a while, as with conversations.
+- **Which prompts:** not those with images, a LoRA of their own or a kept hidden state, nor on models that are split
+  across servers, run in loops or have sliding windows. Block drafters are unaffected: the split lies below the layers they read.
+- **What it gives** (Qwen4-35B-A3B, two DGX Sparks on their direct link, time to the first token; 124K tokens: one run each):
+
+  | Prompt | One server, 16-bit | One, [4-bit](nvfp4-moe-perf.md#as-a-model-setting-2026-12-24) | Two, 16-bit | Two, 4-bit |
+  |---|---|---|---|---|
+  | 23K tokens | 10.8 s | | | 7.0 s |
+  | 31.5K | 14.4 s | 12.9 s | 9.7 s | 8.9 s |
+  | 124K | 58.5 s | 53.5 s | | 31.5 s |
+
+  With a request sent to the helper two seconds in, that request had its first token after 0.65 s, and the 23K prompt took 8.6 s.
+- **The log:** `split: read 122880 of 124100 tokens with http://…`, with the speed and the time spent waiting.
 
 Measured: two DGX Sparks over their 100 Gbit/s link moved 900 MiB of random bytes with this code in 0.4-0.5 s (1.8-2.3
 GB/s, one stream). Between them, Qwen4-35B-A3B took up a conversation of 35,265 tokens (708 MiB) 2.0 s after the
@@ -2272,6 +2311,11 @@ then the makers' `generation_config.json`; then the server's flags. For what is 
 `drafter`, `copy`, `off`. No choice changes what a reply says. On `auto` a reply alone has both; replies together have copying
 only with a block drafter, and both with any other ([why](batched-speculation.md#drafting-together-with-a-block-drafter-2026-12-23)).
 `AMQL_BATCH_SPEC=0` turns drafting together off where the model is on `auto`.
+
+**Reading prompts.** `prompt_precision` says how a prompt's chunks of 1,024 rows or more go through the weights of an NVFP4
+model: `standard` (16-bit inputs), `experts` or `all` (inputs rounded to 4 bits too, in the experts or everywhere).
+Faster, and it changes the arithmetic; [measured](nvfp4-moe-perf.md#as-a-model-setting-2026-12-24). Replies are written the same way whatever it says.
+`split_prompts` reads [long prompts on two servers](#long-prompts-on-two-servers).
 
 A setting is one entry in `ModelSettings.Catalogue` (`src/Amql.Vindex3/ModelSettings.cs`): with it there, the routes, the
 command line and both of Studio's screens show, check and save it; what reads it asks `Settings.Choice("key")`.

@@ -992,6 +992,11 @@ public sealed partial class GpuEngine : IDisposable
             return;
         }
         Check(Native.amqe_sync(_engine), "release");
+        if (seq.Packed is { } packed)
+        {
+            seq.Packed = null;
+            Drop(packed);
+        }
         if ((_graphFor is not null && _graphFor.Contains(seq)) || PassesHold(seq))
         {
             _graphReady = false;
@@ -1719,7 +1724,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             bytes += _hidden * 4L;   // the hidden state a drafter that reads the caches drafts from
         }
-        return bytes + IndexDeviceBytes(seq);
+        return bytes + IndexDeviceBytes(seq) + PackedBytes(seq);
     }
 
     // A saved mark's header: its position, whether the drafter kept up, the exact rows.
@@ -1801,6 +1806,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             throw new InvalidOperationException("this engine saves whole marks only");
         }
+        using var rows = RowsFor(seq);   // a packed sequence stays packed
         if (earlier)
         {
             RefuseDistributed("saving the earlier of two marks");
@@ -1975,7 +1981,7 @@ public sealed partial class GpuEngine : IDisposable
         }
     }
 
-    private void SaveMarkCore(GpuSequence seq, Stream to, int from = 0)
+    private void SaveMarkCore(GpuSequence seq, Stream to, int from = 0, int layers = int.MaxValue)
     {
         if (_visits is not null)
         {
@@ -2020,7 +2026,7 @@ public sealed partial class GpuEngine : IDisposable
                     done += n;
                 }
             }
-            for (int i = 0; i < _layers.Length; i++)
+            for (int i = 0; i < Math.Min(_layers.Length, layers); i++)
             {
                 if (Windowed(i))
                 {
@@ -2050,7 +2056,7 @@ public sealed partial class GpuEngine : IDisposable
                     Out(seq.MarkNgramConv![i], ng.ConvBytes);
                 }
             }
-            if (_mtp is not null)
+            if (_mtp is not null && layers >= _layers.Length)
             {
                 long skip = MtpKvBytes(MtpRowsAt(from), seq), rows = MtpKvBytes(at, seq) - skip;
                 Out(seq.MtpK + (nint)skip, rows);
@@ -2207,12 +2213,13 @@ public sealed partial class GpuEngine : IDisposable
         }
     }
 
-    private static void Live(GpuSequence seq)
+    private void Live(GpuSequence seq)
     {
         if (seq.Released)
         {
             throw new InvalidOperationException("the sequence was released");
         }
+        Unpack(seq);   // GpuEngine.Blocks.cs: nothing for one that has its caches
     }
 
     /// <summary>True runs prompt projections as FP32 SGEMM over widened
@@ -2247,8 +2254,11 @@ public sealed partial class GpuEngine : IDisposable
     internal PromptChunkTuner? PromptTuner => _promptTuner;
 
     /// <summary>Advance a prompt slice. Returns no logits when only the state is needed.</summary>
-    public float[] PrefillSlice(GpuSequence seq, ReadOnlySpan<int> tokens, bool produceLogits) =>
-        PrefillCore(seq, tokens, produceLogits, _promptTuner);
+    public float[] PrefillSlice(GpuSequence seq, ReadOnlySpan<int> tokens, bool produceLogits)
+    {
+        using var four = FourBit(PromptFourBit);   // GpuEngine.Split.cs
+        return PrefillCore(seq, tokens, produceLogits, _promptTuner);
+    }
 
     // Keep training, calibration and direct prefill calls on their configured chunk boundaries.
     internal float[] PrefillCore(GpuSequence seq, ReadOnlySpan<int> tokens, bool produceLogits, PromptChunkTuner? tuner)
@@ -2319,7 +2329,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             // A pass from or keeping a trainer's kept residual (GpuEngine.LoraLower.cs) feeds no block drafter's or
             // attached drafter's caches: the trainer's sequence never drafts (LowerUndrafted).
-            bool drafting = _mtp is not null ? seq.MtpValid : _drafter is not null && start + rows == ids.Length && _lowerLayer < 0;
+            bool drafting = _toLayer >= _layers.Length && (_mtp is not null ? seq.MtpValid : _drafter is not null && start + rows == ids.Length && _lowerLayer < 0);
             _probeFrom = QueryProbe is null && BlockListProbe is null ? -1 : seq.Position;
             try
             {
@@ -2327,7 +2337,7 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     Check(Native.amqe_set_attention_mass(_engine, _massOut, _massScratch, _massSplits), "attention mass");
                 }
-                _tapping = _lowerLayer < 0 && (BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null));
+                _tapping = _lowerLayer < 0 && _toLayer >= _layers.Length && (BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null));
                 // Before the prompt's end, and at it when only the state is wanted, the last residual has no reader.
                 bool ends = start + rows == ids.Length;
                 Forward(new[] { seq }, rows, head: produceLogits && ends, hidden: drafting, images: seq.Images is not null,
@@ -3279,6 +3289,7 @@ public sealed partial class GpuEngine : IDisposable
             DepthRoom(seq, positions);
             return;
         }
+        Unpack(seq, positions);
         Live(seq);
         ChooseRope(seq, positions);
         if (EnsureKv(seq, positions))
@@ -3455,10 +3466,11 @@ public sealed partial class GpuEngine : IDisposable
         // A host-read n-gram table: hash at the pass's start and mark the place, so
         // the host's row read overlaps the layers before the gather (GpuEngine.Ngram.cs).
         // A LoRA trainer's pass from a kept residual starts at the layer it was kept at (GpuEngine.LoraLower.cs).
-        int firstLayer = _lowerFrom != IntPtr.Zero ? _lowerLayer : 0;
+        int firstLayer = _lowerFrom != IntPtr.Zero ? _lowerLayer : _fromLayer;   // or a split read's half (GpuEngine.Split.cs)
+        int endLayer = Math.Min(_layers.Length, _toLayer);
         if (NgramOnHost && NgramEarlyHash)
         {
-            for (int i = firstLayer; i < _layers.Length; i++)
+            for (int i = firstLayer; i < endLayer; i++)
             {
                 if (_layers[i].Ngram is not null)
                 {
@@ -3470,7 +3482,10 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (firstLayer > 0)
         {
-            LowerStart(rows);
+            if (_lowerFrom != IntPtr.Zero)
+            {
+                LowerStart(rows);   // a split read's rows are in place already
+            }
         }
         else if (_embed is not null)
         {
@@ -3518,7 +3533,7 @@ public sealed partial class GpuEngine : IDisposable
             TapResidual(-1, _x, rows);
             HandResidualRows(-1, seqs, rows);   // a prefill read at the embeddings (GpuEngine.Hidden.cs)
         }
-        for (int i = firstLayer; i < _layers.Length; i++)
+        for (int i = firstLayer; i < endLayer; i++)
         {
             if (i == _lowerLayer && _lowerInto != IntPtr.Zero)
             {
@@ -5679,6 +5694,8 @@ public sealed partial class GpuEngine : IDisposable
         [DllImport(Lib)] public static extern int amqe_tp_nvfp4(IntPtr e, int enabled);
         [DllImport(Lib)] public static extern int amqe_tp_convert(IntPtr e, IntPtr packed, IntPtr values, int rows, int cols, int pack);
         [DllImport(Lib)] public static extern int amqe_set_prefill_f32(IntPtr e, int f32);
+        [DllImport(Lib)] public static extern int amqe_moe_w4a4(int on);
+        [DllImport(Lib)] public static extern int amqe_dense_w4a4(int on);
         [DllImport(Lib)] public static extern int amqe_set_kv_format(IntPtr e, int fmt);
         [DllImport(Lib)] public static extern long amqe_kv_row_bytes(int hkv, int d, int fmt);
         [DllImport(Lib)] public static extern int amqe_capture_begin(IntPtr e);
@@ -5925,6 +5942,12 @@ public sealed class GpuSequence
 
     internal IntPtr Pos;
     internal readonly IntPtr[] K, V, State, Conv;
+
+    /// <summary>Its cache rows in blocks it may share with others (GpuEngine.Blocks.cs); null while it has caches.</summary>
+    internal GpuEngine.PackedRows? Packed;
+
+    /// <summary>Whether its rows are in blocks rather than caches (<see cref="GpuEngine.Pack"/>).</summary>
+    public bool IsPacked => Packed is not null;
 
     // An n-gram embedding's per-sequence state: the last (n-1) tokens and the
     // dilated conv's history (GpuEngine.Ngram.cs), by layer; zero without one.

@@ -1,9 +1,17 @@
 # Rowan — a row-wise adaptive Nesterov optimiser
 
+**Algorithm author:** Simon Soanes
+
+**AI disclosure:** This document was written by AI, with contributions from Ariadne, Qwen 4,
+GLM 5.3, GPT-6.3 Astra and Deepseek Flash 4.1. Simon Soanes reports that Opus 5.6 declined
+to contribute because it considered the work frontier AI development.
+
 Status: built, checked and screened on the real model. `--optimizer rowan`, opt-in; **AdamW stays the
-default**: at the default rate Rowan is drop-in parity with ~1.3 GB less GPU peak and half the
-optimizer checkpoint, but no acceleration is claimed — raised rates hurt the standard look-ahead
-(the unit-gain variant, `--rowan-unit-gain`, is the follow-up experiment). An external design review
+default**. In a single 60-step run with the embedding frozen, Rowan matched AdamW closely on
+held-out loss at the default rate (2.966 vs 2.969), used 1.3 GB less peak GPU memory and halved
+the optimiser checkpoint size. Both averaged 1.20 seconds per step. At higher rates, the unit-gain
+variant (`--rowan-unit-gain`) improved on standard Rowan but fell short of tuned AdamW on held-out
+loss. An external design review
 (2026-12-21) is incorporated: the cost model, the sparse-row contract, the cap's semantics and the
 memory labels below were corrected by it, and its P0/P1 tests are built.
 

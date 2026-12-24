@@ -258,6 +258,7 @@ for (int i = 0; i < args.Length; i++)
         case "--no-warm": warm = false; break;
         case "--no-batch": TextGenerator.BatchingEnabled = false; break;
         case "--no-prefix-reuse": BatchScheduler.PrefixReuse = false; break;
+        case "--no-kv-share": BatchScheduler.ShareKept = false; break;
         case "--copy-draft" or "--draft-branches":
         {
             string flag = args[i];
@@ -590,7 +591,7 @@ for (int i = 0; i < args.Length; i++)
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
                             [--vote K] [--vote-temperature T]
-                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-gpu-min GB] [--memory-limit PCT] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--no-kv-peers] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
+                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--no-kv-share] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-gpu-min GB] [--memory-limit PCT] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--no-kv-peers] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
 
                 Serves each container on the endpoints it can answer:
                   Von decision model          POST /v1/decisions, /v1/systemone, /api/v1/decisions (jevai envelope)
@@ -749,10 +750,13 @@ for (int i = 0; i < args.Length; i++)
                                 whatever the weights' format
                   --kv-idle S   seconds a finished conversation's state stays in GPU memory unused (default 300
                                 with --kv-disk, where it is then paged out; without, --kv-expire's 1800, after
-                                which it is released; 0 keeps it until the budget needs the room)
+                                which it is released, or where a memory limit holds only once memory is short;
+                                0 keeps it until the budget needs the room)
                   --memory-limit PCT  how much of all memory may be in use, by any program (default 95 where the GPU
                                 shares the system's memory; off on a card of its own, unless given): past it kept
                                 state leaves, oldest first, and new requests wait for running ones to finish
+                  --no-kv-share  every kept conversation in caches of its own (by default those that wait and begin
+                                 with the same tokens hold the rows of those once, moved while no reply runs)
                   --kv-gpu-min GB  kept state a model holds on to while active work competes for the memory
                                 (default a 32nd of all memory with a memory limit, else 0)
                   --kv-gpu-budget GB  a hard cap on the GPU memory unused kept state may hold (default 0: none)

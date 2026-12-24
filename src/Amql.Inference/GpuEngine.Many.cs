@@ -81,6 +81,7 @@ public sealed partial class GpuEngine
         {
             throw new ArgumentException("one prompt per sequence");
         }
+        using var four = FourBit(PromptFourBit);   // GpuEngine.Split.cs
         var result = new float[seqs.Count][];
         if (SharedRefusal(seqs, prompts) is not null)
         {

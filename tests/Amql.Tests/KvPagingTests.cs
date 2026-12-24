@@ -366,6 +366,23 @@ public class KvPagingTests
         Assert.Equal(0, (unset with { ExpireSeconds = 0 }).IdleFor(disk: false));
     }
 
+    /// <summary>Where a limit pushes kept sequences out anyway, the idle time alone does not: only once memory runs
+    /// short, unless a time was asked for or there is a disk for them to go to.</summary>
+    [Fact]
+    public void An_Idle_Sequence_Stays_Until_Memory_Runs_Short_Where_A_Limit_Holds()
+    {
+        const long GiB = 1L << 30;
+        var unset = new KvPaging();
+        Assert.True(unset.IdleOnlyWhenShort(disk: false, limited: true));
+        Assert.False(unset.IdleOnlyWhenShort(disk: true, limited: true));
+        Assert.False(unset.IdleOnlyWhenShort(disk: false, limited: false));
+        Assert.False((unset with { IdleSeconds = 1800 }).IdleOnlyWhenShort(disk: false, limited: true));
+        Assert.False((unset with { ExpireSeconds = 1800 }).IdleOnlyWhenShort(disk: false, limited: true));
+        var b = unset.BoundsFor(total: 120 * GiB, unified: true, freeAfterLoad: 60 * GiB);
+        Assert.False(b.Short(free: 18 * GiB + 1));   // a twentieth for the limit, a tenth to spare
+        Assert.True(b.Short(free: 17 * GiB));
+    }
+
     [Fact]
     public void Kept_Sequences_Leave_For_The_Reserve_Only_While_A_Reply_Runs()
     {
@@ -405,7 +422,7 @@ public class KvPagingTests
     {
         const long GiB = 1L << 30;
         var set = new KvPaging { MemoryLimit = 0.75, GpuMinimumBytes = GiB };
-        Assert.Equal(new KvBounds(8 * GiB, GiB, true), set.BoundsFor(32 * GiB, unified: false, freeAfterLoad: 2 * GiB));   // on a card too
+        Assert.Equal(new KvBounds(8 * GiB, GiB, true, 32 * GiB / 10), set.BoundsFor(32 * GiB, unified: false, freeAfterLoad: 2 * GiB));   // on a card too
         Assert.Equal(12 * GiB, (set with { GpuReserveBytes = 12 * GiB }).BoundsFor(32 * GiB, false, 2 * GiB).Floor);
         Assert.False(set.BoundsFor(0, unified: false, freeAfterLoad: long.MaxValue).Limited);   // no device
     }

@@ -2928,6 +2928,7 @@ internal sealed partial class BatchScheduler : IDisposable
         _priorPrompt = priorPrompt;
         // The tokens turns open with, as the template writes them.
         (_turnStart, _userRole, _replyStart, _resultStart) = TurnMarks.Openers(g.Tokenizer, g.Dialect);
+        s_live[this] = 0;
         _thread = new Thread(Loop) { IsBackground = true, Name = "amql batch" };
         _thread.Start();
     }
@@ -3139,7 +3140,9 @@ internal sealed partial class BatchScheduler : IDisposable
 
     // Through DeviceTurns, which knows this thread holds the lock: a distributed engine lets it
     // go while it waits on a link and takes it back after (docs/server.md, "The device gate").
-    private static T Device<T>(Func<T> work) => ModelHost.DeviceTurns.Run(work);
+    // Work inside a turn that needs one too (caches brought back, room made for them) runs in the turn it is in: the
+    // lock is not taken twice.
+    private static T Device<T>(Func<T> work) => ModelHost.DeviceTurns.HeldHere ? work() : ModelHost.DeviceTurns.Run(work);
 
     private void Loop()
     {
@@ -3727,6 +3730,7 @@ internal sealed partial class BatchScheduler : IDisposable
     {
         job.Run.Trace?.Admitted(_cacheGeneration);
         job.TrainingAtAdmission = _trainingTicks;
+        _engine.PromptFourBit = FourBitOf(_g.Settings);
         if (job.Run.Cancelled)
         {
             // The client went while the request waited to be admitted: its prompt is not read.
@@ -3833,6 +3837,10 @@ internal sealed partial class BatchScheduler : IDisposable
                     // Its adapters' readers, those kept at its marks of the prompt it still holds.
                     job.Readers = _readers.TryGetValue(seq, out var readers) && _held.TryGetValue(seq, out var holds)
                         ? readers.Where(r => ReferenceEquals(holds, r.Prompt) && r.At <= seqAt).ToArray() : null;
+                    if (seqAt == seq.MarkedAt)
+                    {
+                        Wake(seq, prompt.Length + 1);
+                    }   // BatchScheduler.Blocks.cs
                     if (Beside(seq, seqAt, prompt) is { } own)
                     {
                         seq = own;   // the kept one stays for its own conversation
@@ -4032,6 +4040,10 @@ internal sealed partial class BatchScheduler : IDisposable
             // While speech or a transcript is being made on the device, in short turns (UrgentSlice): each turn is
             // as long as that work may wait for the device.
             int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? UrgentSlice() : ReadSlice;
+            if (ReadSplit(job, seq, prompt, to, active))   // BatchScheduler.Split.cs
+            {
+                continue;
+            }
             int n = to - at <= slice ? to - at : slice;
             if (seq.Images?.FirstOrDefault(i => i.Start > at && i.Start < at + n && i.Start + i.Tokens > at + n) is { } cut)
             {
@@ -4164,6 +4176,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 _engine.SetExactRows(own, ExactFor(prompt), _paging.ExactF16);
                 return own;
             }
+            Wake(kept, 0);
             _engine.Rewind(kept, earlier: true, keepLater: true);
             own = _engine.Fork(kept, ExactFor(prompt));
             _engine.Mark(own);
@@ -4301,15 +4314,23 @@ internal sealed partial class BatchScheduler : IDisposable
         _lastHousekeep = now;
         TrimToBudget();   // give cached prefixes back as active work takes the device memory
         DropPassed();
-        double idle = _paging.IdleFor(_store is not null && _paging.Pages(closing: false));
+        ShareRows();   // BatchScheduler.Blocks.cs
+        bool disk = _store is not null && _paging.Pages(closing: false);
+        double idle = _paging.IdleFor(disk);
         if (idle <= 0)
         {
             return;
         }
         var cutoff = DateTime.UtcNow - TimeSpan.FromSeconds(idle);
+        var bounds = Bounds;
+        bool whenShort = _paging.IdleOnlyWhenShort(disk, bounds.Limited);
         foreach (var seq in _free.Where(s => _usedAt[s] < cutoff).ToList())
         {
-            Evict(seq, "idle");
+            if (whenShort && !bounds.Short(GpuEngine.DeviceMemoryAvailable()))
+            {
+                break;   // nothing else needs the memory: it stays for its next turn
+            }
+            Evict(seq, whenShort ? "idle, and memory is short" : "idle");
         }
     }
 
@@ -4445,6 +4466,7 @@ internal sealed partial class BatchScheduler : IDisposable
 
     public void Dispose()
     {
+        s_live.TryRemove(this, out _);
         _waiting.CompleteAdding();
         if (_thread.Join(TimeSpan.FromSeconds(10)))
         {

@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using Amql.Hf;
 using Amql.Cli;
 using Amql.Inference;
+using Amql.Vindex3;
 using Amql.Server;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -390,6 +391,128 @@ public sealed class KvPeersServerTests : IDisposable
         // Kept there under the earlier mark now.
         var held = await b.Batch.ExportAsync(b.Batch.PeerKey, prompt[..offer.Mark], false, CancellationToken.None);
         Assert.Equal(Bytes(sent!), Bytes(held!));
+    }
+
+    /// <summary>Conversations that wait and begin alike hold the common rows once: each goes on with the reply it would
+    /// have had, a peer can still have one, and the blocks go with the last that holds them.</summary>
+    [Theory]
+    [InlineData("f32")]
+    [InlineData("nvfp4")]
+    public async Task Waiting_Conversations_Share_Their_Common_Rows(string kv)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        GpuEngine.RequestedKvFormat = kv;
+        var was = (BatchScheduler.ShareAfter, BatchScheduler.ShareTokens);
+        try
+        {
+            (BatchScheduler.ShareAfter, BatchScheduler.ShareTokens) = (TimeSpan.Zero, 1024);
+            await using var a = await Start();
+            List<ChatMessage> Of(int salt) => [new("system", Words(180, 1)), new("user", Words(70, salt))];
+            var talks = new[] { Of(2), Of(300), Of(600) };
+            foreach (var talk in talks)
+            {
+                Say(a, talk);
+            }
+            int shared = a.Host.Generator!.EncodePrompt(talks[0], false).AsSpan().CommonPrefixLength(a.Host.Generator.EncodePrompt(talks[1], false)) / GpuEngine.BlockRows;
+            Assert.True(shared >= 2, $"{shared} blocks in common");
+            await Until(() => a.Batch.Engine.SharedBlocks is { Blocks: > 0 } s && s.Unshared - s.Bytes >= 2 * shared * (s.Bytes / s.Blocks), "the three share");
+            var (blocks, bytes, unshared) = a.Batch.Engine.SharedBlocks;
+            _output.WriteLine($"{kv}: {blocks} blocks, {bytes} bytes for {unshared}");
+
+            // A peer takes one that is in blocks; it stays there.
+            await using var b = await Start("secret", a.Url);
+            Next(talks[2], 40);
+            var there = Say(b, talks[2]);
+            Assert.True(there.CachedTokens > 1024);
+            Assert.Equal(ReadWhole(b, talks[2]), there.Tokens.ToArray());
+            Assert.Equal(blocks, a.Batch.Engine.SharedBlocks.Blocks);
+
+            foreach (var talk in talks[..2])
+            {
+                Next(talk, 50);
+                var r = Say(a, talk);
+                Assert.True(r.CachedTokens > 1024, $"{r.CachedTokens}");
+                Assert.Equal(ReadWhole(a, talk), r.Tokens.ToArray());
+            }
+            // A new conversation under the same prompt starts from its end.
+            Assert.True(Say(a, Of(900)).CachedTokens > 1024);
+        }
+        finally
+        {
+            (BatchScheduler.ShareAfter, BatchScheduler.ShareTokens) = was;
+        }
+    }
+
+    /// <summary>A long prompt read by two servers, half the layers each: the reply is the one a server alone writes, the
+    /// sequence can be gone on from, and a peer that is busy, not set to help or gone leaves the prompt to this one.</summary>
+    [Fact]
+    public async Task A_Long_Prompt_Is_Read_By_Two_Servers()
+    {
+        if (!_run)
+        {
+            return;
+        }
+        GpuEngine.RequestedKvFormat = "nvfp4";
+        await using var a = await Start();
+        await using var b = await Start("secret", a.Url);
+        a.Settings.PeerList.Set([b.Url]);
+        var (from, one) = (BatchScheduler.SplitFrom, BatchScheduler.OneServer);
+        int chunk = a.Batch.Engine.PromptChunkRows;
+        (BatchScheduler.SplitFrom, BatchScheduler.OneServer) = (0, false);
+        void Set(Node node, bool on) => node.Host.Apply(ModelSettings.Empty.With([KeyValuePair.Create("split_prompts", (JsonNode?)on)]));
+        List<ChatMessage> Long(int salt) => [new("system", "Be brief."), new("user", Words(250, salt))];
+        try
+        {
+            Assert.True(a.Host.Generator!.EncodePrompt(Long(1), false).Length > 2 * chunk + 64, $"chunks of {chunk}");
+            var alone = ReadWhole(a, Long(1));
+            Assert.Equal(0, a.Batch.SplitReads);   // off as shipped
+
+            Set(a, true);
+            Assert.Equal(alone, ReadWhole(a, Long(1)));
+            Assert.Equal(0, a.Batch.SplitReads);   // the peer is not set to help
+
+            Set(b, true);
+            Assert.Equal(alone, ReadWhole(a, Long(1)));
+            Assert.Equal((1, 1), (a.Batch.SplitReads, b.Batch.SplitHelped));
+            Assert.True(a.Batch.SplitTokens >= 2 * chunk && a.Batch.SplitTokens == b.Batch.SplitHelpedTokens, $"{a.Batch.SplitTokens}");
+
+            // Kept, and gone on from.
+            var talk = Long(2);
+            var expected = ReadWhole(b, talk);
+            Assert.Equal(expected, Say(a, talk).Tokens.ToArray());
+            Next(talk, 5);
+            var next = Say(a, talk);
+            Assert.True(next.CachedTokens > 2 * chunk);
+            Assert.Equal(ReadWhole(b, talk), next.Tokens.ToArray());
+
+            // A peer that is slower than this server alone, or stops part way: its layers are read here and nothing changes.
+            var grace = BatchScheduler.SplitGrace;
+            try
+            {
+                BatchScheduler.HelpDelay = TimeSpan.FromSeconds(3);
+                BatchScheduler.SplitGrace = TimeSpan.FromSeconds(0.5);
+                Assert.Equal(alone, ReadWhole(a, Long(1)));
+                Assert.Equal(1, a.Batch.SplitLost);
+                _output.WriteLine(a.Status.ToJsonString());
+            }
+            finally
+            {
+                (BatchScheduler.HelpDelay, BatchScheduler.SplitGrace) = (TimeSpan.Zero, grace);
+            }
+
+            // The peer goes away: read here.
+            long reads = a.Batch.SplitReads;
+            await b.App.StopAsync();
+            Assert.Equal(alone, ReadWhole(a, Long(1)));
+            Assert.Equal(reads, a.Batch.SplitReads);
+        }
+        finally
+        {
+            (BatchScheduler.SplitFrom, BatchScheduler.OneServer) = (from, one);
+        }
     }
 
     private static readonly string Session = KvSession.Hash("one"), Other = KvSession.Hash("two");

@@ -130,6 +130,7 @@ internal sealed partial class BatchScheduler
                 }
                 else if (s is not null)
                 {
+                    Wake(s, 0);
                     _free.Remove(s);
                     _copyIndexes.Remove(s);   // the contrast sequence does not use copy drafts
                     _usedAt.Remove(s);
