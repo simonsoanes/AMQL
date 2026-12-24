@@ -150,6 +150,7 @@ internal sealed partial class BatchScheduler
     /// <summary>A kept sequence is taken up by a reply, at one of its marks. Inside a device turn.</summary>
     private void TakeKept(GpuSequence seq, int at, out CopyDraftIndex? context)
     {
+        Wake(seq, 0);
         _free.Remove(seq);
         _usedAt.Remove(seq);
         PublishKept();

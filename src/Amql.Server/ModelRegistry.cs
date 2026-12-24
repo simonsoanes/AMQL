@@ -59,6 +59,20 @@ public sealed class LocalModelLoader(string? gpuFormat = null, IReadOnlyList<(st
         return path;
     }
 
+    // About what its weights take: the container's files, without states kept there.
+    private static long WeightBytes(string path)
+    {
+        try
+        {
+            return Directory.Exists(path) ? new DirectoryInfo(path).EnumerateFiles().Sum(f => f.Length) +
+                new DirectoryInfo(path).EnumerateDirectories().Where(d => d.Name != "kv-cache").Sum(d => d.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length)) : 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
     private string Resolved(ConfiguredModel spec) => MicroModelContainer.Is(spec.Path) ? spec.Path : (spec.Format ?? gpuFormat) switch
     {
         "nvfp4" => Amql.Merge.Fp4Cache.Resolve(spec.Path, Amql.Merge.Fp4Format.Nvfp4, line => Console.WriteLine($"  {spec.Id}: {line}")),
@@ -69,6 +83,7 @@ public sealed class LocalModelLoader(string? gpuFormat = null, IReadOnlyList<(st
     public ModelHost Load(ConfiguredModel spec, string path, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions)
     {
         Console.WriteLine($"loading {spec.Id} from {path} …");
+        BatchScheduler.MakeRoom(WeightBytes(path));
         // A model given no adapters runs the ones its container carries; "adapters": [] runs none.
         // Adapters changed while it served are its whole list: --adapter's are not added again.
         var adapters = (spec.Adapters ?? Amql.Entail.ShippedAdapters.List(path).ToList())

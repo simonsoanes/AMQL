@@ -151,7 +151,7 @@ public sealed class ModelSettings
     private static string? NoTable(SystemGraph g) =>
         g.Components.Any(c => c.Execution?.NgramEmbedding is not null) ? null : "this model holds no n-gram table";
 
-    private const string Drafting = "Drafting", Replies = "Replies", Memory = "Memory and context", Tools = "Tool calls and loops";
+    private const string Drafting = "Drafting", Prompts = "Reading prompts", Replies = "Replies", Memory = "Memory and context", Tools = "Tool calls and loops";
 
     private static readonly SettingChoice[] Modes =
     [
@@ -190,6 +190,18 @@ public sealed class ModelSettings
         new("copy_match", Drafting, "Match before copying",
             "How many tokens must match earlier text before the rest is copied from it. Fewer copies more often and is wrong more often.",
             SettingKind.Integer, "8") { Min = 3, Max = 32, Unit = "tokens" },
+
+        new("prompt_precision", Prompts, "Prompt arithmetic",
+            "How a long prompt is multiplied through a model stored in NVFP4. Rounding the inputs to 4 bits as well is faster and " +
+            "costs a little accuracy. Replies are always written with 16 bits.",
+            SettingKind.Choice, "the server's own (16-bit)")
+        {
+            Choices = [new("standard", "16-bit inputs"), new("experts", "4-bit experts"), new("all", "4-bit experts and projections")],
+        },
+        new("split_prompts", Prompts, "Read long prompts on two servers",
+            "Half the layers of a long prompt are read by another server that serves this model and has nothing to do, up to twice as " +
+            "fast. The reply is the same. It needs a fast network between them.",
+            SettingKind.Toggle, "off"),
 
         new("think", Replies, "Think before answering",
             "Whether the model reasons first when a request does not say.", SettingKind.Toggle, "the server's own"),

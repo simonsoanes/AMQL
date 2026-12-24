@@ -80,6 +80,55 @@ internal static class KvPeerRoutes
             return Results.Empty;
         }));
 
+        // Whether this server would read a prompt's lower layers for a peer now; then the reading of them.
+        app.MapGet("/amql/kv/split", (Delegate)((HttpContext ctx) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var ask = Split(ctx);
+            return Results.StatusCode(Batch(ctx, registry)?.HelpRefusal(Key(ctx), ask) is null && Batch(ctx, registry) is not null ? 204 : 503);
+        }));
+
+        app.MapPost("/amql/kv/split", (Delegate)(async (HttpContext ctx) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var ask = Split(ctx);
+            if (Batch(ctx, registry) is not { } batch || batch.HelpRefusal(Key(ctx), ask) is not null)
+            {
+                return Results.StatusCode(503);
+            }
+            if (ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+            {
+                limit.MaxRequestBodySize = null;
+            }
+            long bytes = (ctx.Request.ContentLength ?? throw new ApiException(411, "the tokens are sent with their length")) - 4 - 4L * ask.Tokens;
+            var count = new byte[4];
+            await ctx.Request.Body.ReadExactlyAsync(count, ctx.RequestAborted);
+            if (BinaryPrimitives.ReadInt32LittleEndian(count) != ask.Tokens || bytes < 0 || bytes > 0 != ask.From > 0)
+            {
+                throw new ApiException(400, "the body is a count, that many tokens and the state before them");
+            }
+            if (!KvPeers.HasRoom(bytes))
+            {
+                return Results.StatusCode(503);
+            }
+            var tokens = await TokensAsync(ctx, ask.Tokens);
+            ChunkedBuffer? state = null;
+            if (bytes > 0)
+            {
+                state = new ChunkedBuffer();
+                await state.ReceiveAsync(ctx.Request.Body, bytes, ctx.RequestAborted);
+            }
+            bool began = false;
+            bool helped = await batch.HelpAsync(Key(ctx), ask, tokens, state, async () =>
+            {
+                began = true;
+                ctx.Response.ContentType = "application/octet-stream";
+                await ctx.Response.StartAsync(ctx.RequestAborted);
+                return ctx.Response.Body;
+            }, ctx.RequestAborted);
+            return helped || began ? Results.Empty : Results.StatusCode(503);
+        }));
+
         app.MapPost("/amql/kv/hold", (Delegate)(async (HttpContext ctx) =>
         {
             ManagementRoutes.Manager(ctx, settings);
@@ -115,6 +164,16 @@ internal static class KvPeerRoutes
             peers.Took();
             return Results.Json(new JsonObject { ["held"] = n });
         }));
+    }
+
+    private static SplitAsk Split(HttpContext ctx)
+    {
+        int Int(string name) => int.TryParse(ctx.Request.Query[name], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int v) ? v
+            : throw new ApiException(400, $"'{name}' is a whole number");
+        int four = Int("four");
+        var ask = new SplitAsk(Int("layer"), Int("from"), Int("end"), Int("chunk"), Int("exact"), Int("f16") == 1, Int("planned"),
+            four < 0 ? null : (Amql.Inference.FourBitPrompts)four);
+        return ask.From >= 0 && ask.End > ask.From && ask.End <= MostTokens && ask.Exact >= 0 ? ask : throw new ApiException(400, "'from' to 'end' is a stretch of a prompt");
     }
 
     private const int MostTokens = 16 << 20;

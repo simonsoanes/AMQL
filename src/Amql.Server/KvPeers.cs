@@ -303,7 +303,63 @@ public sealed class KvPeers : IDisposable
         return null;
     }
 
-    private sealed class HandedState(int[] tokens, ChunkedBuffer state) : HttpContent
+    /// <summary>A peer that begins to read a prompt's lower layers for this server (BatchScheduler.Split.cs), with its
+    /// answer still coming; null when none does. <paramref name="state"/> is asked for once a peer is there to take it:
+    /// a peer says no from the request's head alone.</summary>
+    internal async Task<(string Peer, HttpResponseMessage Response, Stream Body)?> SplitAsync(string key, SplitAsk ask, int[] tokens,
+        Func<ChunkedBuffer?> state, Action<string>? log, CancellationToken cancel)
+    {
+        ChunkedBuffer? before = null;
+        foreach (string peer in Ready())
+        {
+            HttpResponseMessage? resp = null;
+            try
+            {
+                string query = string.Create(CultureInfo.InvariantCulture,
+                    $"?key={key}&layer={ask.Layer}&from={ask.From}&end={ask.End}&chunk={ask.Chunk}&exact={ask.Exact}&f16={(ask.ExactF16 ? 1 : 0)}&planned={ask.Planned}&four={(ask.FourBit is { } f ? (int)f : -1)}");
+                using (var may = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+                {
+                    may.CancelAfter(TimeSpan.FromSeconds(1));
+                    using var free = await _http.GetAsync($"{peer.TrimEnd('/')}/amql/kv/split{query}", may.Token).ConfigureAwait(false);
+                    if (free.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed or HttpStatusCode.ServiceUnavailable or HttpStatusCode.Conflict)
+                    {
+                        continue;   // an older build, busy, or not set to help: no failure
+                    }
+                    if (!free.IsSuccessStatusCode)
+                    {
+                        Failed(peer, Refusal(free.StatusCode), log);
+                        continue;
+                    }
+                }
+                before ??= state();
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                limit.CancelAfter(TimeSpan.FromSeconds(10));
+                var post = new HttpRequestMessage(HttpMethod.Post, $"{peer.TrimEnd('/')}/amql/kv/split{query}") { Content = new HandedState(tokens, before) };
+                resp = await _http.SendAsync(post, HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
+                {
+                    return (peer, resp, await resp.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false));
+                }
+                if (resp.StatusCode is not (HttpStatusCode.ServiceUnavailable or HttpStatusCode.Conflict))
+                {
+                    Failed(peer, Refusal(resp.StatusCode), log);
+                }
+                resp.Dispose();
+            }
+            catch (Exception e) when (Expected(e))
+            {
+                resp?.Dispose();
+                if (cancel.IsCancellationRequested)
+                {
+                    return null;
+                }
+                Failed(peer, e is OperationCanceledException ? "no answer in time to read a prompt together" : e.Message, log);
+            }
+        }
+        return null;
+    }
+
+    private sealed class HandedState(int[] tokens, ChunkedBuffer? state) : HttpContent
     {
         private readonly byte[] _head = Head(tokens);
 
@@ -317,7 +373,7 @@ public sealed class KvPeers : IDisposable
 
         protected override bool TryComputeLength(out long length)
         {
-            length = _head.Length + state.Length;
+            length = _head.Length + (state?.Length ?? 0);
             return true;
         }
 
@@ -326,7 +382,10 @@ public sealed class KvPeers : IDisposable
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancel)
         {
             await stream.WriteAsync(_head, cancel).ConfigureAwait(false);
-            await state.SendAsync(stream, cancel).ConfigureAwait(false);
+            if (state is not null)
+            {
+                await state.SendAsync(stream, cancel).ConfigureAwait(false);
+            }
         }
     }
 
@@ -378,7 +437,7 @@ public sealed class KvPeers : IDisposable
         }
     }
 
-    private void Failed(string peer, string why, Action<string>? log)
+    internal void Failed(string peer, string why, Action<string>? log)
     {
         TimeSpan rest;
         lock (_peers)

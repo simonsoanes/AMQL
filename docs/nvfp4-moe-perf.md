@@ -579,6 +579,23 @@ default stays A16; `AMQE_MOE_W4A4=1` remains the documented opt-in for the
 speed, with this table as its price label. The same gate applies to the dense
 W4A4 variant below, whose cost was larger.
 
+### As a model setting (2026-12-24)
+
+The model setting `prompt_precision` turns both switches on for a model's prompts (`experts`: the experts; `all`: the
+dense projections too) without the environment variables. Checked on tasks with one right answer, the same questions under each
+at temperature 0, prompts of 4.2K tokens (Qwen4-35B-A3B NVFP4 GPTQ, RTX 5090). They follow links between records,
+add up rows of a table, or trace calls through code, so the answer depends on details read from the prompt:
+
+| Right answers | 16-bit | 4-bit experts | 4-bit everywhere |
+|---|---|---|---|
+| answered straight away (210) | 76 | 69 | 84 |
+| worked through first (60) | 59 | 58 | 60 |
+| right only here / only at 16-bit | | 17 / 25 | 28 / 19 |
+
+Neither differs from 16-bit by more than chance (sign tests, p = 0.28 and 0.24), and a loss of a few points in a hundred on
+the first kind would not show in this many. The wording changes: 16-bit repeats its own text exactly, and the others give the same text
+in about half of the short replies and a fifth of the long ones.
+
 ## The prompt rows' router, tiled — three ways (2026-12-22)
 
 One block a row re-reads the whole router from L2 for every row: a 1,024-row

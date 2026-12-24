@@ -97,6 +97,7 @@ public sealed class TpClusterBackend : IClusterBackend
     public static async Task<string?> MakeRoomAsync(IClusterHost host, long bytes, CancellationToken cancel)
     {
         var unloaded = new List<string>();
+        await Task.Run(() => BatchScheduler.MakeRoom(bytes), cancel);
         while (true)
         {
             long free = GpuEngine.DeviceMemory().Free;

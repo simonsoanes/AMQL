@@ -65,7 +65,7 @@ public sealed record KvPaging
         long margin = limited ? (long)(total * (1 - (MemoryLimit >= 0 ? MemoryLimit : DefaultLimit))) : 0;
         // A limit that was asked for is not tightened by the automatic reserve.
         long floor = MemoryLimit >= 0 && limited && GpuReserveBytes < 0 ? margin : Math.Max(margin, ReserveFor(freeAfterLoad));
-        return new KvBounds(floor, GpuMinimumBytes >= 0 ? GpuMinimumBytes : limited ? total / 32 : 0, limited);
+        return new KvBounds(floor, GpuMinimumBytes >= 0 ? GpuMinimumBytes : limited ? total / 32 : 0, limited, limited ? total / 10 : 0);
     }
 
     /// <summary>The disk tier's folder for this model, or null with the disk tier off.</summary>
@@ -89,7 +89,14 @@ public sealed record KvPaging
     public bool Pages(bool closing) => DiskDir is not null && (closing || !RestartOnly);
 
     /// <summary>Seconds after its last use a paged-out state is deleted; 0 never.</summary>
-    public double ExpireSeconds { get; init; } = 1800;
+    public double ExpireSeconds { get => _expire ?? 1800; init => _expire = value; }
+
+    private readonly double? _expire;
+
+    /// <summary>Whether a sequence past the idle time leaves only once memory runs short (<see cref="KvBounds.Short"/>):
+    /// where a limit on the whole machine's memory pushes kept sequences out anyway, there is no disk for them to go
+    /// to and no time was asked for. Until then a conversation can be picked up hours later.</summary>
+    public bool IdleOnlyWhenShort(bool disk, bool limited) => limited && !disk && IdleSeconds < 0 && _expire is null;
 
     /// <summary>With an NVFP4 KV cache, how many of a conversation's first
     /// positions stay at f32: -1 (auto) through the end of its first user
@@ -133,9 +140,14 @@ public sealed record KvPaging
 
 /// <summary>How much memory kept sequences leave alone. <paramref name="Floor"/> is what stays free;
 /// <paramref name="Minimum"/> what they may hold on to while active work competes with them; <paramref name="Limited"/>
-/// whether the floor is a limit on the whole machine's memory, which holds with no reply running too.</summary>
-public readonly record struct KvBounds(long Floor, long Minimum, bool Limited)
+/// whether the floor is a limit on the whole machine's memory, which holds with no reply running too.
+/// <paramref name="Spare"/> is what sequences past the idle time leave free above the floor: room for a conversation to
+/// come from a peer, which takes its size twice for a moment, and for a new one to begin.</summary>
+public readonly record struct KvBounds(long Floor, long Minimum, bool Limited, long Spare = 0)
 {
+    /// <summary>Whether sequences past the idle time are to leave.</summary>
+    public bool Short(long free) => free < Floor + Spare;
+
     /// <summary>Whether the oldest kept sequence leaves. Without a limit only a running reply (on any model of the
     /// process) needs the memory: the next turn of a kept conversation takes no more with its sequence than without.
     /// The minimum stays until half the floor is gone too: by then the machine is what is at risk.</summary>

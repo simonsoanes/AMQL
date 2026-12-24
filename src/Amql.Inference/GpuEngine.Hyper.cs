@@ -230,7 +230,7 @@ public sealed partial class GpuEngine
     /// residual first, nor with anything that looks at the residual between the two.</summary>
     private bool HyperMayDefer(int i, int rows) =>
         HyperDeferredWrite && HyperRowsRead && rows >= GemmFrom &&
-        i + 1 < _layers.Length && _layers[i].FfnHc?.Stacked is not null &&
+        i + 1 < Math.Min(_layers.Length, _toLayer) && _layers[i].FfnHc?.Stacked is not null &&
         _layers[i + 1] is { Ngram: null, MixerHc.Stacked: not null } &&
         _steering is null && ResidualTap is null && PrefillResidualSink is null && _capture is null &&
         _gramLayer < 0 && _lowerLayer < 0;
