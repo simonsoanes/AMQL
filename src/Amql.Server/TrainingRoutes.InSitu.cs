@@ -193,11 +193,14 @@ internal static partial class TrainingRoutes
                 return output =>
                 {
                     int code;
+                    Amql.Inference.WeightPatch? trained = null;
                     using (HfDatasets.UseToken(token))
                     {
                         try
                         {
-                            code = ServedTraining.Run(args.ToArray(), start.Source(cancel.Token), output);
+                            var source = start.Source(cancel.Token);
+                            code = ServedTraining.Run(args.ToArray(), source, output);
+                            if (code == 0) trained = ServedTraining.FinishedPatch(dir, source);
                         }
                         finally
                         {
@@ -206,7 +209,7 @@ internal static partial class TrainingRoutes
                             claim.Dispose();
                         }
                     }
-                    if (code == 0 && ServedTraining.FinishedPatch(dir) is { } trained)
+                    if (trained is not null)
                     {
                         Applied(registry, name, dir, host, over, apply, trained, start, output);
                     }

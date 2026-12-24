@@ -267,6 +267,7 @@ public sealed partial class GpuEngine
     public TimeSpan ApplyPatch(PreparedPatch prepared)
     {
         var started = Stopwatch.StartNew();
+        if (prepared.Copies.Count > 0) InvalidateNativeCache(prepared.Patch);
         foreach (var (to, from, bytes) in prepared.Copies)
         {
             Check(Native.amqe_copy_async(_engine, to, from, (nuint)Math.Max(16, bytes), 3), "apply patch");

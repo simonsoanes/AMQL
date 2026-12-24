@@ -1574,6 +1574,16 @@ static void dense_cache_free(Engine* e)
     gDense.erase(it);
 }
 
+// The host holds the serving engine between steps. An in-place FP4 update
+// preserves the weight address used as the key of the decoded prompt cache.
+AMQE_EXPORT int amqe_invalidate_dense_cache(Engine* e)
+{ AMQL_BIND_DEVICE();
+    cudaError_t rc = cudaStreamSynchronize(e->stream);
+    if (rc != cudaSuccess) return ok(rc);
+    dense_cache_free(e);
+    return 0;
+}
+
 // Batched rows over a 4-bit weight: decoded whole into scratch (or its cached
 // copy), then the BF16 path (exact BF16 weights, the row scale in the epilogue)
 // or, with prefill at f32, the SGEMM path over the f32 decode. The decode is a

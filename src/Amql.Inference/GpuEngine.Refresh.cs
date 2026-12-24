@@ -135,6 +135,7 @@ public sealed partial class GpuEngine
         var started = Stopwatch.StartNew();
         var shadow = staged.Shadow;
         CheckLayout(shadow._weightAllocations);
+        InvalidateNativeCache(shadow._builtPatch);
         for (int i = 0; i < _weightAllocations.Count; i++)
         {
             Check(Native.amqe_copy_async(_engine, _weightAllocations[i].Ptr, shadow._weightAllocations[i].Ptr,
@@ -157,11 +158,30 @@ public sealed partial class GpuEngine
         }
         var started = Stopwatch.StartNew();
         Check(Native.amqe_sync(_engine), "overwrite weights");
+        InvalidateNativeCache(weights.Patch);
         using var writer = new GpuEngine(_plan, weights, null, WeightBuild.Adopt, _weightAllocations);
         Check(Native.amqe_sync(writer._engine), "overwrite weights");
         TakeHostValues(writer);
         TakeBuiltFrom(writer);
         return started.Elapsed;
+    }
+
+    [System.Runtime.InteropServices.DllImport("amql_cuda")]
+    private static extern int amqe_invalidate_dense_cache(IntPtr engine);
+
+    private void InvalidateNativeCache(WeightPatch? next)
+    {
+        if (_builtPatch?.Entries.Any(e => e.Native is not null) != true &&
+            next?.Entries.Any(e => e.Native is not null) != true) return;
+        try
+        {
+            Check(amqe_invalidate_dense_cache(_engine), "invalidate decoded weights");
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Older libraries can evict every decoded copy by disabling the cache.
+            Check(Native.amqe_dense_cache_cap(_engine, 0), "evict decoded weights");
+        }
     }
 
     // What the build keeps on the host from the weights themselves (not from the plan).

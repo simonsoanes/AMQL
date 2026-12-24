@@ -16,6 +16,7 @@ public sealed class ServedTrainSource
 
     /// <summary>The operand store over it, as the model's engines read it.</summary>
     public required OperandStore Store { get; init; }
+    internal string? NativeCheckpoint { get; set; }
 
     /// <summary>The patch the model serves over the store (null for none): the run starts from these weights, and the
     /// patch it writes is measured from the store, so it holds this one too.</summary>
@@ -45,8 +46,14 @@ public static class ServedTraining
     }
 
     /// <summary>The patch a finished run wrote (<c>&lt;out&gt;/patch.safetensors</c>), or null when it wrote none.</summary>
-    public static WeightPatch? FinishedPatch(string outDir) =>
-        File.Exists(Path.Combine(outDir, "patch.safetensors")) ? WeightPatch.Load(Path.Combine(outDir, "patch.safetensors")) : null;
+    public static WeightPatch? FinishedPatch(string outDir, ServedTrainSource? source = null)
+    {
+        string path = Path.Combine(outDir, "patch.safetensors");
+        if (!File.Exists(path)) return null;
+        return source?.NativeCheckpoint is { } checkpoint
+            ? Amql.Train.Trainer.ServingPatch(path, checkpoint, source.Store)
+            : WeightPatch.Load(path);
+    }
 }
 
 /// <summary>

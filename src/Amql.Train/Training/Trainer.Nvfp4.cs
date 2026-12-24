@@ -15,6 +15,39 @@ public sealed partial class Trainer
     public const string Nvfp4GlobalPrefix = "nvfp4-global:";
     public const string StateFormatKey = "state_format";
 
+    /// <summary>Read the portable patch and its own resident checkpoint together.
+    /// Only native matrices whose original scales match can bypass the F32 delta.</summary>
+    public static WeightPatch ServingPatch(string path, string checkpoint, OperandStore store)
+    {
+        using var file = SafetensorsFile.Open(Path.Combine(checkpoint, WeightsFile));
+        return WeightPatch.Load(path, (operand, shape) =>
+        {
+            string key = operand.ObjectId + "/" + operand.TensorName;
+            if (!file.Tensors.TryGetValue(key, out var info) || info.Dtype != Dtype.U8 ||
+                store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once) is not { Mxfp4: false } raw ||
+                !shape.AsSpan().SequenceEqual(store.ShapeOf(operand.ObjectId, operand.TensorName))) return null;
+
+            var globals = file.DecodeF32(file.Tensors[Nvfp4GlobalPrefix + key]);
+            if (globals.Length != 1 || globals[0] != raw.Global ||
+                !file.ReadBytes(file.Tensors[Nvfp4ScalesPrefix + key]).AsSpan().SequenceEqual(raw.Scales)) return null;
+            var codes = file.ReadBytes(info);
+            if (codes.Length != raw.Elements.Length || codes.LongLength * 2 != (long)raw.Rows * raw.Cols ||
+                raw.Scales.LongLength * 16 != (long)raw.Rows * raw.Cols) return null;
+            bool unchanged = codes.AsSpan().SequenceEqual(raw.Elements);
+            if (unchanged) codes = raw.Elements;
+            // Capture only arrays, never the store or a file owned by the run.
+            var difference = new Lazy<float[]>(() =>
+            {
+                var values = DecodeHost(codes, raw.Scales, globals);
+                for (long i = 0; i < values.LongLength; i++)
+                    values[i] -= Nvfp4Codec.Decode(raw.Elements, raw.Scales, raw.Global, default, Nvfp4Residual.None, i);
+                return values;
+            });
+            return WeightPatchEntry.FromNative(operand, shape, new(codes, raw.Scales, raw.Global, raw.Rows, raw.Cols,
+                unchanged, difference));
+        });
+    }
+
     private static List<TensorFileWriter.Entry> WeightEntries(IReadOnlyList<Parameter> trainable)
     {
         var entries = new List<TensorFileWriter.Entry>();

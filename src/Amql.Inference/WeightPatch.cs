@@ -16,6 +16,22 @@ public sealed record WeightPatchEntry(
     long[] Shape,
     float[] Delta)
 {
+    // Hot training can keep an immutable replacement in its checkpoint format.
+    // Only consumers of the portable additive form (fold, composition, CPU) widen it.
+    private readonly float[]? _dense = Delta;
+    public NativeReplacement? Native { get; private init; }
+    public float[] Delta
+    {
+        get => Native?.Difference.Value ?? _dense!;
+        init { _dense = value; Native = null; } // a composed entry no longer has these codes
+    }
+
+    public sealed record NativeReplacement(byte[] Codes, byte[] Scales, float Global, int Rows, int Cols,
+        bool Unchanged, Lazy<float[]> Difference);
+
+    public static WeightPatchEntry FromNative(OperandRef operand, long[] shape, NativeReplacement replacement) =>
+        new(operand.ObjectId, operand.TensorName, shape, []) { Native = replacement };
+
     /// <summary>The patch-file tensor name: <c>objectId/tensorName</c>.
     /// Object ids and segment tensor names never contain '/', so the first
     /// slash unambiguously splits the two.</summary>
@@ -104,10 +120,17 @@ public sealed class WeightPatch
         return changed;
     }
 
-    private static bool SameValues(WeightPatchEntry x, WeightPatchEntry y) =>
-        x.Shape.AsSpan().SequenceEqual(y.Shape) &&
-        System.Runtime.InteropServices.MemoryMarshal.AsBytes(x.Delta.AsSpan())
+    private static bool SameValues(WeightPatchEntry x, WeightPatchEntry y)
+    {
+        if (ReferenceEquals(x, y)) return true;
+        if (!x.Shape.AsSpan().SequenceEqual(y.Shape)) return false;
+        if (x.Native is not null || y.Native is not null)
+            return x.Native is { } a && y.Native is { } b && a.Rows == b.Rows && a.Cols == b.Cols &&
+                BitConverter.SingleToInt32Bits(a.Global) == BitConverter.SingleToInt32Bits(b.Global) &&
+                a.Codes.AsSpan().SequenceEqual(b.Codes) && a.Scales.AsSpan().SequenceEqual(b.Scales);
+        return System.Runtime.InteropServices.MemoryMarshal.AsBytes(x.Delta.AsSpan())
             .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes(y.Delta.AsSpan()));
+    }
 
     public bool TryGet(string objectId, string tensorName, out WeightPatchEntry entry) =>
         _byKey.TryGetValue(objectId + "/" + tensorName, out entry!);
@@ -178,6 +201,11 @@ public sealed class WeightPatch
         }
         foreach (var (key, entry) in trained._byKey)
         {
+            if (entry.Native is { Unchanged: true } && (under is null || !under._byKey.ContainsKey(key)))
+            {
+                next.Remove(key); // also handles a later run restoring the original codes
+                continue;
+            }
             if (under is not null && under._byKey.TryGetValue(key, out var applied))
             {
                 var delta = (float[])entry.Delta.Clone();
@@ -204,7 +232,9 @@ public sealed class WeightPatch
 
     /// <summary>Reads a patch file. Refuses anything that is not an
     /// <c>amql-patch-v1</c> safetensors file.</summary>
-    public static WeightPatch Load(string path)
+    public static WeightPatch Load(string path) => Load(path, null);
+
+    public static WeightPatch Load(string path, Func<OperandRef, long[], WeightPatchEntry?>? replacement)
     {
         using var file = SafetensorsFile.Open(path);
         if (file.Metadata is null || !file.Metadata.TryGetValue(MetadataFormat, out var format) ||
@@ -223,6 +253,11 @@ public sealed class WeightPatch
             {
                 throw new SafetensorsException(
                     $"patch tensor '{tensorName}' is {info.Dtype.Label()} — a patch stores f32 deltas");
+            }
+            if (replacement?.Invoke(new OperandRef(objectId, tensor), info.Shape) is { } native)
+            {
+                entries.Add(native);
+                continue;
             }
             var delta = BitPattern.WidenToF32(info.Dtype, file.ReadBytes(info));
             entries.Add(new WeightPatchEntry(objectId, tensor, info.Shape, delta));

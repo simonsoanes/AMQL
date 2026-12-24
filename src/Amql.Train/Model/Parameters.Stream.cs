@@ -104,7 +104,8 @@ public sealed partial class ParameterSet
     /// </summary>
     private Var GetDeferredNative(OperandRef operand, string key, RawFp4Layout layout, int rows, int cols)
     {
-        if (_startPatch is not null && _startPatch.TryGet(operand.ObjectId, operand.TensorName, out _))
+        if (_startPatch is not null && _startPatch.TryGet(operand.ObjectId, operand.TensorName, out var entry) &&
+            (entry.Native is not { } n || n.Rows != layout.Rows || n.Cols != layout.Cols || n.Global != layout.Global))
         {
             throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native); a starting patch on it is not " +
                                             "taken: bake the patch into the container first");
@@ -144,8 +145,15 @@ public sealed partial class ParameterSet
     internal float[] SourceNative(Parameter p, bool scales)
     {
         var o = OriginOf(p);
-        var raw = _store.ResolveRawFp4(o.Operand.ObjectId, o.Operand.TensorName, SegmentRead.Once)!.Value;
-        var bytes = scales ? raw.Scales : raw.Elements;
+        byte[] bytes;
+        if (_startPatch is not null && _startPatch.TryGet(o.Operand.ObjectId, o.Operand.TensorName, out var patch) &&
+            patch.Native is { } native)
+            bytes = scales ? native.Scales : native.Codes;
+        else
+        {
+            var raw = _store.ResolveRawFp4(o.Operand.ObjectId, o.Operand.TensorName, SegmentRead.Once)!.Value;
+            bytes = scales ? raw.Scales : raw.Elements;
+        }
         var floats = new float[Math.Max(1, (bytes.Length + 3) / 4)];
         bytes.CopyTo(Nvfp4Codec.Bytes(floats));
         return floats;

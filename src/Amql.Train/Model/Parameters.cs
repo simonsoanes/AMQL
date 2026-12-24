@@ -444,7 +444,10 @@ public sealed partial class ParameterSet : IDisposable
     /// </summary>
     private Var LoadNative(OperandRef operand, string key, RawFp4Layout layout, int rows, int cols, TensorSlice? slice)
     {
-        if (_startPatch is not null && _startPatch.TryGet(operand.ObjectId, operand.TensorName, out _))
+        WeightPatchEntry.NativeReplacement? replacement = null;
+        if (_startPatch is not null && _startPatch.TryGet(operand.ObjectId, operand.TensorName, out var patch) &&
+            ((replacement = patch.Native) is null || replacement.Rows != layout.Rows || replacement.Cols != layout.Cols ||
+             replacement.Global != layout.Global))
         {
             throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native); a starting patch on it is not " +
                                             "taken: bake the patch into the container first");
@@ -469,8 +472,8 @@ public sealed partial class ParameterSet : IDisposable
             SharedBytes += layout.ElementBytes + layout.ScaleBytes;
             return p.Var;
         }
-        var raw = _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once)!.Value;
-        byte[] codes = raw.Elements, scales = raw.Scales;
+        var raw = replacement is null ? _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once) : null;
+        byte[] codes = replacement?.Codes ?? raw!.Value.Elements, scales = replacement?.Scales ?? raw!.Value.Scales;
         int heldRows = layout.Rows, heldCols = layout.Cols;
         if (slice is { } s)
         {
@@ -503,7 +506,7 @@ public sealed partial class ParameterSet : IDisposable
             throw new UnsupportedOperatorException($"'{key}' holds {heldRows}x{heldCols} NVFP4 values, read as {rows}x{cols}");
         }
         bool trainable = _selection.Trains(key);
-        var unit = NewUnit(0, rows, cols, codes, scales, raw.Global, trainable);
+        var unit = NewUnit(0, rows, cols, codes, scales, layout.Global, trainable);
         var native = new Nvfp4Native
         {
             Key = key, Rows = rows, Cols = cols, Units = [unit],

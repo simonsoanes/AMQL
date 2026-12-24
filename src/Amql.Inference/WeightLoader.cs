@@ -1456,6 +1456,9 @@ public sealed partial class WeightLoader
     {
         Probe(operand);
         var key = (operand.ObjectId, operand.TensorName);
+        if (_slices is null && !_added.ContainsKey(key) && _patch is not null &&
+            _patch.TryGet(operand.ObjectId, operand.TensorName, out var replacement) && replacement.Native is { } n)
+            return (n.Codes, n.Scales, n.Global, false, n.Rows, n.Cols);
         if (_added.ContainsKey(key) || (_patch is not null && _patch.TryGet(operand.ObjectId, operand.TensorName, out _)))
         {
             return null;
@@ -1528,7 +1531,8 @@ public sealed partial class WeightLoader
         {
             return;
         }
-        if (entry.Delta.Length != widened.Length)
+        var delta = entry.Delta;
+        if (delta.Length != widened.Length)
         {
             throw new ContainerException(
                 $"patch entry '{entry.Key}' holds {entry.Delta.Length} deltas but the tensor " +
@@ -1536,7 +1540,7 @@ public sealed partial class WeightLoader
         }
         for (int i = 0; i < widened.Length; i++)
         {
-            widened[i] += entry.Delta[i];
+            widened[i] += delta[i];
         }
     }
 
