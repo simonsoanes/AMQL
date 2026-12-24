@@ -3761,6 +3761,9 @@ internal static partial class Program
               amql-cli tokenizer status <run-dir> [--json]
               amql-cli tokenizer inspect <dir> [--data <file>] [--top 20] [--json]
                               (sizes, splits, token lengths, the longest tokens; with --data, tokens per byte and the most used)
+              amql-cli tokenizer convert <checkpoint-dir> [<container-dir>] [--force]
+                              (a tokenizer.json from a checkpoint's slow files, vocab.json and merges.txt,
+                              for one that ships no tokenizer.json; encode does this itself)
               amql-cli tool-trace <container-dir> --cases <jsonl> --out <report.json>
               amql-cli fine-tune <container-dir> --data <pairs.tsv>
                               --out <patch.safetensors>

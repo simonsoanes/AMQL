@@ -38,7 +38,7 @@ internal static partial class Program
     private static int TokenizerCommand(string[] args)
     {
         string sub = args.Length > 0 ? args[0]
-            : throw new CliException("tokenizer needs a subcommand: generate, estimate, status, inspect, apply, adapt, diff");
+            : throw new CliException("tokenizer needs a subcommand: generate, estimate, status, inspect, apply, adapt, diff, convert");
         return sub switch
         {
             "generate" => TokenizerGenerate(args[1..]),
@@ -49,8 +49,33 @@ internal static partial class Program
             "apply" => TokenizerApply(args[1..]),
             "adapt" => TokenizerAdapt(args[1..]),
             "diff" => TokenizerDiffCommand(args[1..]),
-            _ => throw new CliException($"unknown tokenizer subcommand '{sub}' (generate, estimate, status, inspect, apply, adapt, diff)"),
+            "convert" => TokenizerConvert(args[1..]),
+            _ => throw new CliException($"unknown tokenizer subcommand '{sub}' (generate, estimate, status, inspect, apply, adapt, diff, convert)"),
         };
+    }
+
+    /// <summary>
+    /// tokenizer convert &lt;checkpoint-dir&gt; [&lt;container-dir&gt;] [--force]: a tokenizer.json made from a checkpoint's
+    /// slow tokenizer files (vocab.json, merges.txt, tokenizer_config.json), written into the container (else the
+    /// checkpoint), for a checkpoint that ships no tokenizer.json.
+    /// </summary>
+    private static int TokenizerConvert(string[] args)
+    {
+        var positional = Positionals(args);
+        string from = positional.Length > 0 ? positional[0] : throw new CliException("tokenizer convert needs the checkpoint folder");
+        string to = positional.Length > 1 ? positional[1] : from;
+        string target = Path.Combine(to, "tokenizer.json");
+        if (File.Exists(target) && !HasOption(args, "--force"))
+        {
+            throw new CliException($"{target} exists already (--force replaces it)");
+        }
+        if (!SlowTokenizerFiles.Write(from, to, out string? why))
+        {
+            throw new CliException($"{from}: cannot make a tokenizer.json: {why}");
+        }
+        var made = HfTokenizer.FromTokenizerFile(target);
+        Console.WriteLine($"tokenizer.json written to {to}: {made.VocabSize} tokens");
+        return ExitOk;
     }
 
     /// <summary>Every value given to a repeatable option, as typed (no comma splitting: "," can be a splitter).</summary>
