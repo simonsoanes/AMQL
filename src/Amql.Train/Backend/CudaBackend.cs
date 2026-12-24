@@ -90,6 +90,9 @@ public sealed partial class CudaBackend : IBackend
     public DeviceKind Kind => DeviceKind.Cuda;
     public long AllocatedBytes => _allocated;
 
+    /// <summary>Bytes of freed blocks kept for reuse.</summary>
+    public long CachedBytes => _cached;
+
     /// <summary>The most bytes in use by tensors at once since the backend was made (or <see cref="ResetPeak"/>):
     /// what a run needs, apart from the blocks kept for reuse and cuBLAS's workspace.</summary>
     public long PeakBytes { get; private set; }
@@ -224,6 +227,13 @@ public sealed partial class CudaBackend : IBackend
         }
     }
 
+    /// <summary>Called after each drain of a paced run, with nothing of the run queued (for reporting its memory).</summary>
+    public Action? Drained { get; set; }
+
+    /// <summary>Asked before the backend takes more memory from the driver, with the bytes: false hands the cached
+    /// blocks back first (<see cref="Amql.Inference.Scheduling.GpuGovernor.Fits"/>). Null: never asked.</summary>
+    public Func<long, bool>? Room { get; set; }
+
     private void Drain()
     {
         int rc = TrainNative.amqt_sync();
@@ -231,13 +241,15 @@ public sealed partial class CudaBackend : IBackend
         {
             throw new InvalidOperationException($"CUDA sync failed ({rc})");
         }
+        Drained?.Invoke();
     }
 
     private Action? _drain;
 
     private void Paced()
     {
-        // Not from inside a stop (what it frees may queue work of its own), and not from another thread's work.
+        // Not from inside a stop (what it frees may queue work of its own), not where a kernel's pointers are being
+        // read (NoStops), and not from another thread's work.
         if (_pacer is not { } pacer || _noStops > 0 || Environment.CurrentManagedThreadId != _pacedThread)
         {
             return;
@@ -251,6 +263,93 @@ public sealed partial class CudaBackend : IBackend
         {
             _noStops--;
         }
+    }
+
+    private NoStop NoStops()
+    {
+        _noStops++;
+        return new NoStop(this);
+    }
+
+    private readonly struct NoStop(CudaBackend backend) : IDisposable
+    {
+        public void Dispose() => backend._noStops--;
+    }
+
+    // ── optimiser state on the host (docs/gpu-governor.md) ──────────────
+
+    /// <summary>Bytes of tensors moved to the host by <see cref="Park"/> and not yet read again.</summary>
+    public long ParkedBytes { get; private set; }
+
+    /// <summary>
+    /// Moves <paramref name="t"/>'s values to the host and frees its device memory (to the driver, not the kept
+    /// blocks); the first kernel or copy that reads it puts them back, at a new address. Only between kernels, with
+    /// the device drained of the work that read it: a queued kernel would read freed memory. Answers the bytes freed:
+    /// 0 for a view, a borrowed or packed tensor, or one already parked.
+    /// </summary>
+    public long Park(Tensor t)
+    {
+        if (t.IsView || t.Borrowed || t.Packed != IntPtr.Zero || t.Wide == IntPtr.Zero || t.Parked is not null || t.Disposed ||
+            t.Length > Array.MaxLength)
+        {
+            return 0;
+        }
+        float[] values;
+        try
+        {
+            values = new float[t.Length];
+        }
+        catch (OutOfMemoryException)
+        {
+            return 0;   // the host is short too: it stays
+        }
+        using (NoStops())
+        {
+            unsafe
+            {
+                fixed (float* dst = values)
+                {
+                    Check(TrainNative.amqt_download(dst, t.Wide, t.Length * 4), "park");
+                }
+            }
+        }
+        long size = SizeClass(t.Length * 4);
+        TrainNative.amqt_free(t.Wide);
+        _allocated -= size;
+        t.Wide = IntPtr.Zero;
+        t.Parked = values;
+        ParkedBytes += size;
+        return size;
+    }
+
+    internal IntPtr Unpark(Tensor t)
+    {
+        var values = t.Parked!;
+        long size = SizeClass(t.Length * 4);
+        var p = Raw(t.Length * 4);
+        // Read inside a kernel's arguments, as Expand: no stop until it is back.
+        using (NoStops())
+        {
+            try
+            {
+                unsafe
+                {
+                    fixed (float* src = values)
+                    {
+                        Check(TrainNative.amqt_upload(p, src, t.Length * 4), "unpark");
+                    }
+                }
+            }
+            catch
+            {
+                Return(p, t.Length * 4);
+                throw;
+            }
+        }
+        t.Wide = p;
+        t.Parked = null;
+        ParkedBytes -= size;
+        return p;
     }
 
     private static IntPtr P(Tensor? t) => t is null ? IntPtr.Zero : t.Device;
@@ -284,6 +383,11 @@ public sealed partial class CudaBackend : IBackend
                     $"training would hold {(_allocated + size) / (1 << 20)} MiB of the GPU, past --gpu-memory's {cap / (1 << 20)} MiB: " +
                     "use a shorter --seq-len, a smaller --batch, or train fewer weights");
             }
+        }
+        if (_cached > 0 && Room is { } room && !room(size))
+        {
+            // The server's active work needs the room: give back what is kept before taking more.
+            Trim();
         }
         int rc = TrainNative.amqt_malloc(out var p, size);
         if (rc != 0)
@@ -351,6 +455,11 @@ public sealed partial class CudaBackend : IBackend
 
     public void Release(Tensor t)
     {
+        if (t.Parked is not null)
+        {
+            ParkedBytes -= SizeClass(t.Length * 4);
+            t.Parked = null;
+        }
         if (t.Borrowed)
         {
             if (t.Packed != IntPtr.Zero) ReleaseWide(t);
@@ -383,6 +492,12 @@ public sealed partial class CudaBackend : IBackend
 
     public unsafe void Download(Tensor t, Span<float> target)
     {
+        if (!t.IsView && t.Parked is { } parked)
+        {
+            // A checkpoint of parked state reads it where it is, without bringing it back.
+            parked.CopyTo(target);
+            return;
+        }
         fixed (float* dst = target)
         {
             Check(TrainNative.amqt_download(dst, t.Device, t.Length * 4), "download");

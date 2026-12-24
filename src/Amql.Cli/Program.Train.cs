@@ -905,6 +905,9 @@ internal static partial class Program
         }
         var model = nodes?.Cluster.Model ?? localModel!;
         model.RecomputeLayers = o.Recompute;
+        // Paced: the governor hears what the run holds, and may have its cached blocks and optimiser state back.
+        using var governed = pacer is not null && served?.Governor is { } memoryGovernor && localModel is not null && stream is null
+            ? new GovernedMemory((CudaBackend)backend, memoryGovernor, pacer, localModel.Parameters.OptimizerState, served.Stop) : null;
         var (trainedElements, totalElements, trainedTensors) = nodes?.Cluster.Counts()
             ?? (model.Parameters.TrainableElements, model.Parameters.TotalElements, model.Parameters.Trainable.Count());
         Console.WriteLine($"weights:   {trainedElements:N0} of {totalElements:N0} trained " +

@@ -65,6 +65,8 @@ public sealed class GpuPacer : IDisposable
                 ReleaseMemory?.Invoke();
                 continue;
             }
+            // Pressure that ends and comes back within one wait is asked for again.
+            released &= turn.ReleaseMemory;
             double most = _governor.Options.MaxPauseSeconds;
             bool mustWait = turn.Condition is GpuCondition.MemoryPressure or GpuCondition.Publishing;
             double owed = !turn.Paused ? took * (1 - turn.Share) / turn.Share : mustWait || most <= 0 ? double.PositiveInfinity : most;

@@ -182,7 +182,12 @@ public sealed class GpuGovernor
         {
             _holds[kind] = _holds.GetValueOrDefault(kind) + bytes;
             _publishing += kind == GpuHold.Publication ? 1 : 0;
-            Changed();
+            // Only a publication changes what batch work may do; training's own holds are reported for the status,
+            // and waking batch work for them would drain it at every report.
+            if (kind == GpuHold.Publication)
+            {
+                Changed();
+            }
         }
         return new Held(() =>
         {
@@ -190,7 +195,10 @@ public sealed class GpuGovernor
             {
                 _holds[kind] -= bytes;
                 _publishing -= kind == GpuHold.Publication ? 1 : 0;
-                Changed();
+                if (kind == GpuHold.Publication)
+                {
+                    Changed();
+                }
             }
         });
     }

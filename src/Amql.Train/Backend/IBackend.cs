@@ -50,12 +50,22 @@ public sealed class Tensor : IDisposable
     internal bool Borrowed { get; init; }
     internal IntPtr Packed;
     internal IntPtr Wide;
+    // Moved to the host while the device is short (CudaBackend.Park): its values, until a kernel next reads it.
+    internal float[]? Parked;
     internal IntPtr Device
     {
         get
         {
             var t = Storage;
-            return t.Wide != IntPtr.Zero || t.Packed == IntPtr.Zero ? t.Wide : ((CudaBackend)Backend).Expand(t);
+            if (t.Wide != IntPtr.Zero)
+            {
+                return t.Wide;
+            }
+            if (t.Parked is not null)
+            {
+                return ((CudaBackend)Backend).Unpark(t);
+            }
+            return t.Packed == IntPtr.Zero ? t.Wide : ((CudaBackend)Backend).Expand(t);
         }
         set => Wide = value;
     }

@@ -45,7 +45,7 @@ public sealed partial class CudaBackend
     // no view retains a pointer into an f32 block after it returns to the pool.
     internal void Pack(Tensor t)
     {
-        if (t.IsView || t.Borrowed || t.Packed != IntPtr.Zero) return;
+        if (t.IsView || t.Borrowed || t.Packed != IntPtr.Zero || t.Parked is not null) return;
         var packed = Raw(t.Length * 2);
         try
         {
@@ -66,7 +66,11 @@ public sealed partial class CudaBackend
     {
         t.Wide = Raw(t.Length * 4);
         _expanded.Add(t);
-        ConvertBf16(t.Length, t.Wide, t.Packed, false);
+        // Inside a kernel's arguments: no stop here, where the pointers read before this one are held.
+        using (NoStops())
+        {
+            ConvertBf16(t.Length, t.Wide, t.Packed, false);
+        }
         return t.Wide;
     }
 
