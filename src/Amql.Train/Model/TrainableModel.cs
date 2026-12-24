@@ -55,7 +55,8 @@ public sealed partial class TrainableModel : IDisposable
 
     public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
         int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false, Nvfp4NativeSettings? nvfp4Native = null,
-        bool streamed = false, Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? borrow = null)
+        bool streamed = false, Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? borrow = null,
+        long frozenCacheBytes = 0)
     {
         var refusals = Unsupported(plan, store, nvfp4Native is not null);
         if (refusals.Count > 0)
@@ -72,7 +73,17 @@ public sealed partial class TrainableModel : IDisposable
             Deferred = streamed,
             Borrow = !streamed && backend is CudaBackend ? borrow : null,
         };
+        if (!streamed && !plan.RunsByVisit && frozenCacheBytes > 0)
+        {
+            _frozenEnd = plan.Layers.Count;
+            _frozenBudget = frozenCacheBytes;
+            Parameters.ObserveLoad = key =>
+            {
+                if (_frozenEnd > 0 && selection.Trains(key)) LimitFrozenPrefix(Parameters.Scope);
+            };
+        }
         LoadAll();
+        Parameters.ObserveLoad = null;
         Parameters.Scope = "outer";
     }
 
@@ -349,13 +360,19 @@ public sealed partial class TrainableModel : IDisposable
         {
             throw new ArgumentException($"sequence of {batch.Seq} exceeds the model's training length {_maxSeq}");
         }
-        var p = _plan;
         if (Choices is { } choices)
         {
             choices.Next = 0;
         }
+        int first = _shard is null && Stream is null && Hooks is null && Choices is null ? _frozenEnd : 0;
+        var x = first == 0 ? EmbedBatch(tape, batch) : FrozenInput(tape, batch);
+        return AbovePrefix(tape, batch, x, first);
+    }
+
+    private Var EmbedBatch(Tape tape, TokenBatch batch)
+    {
         var ids = tape.Own(_b.Indices(batch.Ids));
-        var e = p.Embedding!;
+        var e = _plan.Embedding!;
         // Streamed: the embedding resident for this (its gradient again once the backward pass has left layer 0).
         var embedScope = Stream?.OpenEmbedding();
         var x = Ops.Rows(tape, Wd(e.Table, e.VocabSize, e.HiddenSize), ids);
@@ -369,6 +386,12 @@ public sealed partial class TrainableModel : IDisposable
             x = Ops.Scale(tape, x, (float)scale);
         }
         embedScope?.Dispose();
+        return x;
+    }
+
+    private Var AbovePrefix(Tape tape, TokenBatch batch, Var x, int first)
+    {
+        var p = _plan;
         if (_shard is not null)
         {
             // Tensor parallel (TrainableModel.Shard.cs): the layers across the nodes.
@@ -382,9 +405,9 @@ public sealed partial class TrainableModel : IDisposable
         }
         if (p.FinalMixer is not null)
         {
-            return HyperStack(tape, x, batch, batch.Ids);
+            return HyperStack(tape, x, batch, batch.Ids, first);
         }
-        for (int l = 0; l < p.Layers.Count; l++)
+        for (int l = first; l < p.Layers.Count; l++)
         {
             int layer = l;
             x = Stream is not null ? StreamedLayer(tape, x, layer, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq, batch.Ids))
@@ -794,6 +817,8 @@ public sealed partial class TrainableModel : IDisposable
         foreach (var m in _maps.Values) m.Dispose();
         foreach (var p in _positions.Values) p.Dispose();
         foreach (var c in _constants.Values) c.Dispose();
+        _frozenCache.Clear();
+        _frozenOrder.Clear();
         Parameters.Dispose();
     }
 }

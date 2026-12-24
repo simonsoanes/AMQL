@@ -38,12 +38,18 @@ public sealed partial class TrainableModel
 
     /// <summary>The stack of a multi-stream plan: the embedding on every stream,
     /// the layers, then the final read in place of a final norm.</summary>
-    private Var HyperStack(Tape tape, Var x, TokenBatch batch, int[] ids)
+    private Var ExpandStreams(Tape tape, Var x)
     {
         var p = _plan;
         int streams = p.ResidualStreams, hidden = p.HiddenSize;
-        x = Ops.GatherCols(tape, x, Map($"mod:{streams}:{hidden}", () => Enumerable.Range(0, streams * hidden).Select(c => c % hidden).ToArray()));
-        for (int l = 0; l < p.Layers.Count; l++)
+        return Ops.GatherCols(tape, x, Map($"mod:{streams}:{hidden}", () => Enumerable.Range(0, streams * hidden).Select(c => c % hidden).ToArray()));
+    }
+
+    private Var HyperStack(Tape tape, Var x, TokenBatch batch, int[] ids, int first)
+    {
+        var p = _plan;
+        if (first == 0) x = ExpandStreams(tape, x);
+        for (int l = first; l < p.Layers.Count; l++)
         {
             int layer = l;
             x = Stream is not null ? StreamedLayer(tape, x, layer, (t, input) => HyperLayer(t, input, layer, batch, ids))

@@ -857,7 +857,9 @@ internal static partial class Program
             ? served?.Borrow : null;
         using var readers = borrow is null ? null : new FrozenReaders((CudaBackend)backend);
         using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware, nativeSettings,
-            streamed, borrow)
+            streamed, borrow, frozenCacheBytes: served is null ? 0 :
+                (long)(int.TryParse(Environment.GetEnvironmentVariable("AMQL_FROZEN_CACHE_MB"), out int mb)
+                    ? Math.Max(0, mb) : 256) << 20)
         {
             RecomputeLayers = o.Recompute,
         };
@@ -1076,6 +1078,8 @@ internal static partial class Program
             try
             {
                 final = trainer.Run(pause);
+                if (model.FrozenLayers > 0)
+                    Console.WriteLine($"frozen:    {model.FrozenLayers} lower layers, {model.FrozenHits} batch cache hits");
             }
             catch (Amql.Inference.Distributed.TpException e) when (nodes is not null || replicas is not null)
             {

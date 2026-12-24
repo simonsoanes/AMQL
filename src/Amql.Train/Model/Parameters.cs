@@ -128,6 +128,7 @@ public sealed partial class ParameterSet : IDisposable
     private readonly WeightPatch? _startPatch;
     internal Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
     public long SharedBytes { get; private set; }
+    internal Action<string>? ObserveLoad { get; set; }
 
     private GpuEngine.FrozenBuffer? Frozen(OperandRef operand, string key, int rows, int cols, bool native)
     {
@@ -174,6 +175,7 @@ public sealed partial class ParameterSet : IDisposable
     public Var Get(OperandRef operand, int rows, int cols)
     {
         string key = operand.ObjectId + "/" + operand.TensorName;
+        ObserveLoad?.Invoke(key);
         if (_byKey.TryGetValue(key, out var existing))
         {
             // Streamed training (Parameters.Stream.cs): the weight is made resident before anything reads it.
@@ -543,6 +545,7 @@ public sealed partial class ParameterSet : IDisposable
     {
         var e = packed.Elements;
         string key = e.ObjectId + "/" + e.TensorName;
+        ObserveLoad?.Invoke(key);
         if (_byKey.TryGetValue(key, out var existing))
         {
             if (existing.Native is null)
