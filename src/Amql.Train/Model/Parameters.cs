@@ -477,11 +477,13 @@ public sealed partial class ParameterSet : IDisposable
         int heldRows = layout.Rows, heldCols = layout.Cols;
         if (slice is { } s)
         {
+            // A replacement has the layout's shape (checked above), so a slice cuts it as it would the stored codes.
+            byte[] allCodes = codes, allScales = scales;
             int blocks = layout.Cols / Nvfp4Block;
             if (!s.Columns)
             {
-                codes = raw.Elements.AsSpan((int)((long)s.Start * layout.Cols / 2), (int)((long)s.Count * layout.Cols / 2)).ToArray();
-                scales = raw.Scales.AsSpan(s.Start * blocks, s.Count * blocks).ToArray();
+                codes = allCodes.AsSpan((int)((long)s.Start * layout.Cols / 2), (int)((long)s.Count * layout.Cols / 2)).ToArray();
+                scales = allScales.AsSpan(s.Start * blocks, s.Count * blocks).ToArray();
                 heldRows = s.Count;
             }
             else
@@ -495,8 +497,8 @@ public sealed partial class ParameterSet : IDisposable
                 scales = new byte[(long)layout.Rows * s.Count / Nvfp4Block];
                 for (int r = 0; r < layout.Rows; r++)
                 {
-                    Array.Copy(raw.Elements, (long)r * layout.Cols / 2 + s.Start / 2, codes, (long)r * s.Count / 2, s.Count / 2);
-                    Array.Copy(raw.Scales, (long)r * blocks + s.Start / Nvfp4Block, scales, (long)r * (s.Count / Nvfp4Block), s.Count / Nvfp4Block);
+                    Array.Copy(allCodes, (long)r * layout.Cols / 2 + s.Start / 2, codes, (long)r * s.Count / 2, s.Count / 2);
+                    Array.Copy(allScales, (long)r * blocks + s.Start / Nvfp4Block, scales, (long)r * (s.Count / Nvfp4Block), s.Count / Nvfp4Block);
                 }
                 heldCols = s.Count;
             }
