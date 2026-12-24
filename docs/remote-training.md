@@ -192,7 +192,10 @@ included; the fold writes what the model serves.
 A resume of such a run (`…/resume`, no `container`) trains over the same model in the server's process. Its result
 is applied only when the model serves what it served when the run started, judged by its fingerprint. Stopping
 (`…/stop`) or unloading the model pauses the run at the end of its step with a checkpoint; unloading waits up to
-five minutes for it.
+five minutes for it. A run that has not paused by then still reads the model's files and, on a GPU, the engine's
+own weight buffers (the frozen weights it borrows rather than copies), so the unload goes no further than taking
+the model out of service: its engines, weights and files stay, and are freed when the run ends. The log says both.
+Until then the device memory is not free for another model.
 
 **In Studio**, the Train page (desktop and terminal) offers this with a remote server chosen under **Run on**:
 

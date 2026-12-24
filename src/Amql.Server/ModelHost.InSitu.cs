@@ -20,6 +20,9 @@ internal sealed class InSituTraining : IDisposable
     private readonly ModelHost _host;
     private readonly CancellationTokenSource _cancel;
     private readonly ManualResetEventSlim _ended = new(false);
+    private readonly object _sync = new();
+    private Action? _afterEnd;
+    private bool _over;
 
     internal InSituTraining(ModelHost host, string run, CancellationTokenSource cancel)
     {
@@ -44,10 +47,37 @@ internal sealed class InSituTraining : IDisposable
         return _ended.Wait(patience);
     }
 
+    /// <summary>Runs <paramref name="then"/> once the run has ended: now when it has, else on the run's thread as it
+    /// lets go of the model. For what must not happen while the run still reads the model's weights.</summary>
+    internal void AfterEnd(Action then)
+    {
+        lock (_sync)
+        {
+            if (!_over)
+            {
+                _afterEnd += then;
+                return;
+            }
+        }
+        then();
+    }
+
     public void Dispose()
     {
+        Action? then;
+        lock (_sync)
+        {
+            if (_over)
+            {
+                return;
+            }
+            _over = true;
+            then = _afterEnd;
+            _afterEnd = null;
+        }
         _host.EndInSitu(this);
         _ended.Set();
+        then?.Invoke();
     }
 }
 
@@ -169,18 +199,21 @@ public sealed partial class ModelHost
         }
     }
 
-    // Before the engines go: the run is paused and given time to save its checkpoint.
-    private void StopInSitu()
+    /// <summary>How long an unload waits for a run over the model to pause before it leaves the model's memory to
+    /// the run (see <see cref="StopInSitu"/>).</summary>
+    internal static TimeSpan InSituPatience { get; set; } = TimeSpan.FromMinutes(5);
+
+    // Before the engines go: the run is paused and given time to save its checkpoint. The run that has not ended by
+    // then is returned: it still reads the model's container and store, and on a GPU the engine's own weight buffers
+    // (the frozen rows it borrowed), so none of them may be freed under it. The caller frees them when it ends.
+    private InSituTraining? StopInSitu()
     {
         InSituTraining? run;
         lock (_hotLock)
         {
             run = _inSitu;
         }
-        if (run?.Stop(TimeSpan.FromMinutes(5)) == false)
-        {
-            ServerApp.Log($"{Id}: the training on it ('{run.Run}') did not pause within five minutes of being asked; unloading anyway");
-        }
+        return run is null || run.Stop(InSituPatience) ? null : run;
     }
 
     /// <summary>What a run over this model starts from: the weights it serves now.</summary>
@@ -241,6 +274,10 @@ public sealed partial class ModelHost
     {
         lock (_loraLock)
         {
+            if (Disposed)
+            {
+                throw new ApiException(409, $"{Id} was unloaded while run '{run}' trained: its patch is kept in the run", code: "model_not_loaded");
+            }
             if (WeightsVersion != start.Version)
             {
                 throw new ApiException(409, $"{Id}'s weights changed while run '{run}' trained (a LoRA, a container update or another run): " +

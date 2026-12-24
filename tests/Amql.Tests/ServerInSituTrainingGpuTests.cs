@@ -418,6 +418,58 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
         Assert.True(underWay > 0, "no reply was under way when the weights changed: the test showed nothing");
     }
 
+    // ── an unload under a run that does not pause ─────────────────────────────
+
+    /// <summary>
+    /// A model unloaded under a run that does not pause in time: the unload returns, but the engine stays, since the
+    /// run reads its weight buffers (the frozen rows it borrowed), and is freed when the run lets go of the model.
+    /// It used to be freed after the wait, under the run.
+    /// </summary>
+    [Fact]
+    public async Task An_unload_leaves_the_engine_to_a_run_that_has_not_paused_and_frees_it_when_the_run_ends()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        var s = await Serve(Container("base", bf16: true));
+        var patience = ModelHost.InSituPatience;
+        ModelHost.InSituPatience = TimeSpan.FromMilliseconds(300);
+        try
+        {
+            var host = s.Host;
+            var batch = host.Generator!.Batch!;
+            var engine = batch.Engine;
+            using var cancel = new CancellationTokenSource();
+            var claim = host.BeginInSitu("slow", cancel);   // a run that does not look at its stop token
+            var start = host.InSituSource();
+            // It borrows the frozen matrices it can, as a run on the device does.
+            int loans = 0;
+            foreach (var operand in host.Generator.Plan.Layers.Select(l => l.Ffn?.Dense?.Down).OfType<OperandRef>())
+            {
+                long[] shape = start.Store.TensorInfo(operand.ObjectId, operand.TensorName).Shape;
+                loans += start.Borrow!(operand, (int)shape[0], (int)shape[1], false) is { } lent && lent.Data != IntPtr.Zero ? 1 : 0;
+            }
+            Assert.True(loans > 0, "the run borrowed nothing: the test showed nothing");
+            Assert.True(batch.FrozenBorrowed);
+
+            var unload = Task.Run(host.Dispose);
+            Assert.True(await Task.WhenAny(unload, Task.Delay(TimeSpan.FromSeconds(20))) == unload, "the unload did not return");
+            await unload;
+            Assert.True(cancel.IsCancellationRequested);   // the run was asked to pause
+            Assert.True(host.Disposed);
+            Assert.Null(engine.WeightRefreshRefusal);      // the engine is not disposed: its buffers are the run's to read still
+
+            claim.Dispose();                               // the run ends
+            Assert.Equal("the engine is disposed", engine.WeightRefreshRefusal);
+        }
+        finally
+        {
+            ModelHost.InSituPatience = patience;
+            await s.DisposeAsync();
+        }
+    }
+
     // ── serving goes on while the trainer runs ────────────────────────────────
 
     /// <summary>Requests of varied lengths to the model, several at once, until <paramref name="stop"/>: how many

@@ -751,8 +751,50 @@ public sealed partial class ModelHost : IDisposable
         }
         Free(() => NGram?.Dispose());
         Free(() => _dynamic?.Dispose());
-        Free(StopInSitu);
+        InSituTraining? stillTraining = null;
+        Free(() => stillTraining = StopInSitu());
         Free(StopHotTraining);
+        if (stillTraining is { } run)
+        {
+            // The run reads this model's weights still: its files, and on a GPU the engine's own buffers. Freeing
+            // them under it would fail the run at best, and at worst leave kernels of its reading freed device
+            // memory, which ends the CUDA context for every model in the process. So the model is unloaded as far
+            // as the server goes (it takes no requests), and what it holds is freed when the run lets go of it.
+            ServerApp.Log($"{Id}: the training on it ('{run.Run}') did not pause within {InSituPatience.TotalSeconds:0} s of being asked: " +
+                          "its engines, weights and files stay until the run ends, and are freed then");
+            run.AfterEnd(() =>
+            {
+                var late = new List<Exception>();
+                FreeRest(late);
+                ServerApp.Log(late.Count == 0
+                    ? $"{Id}: run '{run.Run}' has ended: what the unloaded model held is freed"
+                    : $"{Id}: run '{run.Run}' has ended: freeing what the unloaded model held failed: {late[0].Message}");
+            });
+        }
+        else
+        {
+            FreeRest(failures);
+        }
+        if (failures.Count > 0)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failures[0]);
+        }
+    }
+
+    // The engines, adapters, stores and containers: only once no run trains over them (Dispose).
+    private void FreeRest(List<Exception> failures)
+    {
+        void Free(Action free)
+        {
+            try
+            {
+                free();
+            }
+            catch (Exception e)
+            {
+                failures.Add(e);
+            }
+        }
         Free(() => Generator?.Dispose());
         Free(() => Embedder?.Dispose());
         Free(() => Recognizer?.Dispose());
@@ -781,10 +823,6 @@ public sealed partial class ModelHost : IDisposable
         if (!SharesDevice)
         {
             Free(Gate.Dispose);
-        }
-        if (failures.Count > 0)
-        {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failures[0]);
         }
     }
 }
