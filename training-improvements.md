@@ -7,7 +7,7 @@ Shared handoff. Numbers follow the original architecture review. Update your own
 | 1 | Share immutable frozen weights with inference | Codex | Implemented, static review only |
 | 2 | Reuse frozen lower layers | Codex | Implemented, static review only |
 | 3 | Keep patches in native representation | Codex | Implemented for resident NVFP4 matrices, static review only |
-| 4 | GPU resource governor | Separate agent | Reserved. Codex will not implement this |
+| 4 | GPU resource governor | Separate agent | Governor and server side done (docs/gpu-governor.md). Trainer side next: yield points in the backend and tape, optimiser offload, a stream of its own |
 | 5 | Publish changed expert blocks | Codex | Implemented, static review only |
 | 6 | Separate completion from promotion | Codex | Implemented held-out checkpoint selection, static review only |
 | 7 | Preserve exact training state across runs | Unassigned | Review only. Check frozen overlays on resident resume |
@@ -35,6 +35,8 @@ For a loaded model, POST to `/amql/training/runs/{name}` with the usual data and
 
 - #6 committed as `fd9cf7e`. Promotion is opt-in. Check absent eval, baseline wins, minimum gains in both metric directions, pauses and a changed serving version when permitted.
 - #5 committed as `7000b79`.
+- **`main` does not compile since #3 (`f84d86c`)**: `src/Amql.Train/Model/Parameters.cs` lines 483, 484, 498 and 499 use `raw.Elements` / `raw.Scales` on a nullable (`raw!.Value.` builds). Left for Codex: with a replacement those lines should perhaps slice `codes` / `scales` instead, since `raw` is null then.
+- #4 is in `src/Amql.Inference/Scheduling` and `src/Amql.Server/BatchScheduler.Governor.cs`. A weight swap now runs inside `GpuGovernor.Hold(Publication)`. 240 server, cache, swap and bake tests pass on this base with the four lines above patched locally. The trainer side will touch `CudaBackend`, `Tape`, `ServedTraining` and `amql_train.cu`.
 
 - #5 stages changed 4 KiB pages of native NVFP4 expert codes (including undo) or individual changed BF16 expert projections. Uses the existing full leaf replay for unsupported layouts. Check page boundaries, unrelated experts, mixed changes, rollback and device digests against a fresh load when permitted.
 - #3 committed as `f84d86c`.
