@@ -311,12 +311,11 @@ internal static partial class TrainingRoutes
         }
         var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
         var held = await registry.ReloadTrainedAsync(model, change.Next, CancellationToken.None);
-        string? why = model.Host?.WeightSwapRefusal;
         return new JsonObject
         {
             ["mode"] = "reloaded",
             ["held_ms"] = Math.Round(held.TotalMilliseconds, 1),
-            ["not_swapped"] = why,
+            ["not_swapped"] = change.NotSwapped ?? model.Host?.WeightSwapRefusal,
         };
     }
 

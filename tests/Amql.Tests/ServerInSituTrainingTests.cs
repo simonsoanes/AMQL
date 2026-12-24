@@ -56,6 +56,28 @@ public sealed class ServerInSituTrainingTests : IDisposable
     }
 
     /// <summary>
+    /// What a run leaves to be served keeps the stored precision, as a LoRA's patch does: a BF16 matrix it changed is
+    /// rounded back to BF16 for the device, so the buffer keeps its size and the result can be swapped in. The run's own
+    /// patch file does not say so (it is exact f32), and the sum with a LoRA's patch, or with none, still does.
+    /// </summary>
+    [Fact]
+    public void A_runs_result_is_served_in_the_stored_precision()
+    {
+        var run = WeightPatch.FromEntries([Entry("o", "x", 12, 25)]);
+        Assert.False(run.KeepStoredPrecision);
+        var first = WeightPatch.Retrained(null, run, null)!;
+        Assert.True(first.KeepStoredPrecision);
+        Assert.Equal([12f, 25f], first.Entries.Single().Delta);
+        Assert.True(WeightPatch.Sum(first, null)!.KeepStoredPrecision);
+        var lora = WeightPatch.FromEntries([Entry("o", "x", 1, 1)], keepStoredPrecision: true);
+        Assert.True(WeightPatch.Sum(first, lora)!.KeepStoredPrecision);
+        // Over an earlier result and beside a LoRA.
+        var second = WeightPatch.Retrained(first, WeightPatch.FromEntries([Entry("o", "y", 3)]), lora)!;
+        Assert.True(second.KeepStoredPrecision);
+        Assert.Equal(2, second.Entries.Count);
+    }
+
+    /// <summary>
     /// A held-out row longer than every training row: the run sizes itself for it and evaluates it, where the length
     /// was taken from the training rows alone and the first evaluation failed the run. The weights it trains are those
     /// of the same run without the held-out rows, bit for bit.

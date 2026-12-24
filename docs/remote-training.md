@@ -153,14 +153,19 @@ When the run finishes with `apply: "memory"`, its patch goes into the served wei
   ones when the device has room and copied over between two steps, as a LoRA change is. Requests go on, from their
   next token with the trained weights. The device is held only for the copy, unless there is no room beside: then
   they are built over the old ones, holding the device for the build.
+  The trained weights are held on the device in the form the model's own are: a matrix stored as BF16 is rounded
+  to BF16 once its trained change is added, as under a LoRA, so every device buffer keeps its size. (The run's
+  `patch.safetensors` stays exact f32.)
 - **A reload, when it must.** A model that cannot swap its weights while it serves (on the CPU, or with
-  `--no-batch`) is loaded again with them. Requests wait meanwhile, as for a container update, and a load that fails
-  puts the weights it had back.
+  `--no-batch`) is loaded again with them. So is one whose trained weights do not fit the device buffers it has: a
+  matrix stored as 4- or 8-bit blocks is held wide once it is changed, and takes more room. Requests wait
+  meanwhile, as for a container update, and a load that fails puts the weights it had back. `not_swapped` in the
+  answer says why.
 
 The weights must not have changed since the run started, by a LoRA change, a container update or another run
 applied first. Otherwise nothing is applied (`weights_changed`), and the patch stays in the run. `<run>/applied.json`
 and the run's `applied` say what happened: `{ applied, mode: "patched"|"staged"|"overwritten"|"reloaded", held_ms,
-tensors, reason?, code? }`. `RunInfo` also gains `over` and `apply`, and `container` names the model's container.
+tensors, not_swapped?, reason?, code? }`. `RunInfo` also gains `over` and `apply`, and `container` names the model's container.
 
 The trained weights are kept as a patch over the container, beside the LoRAs; a later LoRA change keeps them. The
 model's fingerprint changes with them, and an unload (for being idle, say) and the next load keep them. Only a

@@ -161,6 +161,10 @@ public sealed class WeightPatch
     /// <paramref name="trained"/>, its tensors' values measured from the store. Each tensor it trained becomes its
     /// trained delta less <paramref name="under"/>'s (which goes on being applied beside it); every other tensor keeps
     /// <paramref name="previous"/>'s delta. Null when nothing is left.
+    /// <para>The result keeps the stored precision (<see cref="KeepStoredPrecision"/>), whatever the run's patch says:
+    /// it is served in place of weights a device already holds, so a BF16 matrix it changes must stay BF16 there, as
+    /// under a LoRA, or the buffer would double and the weights could not be swapped in (nor a LoRA taken out from
+    /// beside them afterwards). A run's own patch file stays exact f32.</para>
     /// </summary>
     public static WeightPatch? Retrained(WeightPatch? previous, WeightPatch trained, WeightPatch? under)
     {
@@ -188,7 +192,7 @@ public sealed class WeightPatch
                 next[key] = entry;
             }
         }
-        return next.Count == 0 ? null : new WeightPatch(next.Values, trained.Model ?? previous?.Model);
+        return next.Count == 0 ? null : new WeightPatch(next.Values, trained.Model ?? previous?.Model) { KeepStoredPrecision = true };
     }
 
     /// <summary>Builds an in-memory patch (no file round trip) — the

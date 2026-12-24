@@ -56,8 +56,9 @@ internal sealed class InSituTraining : IDisposable
 public sealed record TrainedWeights(string Run, WeightPatch Patch, string Identity);
 
 /// <summary>How trained weights went in: by a swap while the model served, or (<paramref name="Reload"/>) not yet,
-/// since this model cannot swap its weights: they go in when it is loaded again with <paramref name="Next"/>.</summary>
-internal sealed record TrainedChange(WeightSwap? Swap, bool Reload, TrainedWeights? Next);
+/// since this model cannot swap its weights, or not these (<paramref name="NotSwapped"/> says why): they go in when
+/// it is loaded again with <paramref name="Next"/>.</summary>
+internal sealed record TrainedChange(WeightSwap? Swap, bool Reload, TrainedWeights? Next, string? NotSwapped = null);
 
 /// <summary>What a run over a served model starts from: the weights' container and store (held open by the model),
 /// the patch it serves over them, the LoRAs' part of it, and the weights' version then.</summary>
@@ -235,16 +236,28 @@ public sealed partial class ModelHost
     private TrainedChange SwapTrained(WeightPatch? trained, string? run)
     {
         var next = trained is null ? null : new TrainedWeights(run ?? "", trained, IdentityOf(_weightPath));
-        if (WeightSwapRefusal is not null)
+        if (WeightSwapRefusal is { } refusal)
         {
             // Its weights are built once, at load: it is loaded again with these.
-            return new TrainedChange(null, true, next);
+            return new TrainedChange(null, true, next, refusal);
         }
         var store = WeightStore!;
         string identity = IdentityOf(_weightPath);
         string fingerprint = StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)), Prints(_loras, trained, run));
-        var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, ServedPatch(_loras, trained)), store,
-            () => { _containerIdentity = identity; _fingerprint = fingerprint; Interlocked.Increment(ref _weightsVersion); });
+        WeightSwap swap;
+        try
+        {
+            swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, ServedPatch(_loras, trained)), store,
+                () => { _containerIdentity = identity; _fingerprint = fingerprint; Interlocked.Increment(ref _weightsVersion); });
+        }
+        catch (WeightLayoutException e)
+        {
+            // The device cannot hold these weights in the buffers it has: a matrix stored in a form that a change
+            // widens (4- or 8-bit blocks, say) takes more room once trained. Thrown before anything was written, so
+            // the old weights serve on; the model is loaded again with the new ones, as one that cannot swap is.
+            ServerApp.Log($"{Id}: its trained weights change how its weights are laid out on the device ({e.Message}): it is loaded again with them");
+            return new TrainedChange(null, true, next, e.Message);
+        }
         _trained = trained;
         _trainedRun = trained is null ? null : run;
         _dynamic?.WeightsChanged();

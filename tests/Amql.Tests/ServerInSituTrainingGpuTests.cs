@@ -1,0 +1,361 @@
+using System.Net;
+using System.Text;
+using System.Text.Json.Nodes;
+using Amql.Hf;
+using Amql.Inference;
+using Amql.Merge;
+using Amql.Safetensors;
+using Amql.Server;
+using Amql.Vindex3;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// Training a loaded model in the server's process on the GPU (docs/remote-training.md, "Training the loaded model"),
+/// with fixtures/qwen-lm-engine served by the device engine and trained with <c>--device cuda</c>: the result goes
+/// into a model stored as BF16 by a swap and comes out again; a LoRA beside it stays; and a model whose weights cannot
+/// be swapped in the form training leaves them is loaded again instead. Skips without a CUDA device.
+/// </summary>
+[Collection("gpu")]
+public sealed class ServerInSituTrainingGpuTests : IDisposable
+{
+    private readonly TempDir _dir = new();
+
+    public void Dispose() => _dir.Dispose();
+
+    private static bool Gpu()
+    {
+        CudaShim.Reset();
+        return CudaShim.Enabled;
+    }
+
+    /// <summary>fixtures/qwen-lm-engine as a container in the store, with every matrix stored as BF16 when asked (the
+    /// fixture stores f32).</summary>
+    private string Container(string name, bool bf16)
+    {
+        string source = Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine");
+        if (bf16)
+        {
+            string copy = Path.Combine(_dir.Path, name + "-checkpoint");
+            Directory.CreateDirectory(copy);
+            foreach (var file in Directory.EnumerateFiles(source).Where(f => Path.GetFileName(f) != "model.safetensors"))
+            {
+                File.Copy(file, Path.Combine(copy, Path.GetFileName(file)));
+            }
+            using var st = SafetensorsFile.Open(Path.Combine(source, "model.safetensors"));
+            var tensors = st.TensorNames.Order(StringComparer.Ordinal).Select(n =>
+            {
+                var info = st.GetTensor(n);
+                if (info.Shape.Length != 2)
+                {
+                    return new TensorPayload { Name = n, Dtype = info.Dtype, Shape = info.Shape, Data = st.ReadBytes(info) };
+                }
+                var values = st.DecodeF32(info);
+                var bytes = new byte[values.Length * 2];
+                for (int i = 0; i < values.Length; i++)
+                {
+                    BitConverter.TryWriteBytes(bytes.AsSpan(i * 2), BitPattern.EncodeBf16(values[i]));
+                }
+                return new TensorPayload { Name = n, Dtype = Dtype.BF16, Shape = info.Shape, Data = bytes };
+            }).ToList();
+            SafetensorsWriter.Write(Path.Combine(copy, "model.safetensors"), tensors);
+            source = copy;
+        }
+        string container = Path.Combine(_dir.Path, "store", name);
+        ModelToContainer.Encode(source, container, "qwen-lm-engine");
+        return container;
+    }
+
+    private string Data(int rows = 16, int words = 12)
+    {
+        var rng = new Random(5);
+        string[] vocabulary = ["the", "cat", "sat", "on", "a", "mat", "and", "then", "ran", "off"];
+        return string.Join('\n', Enumerable.Range(0, rows).Select(_ =>
+            new JsonObject { ["text"] = string.Join(' ', Enumerable.Range(0, words).Select(_ => vocabulary[rng.Next(vocabulary.Length)])) }.ToJsonString()));
+    }
+
+    private static JsonArray Arguments(int steps, params string[] extra) =>
+        new([.. new[] { "--steps", steps.ToString(System.Globalization.CultureInfo.InvariantCulture), "--batch", "2", "--seq-len", "32", "--lr", "3e-2",
+            "--warmup", "0", "--schedule", "constant", "--device", "cuda", "--seed", "1" }.Concat(extra).Select(o => (JsonNode?)o)]);
+
+    private sealed class Served : IAsyncDisposable
+    {
+        public required WebApplication App { get; init; }
+        public required HttpClient Http { get; init; }
+        public required ModelRegistry Registry { get; init; }
+
+        public ModelHost Host => Registry.Find("m")!.Host!;
+
+        public async ValueTask DisposeAsync()
+        {
+            Http.Dispose();
+            await App.DisposeAsync();
+            await Registry.DisposeAsync();
+        }
+    }
+
+    private async Task<Served> Serve(string container)
+    {
+        var registry = new ModelRegistry(new LocalModelLoader(warm: false));
+        var app = ServerApp.Build(registry, new ServerSettings(DefaultMaxTokens: 8)
+        {
+            ModelStore = Path.Combine(_dir.Path, "store"), TrainRuns = Path.Combine(_dir.Path, "runs"),
+        });
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        string url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        var http = new HttpClient { BaseAddress = new Uri(url), Timeout = TimeSpan.FromMinutes(5) };
+        using var put = await http.PutAsync("/v1/models/m", Body(new JsonObject { ["path"] = container, ["adapters"] = new JsonArray(), ["load"] = true }));
+        Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+        var served = new Served { App = app, Http = http, Registry = registry };
+        Assert.NotNull(served.Host.Generator?.Batch);   // the device engine serves it, under the batch scheduler
+        return served;
+    }
+
+    private static StringContent Body(JsonObject o) => new(o.ToJsonString(), Encoding.UTF8, "application/json");
+
+    private static async Task<(HttpStatusCode Status, JsonObject Body)> Send(Served s, HttpMethod method, string route, JsonObject? body = null)
+    {
+        using var request = new HttpRequestMessage(method, route) { Content = body is null ? null : Body(body) };
+        using var response = await s.Http.SendAsync(request);
+        string text = await response.Content.ReadAsStringAsync();
+        return (response.StatusCode, text.Length > 0 ? JsonNode.Parse(text)!.AsObject() : new JsonObject());
+    }
+
+    private static async Task<JsonObject> Ended(Served s, string run)
+    {
+        for (int i = 0; i < 1500; i++)
+        {
+            var (_, info) = await Send(s, HttpMethod.Get, $"/amql/training/runs/{run}");
+            if ((string?)info["state"] is "finished" or "failed" or "stopped" or "interrupted" or "paused")
+            {
+                return info;
+            }
+            await Task.Delay(100);
+        }
+        throw new TimeoutException($"run '{run}' did not end");
+    }
+
+    private static async Task<(HttpStatusCode Status, string Text)> Chat(Served s, string content, int maxTokens)
+    {
+        var (status, body) = await Send(s, HttpMethod.Post, "/v1/chat/completions", new JsonObject
+        {
+            ["model"] = "m", ["max_tokens"] = maxTokens, ["temperature"] = 0,
+            ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = content }),
+        });
+        return (status, status == HttpStatusCode.OK ? (string)body["choices"]![0]!["message"]!["content"]! : body.ToJsonString());
+    }
+
+    /// <summary>What the model answers to a few prompts, greedily, as one string to compare.</summary>
+    private static async Task<string> Replies(Served s)
+    {
+        var all = new List<string>();
+        foreach (string prompt in new[] { "the cat", "12+34=", "then ran off and" })
+        {
+            var (status, text) = await Chat(s, prompt, 12);
+            Assert.True(status == HttpStatusCode.OK, text);
+            all.Add(text);
+        }
+        return string.Join("\u241E", all);
+    }
+
+    private static async Task<string> Fingerprint(Served s) =>
+        (string)JsonNode.Parse(await s.Http.GetStringAsync("/v1/models/m/adapters"))!["fingerprint"]!;
+
+    private async Task<JsonObject> Train(Served s, string run, JsonArray arguments, string? eval = null)
+    {
+        using (var put = await s.Http.PutAsync($"/amql/training/runs/{run}/data/data", new StringContent(Data())))
+        {
+            Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        }
+        if (eval is not null)
+        {
+            using var put = await s.Http.PutAsync($"/amql/training/runs/{run}/data/eval", new StringContent(eval));
+            Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        }
+        var (status, started) = await Send(s, HttpMethod.Post, $"/amql/training/runs/{run}", new JsonObject { ["over"] = "m", ["arguments"] = arguments });
+        Assert.True(status == HttpStatusCode.OK, started.ToJsonString());
+        var info = await Ended(s, run);
+        if ((string?)info["state"] != "finished")
+        {
+            var (_, output) = await Send(s, HttpMethod.Get, $"/amql/training/runs/{run}/output?from=0");
+            Assert.Fail($"run '{run}' ended {info["state"]}: {info["message"]}\n{string.Join('\n', output["lines"]!.AsArray().Select(l => (string?)l))}");
+        }
+        return info;
+    }
+
+    // ── the result goes into a BF16 model's weights on the device ─────────────
+
+    /// <summary>
+    /// A model stored as BF16 and served by the device engine is trained in the server: the result is put in place by a
+    /// swap (its matrices rounded to BF16, so each device buffer keeps its size), the model answers as one loaded
+    /// afresh with the same trained weights does, a second run goes over the first, and taking the trained weights out
+    /// gives back the fingerprint and the replies it had. With the embedding frozen too (the first buffer is then not
+    /// one of those changed).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Trained_weights_are_swapped_into_a_bf16_model_on_the_gpu_and_taken_out_again(bool freezeEmbedding)
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string[] freeze = freezeEmbedding ? ["--freeze", "embedding"] : [];
+        await using var s = await Serve(Container("base", bf16: true));
+        string before = await Replies(s), print = await Fingerprint(s);
+        long weightBytes = s.Host.Generator!.Batch!.Engine.WeightBytes;
+
+        var info = await Train(s, "r1", Arguments(6, freeze));
+        var applied = info["applied"]!.AsObject();
+        Assert.True((bool)applied["applied"]!, applied.ToJsonString());
+        Assert.Contains((string?)applied["mode"], new[] { "patched", "staged", "overwritten" });   // a swap, not a reload
+        Assert.Equal(weightBytes, s.Host.Generator!.Batch!.Engine.WeightBytes);                      // every buffer its size
+        Assert.NotEqual(print, await Fingerprint(s));
+        string after = await Replies(s);
+        Assert.NotEqual(before, after);   // six steps at this rate change what this model says
+
+        var (_, trained) = await Send(s, HttpMethod.Get, "/amql/models/m/trained");
+        Assert.Equal("r1", (string?)trained["trained"]!["run"]);
+        var tensors = trained["trained"]!["tensors"]!.AsArray().Select(t => (string)t!).ToList();
+        Assert.NotEmpty(tensors);
+        Assert.Equal(!freezeEmbedding, tensors.Contains("target.embedding/weight"));
+
+        // Loaded afresh with the same trained weights (as after an idle unload): the same replies as the swap gave.
+        Assert.Equal(HttpStatusCode.OK, (await Send(s, HttpMethod.Post, "/v1/models/m/unload")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await Send(s, HttpMethod.Post, "/v1/models/m/load")).Status);
+        Assert.Equal(after, await Replies(s));
+
+        // A second run starts from the trained weights and its result replaces them, by a swap again.
+        info = await Train(s, "r2", Arguments(3, freeze));
+        applied = info["applied"]!.AsObject();
+        Assert.True((bool)applied["applied"]!, applied.ToJsonString());
+        Assert.NotEqual("reloaded", (string?)applied["mode"]);
+        (_, trained) = await Send(s, HttpMethod.Get, "/amql/models/m/trained");
+        Assert.Equal("r2", (string?)trained["trained"]!["run"]);
+
+        // Taken out: the container's weights again, bit for bit as they were built before.
+        var (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+        Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
+        Assert.NotEqual("reloaded", (string?)discarded["mode"]);
+        Assert.Equal(print, await Fingerprint(s));
+        Assert.Equal(before, await Replies(s));
+        Assert.Equal(weightBytes, s.Host.Generator!.Batch!.Engine.WeightBytes);
+    }
+
+    /// <summary>
+    /// The trained weights of a BF16 model, saved into its container by a fold and served from its files after the
+    /// commit, answer as they did from memory: the fold writes what the device held.
+    /// </summary>
+    [Fact]
+    public async Task Trained_weights_of_a_bf16_model_on_the_gpu_are_saved_as_they_are_served()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Container("base", bf16: true));
+        var info = await Train(s, "r1", Arguments(6));
+        Assert.True((bool)info["applied"]!["applied"]!, info["applied"]!.ToJsonString());
+        string after = await Replies(s);
+
+        var (status, fold) = await Send(s, HttpMethod.Post, "/amql/containers/base/fold", new JsonObject { ["model"] = "m", ["trained"] = true });
+        Assert.True(status == HttpStatusCode.Created, fold.ToJsonString());
+        (status, var commit) = await Send(s, HttpMethod.Post, "/amql/containers/base/commit",
+            new JsonObject { ["update"] = true, ["files"] = fold["files"]!.DeepClone() });
+        Assert.True(status == HttpStatusCode.OK || status == HttpStatusCode.Created, commit.ToJsonString());
+        var (_, trained) = await Send(s, HttpMethod.Get, "/amql/models/m/trained");
+        Assert.Null(trained["trained"]);
+        Assert.Equal(after, await Replies(s));
+    }
+
+    /// <summary>
+    /// A LoRA served beside the training: the run starts from the weights with it, its result is kept without the LoRA's
+    /// part, and taking the LoRA out afterwards, then the trained weights, are swaps that end at the container's weights.
+    /// </summary>
+    [Fact]
+    public async Task Trained_weights_go_in_beside_a_lora_on_the_gpu_and_each_comes_out_on_its_own()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string container = Container("base", bf16: true);
+        List<(string, string, long, long)> targets;
+        using (var c = Vindex3Container.Open(container))
+        using (var store = c.CreateOperandStore())
+        {
+            targets = AdapterHotSwapTests.Targets(Planner.Plan(c, c.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        string lora = AdapterHotSwapTests.WriteLora(Path.Combine(_dir.Path, "facts"), targets, 1.0, 5);
+        await using var s = await Serve(container);
+        string before = await Replies(s), print = await Fingerprint(s);
+        var (status, added) = await Send(s, HttpMethod.Put, "/v1/models/m/adapters/facts", new JsonObject { ["path"] = lora, ["kind"] = "lora" });
+        Assert.True(status == HttpStatusCode.Created, added.ToJsonString());
+        string withLora = await Replies(s), printWithLora = await Fingerprint(s);
+
+        var info = await Train(s, "r1", Arguments(6));
+        var applied = info["applied"]!.AsObject();
+        Assert.True((bool)applied["applied"]!, applied.ToJsonString());
+        Assert.NotEqual("reloaded", (string?)applied["mode"]);
+        string both = await Replies(s);
+        Assert.NotEqual(withLora, both);
+
+        // The trained weights out, the LoRA still in: what it served before the run.
+        (status, var discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+        Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
+        Assert.Equal(printWithLora, await Fingerprint(s));
+        Assert.Equal(withLora, await Replies(s));
+
+        // Trained again, then the LoRA out first: the trained weights stay, and go out after it.
+        info = await Train(s, "r2", Arguments(6));
+        Assert.True((bool)info["applied"]!["applied"]!, info["applied"]!.ToJsonString());
+        Assert.Equal(both, await Replies(s));   // the same data, seed and start: the same weights
+        (status, var removed) = await Send(s, HttpMethod.Delete, "/v1/models/m/adapters/facts");
+        Assert.True(status == HttpStatusCode.OK, removed.ToJsonString());
+        var (_, trained) = await Send(s, HttpMethod.Get, "/amql/models/m/trained");
+        Assert.Equal("r2", (string?)trained["trained"]?["run"]);
+        (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+        Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
+        Assert.Equal(print, await Fingerprint(s));
+        Assert.Equal(before, await Replies(s));
+    }
+
+    /// <summary>
+    /// A model with matrices stored in a form the device cannot keep once they are changed (NVFP4 here: a trained
+    /// matrix is no longer its 4-bit codes and block scales, and is held wide): the swap is not possible, so the model
+    /// is loaded again with the trained weights, and again without them when they are taken out.
+    /// </summary>
+    [Fact]
+    public async Task Trained_weights_that_change_the_device_layout_go_in_by_a_reload()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string container = Path.Combine(_dir.Path, "store", "base");
+        QuantiseContainer.Transform(Container("wide", bf16: true), container, new QuantiseOptions(Fp4Format.Nvfp4) { Rounding = Fp4Rounding.Nearest });
+        await using var s = await Serve(container);
+        string before = await Replies(s), print = await Fingerprint(s);
+
+        var info = await Train(s, "r1", Arguments(6));
+        var applied = info["applied"]!.AsObject();
+        Assert.True((bool)applied["applied"]!, applied.ToJsonString());
+        Assert.Equal("reloaded", (string?)applied["mode"]);
+        Assert.True(((string?)applied["not_swapped"])?.Contains("device buffers", StringComparison.Ordinal) == true, applied.ToJsonString());   // the layout that differed
+        Assert.NotEqual(print, await Fingerprint(s));
+        Assert.NotEqual(before, await Replies(s));
+
+        var (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+        Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
+        Assert.Equal("reloaded", (string?)discarded["mode"]);
+        Assert.Equal(print, await Fingerprint(s));
+        Assert.Equal(before, await Replies(s));
+    }
+}
