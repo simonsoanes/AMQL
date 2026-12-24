@@ -205,10 +205,10 @@ public sealed partial class ModelHost : IDisposable
     /// under their patch; here they are read again for the model's list and its fingerprint.</param>
     public static ModelHost Load(string id, string path, IReadOnlyList<string>? adapters = null, ModelDefaults? defaults = null, string? kvDir = null,
         ContextExtension? context = null, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions = null,
-        IReadOnlyList<LoraSpec>? loras = null)
+        IReadOnlyList<LoraSpec>? loras = null, TrainedWeights? trained = null)
     {
         bool distributed = sessions is not null;
-        var host = LoadEngines(id, path, adapters, context, sessions, loras);
+        var host = LoadEngines(id, path, adapters, context, sessions, loras, distributed ? null : trained);
         void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {id}: {line}");
         var library = host.Generator is { } g
             ? new NGramLibrary(path, TokenizerFingerprint(g.Tokenizer), Log)
@@ -324,15 +324,24 @@ public sealed partial class ModelHost : IDisposable
         Apply(settings);
         _loadedAdapterNames = loaded.Generator is null ? Array.Empty<string>() : adapterNames;
         _loras = loaded._loras;
+        _trained = loaded._trained;
+        _trainedRun = loaded._trainedRun;
         Recognizer = loaded.Recognizer;
         Synthesizer = loaded.Synthesizer;
     }
 
     private static ModelHost LoadEngines(string id, string path, IReadOnlyList<string>? adapters, ContextExtension? context,
-        Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions, IReadOnlyList<LoraSpec>? loraSpecs)
+        Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions, IReadOnlyList<LoraSpec>? loraSpecs, TrainedWeights? trained = null)
     {
         var loras = (loraSpecs ?? []).Select(l => (LoraAdapter.Load(l.Path, TextGenerator.LiveAdapterName(l.Path)), l.Weight)).ToList();
         WeightPatch? patch = null;
+        // Trained here over this very container (its identity unchanged): built in with the LoRAs.
+        string? trainedNote = null;
+        if (trained is not null && IdentityOf(path) != trained.Identity)
+        {
+            trainedNote = $"the weights run '{trained.Run}' trained were over other files than these: not applied (they were not saved)";
+            trained = null;
+        }
         DecodeSession Session(ComponentOpPlan plan, OperandStore store) => sessions?.Invoke(plan, store) ?? new DecodeSession(plan, store, patch);
         var container = Vindex3Container.Open(path, context);
         var notes = new List<string>(container.ContextNotes);
@@ -353,6 +362,15 @@ public sealed partial class ModelHost : IDisposable
                 }
                 patch = LoraAdapter.Compose(loras);
                 notes.AddRange(loras.Select(l => $"LoRA {l.Item1.Name} added to the weights" + (l.Weight == 1 ? "" : $" at {l.Weight:0.###}")));
+            }
+            if (trained is not null)
+            {
+                patch = WeightPatch.Sum(trained.Patch, patch);
+                notes.Add($"the weights run '{trained.Run}' trained added (not saved in the container)");
+            }
+            if (trainedNote is not null)
+            {
+                notes.Add(trainedNote);
             }
             var component = container.Graph?.Components.FirstOrDefault(c => c.Role == ComponentRole.PrimaryText)
                 ?? throw new ContainerException("container records no primary text component");
@@ -545,7 +563,7 @@ public sealed partial class ModelHost : IDisposable
             notes.Add(generator.BatchRefusal is null
                 ? $"continuous batching: up to {generator.Concurrency} requests generate together on the GPU"
                 : $"one request at a time: {generator.BatchRefusal}");
-            return new ModelHost(id, path, container, store, null, generator, null, null, notes) { _loras = loras, Voice = voice, Hears = generator.Hearing is not null };
+            return new ModelHost(id, path, container, store, null, generator, null, null, notes) { _loras = loras, _trained = trained?.Patch, _trainedRun = trained?.Run, Voice = voice, Hears = generator.Hearing is not null };
         }
         catch
         {
@@ -661,6 +679,13 @@ public sealed partial class ModelHost : IDisposable
                     () => { _weightPath = path; _containerIdentity = identity; _fingerprint = fingerprint; Interlocked.Increment(ref _weightsVersion); });
                 _weightStore = store;
                 _loras = next;
+                // New weights from the container: trained weights not saved (a patch over the old ones) end here.
+                if (_trainedRun is { } dropped)
+                {
+                    ServerApp.Log($"{Id}: the weights trained by run '{dropped}' and not saved leave it with the container update");
+                }
+                _trained = null;
+                _trainedRun = null;
             }
             _dynamic?.WeightsChanged();
             lock (_swapped)
@@ -702,6 +727,7 @@ public sealed partial class ModelHost : IDisposable
         }
         Free(() => NGram?.Dispose());
         Free(() => _dynamic?.Dispose());
+        Free(StopInSitu);
         Free(StopHotTraining);
         Free(() => Generator?.Dispose());
         Free(() => Embedder?.Dispose());

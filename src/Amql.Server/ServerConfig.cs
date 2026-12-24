@@ -28,6 +28,11 @@ public sealed record ConfiguredModel(string Id, string Path, IReadOnlyList<strin
     /// <summary>LoRA adapters added to its weights (<c>"loras"</c>: paths, or <c>{"path", "weight"}</c>).</summary>
     public IReadOnlyList<LoraSpec>? Loras { get; init; }
 
+    /// <summary>Weights trained in the server and not saved, for this load only (never in the model's settings):
+    /// added to its weights before its LoRAs when they were trained over the container it loads.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public TrainedWeights? Trained { get; init; }
+
     /// <summary><see cref="Adapters"/> is the whole list (<c>"adapters_exact"</c>, written once adapters were changed
     /// while it served): <c>--adapter</c>'s are not added to it.</summary>
     public bool ExactAdapters { get; init; }

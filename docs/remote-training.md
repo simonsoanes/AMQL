@@ -27,8 +27,10 @@ All routes need the server's API key like the other `/amql` management routes. R
 | `GET /amql/training` | `{ enabled, cli, runs: [RunInfo] }` |
 | `PUT /amql/training/runs/{name}/data/{data\|eval}` | streams the body to `<run>/input/<data\|eval>.<ext>` (`?ext=jsonl\|txt\|parquet`, default jsonl; several training files: `?index=N`, 0-based in training order, stored as `data`, `data-1`, …, all passed as repeated `--data`); answers `{bytes, sha256}` |
 | `PUT /amql/training/runs/{name}/dataset/{data\|eval}` | a Hugging Face dataset in place of a file (`?index=N` as above): body `{ dataset }`. The server looks it up with its own token and stores only `<run>/input/<stem>.hf`, the files pinned to a commit; the trainer streams them, so the data takes no disk here ([hf-datasets.md](hf-datasets.md), "On a server"). Answers `{ dataset, commit, files, bytes, config, splits }`; 400 `dataset_unreadable` when the server cannot read it |
-| `POST /amql/training/runs/{name}` | starts a run. Body `{ container, arguments: [..], tp?: {...} | dp?: {...} }` (below). Server builds `train <store>/<container> --data <run>/input/data.* [--eval …] --out <run> …arguments` |
-| `POST /amql/training/runs/{name}/resume` | `train <container> --out <run> --resume` (+ the same tp or dp block, optional; a `dp` run with `sync: every:K` needs it, since each worker holds optimiser state) |
+| `POST /amql/training/runs/{name}` | starts a run. Body `{ container, arguments: [..], tp?: {...} | dp?: {...} }` (below). Server builds `train <store>/<container> --data <run>/input/data.* [--eval …] --out <run> …arguments`. With `over` (a loaded model) in place of `container`, the run trains that model in the server's own process, from the weights it serves, and its result goes into them when it finishes (below, "Training the loaded model") |
+| `POST /amql/training/runs/{name}/resume` | `train <container> --out <run> --resume` (+ the same tp or dp block, optional; a `dp` run with `sync: every:K` needs it, since each worker holds optimiser state). A run started with `over` resumes over the same model, in the server's process |
+| `GET /amql/models/{id}/trained` | the weights a model was trained to in the server and serves without having saved them: `{ trained: { run, tensors } \| null, training }` |
+| `DELETE /amql/models/{id}/trained` | takes them out of the served weights (back to its container's, with its LoRAs), by the same swap or reload that put them in |
 | `POST /amql/training/runs/{name}/bake` | the run's weights into the store (below, "Bake"). Body `{ as?, best?, container? }`; answers `{ name, staged, path?, files: [{path, bytes, sha256}] }` |
 | `POST /amql/training/runs/{name}/pause` | writes `<run>/PAUSE` |
 | `POST /amql/training/runs/{name}/stop` | kills the process tree (no save) |
@@ -127,6 +129,58 @@ the server does not refuse it, the page warns (GPU memory from `/amql/system`).
 
 A run here always ends with its patch alone: the server adds `--patch-only` to the command lines above, so
 a container of the store changes only by a commit, never under a model served from it.
+
+## Training the loaded model
+
+`POST /amql/training/runs/{name}` with `"over": "<model id>"` in place of `"container"` trains a model the server has
+loaded, inside the server: no child process, and the weights are not read from disk again. The run takes the
+model's open container and store, the files its engines already read through the page cache, and starts from the
+weights it serves: the container's, plus its LoRAs and any weights trained here earlier and not yet saved. It is
+`amql-cli train` itself, run on a thread of its own at below-normal priority, so every option, its log, checkpoints,
+`…/pause`, `…/output` and the results are as for any run. The model goes on serving meanwhile, and is not unloaded
+for being idle while the run goes. On a GPU the trainer still holds its own copy of the weights it trains, with
+their gradients and optimiser state, beside the ones the model serves. Full training needs that copy; a LoRA run
+with `"hot": true` (`/amql/adapter-runs`) is the way to train on the served engine itself.
+
+Body: `{ over, arguments?, apply?, hfToken? }`. `apply` is `"memory"` (the default) or `"none"`. Refused: `tp` or
+`dp` (400; train the container across nodes instead), a persona run (400; its loss confines files for the whole
+process, so it trains in a process of its own over `container`), a model that is not loaded (409
+`model_not_loaded`), and one that runs across nodes or does not generate text (409 `in_situ_refused`).
+
+When the run finishes with `apply: "memory"`, its patch goes into the served weights:
+
+- **A swap, preferred.** On a model served by the batch scheduler (a GPU), the new weights are built beside the old
+  ones when the device has room and copied over between two steps, as a LoRA change is. Requests go on, from their
+  next token with the trained weights. The device is held only for the copy, unless there is no room beside: then
+  they are built over the old ones, holding the device for the build.
+- **A reload, when it must.** A model that cannot swap its weights while it serves (on the CPU, or with
+  `--no-batch`) is loaded again with them. Requests wait meanwhile, as for a container update, and a load that fails
+  puts the weights it had back.
+
+The weights must not have changed since the run started, by a LoRA change, a container update or another run
+applied first. Otherwise nothing is applied (`weights_changed`), and the patch stays in the run. `<run>/applied.json`
+and the run's `applied` say what happened: `{ applied, mode: "patched"|"staged"|"overwritten"|"reloaded", held_ms,
+tensors, reason?, code? }`. `RunInfo` also gains `over` and `apply`, and `container` names the model's container.
+
+The trained weights are kept as a patch over the container, beside the LoRAs; a later LoRA change keeps them. The
+model's fingerprint changes with them, and an unload (for being idle, say) and the next load keep them. Only a
+server restart loses them, as does a container update, which brings new weights. A second run over the model
+trains from them, and its result replaces the tensors it trained. `DELETE /amql/models/{id}/trained` takes them
+out.
+
+**Saving them to the container**: `POST /amql/containers/{name}/fold` with `{"model": "<id>", "trained": true}`
+writes them into a staged update of the container. Adapters may be named with them; see server.md, "Folding
+adapters into the container". Each trained tensor is its stored values plus the delta, stored as before: a BF16
+matrix is rounded as the device holds it, and a norm or other vector is added and rounded to its own format. Then
+`POST /amql/containers/{name}/commit` with `{"update": true, "files": <the answer's files>}` puts the update in
+place, and the model serves the same weights from its files; the trained patch leaves it in the same step. `…/bake`
+works for such a run too, but it writes the run's weights as the run left them, the LoRAs it trained over
+included; the fold writes what the model serves.
+
+A resume of such a run (`…/resume`, no `container`) trains over the same model in the server's process. Its result
+is applied only when the model serves what it served when the run started, judged by its fingerprint. Stopping
+(`…/stop`) or unloading the model pauses the run at the end of its step with a checkpoint; unloading waits up to
+five minutes for it.
 
 ## Bake
 

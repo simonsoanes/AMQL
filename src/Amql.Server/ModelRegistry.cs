@@ -88,7 +88,7 @@ public sealed class LocalModelLoader(string? gpuFormat = null, IReadOnlyList<(st
         // Adapters changed while it served are its whole list: --adapter's are not added again.
         var adapters = (spec.Adapters ?? Amql.Entail.ShippedAdapters.List(path).ToList())
             .Concat(spec.ExactAdapters ? [] : (extraAdapters ?? []).Where(a => a.Id is null || a.Id == spec.Id).SelectMany(a => a.Dirs)).ToList();
-        var host = ModelHost.Load(spec.Id, path, adapters, spec.Defaults, spec.KvDir, spec.Context, sessions, spec.Loras);
+        var host = ModelHost.Load(spec.Id, path, adapters, spec.Defaults, spec.KvDir, spec.Context, sessions, spec.Loras, spec.Trained);
         if (warm)
         {
             try
@@ -131,6 +131,11 @@ public sealed class ServedModel
 
     /// <summary>Its engines while loaded (or unloading, for the requests still in flight).</summary>
     public ModelHost? Host { get; internal set; }
+
+    /// <summary>Weights trained in the server and not saved, held while the model is not loaded (an unload, a
+    /// reload to put them in): its next load builds its weights with them, over the same container. Under
+    /// <see cref="Sync"/>.</summary>
+    internal TrainedWeights? Trained { get; set; }
 
     /// <summary>What it served when it was last loaded; null before its first load.</summary>
     public Capability? Capabilities { get; internal set; }
@@ -999,6 +1004,32 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Loads a model again with <paramref name="next"/> as its trained weights (null: none), for a model that cannot
+    /// swap its weights while it serves (ModelHost.InSitu.cs): requests wait meanwhile, as for a container update, and
+    /// a failed load puts the weights it had back. Answers how long requests were held.
+    /// </summary>
+    internal Task<TimeSpan> ReloadTrainedAsync(ServedModel m, TrainedWeights? next, CancellationToken cancel)
+    {
+        TrainedWeights? previous = null;
+        return UpdateFilesAsync([m], () =>
+        {
+            lock (m.Sync)
+            {
+                previous = m.Trained;
+                m.Trained = next;
+            }
+            return Task.CompletedTask;
+        }, () =>
+        {
+            lock (m.Sync)
+            {
+                m.Trained = previous;
+            }
+            return Task.CompletedTask;
+        }, cancel);
+    }
+
     // Loads each model, bypassing the hold that keeps requests off it; the first failure, or null.
     private async Task<string?> ReloadAsync(IReadOnlyList<ServedModel> models)
     {
@@ -1059,7 +1090,8 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         {
             lock (m.Sync)
             {
-                return m.State == ModelState.Loaded && m.Cluster is null && m.InFlight == 0;
+                // A model trained in the server's process is in use for as long as the run goes.
+                return m.State == ModelState.Loaded && m.Cluster is null && m.InFlight == 0 && m.Host is not { TrainsInSitu: true };
             }
         }
     }
@@ -1267,7 +1299,13 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
                     }
                 };
             }
-            host = _loader.Load(spec with { Context = context }, path, cluster is null ? null : cluster.CreateSession);
+            TrainedWeights? trained;
+            lock (m.Sync)
+            {
+                trained = cluster is null ? m.Trained : null;
+                m.Trained = null;
+            }
+            host = _loader.Load(spec with { Context = context, Trained = trained }, path, cluster is null ? null : cluster.CreateSession);
             host.ContainerFolder = spec.Path;
             if (cluster is { RunsOnBatchScheduler: true } && host.Generator?.Batch is null)
             {
@@ -1540,6 +1578,15 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
         }
         try
         {
+            // Weights trained in the server and not saved go to its next load over the same container
+            // (ModelHost.InSitu.cs); a load over other weights drops them.
+            if (host?.TrainedState is { } trained)
+            {
+                lock (m.Sync)
+                {
+                    m.Trained = trained;
+                }
+            }
             host?.Dispose();
             if (host is null && _microHost.IsValueCreated)
             {

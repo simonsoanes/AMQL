@@ -112,6 +112,85 @@ public sealed class WeightPatch
     public bool TryGet(string objectId, string tensorName, out WeightPatchEntry entry) =>
         _byKey.TryGetValue(objectId + "/" + tensorName, out entry!);
 
+    /// <summary>
+    /// The patch that applies both (each tensor's deltas added, <paramref name="a"/>'s first); null when both are.
+    /// When one is null the other is answered as it is (its LoRA factors kept). The sum keeps
+    /// <paramref name="b"/>'s <see cref="KeepStoredPrecision"/> when it has one, else <paramref name="a"/>'s.
+    /// </summary>
+    public static WeightPatch? Sum(WeightPatch? a, WeightPatch? b)
+    {
+        if (a is null || a._byKey.Count == 0)
+        {
+            return b ?? a;
+        }
+        if (b is null || b._byKey.Count == 0)
+        {
+            return a;
+        }
+        var sum = new Dictionary<string, WeightPatchEntry>(StringComparer.Ordinal);
+        foreach (var (key, entry) in a._byKey)
+        {
+            sum[key] = entry;
+        }
+        foreach (var (key, entry) in b._byKey)
+        {
+            if (sum.TryGetValue(key, out var first))
+            {
+                if (!first.Shape.AsSpan().SequenceEqual(entry.Shape))
+                {
+                    throw new InvalidDataException($"'{key}': the patches' shapes differ ([{string.Join(",", first.Shape)}] and [{string.Join(",", entry.Shape)}])");
+                }
+                var delta = (float[])first.Delta.Clone();
+                for (long i = 0; i < delta.LongLength; i++)
+                {
+                    delta[i] += entry.Delta[i];
+                }
+                sum[key] = first with { Delta = delta };
+            }
+            else
+            {
+                sum[key] = entry;
+            }
+        }
+        return new WeightPatch(sum.Values, a.Model ?? b.Model) { KeepStoredPrecision = b.KeepStoredPrecision || a.KeepStoredPrecision };
+    }
+
+    /// <summary>
+    /// What a training run's result makes of a patch kept over a store: the run started from
+    /// <paramref name="previous"/> + <paramref name="under"/> (what the model served) and wrote
+    /// <paramref name="trained"/>, its tensors' values measured from the store. Each tensor it trained becomes its
+    /// trained delta less <paramref name="under"/>'s (which goes on being applied beside it); every other tensor keeps
+    /// <paramref name="previous"/>'s delta. Null when nothing is left.
+    /// </summary>
+    public static WeightPatch? Retrained(WeightPatch? previous, WeightPatch trained, WeightPatch? under)
+    {
+        var next = new Dictionary<string, WeightPatchEntry>(StringComparer.Ordinal);
+        if (previous is not null)
+        {
+            foreach (var (key, entry) in previous._byKey)
+            {
+                next[key] = entry;
+            }
+        }
+        foreach (var (key, entry) in trained._byKey)
+        {
+            if (under is not null && under._byKey.TryGetValue(key, out var applied))
+            {
+                var delta = (float[])entry.Delta.Clone();
+                for (long i = 0; i < delta.LongLength; i++)
+                {
+                    delta[i] -= applied.Delta[i];
+                }
+                next[key] = entry with { Delta = delta };
+            }
+            else
+            {
+                next[key] = entry;
+            }
+        }
+        return next.Count == 0 ? null : new WeightPatch(next.Values, trained.Model ?? previous?.Model);
+    }
+
     /// <summary>Builds an in-memory patch (no file round trip) — the
     /// composer path for code that already holds entry lists.</summary>
     public static WeightPatch FromEntries(IReadOnlyList<WeightPatchEntry> entries, string? model = null, bool keepStoredPrecision = false) =>

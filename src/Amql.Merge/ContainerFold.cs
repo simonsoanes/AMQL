@@ -44,13 +44,16 @@ public static class ContainerFold
     /// <summary>The key of <c>index.json</c> that lists what was folded into a container, oldest first.</summary>
     public const string RecordKey = "folded";
 
+    /// <param name="trained">Weights trained over the container and served as a patch over it (a server's training of
+    /// a loaded model, docs/remote-training.md): added with the LoRAs, before them, as the server builds the weights.</param>
+    /// <param name="trainedRun">The run that trained them, for the record.</param>
     public static FoldReport Fold(string containerDir, IReadOnlyList<FoldLora> loras, IReadOnlyList<FoldEntail> entail, string outDir,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default, WeightPatch? trained = null, string? trainedRun = null)
     {
         containerDir = Path.GetFullPath(containerDir);
         outDir = Path.GetFullPath(outDir);
-        if (loras.Count + entail.Count == 0)
-            throw new MergeException("fold: name at least one LoRA or Entail adapter");
+        if (loras.Count + entail.Count == 0 && trained is null)
+            throw new MergeException("fold: name at least one LoRA or Entail adapter, or trained weights");
         if (Directory.Exists(outDir) || File.Exists(outDir))
             throw new MergeException($"fold: '{outDir}' already exists");
         if ((outDir + Path.DirectorySeparatorChar).StartsWith(containerDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
@@ -114,7 +117,24 @@ public static class ContainerFold
                     });
                 }
                 var bySegment = new Dictionary<string, Dictionary<string, byte[]>>(StringComparer.Ordinal);
-                if (LoraAdapter.Compose(adapters) is { } patch)
+                if (trained is not null)
+                {
+                    foreach (var t in trained.Entries)
+                    {
+                        long[] shape;
+                        try
+                        {
+                            shape = store.ShapeOf(t.ObjectId, t.TensorName);
+                        }
+                        catch (Exception x) when (x is ContainerException or KeyNotFoundException or InvalidDataException)
+                        {
+                            throw new MergeException($"fold: the trained weights name '{t.Key}', which the container does not hold ({x.Message})");
+                        }
+                        if (!shape.AsSpan().SequenceEqual(t.Shape))
+                            throw new MergeException($"fold: '{t.Key}' is [{string.Join(",", shape)}] in the container, the trained weights [{string.Join(",", t.Shape)}]");
+                    }
+                }
+                if (WeightPatch.Sum(trained, LoraAdapter.Compose(adapters)) is { } patch)
                 {
                     var weights = new WeightLoader(store, patch);
                     foreach (var entry in patch.Entries.OrderBy(e => e.Key, StringComparer.Ordinal))
@@ -175,6 +195,11 @@ public static class ContainerFold
                     ["loras"] = loraRecord,
                     ["entail"] = new JsonArray(entail.Select(e => (JsonNode)new JsonObject { ["name"] = e.Name, ["path"] = Path.GetFullPath(e.Dir), ["adapter_sha256"] = AdapterFiles.Sha256Of(e.Dir) }).ToArray()),
                     ["tensors"] = new JsonObject(folded.Select(f => KeyValuePair.Create(f.Key, (JsonNode?)f.Stored))),
+                    ["trained"] = trained is null ? null : new JsonObject
+                    {
+                        ["run"] = trainedRun,
+                        ["tensors"] = new JsonArray(trained.Entries.Select(e => (JsonNode)e.Key).OrderBy(k => (string)k!, StringComparer.Ordinal).ToArray()),
+                    },
                 });
                 index[RecordKey] = all;
                 File.WriteAllText(Path.Combine(temporary, "index.json"), index.ToJsonString());
@@ -201,6 +226,34 @@ public static class ContainerFold
         if (obj.Representations.Count != 1)
             throw new MergeException($"fold: {entry.Key} is held in {obj.Representations.Count} representations " +
                 $"({string.Join(", ", obj.Representations.Select(r => r.Encoding))}); folding one would leave the others stale");
+        // Not a matrix (a norm's scale, a bias: what full training changes beside the matrices): its stored added
+        // with the delta added, stored as before, as bake-patch writes them.
+        if (store.TensorInfo(entry.ObjectId, entry.TensorName) is var (plainType, plainShape, _) && plainShape.Length != 2)
+        {
+            var added = (float[])store.ResolveWidened(new OperandRef(entry.ObjectId, entry.TensorName), SegmentRead.Once).Values.Clone();
+            if (added.LongLength != entry.Delta.LongLength)
+                throw new MergeException($"fold: {entry.Key} holds {added.LongLength} added, the patch {entry.Delta.LongLength}");
+            for (long i = 0; i < added.LongLength; i++)
+                added[i] += entry.Delta[i];
+            switch (plainType)
+            {
+                case Dtype.F32:
+                {
+                    var plain = new byte[added.Length * 4];
+                    Buffer.BlockCopy(added, 0, plain, 0, plain.Length);
+                    return (plain, "f32");
+                }
+                case Dtype.BF16 or Dtype.F16:
+                {
+                    var plain = new byte[added.Length * 2];
+                    for (int i = 0; i < added.Length; i++)
+                        BitConverter.TryWriteBytes(plain.AsSpan(2 * i), plainType == Dtype.BF16 ? BitPattern.EncodeBf16(added[i]) : BitPattern.EncodeF16(added[i]));
+                    return (plain, plainType == Dtype.BF16 ? "bf16" : "f16");
+                }
+                default:
+                    throw new MergeException($"fold: {entry.Key} is stored as {plainType}: only F32, BF16 and F16 take a delta");
+            }
+        }
         // The same rule the live merge uses (one place decides): a fold writes back into the stored form, so it takes
         // exactly the matrices a live keep-precision merge keeps in the device's form.
         if (!WeightLoader.CanMergeLive(store, entry.ObjectId, entry.TensorName, out string why))

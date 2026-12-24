@@ -314,6 +314,14 @@ representation, an Entail name the container already carries). A BF16-stored tar
 update is added, as on the device; the managed path holds a live merge unrounded, so there the folded weights
 differ by that rounding, a near tie can flip, and the answer's `notes` say so.
 
+`"trained": true` folds the weights the model was trained to in the server and serves unsaved ([remote-training.md](remote-training.md),
+"Training the loaded model"), alone (`adapters` may then be left out) or with the adapters named. They are added
+before the LoRAs, as the server builds its weights. A matrix is written as a LoRA's is; any other tensor (a norm's
+scale, a bias) gets its stored values plus the delta, rounded to its stored F32, BF16 or F16. `index.json`'s entry
+records the run and the tensors under `"trained"`, and the answer gains `trained` (the run). 409 `no_trained` when
+the model serves none. The commit (`"update": true`) then serves them from the files, and the trained patch leaves
+the model.
+
 A fold reproduces the **default** device merge (weights held fp16/bf16). A model served from a copy converted at
 load by `--gpu-format` holds its weights in that format instead, so a fold of its adapters is outside what it
 computes: the commit's `effective_weights` marks such a model `not_compared` (it will not claim
