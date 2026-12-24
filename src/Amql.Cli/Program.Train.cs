@@ -959,6 +959,7 @@ internal static partial class Program
         var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
         bool ownLoss = onPolicy || objectiveData is not null;   // not a cross-entropy: no bits per byte
         double? trainBytes = ownLoss ? null : TrainBytesPerTarget(train, tokenizer), evalBytes = ownLoss ? null : TrainBytesPerTarget(eval, tokenizer);
+        bool profileWarm = false;
         void Log(string kind, object payload)
         {
             var node = JsonSerializer.SerializeToNode(payload, jsonOptions)!.AsObject();
@@ -971,6 +972,12 @@ internal static partial class Program
                 case "step":
                 {
                     var r = (StepRecord)payload;
+                    if (CudaBackend.Profile && !profileWarm && r.Step < o.Steps)
+                    {
+                        // --profile leaves the first step out: its plans, first allocations and data are warm-up.
+                        profileWarm = true;
+                        CudaBackend.Profile = true;
+                    }
                     double tokPerSec = r.Tokens / Math.Max(1e-9, r.Seconds);
                     Console.WriteLine($"step {r.Step,6}/{o.Steps}  loss {r.Loss,8:F4}  lr {r.Lr:0.00e+0}  |g| {r.GradNorm,7:F3}  " +
                                       $"{r.Seconds,6:F2} s  {tokPerSec,7:N0} tok/s" + (r.Eval is { } ev ? $"  eval {ev:F4}" : "") + TrainBitsPerByteText(node));

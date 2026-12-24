@@ -83,8 +83,8 @@ waits count against its clock, so it ends, or saves, at another step.
 `--training-ungoverned` turns it off, for comparison. A run of `amql-cli train` from the command line, or on the CPU, is
 never paced.
 
-`amql-cli train --profile` prints the longest single call of each kernel (from the end of the call before, so at most
-its time). A kernel that has started runs to its end, so the longest ones are part of what a request can wait behind,
+`amql-cli train --profile` prints the longest single call of each kernel after the first step (from the end of the
+call before, so the host's time between two calls, a checkpoint's disk writes for example, counts too). A kernel that has started runs to its end, so the longest ones are part of what a request can wait behind,
 whatever the unit.
 
 ## Weight publication
