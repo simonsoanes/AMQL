@@ -511,6 +511,38 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
     }
 
     /// <summary>
+    /// A second model loaded and unloaded over and over beside one that keeps recording passes: no request to the
+    /// first fails. Destroying an engine's cuBLAS handle waits for the whole device, as do some other library calls
+    /// made at a load, and that wait took a capture under way on any other engine with it (901).
+    /// </summary>
+    [Fact]
+    public async Task Loading_and_unloading_a_second_model_leaves_the_firsts_captures_alone()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Container("base", bf16: true));
+        string other = Container("other", bf16: true);
+        long captures = GpuEngine.CapturesBegun;
+        using var stop = new CancellationTokenSource();
+        var traffic = Traffic(s, 3, stop.Token);
+        int loads = 0;
+        var until = DateTime.UtcNow.AddSeconds(6);
+        while (DateTime.UtcNow < until)
+        {
+            await using var second = await Serve(other);
+            Assert.Equal(HttpStatusCode.OK, (await Chat(second, "the cat", 2)).Status);
+            loads++;
+        }
+        stop.Cancel();
+        var (ok, failed) = await traffic;
+        long recorded = GpuEngine.CapturesBegun - captures;
+        Assert.True(failed.Count == 0, $"{failed.Count} of {ok + failed.Count} requests failed beside {loads} loads and unloads of a second model: {string.Join(" | ", failed.Take(3))}");
+        Assert.True(recorded >= 50 && loads >= 5 && ok >= 50, $"too little happened to tell: {recorded} captures, {loads} loads, {ok} requests");
+    }
+
+    /// <summary>
     /// A run over the loaded model with requests to that model throughout, several at once and of varied lengths: no
     /// request fails, the run finishes and its result is swapped in, with the engine recording passes all the while.
     /// </summary>

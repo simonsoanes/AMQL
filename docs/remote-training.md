@@ -142,6 +142,12 @@ for being idle while the run goes. On a GPU the trainer still holds its own copy
 their gradients and optimiser state, beside the ones the model serves. Full training needs that copy; a LoRA run
 with `"hot": true` (`/amql/adapter-runs`) is the way to train on the served engine itself.
 
+The trainer and the engine share the device and take turns on it by its own scheduling, so requests are slower
+while a run goes, and the run is slower for them. The trainer waits only for its own work (its stream), never for
+the whole device: CUDA refuses a device-wide wait while the engine is recording a pass, and the pass is then
+lost. The few device-wide waits left in the server (a cached weight copy freed for room, an engine's libraries
+closed at an unload) wait for a pass being recorded to end and hold the next one off meanwhile.
+
 Body: `{ over, arguments?, apply?, hfToken? }`. `apply` is `"memory"` (the default) or `"none"`. Refused: `tp` or
 `dp` (400; train the container across nodes instead), a persona run (400; its loss confines files for the whole
 process, so it trains in a process of its own over `container`), a model that is not loaded (409

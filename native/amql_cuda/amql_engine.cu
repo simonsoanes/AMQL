@@ -120,7 +120,14 @@ AMQE_EXPORT void amqe_destroy(Engine* e)
     dense_cache_free(e);
     stream_marks_free(e);
     moe_prompt_free(e);
-    if (e->blas) cublasDestroy(e->blas);
+    if (e->blas)
+    {
+        // cublasDestroy waits for the whole device (measured: beside a thread capturing a stream it
+        // is refused with 900 and the capture ends 901; cublasCreate is not). So it takes turns
+        // with the captures of every other engine, as the device-wide waits here do.
+        AmqlNoCapture quiet;
+        cublasDestroy(e->blas);
+    }
     if (e->stream) cudaStreamDestroy(e->stream);
     delete e;
 }
@@ -5032,7 +5039,10 @@ AMQE_EXPORT int amqe_gptq_prepare(Engine* e, float* h, int k, float* u)
     }
     if (dInfo) cudaFree(dInfo);
     if (work) cudaFree(work);
-    cusolverDnDestroy(s);
+    {
+        AmqlNoCapture quiet;   // cusolverDnDestroy waits for the whole device too (measured, as for cublasDestroy)
+        cusolverDnDestroy(s);
+    }
     if (rc == 0) rc = ok(cudaGetLastError());
     return rc;
 }
