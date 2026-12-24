@@ -182,6 +182,13 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 "This computer trains the run, as amql-cli train. For a larger run, choose a remote server (one added with Connect to remote server in the desktop window): " +
                 "it trains there, across its GPUs and cluster partners if you choose, and the run is followed and its results fetched here. " +
                 "The model must be in the server's model store (the desktop window's Send model… puts it there).") { IsEnabled = Idle },
+            new BoolField("Train the loaded model", () => f.TrainLoaded, v => f.TrainLoaded = v,
+                "On a server: train the model it has loaded from this model's container, inside the server and from the weights it serves (its LoRAs and " +
+                "earlier training included), while it serves. No copy is read from its store; the server holds a training copy beside it on the GPU. " +
+                "One device, no persona.") { IsEnabled = Idle, IsVisible = () => !f.IsLocal },
+            new TextValueField("Loaded model", () => f.LoadedModel, v => f.LoadedModel = v.Trim(),
+                "The model's id on the server. Empty: the one it has loaded from this model's container.")
+                { IsEnabled = Idle, IsVisible = () => !f.IsLocal && f.TrainLoaded, Placeholder = "the one loaded from the container" },
 
             new HeaderField("Model and data"),
             new ActionField("Model", ChooseModel,
@@ -242,6 +249,10 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             new TextValueField("New model", () => f.NewModel, v => f.NewModel = v.Trim(),
                 "On this computer, an empty folder for the new model; on a server, its name in the server's model store.")
                 { IsEnabled = Idle, IsVisible = () => f.Result == TrainingResult.NewModel, Placeholder = "a folder, or a store name for a server" },
+            new BoolField("Save into its container", () => f.SaveLoaded, v => f.SaveLoaded = v,
+                "Training the loaded model and updating it: the weights it is given are saved into its container as well (folded in and committed). " +
+                "Off keeps them in its memory alone, until a container update or a restart of the server.")
+                { IsEnabled = Idle, IsVisible = () => !f.IsLocal && f.TrainLoaded && f.Result == TrainingResult.UpdateModel },
 
             new HeaderField("On-policy distillation (teacher)", "Empty trains on your examples as usual."),
             new PathField("Teacher (optional)", directory: true, () => f.Teacher, v => { f.Teacher = v; DescribeData(); },
@@ -498,7 +509,8 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private static string CommandLine(TrainingSettings f) =>
         !f.IsLocal && RemoteServers.Find(f.Target) is { } server
             ? TrainingSession.RemoteCommandLine(server.Label, Path.GetFileName(f.Container.TrimEnd('/', '\\')),
-                TrainingArguments.RemoteArguments(f), TrainingArguments.RemoteTp(f), TrainingArguments.RemoteDp(f))
+                TrainingArguments.RemoteArguments(f), TrainingArguments.RemoteTp(f), TrainingArguments.RemoteDp(f),
+                f.TrainLoaded ? (f.LoadedModel.Length > 0 ? f.LoadedModel : "<the model loaded from it>") : null)
             : TrainingArguments.CommandLine(TrainingArguments.Start(f));
 
     private void Changed()

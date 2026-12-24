@@ -449,6 +449,41 @@ internal static partial class Program
         return o;
     }
 
+    /// <summary>The served model a run in another process trains over (<see cref="ServedTraining"/>); null for a run
+    /// of amql-cli's own, which opens its container.</summary>
+    private static readonly AsyncLocal<ServedTrainSource?> s_served = new();
+
+    /// <summary><c>train</c> over a served model's weights, in the caller's process: as the command line runs it, its
+    /// errors answered as the exit code with their message, and nothing process-wide changed (no Ctrl+C handler, no
+    /// time limit).</summary>
+    internal static int TrainServed(string[] args, ServedTrainSource source)
+    {
+        s_served.Value = source;
+        try
+        {
+            if (HasOption(args, "--new") || HasOption(args, "--in-place") || HasOption(args, "--bake") || TensorParallelRequested(args) ||
+                OptionValue(args, "--dp") is not null || OptionValue(args, "--dp-local") is not null)
+            {
+                throw new CliException("training a served model trains its weights on this machine alone and ends with a patch: no --new, --in-place, --bake, --tp or --dp");
+            }
+            return TrainRun(args);
+        }
+        catch (CliException e)
+        {
+            Console.Error.WriteLine($"error: {e.Message}");
+            return ExitUsage;
+        }
+        catch (Amql.Merge.MergeException e)
+        {
+            Console.Error.WriteLine($"error: {e.Message}");
+            return ExitUsage;
+        }
+        finally
+        {
+            s_served.Value = null;
+        }
+    }
+
     private static int TrainRun(string[] args)
     {
         string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
@@ -683,8 +718,12 @@ internal static partial class Program
             o.WarmupSteps = Math.Clamp(o.Steps / 50, 10, 500);
         }
 
-        using var container = Vindex3Container.Open(containerDir);
-        using var store = container.CreateOperandStore();
+        // Over a served model (ServedTraining), its open container and store: the weights it serves, read once.
+        var served = s_served.Value;
+        using var ownContainer = served is null ? Vindex3Container.Open(containerDir) : null;
+        var container = served?.Container ?? ownContainer!;
+        using var ownStore = served is null ? container.CreateOperandStore() : null;
+        var store = served?.Store ?? ownStore!;
         var plan = Planner.Plan(container, OptionValue(args, "--component") ?? "target", store);
         TrainRowsFrom(args, o, resume, containerDir, plan);   // --train-rows (Program.TrainRows.cs)
         state.Model ??= container.Index.Model;
@@ -698,6 +737,11 @@ internal static partial class Program
         if (resume && startPatch is not null)
         {
             throw new CliException("--patch applies at the start of a run only (the checkpoint already holds the weights)");
+        }
+        if (served?.Start is { } servedPatch && !resume)
+        {
+            // What the model serves over its files (its LoRAs, training applied and not saved): trained from as it is.
+            startPatch = startPatch is null ? servedPatch : throw new CliException("a served model starts from the weights it serves: no --patch");
         }
 
         if (HasOption(args, "--dp-plan"))
@@ -868,7 +912,16 @@ internal static partial class Program
                 Console.WriteLine("\npausing at the next safe point (the end of this step) and saving a checkpoint; Ctrl+C again stops at once without saving");
             }
         };
-        Console.CancelKeyPress += onCancel;
+        // In a server's process: its stop pauses the run, and Ctrl+C is the server's.
+        if (served is null)
+        {
+            Console.CancelKeyPress += onCancel;
+        }
+        using var servedStop = served?.Stop.Register(() =>
+        {
+            pause.Request("stopped by the server");
+            Console.WriteLine("pausing at the next safe point (the end of this step) and saving a checkpoint");
+        });
         IDisposable? teacherOwned = null;
 
         string logPath = Path.Combine(outDir, "train.log.jsonl");

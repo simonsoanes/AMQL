@@ -170,6 +170,9 @@ public partial class TrainPage : UserControl
         ExtraArgsBox.Text = f.ExtraArguments;
         Select(ResultBox, f.Result.ToString());
         NewModelFormBox.Text = f.NewModel;
+        TrainLoadedCheck.IsChecked = f.TrainLoaded;
+        LoadedModelBox.Text = f.LoadedModel;
+        SaveLoadedCheck.IsChecked = f.SaveLoaded;
         var c = f.Classify;
         ClassifyCheck.IsChecked = c.Enabled;
         FillClassifyServers();
@@ -367,6 +370,9 @@ public partial class TrainPage : UserControl
         f.Result = Enum.TryParse<TrainingResult>(TagOf(ResultBox, "UpdateModel"), out var result) ? result : TrainingResult.UpdateModel;
         f.NewModel = NewModelFormBox.Text.Trim();
         f.Target = TagOf(RunOnBox, "");
+        f.TrainLoaded = TrainLoadedCheck.IsChecked == true;
+        f.LoadedModel = LoadedModelBox.Text.Trim();
+        f.SaveLoaded = SaveLoadedCheck.IsChecked == true;
         f.TpLocal = TpLocalBox.Text.Trim();
         f.TpNodes = TpNodesBox.Text.Trim();
         f.TpCapacities = TpCapacitiesBox.Text.Trim();
@@ -454,7 +460,16 @@ public partial class TrainPage : UserControl
         NewModelFormPanel.Visibility = f.Result == TrainingResult.NewModel ? Visibility.Visible : Visibility.Collapsed;
         NewModelFormLabel.Text = f.IsLocal ? "New model's folder" : "New model's name";
         NewModelFormBrowse.Visibility = f.IsLocal ? Visibility.Visible : Visibility.Collapsed;
-        ResultHelp.Text = f.Result switch
+        bool loaded = !f.IsLocal && f.TrainLoaded;
+        SaveLoadedCheck.Visibility = loaded && f.Result == TrainingResult.UpdateModel ? Visibility.Visible : Visibility.Collapsed;
+        ResultHelp.Text = loaded ? f.Result switch
+        {
+            TrainingResult.NewModel => "The loaded model is not changed: the server writes a new model of this name into its store from the run's weights (its LoRAs included).",
+            TrainingResult.PatchOnly => "The loaded model is not changed: the finished weights stay a patch in the run's folder.",
+            _ => f.SaveLoaded
+                ? "The loaded model is given the finished weights while it serves (swapped in between steps on a GPU; on the CPU it is loaded again with them), then they are saved into its container."
+                : "The loaded model is given the finished weights while it serves, and keeps them in its memory alone: a container update or a restart of the server ends them.",
+        } : f.Result switch
         {
             TrainingResult.NewModel => f.IsLocal
                 ? "The finished weights are baked into a copy of the model in this folder, which must be empty or not exist yet; the copy takes as much disk as the model."
@@ -496,9 +511,15 @@ public partial class TrainPage : UserControl
             : "Optional: how much memory each node may use, in GB, the training machine's own first. Empty lets each node say what it has.";
         ShowDevicesHelp();
         SendModelButton.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
+        LoadedPanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
+        LoadedModelPanel.Visibility = loaded ? Visibility.Visible : Visibility.Collapsed;
+        LoadedHelp.Text = loaded
+            ? "The run trains the model while it serves, inside the server: no copy is read from its store, and it starts from what the model serves, its LoRAs and earlier training included. The server holds a training copy of the weights beside it on the GPU. One device; no persona."
+            : "Off: the server trains a copy of the model read from its store, and the models it serves are given the result when it is put in.";
         CommandLineText.Text = remote && RemoteServers.Find(f.Target) is { } server
             ? TrainingSession.RemoteCommandLine(server.Label, Path.GetFileName(shown.Container.TrimEnd('/', '\\')),
-                TrainingArguments.RemoteArguments(shown), TrainingArguments.RemoteTp(shown), TrainingArguments.RemoteDp(shown))
+                TrainingArguments.RemoteArguments(shown), TrainingArguments.RemoteTp(shown), TrainingArguments.RemoteDp(shown),
+                loaded ? (f.LoadedModel.Length > 0 ? f.LoadedModel : "<the model loaded from it>") : null)
             : TrainingArguments.CommandLine(TrainingArguments.Start(shown));
     }
 
@@ -605,9 +626,10 @@ public partial class TrainPage : UserControl
         string name = Path.GetFileName(Form.Container.TrimEnd('/', '\\'));
         if (name.Length > 0 && store.Ok)
         {
-            lines.Add(store.Value!.Containers.Any(c => string.Equals(c.Name, name, StringComparison.Ordinal))
-                ? $"{name} is in its model store."
-                : $"{name} is not in its model store: send it first (Send model…).");
+            var stored = store.Value!.Containers.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.Ordinal));
+            lines.Add(stored is null ? $"{name} is not in its model store: send it first (Send model…)."
+                : stored.Models.Count > 0 ? $"{name} is in its model store, served as {string.Join(", ", stored.Models)}."
+                : $"{name} is in its model store.");
         }
         RunOnInfo.Text = string.Join(" ", lines);
         if (system.Ok)

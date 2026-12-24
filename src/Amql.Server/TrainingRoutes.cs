@@ -67,6 +67,7 @@ internal static partial class TrainingRoutes
         app.Lifetime.ApplicationStopping.Register(trainer.KillAll);
 
         string Root(HttpContext ctx) => RunsRoot(ctx, settings);
+        MapTrained(app, registry, settings);
 
         app.MapPost("/amql/optimise", async (HttpContext ctx) =>
         {
@@ -243,7 +244,13 @@ internal static partial class TrainingRoutes
             string dir = RunDir(root, name, mustExist: true);
             using var doc = await ManagementRoutes.Body(ctx, required: true);
             var body = doc!.RootElement;
-            string containerName = Text(body, "container") ?? throw new ApiException(400, "'container' names a container in the model store",
+            if (Text(body, "over") is { } over)
+            {
+                // A loaded model, trained in this process from the weights it serves (TrainingRoutes.InSitu.cs).
+                StartInSitu(registry, trainer, name, dir, body, over);
+                return Results.Json(trainer.Info(name, dir), Json);
+            }
+            string containerName = Text(body, "container") ?? throw new ApiException(400, "'container' names a container in the model store, or 'over' a loaded model",
                 code: "invalid_argument", param: "container");
             string container = ContainerPath(settings, containerName);
             var extra = CheckArguments(body);
@@ -254,29 +261,9 @@ internal static partial class TrainingRoutes
                 throw new ApiException(409, $"run '{name}' has already trained: resume it, or delete it first", code: "run_exists");
             }
             string input = Path.Combine(dir, InputFolder);
-            var data = DataFiles(input);
-            if (data.Count == 0)
-            {
-                throw new ApiException(400, $"run '{name}' has no data: PUT it to /amql/training/runs/{name}/data/data first", code: "no_data");
-            }
+            var (inputs, dataArgs) = InputArguments(name, input);
             var args = new List<string> { "train", container };
-            int dataArgs = 0;
-            foreach (string file in data)
-            {
-                // A dataset stands for its files, streamed from the Hub, each its own --data in order.
-                foreach (string one in DataArguments(file))
-                {
-                    args.AddRange(["--data", one]);
-                    dataArgs++;
-                }
-            }
-            if (InputFile(input, "eval") is { } eval)
-            {
-                foreach (string one in DataArguments(eval))
-                {
-                    args.AddRange(["--eval", one]);
-                }
-            }
+            args.AddRange(inputs);
             // The run ends with its patch alone: the store's containers change only by a commit (…/bake, then commit).
             args.AddRange(["--out", dir, "--patch-only"]);
             args.AddRange(extra);
@@ -303,6 +290,12 @@ internal static partial class TrainingRoutes
             using var doc = await ManagementRoutes.Body(ctx, required: false);
             JsonElement body = doc?.RootElement ?? default;
             string? containerName = doc is null ? null : Text(body, "container");
+            if (containerName is null && ReadInSitu(dir) is { } inSitu)
+            {
+                // Started over a loaded model: resumed over it, in this process.
+                ResumeInSitu(registry, trainer, name, dir, body, inSitu);
+                return Results.Json(trainer.Info(name, dir), Json);
+            }
             string container;
             if (containerName is not null)
             {
@@ -1521,6 +1514,23 @@ internal static partial class TrainingRoutes
             if (run?.Nodes is { } nodes)
             {
                 o["nodes"] = new JsonArray(nodes.Select(n => (JsonNode?)n).ToArray());
+            }
+            if (ReadInSitu(dir) is { } inSitu)
+            {
+                // Trained over a loaded model in this process: the model, its container, and whether the result went in.
+                o["over"] = inSitu["over"]?.DeepClone();
+                o["apply"] = inSitu["apply"]?.DeepClone();
+                if (inSitu["container"]?.GetValue<string>() is { } served)
+                {
+                    o["container"] = Path.GetFileName(served.TrimEnd('/', '\\'));
+                }
+                if (ReadJson(Path.Combine(dir, AppliedFile)) is { } applied)
+                {
+                    using (applied)
+                    {
+                        o["applied"] = JsonNode.Parse(applied.RootElement.GetRawText());
+                    }
+                }
             }
             return o;
         }

@@ -199,6 +199,19 @@ public sealed class TrainingSettings
     /// id of a remote server (<c>RemoteServerSettings.Id</c>) that runs <c>amql-cli train</c> itself (docs/remote-training.md).</summary>
     public string Target { get; set; } = string.Empty;
 
+    /// <summary>A run on a server trains the model it has loaded from the container, in the server and from the weights
+    /// it serves (<c>"over"</c>, docs/remote-training.md, "Training the loaded model"), not a copy read from its store.
+    /// The result goes into the loaded model when the run finishes (<see cref="TrainingResult.UpdateModel"/>).</summary>
+    public bool TrainLoaded { get; set; }
+
+    /// <summary>For <see cref="TrainLoaded"/>: the loaded model's id on the server; empty for the one it serves from
+    /// the container.</summary>
+    public string LoadedModel { get; set; } = string.Empty;
+
+    /// <summary>For <see cref="TrainLoaded"/> with <see cref="TrainingResult.UpdateModel"/>: the weights the loaded
+    /// model is given are saved into its container too (a fold of them, committed); off keeps them in its memory alone.</summary>
+    public bool SaveLoaded { get; set; } = true;
+
     /// <summary>--tp-local: the training machine's devices to spread the model over, comma-separated ("0,1" or "0,cpu");
     /// empty for one device, as without it.</summary>
     public string TpLocal { get; set; } = string.Empty;
@@ -727,6 +740,18 @@ public static class TrainingArguments
             }
         }
         problems.AddRange(TrainingPersona.RemoteProblems(s));
+        if (s.TrainLoaded)
+        {
+            // Trained in the server over the model it serves: one device there, its own loss.
+            if (List(s.TpLocal).Count > 0 || List(s.TpNodes).Count > 0)
+            {
+                problems.Add("Training the loaded model trains it on the server alone: leave Devices and Cluster partners empty, or train its container instead.");
+            }
+            if (s.Persona.Enabled)
+            {
+                problems.Add("A persona run trains in a process of its own on the server: switch off Train the loaded model for it.");
+            }
+        }
         foreach (var node in List(s.TpNodes))
         {
             int colon = node.LastIndexOf(':');
@@ -2005,6 +2030,8 @@ public static class TrainingRuns
             {
                 ServerName = Text(o, "serverName"), Container = Text(o, "container"), Tp = tp, Dp = dp, Result = result, NewModel = Text(o, "newModel"),
                 Datasets = o.TryGetProperty("datasets", out var ds) && ds.ValueKind == JsonValueKind.True,
+                Over = Text(o, "over"),
+                SaveTrained = o.TryGetProperty("saveTrained", out var st) && st.ValueKind == JsonValueKind.True,
             };
         }
     }
@@ -2021,6 +2048,8 @@ public static class TrainingRuns
         o["result"] = link.Result switch { TrainingResult.NewModel => "new", TrainingResult.PatchOnly => "patch", _ => "update" };
         if (link.NewModel is { } newModel) o["newModel"] = newModel;
         if (link.Datasets) o["datasets"] = true;
+        if (link.Over is { } over) o["over"] = over;
+        if (link.SaveTrained) o["saveTrained"] = true;
         File.WriteAllText(Path.Combine(directory, RemoteFile), o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
 
@@ -2119,6 +2148,12 @@ public sealed record RemoteRunLink(string Server, string Run)
     /// <summary>The run streams a Hugging Face dataset on the server: a resume sends the Hugging Face token again when
     /// the server is set to receive it (the server keeps none).</summary>
     public bool Datasets { get; init; }
+
+    /// <summary>The loaded model the run trains in the server (<c>"over"</c>); null for a run over the store's container.</summary>
+    public string? Over { get; init; }
+
+    /// <summary>For a run over a loaded model updating it: the weights it is given are saved into its container too.</summary>
+    public bool SaveTrained { get; init; }
 }
 
 /// <summary>A quick look at a training data file: its kind and how many examples it holds.</summary>

@@ -128,14 +128,26 @@ public sealed partial class ServerClient
     }
 
     /// <summary><c>POST /amql/training/runs/{name}</c>: starts a run of the store's <paramref name="container"/>.</summary>
+    /// <param name="over">A model the server has loaded, trained in the server from the weights it serves in place of
+    /// <paramref name="container"/> (docs/remote-training.md, "Training the loaded model"); <paramref name="apply"/> is
+    /// then <c>memory</c> (the result goes into it when the run finishes) or <c>none</c>.</param>
     public async Task<ApiResult<RemoteTrainingRun>> StartTrainingAsync(string run, string container, IEnumerable<string> arguments,
-        JsonObject? tp, CancellationToken cancel = default, bool persona = false, JsonObject? dp = null, string? hfToken = null)
+        JsonObject? tp, CancellationToken cancel = default, bool persona = false, JsonObject? dp = null, string? hfToken = null,
+        string? over = null, string apply = "memory")
     {
         var body = new JsonObject
         {
-            ["container"] = container,
             ["arguments"] = new JsonArray(arguments.Select(a => (JsonNode?)a).ToArray()),
         };
+        if (over is not null)
+        {
+            body["over"] = over;
+            body["apply"] = apply;
+        }
+        else
+        {
+            body["container"] = container;
+        }
         if (hfToken is { Length: > 0 })
         {
             body["hfToken"] = hfToken;   // the run's child reads its datasets with it (its environment only)
@@ -177,6 +189,16 @@ public sealed partial class ServerClient
         return r.Map(n => TrainingJson.Run(n as JsonObject ?? new JsonObject()));
     }
 
+    /// <summary><c>POST /amql/containers/{name}/fold</c> with <c>"trained": true</c>: the weights <paramref name="model"/>
+    /// was trained to in the server and serves unsaved, written as a staged update of its container <paramref name="container"/>
+    /// (commit it with <see cref="CommitUploadAsync"/> and <c>update</c>). No time limit: the server writes the container.</summary>
+    public async Task<ApiResult<TrainingBake>> FoldTrainedAsync(string container, string model, CancellationToken cancel = default)
+    {
+        var body = new JsonObject { ["model"] = model, ["trained"] = true };
+        var r = await SendJsonAsync(HttpMethod.Post, "/amql/containers/" + Uri.EscapeDataString(container) + "/fold", body, null, cancel);
+        return r.Map(n => TrainingJson.Bake(n as JsonObject ?? new JsonObject()));
+    }
+
     /// <summary><c>POST …/bake</c>: the run's weights into the store: with <paramref name="as"/> null an update of the
     /// container trained, staged (commit it with <see cref="CommitUploadAsync"/> and <c>update</c>), else a new container
     /// of that name. No time limit: the server copies the container.</summary>
@@ -186,13 +208,7 @@ public sealed partial class ServerClient
         if (container is not null) body["container"] = container;
         if (@as is not null) body["as"] = @as;
         var r = await SendJsonAsync(HttpMethod.Post, RunPath(run) + "/bake", body, null, cancel);
-        return r.Map(n =>
-        {
-            var o = n as JsonObject ?? new JsonObject();
-            var files = (o["files"] as JsonArray ?? []).OfType<JsonObject>()
-                .Select(f => (Path: f["path"]?.GetValue<string>() ?? "", Sha256: f["sha256"]?.GetValue<string>() ?? "")).ToList();
-            return new TrainingBake(o["name"]?.GetValue<string>() ?? "", o["staged"]?.GetValue<bool>() == true, files);
-        });
+        return r.Map(n => TrainingJson.Bake(n as JsonObject ?? new JsonObject()));
     }
 
     /// <summary><c>POST …/pause</c>: the trainer stops at the end of its step and saves.</summary>
@@ -346,6 +362,14 @@ public sealed record StoredDataset(string Dataset, string Commit, int Files, lon
 public sealed record RemoteTrainingRun(string Name, string State, string? Container, int Step, int TotalSteps, int? CheckpointStep,
     int? ExitCode, string? Message, DateTimeOffset? Started)
 {
+    /// <summary>The loaded model a run trains in the server (<c>over</c>); null for a run over a container.</summary>
+    public string? Over { get; init; }
+
+    /// <summary>For a run over a loaded model that finished: whether its result went into the model, how
+    /// (<c>patched</c>, <c>staged</c>, <c>overwritten</c> or <c>reloaded</c>) and for how long requests or the device
+    /// were held, or why not; null before it is known.</summary>
+    public TrainingApplied? Applied { get; init; }
+
     /// <summary>The process is going (or about to): the run is followed until this turns false.</summary>
     public bool Going => State is "starting" or "running" or "pausing";
 }
@@ -362,7 +386,24 @@ public sealed record RemoteRunFile(string Path, long Bytes);
 /// <summary>The training routes' answers as records.</summary>
 public static class TrainingJson
 {
-    public static RemoteTrainingRun Run(JsonObject o) => new(
+    public static RemoteTrainingRun Run(JsonObject o) => RunCore(o) with
+    {
+        Over = ServerClient.Str(o, "over"),
+        Applied = o["applied"] is JsonObject a
+            ? new TrainingApplied(ClusterJson.Bool(a, "applied") == true, ServerClient.Str(a, "mode"),
+                a["held_ms"] is JsonValue h && h.TryGetValue(out double ms) ? ms : null, ServerClient.Str(a, "reason"), ServerClient.Str(a, "code"))
+            : null,
+    };
+
+    /// <summary>A bake's or fold's answer: the container, whether it is a staged update, and its files with their hashes.</summary>
+    public static TrainingBake Bake(JsonObject o)
+    {
+        var files = (o["files"] as JsonArray ?? []).OfType<JsonObject>()
+            .Select(f => (Path: f["path"]?.GetValue<string>() ?? "", Sha256: f["sha256"]?.GetValue<string>() ?? "")).ToList();
+        return new TrainingBake(o["name"]?.GetValue<string>() ?? "", o["staged"]?.GetValue<bool>() == true, files);
+    }
+
+    private static RemoteTrainingRun RunCore(JsonObject o) => new(
         ServerClient.Str(o, "name") ?? "", ServerClient.Str(o, "state") ?? "", ServerClient.Str(o, "container"),
         (int)(ClusterJson.Long(o, "step") ?? 0), (int)(ClusterJson.Long(o, "totalSteps") ?? 0),
         ClusterJson.Long(o, "checkpointStep") is { } c ? (int)c : null,
@@ -399,3 +440,6 @@ public static class TrainingJson
 /// <summary>What <c>POST /amql/training/runs/{name}/bake</c> wrote: the container's name, whether it is a staged update
 /// of it (to commit) or a new container, and its files with their SHA-256.</summary>
 public sealed record TrainingBake(string Name, bool Staged, IReadOnlyList<(string Path, string Sha256)> Files);
+
+/// <summary>What became of a run over a loaded model's result (<c>applied.json</c>).</summary>
+public sealed record TrainingApplied(bool Applied, string? Mode, double? HeldMs, string? Reason, string? Code);

@@ -48,7 +48,10 @@ public sealed partial class TrainingSession
             ServerName = server.Label, Container = containerName, Tp = tp, Dp = dp, Result = settings.Result,
             NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
             Datasets = settings.DataList.Append(settings.EvalFile.Trim()).Any(Amql.Hf.Datasets.DataFiles.IsRemote),
+            SaveTrained = settings.TrainLoaded && settings.Result == TrainingResult.UpdateModel && settings.SaveLoaded,
         };
+        bool trainLoaded = settings.TrainLoaded;
+        string? askedModel = settings.LoadedModel.Trim() is { Length: > 0 } m ? m : null;
         // The token goes only with a run that streams a dataset, and only to a server set to receive it.
         string? hubToken = link.Datasets ? server.HubToken : null;
         TrainingRuns.WriteRemote(run, link);
@@ -59,7 +62,7 @@ public sealed partial class TrainingSession
         _link = link;
         var reader = new TrainLogReader(Path.Combine(run, TrainLog.FileName));
         reader.ReadNew();
-        CommandLine = RemoteCommandLine(server.Label, containerName, arguments, tp, dp);
+        CommandLine = RemoteCommandLine(server.Label, containerName, arguments, tp, dp, trainLoaded ? askedModel ?? "<the model loaded from it>" : null);
         State = TrainingState.Starting;
         var kill = _kill = new CancellationTokenSource();
         Raise();
@@ -70,6 +73,31 @@ public sealed partial class TrainingSession
             var client = server.Client;
             try
             {
+                string? over = null;
+                if (trainLoaded)
+                {
+                    // The model it serves from the container, trained in the server from the weights it serves.
+                    var (model, problem) = await RemoteTraining.LoadedModelAsync(client, containerName, askedModel, server.Label, kill.Token);
+                    if (model is null)
+                    {
+                        Fail(generation, problem!);
+                        return;
+                    }
+                    over = model;
+                    link = link with { Over = model };
+                    TrainingRuns.WriteRemote(run, link);
+                    UiThread.Run(() =>
+                    {
+                        if (Current(generation))
+                        {
+                            _link = link;
+                            CommandLine = RemoteCommandLine(server.Label, containerName, arguments, tp, dp, model);
+                            Raise();
+                        }
+                    });
+                    Say(generation, $"Training {model}, loaded on {server.Label}, in the server: it serves meanwhile, and is given the result when the run finishes" +
+                                    (link.Result == TrainingResult.UpdateModel ? "." : " only if it updates the model."));
+                }
                 for (int i = 0; i < data.Count; i++)
                 {
                     if (Amql.Hf.Datasets.DataFiles.IsRemote(data[i]))
@@ -136,7 +164,8 @@ public sealed partial class TrainingSession
                         }
                     }
                 }
-                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona, dp, hubToken);
+                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona, dp, hubToken,
+                    over, link.Result == TrainingResult.UpdateModel ? "memory" : "none");
                 if (!started.Ok)
                 {
                     Fail(generation, $"{server.Label} did not start the run: {started.Error}" + Hint(started));
@@ -306,8 +335,12 @@ public sealed partial class TrainingSession
                 else
                 {
                     bool fetch = sawGoing && run.CheckpointStep is not null;
-                    // A run seen to finish here ends as it was started to: the server bakes it into its store.
-                    bool bake = sawGoing && run.State == "finished" && link.Result != TrainingResult.PatchOnly;
+                    // A run seen to finish here ends as it was started to: the server bakes it into its store. A run over
+                    // a loaded model has given it the weights (the server did): they are saved into its container when
+                    // asked; a new model is baked as for any run.
+                    bool finished = sawGoing && run.State == "finished";
+                    bool bake = finished && (link.Over is null ? link.Result != TrainingResult.PatchOnly : link.Result == TrainingResult.NewModel);
+                    bool applied = finished && link.Over is not null && link.Result == TrainingResult.UpdateModel;
                     UiThread.Run(() =>
                     {
                         if (Current(generation))
@@ -322,6 +355,10 @@ public sealed partial class TrainingSession
                             if (bake)
                             {
                                 _ = BakeRemoteAsync(generation, client, link);
+                            }
+                            if (applied)
+                            {
+                                _ = AppliedRemoteAsync(generation, client, link, run);
                             }
                         }
                     });
@@ -472,6 +509,30 @@ public sealed partial class TrainingSession
         Show(text);
     }
 
+    /// <summary>A finished run over a loaded model: says whether the model took the weights, and saves them into its
+    /// container when the run was started to.</summary>
+    private async Task AppliedRemoteAsync(int generation, ServerClient client, RemoteRunLink link, RemoteTrainingRun run)
+    {
+        string server = RemoteServerName ?? "the server";
+        void Show(string text) => UiThread.Run(() =>
+        {
+            if (Current(generation))
+            {
+                Message = text;
+                Raise();
+            }
+        });
+        string applied = RemoteTraining.AppliedText(run, server);
+        if (run.Applied is not { Applied: true } || !link.SaveTrained)
+        {
+            Show(applied + (run.Applied is { Applied: true } ? " They are not in its container: they last until a container update or a restart of the server." : ""));
+            return;
+        }
+        Show(applied + $" Saving them into {link.Container}…");
+        var (_, text) = await Task.Run(() => RemoteTraining.SaveTrainedAsync(client, link, server));
+        Show(text);
+    }
+
     public async Task<bool> FetchResultsAsync()
     {
         if (_link is not { } link || RunDirectory is not { } directory || Fetching)
@@ -574,8 +635,9 @@ public sealed partial class TrainingSession
     };
 
     /// <summary>A remote run's command as the server will run it, for showing.</summary>
-    internal static string RemoteCommandLine(string server, string container, IEnumerable<string> arguments, JsonObject? tp, JsonObject? dp = null) =>
-        $"On {server}: " + TrainingArguments.CommandLine(new[] { container, "--data", "<sent>", "--out", "<run>" }.Concat(arguments)) + TpText(tp) + DpText(dp);
+    internal static string RemoteCommandLine(string server, string container, IEnumerable<string> arguments, JsonObject? tp, JsonObject? dp = null,
+        string? over = null) =>
+        (over is null ? $"On {server}: " : $"On {server}, in the server over its loaded model {over}: ") + TrainingArguments.CommandLine(new[] { container, "--data", "<sent>", "--out", "<run>" }.Concat(arguments)) + TpText(tp) + DpText(dp);
 
     /// <summary>A <c>dp</c> block as the options the server turns it into.</summary>
     private static string DpText(JsonObject? dp)

@@ -1,0 +1,351 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Cli;
+using Amql.Hf.Datasets;
+
+namespace Amql.Server;
+
+// ── Training a loaded model in the server's process (docs/remote-training.md, "Training the loaded model") ──
+//
+// POST /amql/training/runs/{name} with "over": "<model id>" in place of "container": the run trains in this process,
+// from the weights the model serves (its open container and store, and the patch it serves over them), while the
+// model goes on serving. When it finishes, its result is put in place of the served weights ("apply": "memory", the
+// default) the way a LoRA change is, between two steps of the batch, so requests keep going; "apply": "none" keeps it
+// in the run alone. The trained weights are then served without being in the container: POST
+// /amql/containers/{name}/fold with "trained": true writes them into a staged update of it, and the commit puts that
+// in place (the model then serves them from its files).
+
+internal static partial class TrainingRoutes
+{
+    /// <summary>The file in a run's folder that marks it as trained over a loaded model, and how.</summary>
+    internal const string InSituFile = "insitu.json";
+
+    /// <summary>The file a run over a loaded model writes when its result was put in place, or refused.</summary>
+    internal const string AppliedFile = "applied.json";
+
+    private static readonly string[] ApplyModes = ["memory", "none"];
+
+    /// <summary>The run's data and eval files as <c>--data</c>/<c>--eval</c> arguments (datasets expanded to their
+    /// files), and how many <c>--data</c> there are.</summary>
+    private static (List<string> Args, int DataArgs) InputArguments(string name, string input)
+    {
+        var data = DataFiles(input);
+        if (data.Count == 0)
+        {
+            throw new ApiException(400, $"run '{name}' has no data: PUT it to /amql/training/runs/{name}/data/data first", code: "no_data");
+        }
+        var args = new List<string>();
+        int dataArgs = 0;
+        foreach (string file in data)
+        {
+            // A dataset stands for its files, streamed from the Hub, each its own --data in order.
+            foreach (string one in DataArguments(file))
+            {
+                args.AddRange(["--data", one]);
+                dataArgs++;
+            }
+        }
+        if (InputFile(input, "eval") is { } eval)
+        {
+            foreach (string one in DataArguments(eval))
+            {
+                args.AddRange(["--eval", one]);
+            }
+        }
+        return (args, dataArgs);
+    }
+
+    private static string ApplyMode(JsonElement body, string? recorded = null)
+    {
+        string apply = body.ValueKind == JsonValueKind.Object && Text(body, "apply") is { } a ? a : recorded ?? "memory";
+        return ApplyModes.Contains(apply)
+            ? apply
+            : throw new ApiException(400, "'apply' is \"memory\" (the result goes into the served weights when the run finishes) or \"none\"",
+                code: "invalid_argument", param: "apply");
+    }
+
+    /// <summary>The model a run trains over, loaded and able to be trained here.</summary>
+    private static ModelHost LoadedHost(ModelRegistry registry, string over)
+    {
+        var model = registry.Find(over) ?? throw ModelRegistry.NotFound(over);
+        ModelHost? host;
+        lock (model.Sync)
+        {
+            host = model.State == ModelState.Loaded ? model.Host : null;
+        }
+        if (host is null)
+        {
+            throw new ApiException(409, $"'{over}' is not loaded: training over a model trains the weights it serves, so load it first (or give 'container')",
+                code: "model_not_loaded", param: "over");
+        }
+        if (host.InSituRefusal is { } refusal)
+        {
+            throw new ApiException(409, $"'{over}' cannot be trained in the server: {refusal}", code: "in_situ_refused", param: "over");
+        }
+        return host;
+    }
+
+    /// <summary>Starts a run over a loaded model (<c>"over"</c>), in this process.</summary>
+    private static void StartInSitu(ModelRegistry registry, RunSupervisor trainer, string name, string dir, JsonElement body, string over)
+    {
+        if (Text(body, "container") is not null)
+        {
+            throw new ApiException(400, "a run trains a loaded model ('over') or a container ('container'), not both", code: "invalid_argument", param: "container");
+        }
+        if (body.TryGetProperty("tp", out var tp) && tp.ValueKind != JsonValueKind.Null || body.TryGetProperty("dp", out var dp) && dp.ValueKind != JsonValueKind.Null)
+        {
+            throw new ApiException(400, "a run over a loaded model trains on this server alone: no 'tp' or 'dp' (train its container across nodes instead)",
+                code: "invalid_argument", param: body.TryGetProperty("tp", out _) ? "tp" : "dp");
+        }
+        var extra = CheckArguments(body);
+        string apply = ApplyMode(body);
+        string? token = HubToken(body);
+        if (File.Exists(Path.Combine(dir, LogFile)) || File.Exists(Path.Combine(dir, LatestFile)))
+        {
+            throw new ApiException(409, $"run '{name}' has already trained: resume it, or delete it first", code: "run_exists");
+        }
+        string input = Path.Combine(dir, InputFolder);
+        var (data, _) = InputArguments(name, input);
+        var host = LoadedHost(registry, over);
+        RunGates.Start(GateKey(name), name, () =>
+        {
+            // The persona loss reads its spec's files under a confinement of the whole process: it trains in a process of
+            // its own, over the container.
+            if (PersonaArguments(input, extra, body).Count > 0)
+            {
+                throw new ApiException(400, "a persona run trains in a process of its own: give 'container' for it, not 'over'", code: "invalid_argument", param: "over");
+            }
+            Launch(registry, trainer, name, dir, host, over, apply, token, resume: false, start =>
+            {
+                var args = new List<string> { start.Path };
+                args.AddRange(data);
+                args.AddRange(["--out", dir, "--patch-only"]);
+                args.AddRange(extra);
+                return args;
+            });
+            return true;
+        });
+    }
+
+    /// <summary>Resumes a run over a loaded model from its checkpoint, in this process; its result is applied only
+    /// when the model serves what it served when the run started.</summary>
+    private static void ResumeInSitu(ModelRegistry registry, RunSupervisor trainer, string name, string dir, JsonElement body, JsonObject record)
+    {
+        string over = record["over"]?.GetValue<string>() ?? throw new ApiException(409, $"run '{name}' does not name the model it trained", code: "invalid_run");
+        if (body.ValueKind == JsonValueKind.Object && Text(body, "over") is { } asked && !string.Equals(asked, over, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ApiException(400, $"run '{name}' trains '{over}': it resumes over that model", code: "invalid_argument", param: "over");
+        }
+        List<string> extra = body.ValueKind == JsonValueKind.Object ? CheckArguments(body) : new();
+        if (extra.Any(x => x.StartsWith("--persona", StringComparison.Ordinal)))
+        {
+            throw new ApiException(400, "a persona run trains in a process of its own: give 'container' for it", code: "invalid_argument", param: "persona");
+        }
+        string apply = ApplyMode(body, record["apply"]?.GetValue<string>());
+        string? token = body.ValueKind == JsonValueKind.Object ? HubToken(body) : null;
+        if (!File.Exists(Path.Combine(dir, LatestFile)))
+        {
+            throw new ApiException(409, $"run '{name}' has no checkpoint to resume from", code: "no_checkpoint");
+        }
+        var host = LoadedHost(registry, over);
+        string? fingerprint = record["fingerprint"]?.GetValue<string>();
+        Launch(registry, trainer, name, dir, host, over, apply, token, resume: true, start =>
+        {
+            var args = new List<string> { start.Path, "--out", dir, "--resume", "--patch-only" };
+            args.AddRange(extra);
+            return args;
+        }, fingerprint);
+    }
+
+    // Takes the model, records the run, and trains it on a thread of its own; the result goes into the served weights
+    // when the run finishes and "apply" is "memory".
+    private static void Launch(ModelRegistry registry, RunSupervisor trainer, string name, string dir, ModelHost host, string over, string apply, string? token, bool resume,
+        Func<InSituStart, List<string>> arguments, string? startedOn = null)
+    {
+        var cancel = new CancellationTokenSource();
+        trainer.StartHere(name, over, cancel, () =>
+        {
+            var claim = host.BeginInSitu(name, cancel);
+            try
+            {
+                var start = host.InSituSource();
+                // A resumed run was trained from what the model served then: applied only over the same weights.
+                if (resume && !string.Equals(startedOn, host.Fingerprint, StringComparison.Ordinal))
+                {
+                    start = start with { Version = -1 };
+                }
+                var args = arguments(start);
+                File.Delete(Path.Combine(dir, "patch.safetensors"));
+                File.Delete(Path.Combine(dir, AppliedFile));
+                File.Delete(Path.Combine(dir, PauseFile));
+                if (!resume)
+                {
+                    File.WriteAllText(Path.Combine(dir, InSituFile), new JsonObject
+                    {
+                        ["over"] = over,
+                        ["container"] = start.Path,
+                        ["apply"] = apply,
+                        ["fingerprint"] = host.Fingerprint,
+                        ["started"] = DateTime.UtcNow.ToString("O"),
+                    }.ToJsonString(Json));
+                }
+                ServerApp.Log($"training: '{name}' {(resume ? "resumed" : "started")} over the loaded model '{over}', in this process");
+                return output =>
+                {
+                    int code;
+                    using (HfDatasets.UseToken(token))
+                    {
+                        try
+                        {
+                            code = ServedTraining.Run(args.ToArray(), start.Source(cancel.Token), output);
+                        }
+                        finally
+                        {
+                            // The run no longer reads the model's weights: let go of it before they change (a model
+                            // loaded again for them would wait on its run first).
+                            claim.Dispose();
+                        }
+                    }
+                    if (code == 0 && ServedTraining.FinishedPatch(dir) is { } trained)
+                    {
+                        Applied(registry, name, dir, host, over, apply, trained, start, output);
+                    }
+                    ServerApp.Log($"training: '{name}' over '{over}' {(code == 0 ? "ended" : "failed")}");
+                    return code;
+                };
+            }
+            catch
+            {
+                claim.Dispose();
+                throw;
+            }
+        });
+    }
+
+    // A finished run's patch, put in place of the served weights (or not), as applied.json records.
+    private static void Applied(ModelRegistry registry, string name, string dir, ModelHost host, string over, string apply, Amql.Inference.WeightPatch trained, InSituStart start, TextWriter output)
+    {
+        var record = new JsonObject { ["model"] = over, ["tensors"] = trained.Entries.Count, ["at"] = DateTime.UtcNow.ToString("O") };
+        if (apply != "memory")
+        {
+            record["applied"] = false;
+            record["reason"] = "apply: none";
+            output.WriteLine($"applied:  no (apply: none); the patch is in the run: bake it, or train with apply \"memory\"");
+        }
+        else
+        {
+            try
+            {
+                // On the run's own thread: waiting here holds nothing but the run's end.
+                var how = PutInPlace(registry, over, host.ApplyTrained(name, trained, start)).GetAwaiter().GetResult();
+                record["applied"] = true;
+                foreach (var (key, value) in how)
+                {
+                    record[key] = value?.DeepClone();
+                }
+                output.WriteLine($"applied:  {over} serves the trained weights ({how["mode"]}, requests held {how["held_ms"]} ms); " +
+                                 "they are not in its container until saved: POST /amql/containers/<name>/fold with \"trained\": true, then commit");
+            }
+            catch (ApiException e)
+            {
+                record["applied"] = false;
+                record["reason"] = e.Message;
+                record["code"] = e.Code;
+                output.WriteLine($"applied:  no: {e.Message}");
+            }
+            catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException)
+            {
+                record["applied"] = false;
+                record["reason"] = e.Message;
+                output.WriteLine($"applied:  no: {e.Message}");
+                ServerApp.Log($"training: '{name}' could not be applied to '{over}': {e}");
+            }
+        }
+        File.WriteAllText(Path.Combine(dir, AppliedFile), record.ToJsonString(Json));
+    }
+
+    /// <summary>
+    /// <c>GET /amql/models/{id}/trained</c>: the weights a model was trained to here and serves without having saved
+    /// them (the run, the tensors), or <c>"trained": null</c>. <c>DELETE</c> takes them out of the served weights, back
+    /// to its container's (with its LoRAs), by the same swap.
+    /// </summary>
+    private static void MapTrained(Microsoft.AspNetCore.Builder.WebApplication app, ModelRegistry registry, ServerSettings settings)
+    {
+        app.MapGet("/amql/models/{id}/trained", (Delegate)((Microsoft.AspNetCore.Http.HttpContext ctx, string id) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var host = LoadedHost(registry, id);
+            return Microsoft.AspNetCore.Http.Results.Json(TrainedJson(id, host), Json);
+        }));
+        app.MapDelete("/amql/models/{id}/trained", async (Microsoft.AspNetCore.Http.HttpContext ctx, string id) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var host = LoadedHost(registry, id);
+            string? run = host.TrainedRun;
+            var change = host.DiscardTrained();
+            var how = change is null ? null : await PutInPlace(registry, id, change);
+            if (change is not null)
+            {
+                ServerApp.Log($"training: {id} no longer serves the weights run '{run}' trained");
+            }
+            var o = TrainedJson(id, LoadedHost(registry, id));
+            o["discarded"] = run;
+            o["mode"] = how?["mode"]?.DeepClone();
+            o["held_ms"] = how?["held_ms"]?.DeepClone();
+            return Microsoft.AspNetCore.Http.Results.Json(o, Json);
+        });
+    }
+
+    /// <summary>Finishes a change of trained weights: a swap made already, or a model loaded again with them (an outage:
+    /// requests wait, as for a container update). Answers how: the mode and how long requests or the device were held.</summary>
+    private static async Task<JsonObject> PutInPlace(ModelRegistry registry, string id, TrainedChange change)
+    {
+        if (change.Swap is { } swap)
+        {
+            return new JsonObject
+            {
+                ["mode"] = swap.Mode,
+                ["held_ms"] = Math.Round(swap.Held.TotalMilliseconds, 1),
+                ["not_staged"] = swap.NotStaged,
+            };
+        }
+        var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+        var held = await registry.ReloadTrainedAsync(model, change.Next, CancellationToken.None);
+        string? why = model.Host?.WeightSwapRefusal;
+        return new JsonObject
+        {
+            ["mode"] = "reloaded",
+            ["held_ms"] = Math.Round(held.TotalMilliseconds, 1),
+            ["not_swapped"] = why,
+        };
+    }
+
+    private static JsonObject TrainedJson(string id, ModelHost host)
+    {
+        var patch = host.TrainedPatch;
+        return new JsonObject
+        {
+            ["object"] = "model.trained",
+            ["model"] = id,
+            ["trained"] = patch is null ? null : new JsonObject
+            {
+                ["run"] = host.TrainedRun,
+                ["tensors"] = new JsonArray(patch.Entries.Select(e => (JsonNode?)e.Key).OrderBy(k => (string)k!, StringComparer.Ordinal).ToArray()),
+            },
+            ["training"] = host.TrainsInSitu,
+        };
+    }
+
+    /// <summary>A run's <see cref="InSituFile"/>, or null for a run over a container.</summary>
+    internal static JsonObject? ReadInSitu(string dir)
+    {
+        try
+        {
+            return File.Exists(Path.Combine(dir, InSituFile)) ? JsonNode.Parse(File.ReadAllText(Path.Combine(dir, InSituFile))) as JsonObject : null;
+        }
+        catch (Exception e) when (e is IOException or JsonException)
+        {
+            return null;
+        }
+    }
+}

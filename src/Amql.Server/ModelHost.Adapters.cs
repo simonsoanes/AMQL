@@ -64,7 +64,7 @@ public sealed partial class ModelHost
         List<(string Name, string? Sha256, double Weight)> loras;
         lock (_loraLock)
         {
-            loras = _loras.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)).ToList();
+            loras = Prints(_loras, _trained, _trainedRun).ToList();
         }
         return StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)), loras);
     }
@@ -233,9 +233,9 @@ public sealed partial class ModelHost
         // value — "the new value from the chunk where it changed". Computed ahead from next, so the device turn
         // itself does no hashing or file reads.
         string identity = IdentityOf(_weightPath);
-        string fingerprint = StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)),
-            next.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)));
-        var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
+        // Weights trained in the server and not saved stay beside the LoRAs (ModelHost.InSitu.cs).
+        string fingerprint = StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)), Prints(next, _trained, _trainedRun));
+        var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, ServedPatch(next, _trained)), store,
             () => { _containerIdentity = identity; _fingerprint = fingerprint; Interlocked.Increment(ref _weightsVersion); });
         _loras = next;
         _dynamic?.WeightsChanged();

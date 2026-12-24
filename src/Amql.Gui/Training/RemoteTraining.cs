@@ -185,6 +185,90 @@ public static class RemoteTraining
                       (c.Reloaded.Count > 0 ? $"; {string.Join(", ", c.Reloaded)} serve them now." : "."));
     }
 
+    /// <summary>
+    /// The model a run trains in the server (docs/remote-training.md, "Training the loaded model"): <paramref name="asked"/>
+    /// when given, else the one model the server has loaded from its store's container <paramref name="container"/>.
+    /// Answers the model's id, or what is wrong.
+    /// </summary>
+    public static async Task<(string? Model, string? Problem)> LoadedModelAsync(ServerClient client, string container, string? asked,
+        string serverLabel, CancellationToken cancel = default)
+    {
+        var models = await client.GetRemoteModelsAsync(cancel);
+        if (!models.Ok)
+        {
+            return (null, $"{serverLabel} did not say which models it has: {models.Error}");
+        }
+        bool Loaded(RemoteModel m) => string.Equals(m.Info.State, "loaded", StringComparison.OrdinalIgnoreCase);
+        if (asked is { Length: > 0 })
+        {
+            var named = models.Value!.FirstOrDefault(m => string.Equals(m.Id, asked, StringComparison.Ordinal));
+            return named is null ? (null, $"{serverLabel} has no model '{asked}'.")
+                : !Loaded(named) ? (null, $"{asked} is not loaded on {serverLabel} ({named.Info.State}): load it first, or switch off Train the loaded model.")
+                : (asked, null);
+        }
+        var store = await client.GetStoreAsync(cancel);
+        if (!store.Ok)
+        {
+            return (null, $"{serverLabel} did not list its model store: {store.Error}");
+        }
+        var serving = store.Value!.Containers.FirstOrDefault(c => string.Equals(c.Name, container, StringComparison.Ordinal))?.Models ?? [];
+        var loaded = models.Value!.Where(m => serving.Contains(m.Id) && Loaded(m)).Select(m => m.Id).ToList();
+        return loaded.Count switch
+        {
+            1 => (loaded[0], null),
+            0 => (null, serving.Count == 0
+                ? $"{serverLabel} serves no model from {container}: add one and load it, or switch off Train the loaded model."
+                : $"{string.Join(", ", serving)} {(serving.Count == 1 ? "is" : "are")} not loaded on {serverLabel}: load it first, or switch off Train the loaded model."),
+            _ => (null, $"{serverLabel} has {string.Join(", ", loaded)} loaded from {container}: name the one to train under Loaded model."),
+        };
+    }
+
+    /// <summary>
+    /// The weights a run gave a loaded model, saved into the container it is served from: folded into a staged update
+    /// of it (<c>"trained": true</c>), then committed, so the model serves them from its files.
+    /// </summary>
+    public static async Task<(bool Ok, string Text)> SaveTrainedAsync(ServerClient client, RemoteRunLink link, string serverLabel,
+        CancellationToken cancel = default)
+    {
+        if (link.Over is not { } model || link.Container is not { } container)
+        {
+            return (false, "The run did not train a loaded model.");
+        }
+        var folded = await client.FoldTrainedAsync(container, model, cancel);
+        if (!folded.Ok)
+        {
+            return (false, $"{model} serves the trained weights, but {serverLabel} did not save them into {container}: {folded.Error}");
+        }
+        var f = folded.Value!;
+        var commit = await client.CommitUploadAsync(f.Name, f.Files, replace: true, cancel, update: true);
+        if (!commit.Ok)
+        {
+            return (false, $"{serverLabel} wrote the trained weights as an update of {f.Name} but did not put it in place: {commit.Error}. " +
+                           $"{model} serves them still; the update stays staged (commit it, or delete it with DELETE /amql/containers/{f.Name}/upload).");
+        }
+        return (true, $"{model} on {serverLabel} serves the trained weights, now saved in {f.Name}.");
+    }
+
+    /// <summary>What became of a run over a loaded model's result, in a sentence.</summary>
+    public static string AppliedText(RemoteTrainingRun run, string serverLabel)
+    {
+        string model = run.Over ?? "the model";
+        if (run.Applied is not { } a)
+        {
+            return $"{serverLabel} has not said whether {model} took the trained weights.";
+        }
+        if (!a.Applied)
+        {
+            return a.Code == null && a.Reason == "apply: none"
+                ? $"{model} was not changed: the trained weights are a patch in the run."
+                : $"{model} was not given the trained weights: {a.Reason}";
+        }
+        string held = a.HeldMs is { } ms ? $"{ms:0.#} ms" : "a moment";
+        return a.Mode == "reloaded"
+            ? $"{model} serves the trained weights: it was loaded again with them (requests waited {held})."
+            : $"{model} serves the trained weights, swapped in while it served (held {held}).";
+    }
+
     /// <summary>A container path's folder name, whichever kind of separator the server's machine uses.</summary>
     public static string ContainerName(string path)
     {

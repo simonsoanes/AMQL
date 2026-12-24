@@ -206,6 +206,16 @@
                         </DockPanel>
                         <TextBlock x:Name="RunOnInfo" Style="{StaticResource HelpText}" Margin="200,0,0,0"
                                    Text="This computer trains the run, as amql-cli train. For a larger run, choose a remote server (one added with Connect to remote server): it trains there, across its GPUs and cluster partners if you choose, and the run is followed and its results fetched here."/>
+                        <StackPanel x:Name="LoadedPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                            <CheckBox x:Name="TrainLoadedCheck" Margin="200,0,0,4" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                                      Content="Train the model the server has loaded, in the server, from the weights it serves"/>
+                            <DockPanel x:Name="LoadedModelPanel" Margin="0,2" Visibility="Collapsed">
+                                <TextBlock Text="Loaded model" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="LoadedModelBox" TextChanged="OnSettingChanged"
+                                         ToolTip="The model's id on the server. Empty: the one it has loaded from this model's container."/>
+                            </DockPanel>
+                            <TextBlock x:Name="LoadedHelp" Style="{StaticResource HelpText}" Margin="200,0,0,0"/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 
@@ -278,6 +288,8 @@
                             <Button x:Name="NewModelFormBrowse" DockPanel.Dock="Right" Click="OnBrowseNewModelForm" Margin="6,0,0,0" Content="Browse…"/>
                             <TextBox x:Name="NewModelFormBox" TextChanged="OnSettingChanged"/>
                         </DockPanel>
+                        <CheckBox x:Name="SaveLoadedCheck" Margin="200,2,0,4" Checked="OnSettingChanged" Unchecked="OnSettingChanged" Visibility="Collapsed"
+                                  Content="Save the weights it is given into its container as well"/>
                         <TextBlock x:Name="ResultHelp" Style="{StaticResource HelpText}" Margin="200,0,0,0"/>
                     </StackPanel>
                 </Border>

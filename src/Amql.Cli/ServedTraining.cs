@@ -1,0 +1,110 @@
+using Amql.Inference;
+using Amql.Vindex3;
+
+namespace Amql.Cli;
+
+/// <summary>
+/// The weights a server serves a model from, for a training run in the server's own process (docs/remote-training.md,
+/// "Training the loaded model"): the run reads them from the open container and store instead of opening the files
+/// again, and starts from the patch the model serves over them (its LoRAs, and training applied earlier and not yet
+/// saved). Nothing here is disposed by the run: the server keeps serving from them.
+/// </summary>
+public sealed class ServedTrainSource
+{
+    /// <summary>The container the model serves from (its weights' newest version).</summary>
+    public required Vindex3Container Container { get; init; }
+
+    /// <summary>The operand store over it, as the model's engines read it.</summary>
+    public required OperandStore Store { get; init; }
+
+    /// <summary>The patch the model serves over the store (null for none): the run starts from these weights, and the
+    /// patch it writes is measured from the store, so it holds this one too.</summary>
+    public WeightPatch? Start { get; init; }
+
+    /// <summary>Asks the run to pause at its next safe point (the end of a step), saving a checkpoint.</summary>
+    public CancellationToken Stop { get; init; }
+}
+
+/// <summary><c>amql-cli train</c> run in another program's process (amql-server's training over a loaded model).</summary>
+public static class ServedTraining
+{
+    /// <summary>
+    /// Runs <c>amql-cli train &lt;args&gt;</c> over <paramref name="source"/>'s weights, writing what it prints to
+    /// <paramref name="output"/> (only this run's lines: the rest of the process prints as before). Answers the exit
+    /// code amql-cli would: 0 finished or paused, 2 an error (its message written to the output).
+    /// </summary>
+    public static int Run(string[] args, ServedTrainSource source, TextWriter output)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        FlowConsole.Install();
+        using var sink = FlowConsole.Route(TextWriter.Synchronized(output));
+        return Program.TrainServed(args, source);
+    }
+
+    /// <summary>The patch a finished run wrote (<c>&lt;out&gt;/patch.safetensors</c>), or null when it wrote none.</summary>
+    public static WeightPatch? FinishedPatch(string outDir) =>
+        File.Exists(Path.Combine(outDir, "patch.safetensors")) ? WeightPatch.Load(Path.Combine(outDir, "patch.safetensors")) : null;
+}
+
+/// <summary>
+/// The console of a process that runs several things: what a flow of work routed with <see cref="Route"/> prints goes
+/// to its own writer (this async flow and the tasks and parallel loops it starts), everything else to the console as
+/// before.
+/// </summary>
+internal sealed class FlowConsole : TextWriter
+{
+    private static readonly AsyncLocal<TextWriter?> s_sink = new();
+    private static readonly object s_gate = new();
+    private static bool s_installed;
+    private readonly TextWriter _original;
+
+    private FlowConsole(TextWriter original) => _original = original;
+
+    public override System.Text.Encoding Encoding => _original.Encoding;
+
+    private TextWriter Target => s_sink.Value ?? _original;
+
+    /// <summary>Puts the routing writer in place of the console's output and error, once.</summary>
+    public static void Install()
+    {
+        lock (s_gate)
+        {
+            if (s_installed)
+            {
+                return;
+            }
+            Console.SetOut(new FlowConsole(Console.Out));
+            Console.SetError(new FlowConsole(Console.Error));
+            s_installed = true;
+        }
+    }
+
+    /// <summary>Sends this flow's console output to <paramref name="sink"/> until the result is disposed.</summary>
+    public static IDisposable Route(TextWriter sink)
+    {
+        var before = s_sink.Value;
+        s_sink.Value = sink;
+        return new Undo(() =>
+        {
+            sink.Flush();
+            s_sink.Value = before;
+        });
+    }
+
+    public override void Write(char value) => Target.Write(value);
+
+    public override void Write(string? value) => Target.Write(value);
+
+    public override void Write(char[] buffer, int index, int count) => Target.Write(buffer, index, count);
+
+    public override void WriteLine(string? value) => Target.WriteLine(value);
+
+    public override void WriteLine() => Target.WriteLine();
+
+    public override void Flush() => Target.Flush();
+
+    private sealed class Undo(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+}

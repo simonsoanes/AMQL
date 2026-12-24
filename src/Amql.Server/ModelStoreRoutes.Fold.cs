@@ -18,6 +18,9 @@ internal static partial class ModelStoreRoutes
     /// <c>name</c>, an upload ready to commit (<c>POST …/commit</c> with <c>"update": true</c>, the files' hashes this
     /// answers, and <c>"drop_adapters"</c>), so the model's weights are swapped and the adapters leave it in one step.
     /// The fold runs off the request thread; the answer comes when it is written.
+    /// <c>"trained": true</c> folds the weights the model was trained to in the server and serves without having saved
+    /// them (docs/remote-training.md, "Training the loaded model"), with the adapters named or alone; the commit's swap
+    /// then serves them from the container.
     /// </summary>
     private static void MapFold(WebApplication app, ModelRegistry registry, ServerSettings settings)
     {
@@ -30,12 +33,15 @@ internal static partial class ModelStoreRoutes
             var body = doc!.RootElement;
             string id = body.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()!
                 : throw new ApiException(400, "'model' names the served model whose adapters are folded", param: "model");
-            if (!body.TryGetProperty("adapters", out var list) || list.ValueKind != JsonValueKind.Array || list.GetArrayLength() == 0 ||
-                list.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String))
+            bool withTrained = ManagementRoutes.Flag(body, "trained");
+            bool hasList = body.TryGetProperty("adapters", out var list) && list.ValueKind != JsonValueKind.Null;
+            if ((hasList && (list.ValueKind != JsonValueKind.Array || list.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String))) ||
+                (!withTrained && (!hasList || list.GetArrayLength() == 0)))
             {
-                throw new ApiException(400, "'adapters' lists the names of the model's adapters to fold: [\"r-…\", …]", param: "adapters");
+                throw new ApiException(400, "'adapters' lists the names of the model's adapters to fold: [\"r-…\", …] (or give \"trained\": true for its trained weights)",
+                    param: "adapters");
             }
-            var names = list.EnumerateArray().Select(a => a.GetString()!).ToList();
+            var names = hasList ? list.EnumerateArray().Select(a => a.GetString()!).ToList() : new List<string>();
             string? @as = body.TryGetProperty("as", out var a) ? a.ValueKind == JsonValueKind.String ? a.GetString()
                 : throw new ApiException(400, "'as' is a container name", param: "as") : null;
             bool staged = @as is null || string.Equals(@as, name, StringComparison.OrdinalIgnoreCase);
@@ -82,19 +88,27 @@ internal static partial class ModelStoreRoutes
                 }
             }
 
+            // The trained weights as the model serves them now: a patch over this container.
+            var trained = withTrained ? host.TrainedPatch : null;
+            string? trainedRun = withTrained ? host.TrainedRun : null;
+            if (withTrained && trained is null)
+            {
+                throw new ApiException(409, $"'{id}' serves no trained weights to save (they are applied when a run over it finishes)", code: "no_trained", param: "trained");
+            }
+
             FoldReport report = null!;
             var written = await WriteStagedAsync(store, name, @as, async (target, cancel) =>
             {
                 try
                 {
-                    report = await Task.Run(() => ContainerFold.Fold(served, loras, entail, target, cancel), cancel);
+                    report = await Task.Run(() => ContainerFold.Fold(served, loras, entail, target, cancel, trained, trainedRun), cancel);
                 }
                 catch (MergeException e)
                 {
                     throw new ApiException(400, e.Message, code: "fold_refused", param: "adapters");
                 }
             }, ctx.RequestAborted);
-            ServerApp.Log($"store: folded {string.Join(", ", names)} of {id} into {(written.Staged ? $"an update of '{name}', staged" : $"'{@as}'")} " +
+            ServerApp.Log($"store: folded {string.Join(", ", trainedRun is null ? names : names.Prepend($"the weights trained by '{trainedRun}'"))} of {id} into {(written.Staged ? $"an update of '{name}', staged" : $"'{@as}'")} " +
                           $"({report.Tensors.Count} tensors, {report.Segments.Count} segments rewritten)");
             var answer = new JsonObject
             {
@@ -106,6 +120,7 @@ internal static partial class ModelStoreRoutes
                 ["path"] = written.Staged ? null : written.Path,
                 ["loras"] = new JsonArray(loras.Select(l => (JsonNode?)new JsonObject { ["name"] = l.Name, ["weight"] = l.Weight }).ToArray()),
                 ["entail"] = new JsonArray(entail.Select(e => (JsonNode?)e.Name).ToArray()),
+                ["trained"] = trainedRun,
                 ["tensors"] = new JsonObject(report.Tensors.Select(t => KeyValuePair.Create(t.Key, (JsonNode?)t.Stored))),
                 ["adapters_carried"] = new JsonArray(report.Adapters.Select(x => (JsonNode?)x).ToArray()),
                 ["notes"] = new JsonArray(report.Notes.Select(x => (JsonNode?)x).ToArray()),
