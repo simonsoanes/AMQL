@@ -6,14 +6,18 @@ namespace Amql.Train;
 
 public sealed partial class Trainer
 {
-    private const int ChunkBytes = 1 << 20;
+    /// <summary>The size of a snapshot chunk, and of the blocks compared with an expired checkpoint's.</summary>
+    internal int ChunkBytes { get; set; } = 1 << 20;
     private sealed record Chunk(string File, byte[] Data, int Count);
     private sealed record Saved(int Step, string Path, double Seconds, long Reused);
     private Task<Saved>? _pendingSave;
     private string? _recycle;
     private readonly HashSet<string> _writtenHere = new(StringComparer.Ordinal);
-    private readonly int _queueMiB = int.TryParse(Environment.GetEnvironmentVariable("AMQL_CHECKPOINT_ASYNC_MB"), out int cap)
-        ? Math.Clamp(cap, 0, 1024) : 0;
+    /// <summary>MiB of snapshot chunks a checkpoint may queue for its writer (64 unless <c>AMQL_CHECKPOINT_ASYNC_MB</c>
+    /// says otherwise); 0 writes on the training thread.</summary>
+    internal int CheckpointQueueMiB { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("AMQL_CHECKPOINT_ASYNC_MB"), out int cap) ? Math.Clamp(cap, 0, 1024) : 64;
+    private int _queueMiB => CheckpointQueueMiB;
 
     private void FinishCheckpoint()
     {
@@ -35,7 +39,15 @@ public sealed partial class Trainer
         string root = Path.Combine(_outDir, CheckpointDir), name = $"step-{step:D7}";
         string final = Path.Combine(root, name), partial = final + ".partial";
         if (Directory.Exists(final)) return false;
-        _recycle ??= Path.Combine(root, $".reuse-{Guid.NewGuid():N}.partial");
+        if (_recycle is null)
+        {
+            // A run that was killed never removed its scratch files: one run trains a folder at a time, so they go.
+            if (Directory.Exists(root))
+            {
+                foreach (string stale in Directory.GetDirectories(root, ".reuse-*.partial")) Durable.DeleteDirectory(stale);
+            }
+            _recycle = Path.Combine(root, $".reuse-{Guid.NewGuid():N}.partial");
+        }
         if (Directory.Exists(partial)) Durable.DeleteDirectory(partial);
         Directory.CreateDirectory(partial);
         string state = JsonSerializer.Serialize(State, Json);
@@ -45,12 +57,13 @@ public sealed partial class Trainer
         });
         // Keep buffers local to this save, avoiding a large-object allocation per MiB.
         var buffers = new System.Collections.Concurrent.ConcurrentQueue<byte[]>();
-        byte[] TakeBuffer() => buffers.TryDequeue(out var bytes) ? bytes : new byte[ChunkBytes];
+        int chunk = ChunkBytes;
+        byte[] TakeBuffer() => buffers.TryDequeue(out var bytes) ? bytes : new byte[chunk];
         _pendingSave = Task.Run(async () =>
         {
             try
             {
-                long reused = await WriteSnapshot(queue.Reader, partial, buffers).ConfigureAwait(false);
+                long reused = await WriteSnapshot(queue.Reader, partial, buffers, chunk).ConfigureAwait(false);
                 File.WriteAllText(Path.Combine(partial, StateFile), state);
                 Durable.MoveDirectory(partial, final);
                 string temp = Path.Combine(_outDir, LatestFile + ".tmp");
@@ -82,11 +95,11 @@ public sealed partial class Trainer
             {
                 while (!bytes.IsEmpty)
                 {
-                    int take = Math.Min(ChunkBytes - used, bytes.Length);
+                    int take = Math.Min(chunk - used, bytes.Length);
                     bytes[..take].CopyTo(buffer.AsSpan(used));
                     used += take;
                     bytes = bytes[take..];
-                    if (used == ChunkBytes) Send();
+                    if (used == chunk) Send();
                 }
             });
             if (used > 0) Send();
@@ -127,11 +140,11 @@ public sealed partial class Trainer
     }
 
     private async Task<long> WriteSnapshot(ChannelReader<Chunk> reader, string partial,
-        System.Collections.Concurrent.ConcurrentQueue<byte[]> buffers)
+        System.Collections.Concurrent.ConcurrentQueue<byte[]> buffers, int chunk)
     {
         string? current = null;
         FileStream? output = null;
-        byte[] prior = new byte[ChunkBytes];
+        byte[] prior = new byte[chunk];
         long reused = 0, offset = 0;
         void FinishFile()
         {
