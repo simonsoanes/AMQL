@@ -30,7 +30,7 @@ All routes need the server's API key like the other `/amql` management routes. R
 | `POST /amql/training/runs/{name}` | starts a run. Body `{ container, arguments: [..], tp?: {...} | dp?: {...} }` (below). Server builds `train <store>/<container> --data <run>/input/data.* [--eval …] --out <run> …arguments`. With `over` (a loaded model) in place of `container`, the run trains that model in the server's own process, from the weights it serves, and its result goes into them when it finishes (below, "Training the loaded model") |
 | `POST /amql/training/runs/{name}/resume` | `train <container> --out <run> --resume` (+ the same tp or dp block, optional; a `dp` run with `sync: every:K` needs it, since each worker holds optimiser state). A run started with `over` resumes over the same model, in the server's process |
 | `GET /amql/models/{id}/trained` | the weights a model was trained to in the server and serves without having saved them: `{ trained: { run, tensors } \| null, training }` |
-| `DELETE /amql/models/{id}/trained` | takes them out of the served weights (back to its container's, with its LoRAs), by the same swap or reload that put them in |
+| `DELETE /amql/models/{id}/trained` | takes them out of the served weights (back to its container's, with its LoRAs), by the same swap or reload that put them in; `?reload=true` allows the reload where a model on a GPU needs one |
 | `POST /amql/training/runs/{name}/bake` | the run's weights into the store (below, "Bake"). Body `{ as?, best?, container? }`; answers `{ name, staged, path?, files: [{path, bytes, sha256}] }` |
 | `POST /amql/training/runs/{name}/pause` | writes `<run>/PAUSE` |
 | `POST /amql/training/runs/{name}/stop` | kills the process tree (no save) |
@@ -148,7 +148,9 @@ the whole device: CUDA refuses a device-wide wait while the engine is recording 
 lost. The few device-wide waits left in the server (a cached weight copy freed for room, an engine's libraries
 closed at an unload) wait for a pass being recorded to end and hold the next one off meanwhile.
 
-Body: `{ over, arguments?, apply?, hfToken? }`. `apply` is `"memory"` (the default) or `"none"`. Refused: `tp` or
+Body: `{ over, arguments?, apply?, reload?, hfToken? }`. `apply` is `"memory"` (the default) or `"none"`; `reload`
+(false unless given) allows the model to be loaded again where the result cannot go in while it serves, see below.
+Refused: `tp` or
 `dp` (400; train the container across nodes instead), a persona run (400; its loss confines files for the whole
 process, so it trains in a process of its own over `container`), a model that is not loaded (409
 `model_not_loaded`), and one that runs across nodes or does not generate text (409 `in_situ_refused`).
@@ -163,11 +165,22 @@ When the run finishes with `apply: "memory"`, its patch goes into the served wei
   The trained weights are held on the device in the form the model's own are: a matrix stored as BF16 is rounded
   to BF16 once its trained change is added, as under a LoRA, so every device buffer keeps its size. (The run's
   `patch.safetensors` stays exact f32.)
-- **A reload, when it must.** A model that cannot swap its weights while it serves (on the CPU, or with
-  `--no-batch`) is loaded again with them. So is one whose trained weights do not fit the device buffers it has: a
-  matrix stored as 4- or 8-bit blocks is held wide once it is changed, and takes more room. Requests wait
+- **A reload, for a model that always needs one.** A model not served by the batch scheduler (on the CPU, or with
+  `--no-batch`) builds its weights once, at load, and is loaded again with the trained ones. Requests wait
   meanwhile, as for a container update, and a load that fails puts the weights it had back. `not_swapped` in the
   answer says why.
+- **On a GPU, a reload only when asked for.** Trained weights may not fit the device buffers a model has: a matrix
+  stored as 4- or 8-bit blocks (NVFP4, say) is held as its values once it is changed, eight times the size of 4-bit
+  blocks. Such a model can take them only by being loaded again: an outage, and more device memory afterwards.
+  That is done only when the request said `"reload": true`, and only when the device has room for it (free memory
+  beside what requests are kept, and under `--gpu-memory`). Otherwise the run finishes with its patch kept,
+  `applied: false`, and a `reason` with the code `reload_needed` or `reload_would_not_fit`; the model serves what
+  it served, untouched. Weights that change form are never built over the old ones: where there is no room to
+  build them beside, the answer is the same refusal. `DELETE /amql/models/{id}/trained` follows the same rule
+  with `?reload=true` (409 without it, the model still serving the trained weights). A model on a GPU whose
+  weights cannot be swapped at all (expert stacks held in host memory, say) is refused when the run starts (409
+  `reload_needed`) unless the request has `"reload": true` or `"apply": "none"`. A resumed run keeps the
+  `reload` it was started with unless the resume gives another.
 
 The weights must not have changed since the run started, by a LoRA change, a container update or another run
 applied first. Otherwise nothing is applied (`weights_changed`), and the patch stays in the run. `<run>/applied.json`

@@ -90,6 +90,31 @@ internal static partial class TrainingRoutes
                 code: "invalid_argument", param: "apply");
     }
 
+    /// <summary><c>"reload": true</c>: the model may be loaded again to take the run's result when it cannot be swapped
+    /// in while it serves (an outage, and on a GPU often more memory). Off unless asked for.</summary>
+    private static bool AllowReload(JsonElement body, bool recorded = false)
+    {
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("reload", out var reload) || reload.ValueKind == JsonValueKind.Null)
+        {
+            return recorded;
+        }
+        return reload.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? reload.GetBoolean()
+            : throw new ApiException(400, "'reload' is true (the model may be loaded again to take the result) or false", code: "invalid_argument", param: "reload");
+    }
+
+    // Before a run starts: a result that could only go in by a reload nobody asked for is refused now, not when the
+    // run has finished. Only what is known already: a model on a GPU whose weights cannot be swapped at all. Whether
+    // the matrices a run trains change form on the device depends on what it trains, and is found when it finishes.
+    private static void CheckReload(ModelHost host, string over, string apply, bool reload)
+    {
+        if (apply == "memory" && !reload && host.AlwaysReloads is { } why)
+        {
+            throw new ApiException(409, $"'{over}' cannot take a run's result while it serves ({why}): it would have to be loaded again, which was not asked for. " +
+                "Give \"reload\": true to allow that (requests wait meanwhile), or \"apply\": \"none\" to keep the result in the run", code: "reload_needed", param: "reload");
+        }
+    }
+
     /// <summary>The model a run trains over, loaded and able to be trained here.</summary>
     private static ModelHost LoadedHost(ModelRegistry registry, string over)
     {
@@ -125,6 +150,7 @@ internal static partial class TrainingRoutes
         }
         var extra = CheckArguments(body);
         string apply = ApplyMode(body);
+        bool reload = AllowReload(body);
         var promotion = Promotion(body);
         string? token = HubToken(body);
         if (File.Exists(Path.Combine(dir, LogFile)) || File.Exists(Path.Combine(dir, LatestFile)))
@@ -137,6 +163,7 @@ internal static partial class TrainingRoutes
             throw new ApiException(400, "Upload held-out eval data before requesting best or validated promotion",
                 code: "invalid_argument", param: "promotion");
         var host = LoadedHost(registry, over);
+        CheckReload(host, over, apply, reload);
         RunGates.Start(GateKey(name), name, () =>
         {
             // The persona loss reads its spec's files under a confinement of the whole process: it trains in a process of
@@ -145,7 +172,7 @@ internal static partial class TrainingRoutes
             {
                 throw new ApiException(400, "a persona run trains in a process of its own: give 'container' for it, not 'over'", code: "invalid_argument", param: "over");
             }
-            Launch(registry, trainer, name, dir, host, over, apply, promotion, token, resume: false, start =>
+            Launch(registry, trainer, name, dir, host, over, apply, reload, promotion, token, resume: false, start =>
             {
                 var args = new List<string> { start.Path };
                 args.AddRange(data);
@@ -172,15 +199,17 @@ internal static partial class TrainingRoutes
             throw new ApiException(400, "a persona run trains in a process of its own: give 'container' for it", code: "invalid_argument", param: "persona");
         }
         string apply = ApplyMode(body, record["apply"]?.GetValue<string>());
+        bool reload = AllowReload(body, record["reload"]?.GetValue<bool>() ?? false);
         string? token = body.ValueKind == JsonValueKind.Object ? HubToken(body) : null;
         if (!File.Exists(Path.Combine(dir, LatestFile)))
         {
             throw new ApiException(409, $"run '{name}' has no checkpoint to resume from", code: "no_checkpoint");
         }
         var host = LoadedHost(registry, over);
+        CheckReload(host, over, apply, reload);
         string? fingerprint = record["fingerprint"]?.GetValue<string>();
         var promotion = Promotion(body, record);
-        Launch(registry, trainer, name, dir, host, over, apply, promotion, token, resume: true, start =>
+        Launch(registry, trainer, name, dir, host, over, apply, reload, promotion, token, resume: true, start =>
         {
             var args = new List<string> { start.Path, "--out", dir, "--resume", "--patch-only" };
             args.AddRange(extra);
@@ -191,7 +220,7 @@ internal static partial class TrainingRoutes
     // Takes the model, records the run, and trains it on a thread of its own; the result goes into the served weights
     // when the run finishes and "apply" is "memory".
     private static void Launch(ModelRegistry registry, RunSupervisor trainer, string name, string dir, ModelHost host, string over, string apply,
-        PromotionPolicy promotion, string? token, bool resume,
+        bool reload, PromotionPolicy promotion, string? token, bool resume,
         Func<InSituStart, List<string>> arguments, string? startedOn = null, JsonObject? previous = null)
     {
         var cancel = new CancellationTokenSource();
@@ -218,6 +247,7 @@ internal static partial class TrainingRoutes
                     ["fingerprint"] = host.Fingerprint, ["started"] = DateTime.UtcNow.ToString("O"),
                 };
                 metadata["apply"] = apply;
+                metadata["reload"] = reload;
                 metadata["promotion"] = promotion.Mode;
                 metadata["min_eval_gain"] = promotion.MinimumGain;
                 string path = Path.Combine(dir, InSituFile);
@@ -247,7 +277,7 @@ internal static partial class TrainingRoutes
                     }
                     if (code == 0 && source.ExportedTensors.HasValue)
                     {
-                        Applied(registry, name, dir, host, over, apply, trained, start, source, output);
+                        Applied(registry, name, dir, host, over, apply, reload, trained, start, source, output);
                     }
                     ServerApp.Log($"training: '{name}' over '{over}' {(code == 0 ? "ended" : "failed")}");
                     return code;
@@ -262,7 +292,7 @@ internal static partial class TrainingRoutes
     }
 
     // A finished run's patch, put in place of the served weights (or not), as applied.json records.
-    private static void Applied(ModelRegistry registry, string name, string dir, ModelHost host, string over, string apply,
+    private static void Applied(ModelRegistry registry, string name, string dir, ModelHost host, string over, string apply, bool reload,
         Amql.Inference.WeightPatch? trained, InSituStart start, ServedTrainSource source, TextWriter output)
     {
         var record = new JsonObject
@@ -290,14 +320,24 @@ internal static partial class TrainingRoutes
             try
             {
                 // On the run's own thread: waiting here holds nothing but the run's end.
-                var how = PutInPlace(registry, over, host.ApplyTrained(name, trained!, start)).GetAwaiter().GetResult();
-                record["applied"] = true;
+                var change = host.ApplyTrained(name, trained!, start, reload);
+                var how = PutInPlace(registry, over, change).GetAwaiter().GetResult();
+                record["applied"] = !change.Restored;
                 foreach (var (key, value) in how)
                 {
                     record[key] = value?.DeepClone();
                 }
-                output.WriteLine($"applied:  {over} serves the trained weights ({how["mode"]}, requests held {how["held_ms"]} ms); " +
-                                 "they are not in its container until saved: POST /amql/containers/<name>/fold with \"trained\": true, then commit");
+                if (change.Restored)
+                {
+                    record["code"] = "swap_failed";
+                    record["reason"] = $"the swap failed part-way and {over} was loaded again with the weights it had: {change.NotSwapped}";
+                    output.WriteLine($"applied:  no: {record["reason"]}");
+                }
+                else
+                {
+                    output.WriteLine($"applied:  {over} serves the trained weights ({how["mode"]}, requests held {how["held_ms"]} ms); " +
+                                     "they are not in its container until saved: POST /amql/containers/<name>/fold with \"trained\": true, then commit");
+                }
             }
             catch (ApiException e)
             {
@@ -335,8 +375,18 @@ internal static partial class TrainingRoutes
             ManagementRoutes.Manager(ctx, settings);
             var host = LoadedHost(registry, id);
             string? run = host.TrainedRun;
-            var change = host.DiscardTrained();
+            // ?reload=true: the model may be loaded again where they cannot be swapped out while it serves.
+            string? asked = ctx.Request.Query["reload"];
+            if (asked is not (null or "" or "true" or "false"))
+            {
+                throw new ApiException(400, "'reload' is true or false", code: "invalid_argument", param: "reload");
+            }
+            var change = host.DiscardTrained(allowReload: asked == "true");
             var how = change is null ? null : await PutInPlace(registry, id, change);
+            if (change is { Restored: true })
+            {
+                throw new ApiException(500, $"{id}: taking its trained weights out failed part-way and it was loaded again with them: {change.NotSwapped}", code: "swap_failed");
+            }
             if (change is not null)
             {
                 ServerApp.Log($"training: {id} no longer serves the weights run '{run}' trained");

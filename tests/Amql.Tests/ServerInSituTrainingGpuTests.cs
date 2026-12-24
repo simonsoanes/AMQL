@@ -169,7 +169,7 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
     private static async Task<string> Fingerprint(Served s) =>
         (string)JsonNode.Parse(await s.Http.GetStringAsync("/v1/models/m/adapters"))!["fingerprint"]!;
 
-    private async Task<JsonObject> Train(Served s, string run, JsonArray arguments, string? eval = null)
+    private async Task<JsonObject> Train(Served s, string run, JsonArray arguments, string? eval = null, bool? reload = null)
     {
         using (var put = await s.Http.PutAsync($"/amql/training/runs/{run}/data/data", new StringContent(Data())))
         {
@@ -180,7 +180,12 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
             using var put = await s.Http.PutAsync($"/amql/training/runs/{run}/data/eval", new StringContent(eval));
             Assert.Equal(HttpStatusCode.OK, put.StatusCode);
         }
-        var (status, started) = await Send(s, HttpMethod.Post, $"/amql/training/runs/{run}", new JsonObject { ["over"] = "m", ["arguments"] = arguments });
+        var start = new JsonObject { ["over"] = "m", ["arguments"] = arguments };
+        if (reload is { } allowed)
+        {
+            start["reload"] = allowed;
+        }
+        var (status, started) = await Send(s, HttpMethod.Post, $"/amql/training/runs/{run}", start);
         Assert.True(status == HttpStatusCode.OK, started.ToJsonString());
         var info = await Ended(s, run);
         if ((string?)info["state"] != "finished")
@@ -329,34 +334,155 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
         Assert.Equal(before, await Replies(s));
     }
 
+    private string Nvfp4Container()
+    {
+        string container = Path.Combine(_dir.Path, "store", "base");
+        QuantiseContainer.Transform(Container("wide", bf16: true), container, new QuantiseOptions(Fp4Format.Nvfp4) { Rounding = Fp4Rounding.Nearest });
+        return container;
+    }
+
     /// <summary>
     /// A model with matrices stored in a form the device cannot keep once they are changed (NVFP4 here: a trained
-    /// matrix is no longer its 4-bit codes and block scales, and is held wide): the swap is not possible, so the model
-    /// is loaded again with the trained weights, and again without them when they are taken out.
+    /// matrix is no longer its 4-bit codes and block scales, and is held wide): the swap is not possible. Loading
+    /// the model again is an outage and takes more device memory, so it is not done unless the request asked for it:
+    /// the run finishes with its patch kept, says why it was not applied, and the model serves what it served.
     /// </summary>
-    [Fact]
-    public async Task Trained_weights_that_change_the_device_layout_go_in_by_a_reload()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]   // no room to build the new weights beside the old: they are not built over them either
+    public async Task Trained_weights_that_change_the_device_layout_are_not_applied_unless_a_reload_was_asked_for(bool stageBeside)
     {
         if (!Gpu())
         {
             return;
         }
-        string container = Path.Combine(_dir.Path, "store", "base");
-        QuantiseContainer.Transform(Container("wide", bf16: true), container, new QuantiseOptions(Fp4Format.Nvfp4) { Rounding = Fp4Rounding.Nearest });
-        await using var s = await Serve(container);
+        await using var s = await Serve(Nvfp4Container());
+        var host = s.Host;
+        host.Generator!.Batch!.StageBeside = stageBeside;
         string before = await Replies(s), print = await Fingerprint(s);
 
         var info = await Train(s, "r1", Arguments(6));
         var applied = info["applied"]!.AsObject();
+        Assert.False((bool)applied["applied"]!, applied.ToJsonString());
+        Assert.Equal("reload_needed", (string?)applied["code"]);
+        Assert.Contains("\"reload\": true", (string?)applied["reason"]);
+        Assert.True(((string?)applied["reason"])?.Contains("FP4", StringComparison.OrdinalIgnoreCase) == true, applied.ToJsonString());   // the stored form that widens
+        Assert.Same(host, s.Host);                       // not loaded again
+        Assert.Null(host.TrainedRun);
+        Assert.Equal(print, await Fingerprint(s));
+        Assert.Equal(before, await Replies(s));          // and its weights are whole: the old ones
+        Assert.True((int)applied["tensors"]! > 0, applied.ToJsonString());   // the run has its patch
+    }
+
+    /// <summary>
+    /// The same with <c>"reload": true</c>: the model is loaded again with the trained weights. Taking them out needs
+    /// the same leave (<c>?reload=true</c>), and without it is refused with the model serving them still.
+    /// </summary>
+    [Fact]
+    public async Task Trained_weights_that_change_the_device_layout_go_in_by_a_reload_that_was_asked_for()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Nvfp4Container());
+        string before = await Replies(s), print = await Fingerprint(s);
+        var first = s.Host;
+
+        var info = await Train(s, "r1", Arguments(6), reload: true);
+        var applied = info["applied"]!.AsObject();
         Assert.True((bool)applied["applied"]!, applied.ToJsonString());
         Assert.Equal("reloaded", (string?)applied["mode"]);
         Assert.True(((string?)applied["not_swapped"])?.Contains("device buffers", StringComparison.Ordinal) == true, applied.ToJsonString());   // the layout that differed
-        Assert.NotEqual(print, await Fingerprint(s));
-        Assert.NotEqual(before, await Replies(s));
+        Assert.NotSame(first, s.Host);
+        string trainedPrint = await Fingerprint(s), trained = await Replies(s);
+        Assert.NotEqual(print, trainedPrint);
+        Assert.NotEqual(before, trained);
 
+        var second = s.Host;
         var (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+        Assert.True(status == HttpStatusCode.Conflict, discarded.ToJsonString());
+        Assert.Equal("reload_needed", (string?)discarded["error"]!["code"]);
+        Assert.Contains("?reload=true", (string?)discarded["error"]!["message"]);
+        Assert.Same(second, s.Host);
+        Assert.Equal(trainedPrint, await Fingerprint(s));
+        Assert.Equal(trained, await Replies(s));
+
+        (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained?reload=true");
         Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
         Assert.Equal("reloaded", (string?)discarded["mode"]);
+        Assert.Equal(print, await Fingerprint(s));
+        Assert.Equal(before, await Replies(s));
+    }
+
+    /// <summary>
+    /// A reload that was asked for is still refused when the model would not fit afterwards (its changed matrices
+    /// are held wide): here the server's limit on device memory is what it holds now.
+    /// </summary>
+    [Fact]
+    public async Task A_reload_that_would_not_fit_is_refused_and_the_model_serves_on()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Nvfp4Container());
+        var host = s.Host;
+        string before = await Replies(s), print = await Fingerprint(s);
+        // A run's result, made by hand (a run itself would not start under the limit below): one matrix changed.
+        using var cancel = new CancellationTokenSource();
+        using var claim = host.BeginInSitu("hand", cancel);
+        var start = host.InSituSource();
+        var operand = host.Generator!.Plan.Layers.Select(l => l.Ffn?.Dense?.Down).OfType<OperandRef>().First();
+        long[] shape = start.Store.TensorInfo(operand.ObjectId, operand.TensorName).Shape;
+        var delta = new float[shape[0] * shape[1]];
+        Array.Fill(delta, 0.01f);
+        var trained = WeightPatch.FromEntries([new WeightPatchEntry(operand.ObjectId, operand.TensorName, shape, delta)]);
+
+        long? cap = ComputeBudget.GpuMemoryBytes;
+        ComputeBudget.GpuMemoryBytes = host.Generator.Batch!.Engine.WeightBytes + 1024;
+        try
+        {
+            var refused = Assert.Throws<ApiException>(() => host.ApplyTrained("hand", trained, start, allowReload: true));
+            Assert.True(refused.Status == 409 && refused.Code == "reload_would_not_fit" && refused.Message.Contains("limit", StringComparison.Ordinal), refused.Message);
+            refused = Assert.Throws<ApiException>(() => host.ApplyTrained("hand", trained, start));
+            Assert.True(refused.Code == "reload_needed", refused.Message);
+        }
+        finally
+        {
+            ComputeBudget.GpuMemoryBytes = cap;
+        }
+        Assert.Null(host.TrainedRun);
+        Assert.Equal(print, await Fingerprint(s));
+        Assert.Equal(before, await Replies(s));
+        // Without the limit the same request is allowed its reload (not carried out here).
+        var change = host.ApplyTrained("hand", trained, start, allowReload: true);
+        Assert.True(change.Reload && !change.Restored && change.Next is not null);
+    }
+
+    /// <summary>
+    /// With no room to build new weights beside the old, weights that keep their form (BF16) are still built over the
+    /// old ones, as before.
+    /// </summary>
+    [Fact]
+    public async Task Trained_weights_that_keep_their_form_are_built_over_the_old_ones_when_there_is_no_room_beside()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Serve(Container("base", bf16: true));
+        var host = s.Host;
+        host.Generator!.Batch!.StageBeside = false;
+        string before = await Replies(s), print = await Fingerprint(s);
+        var info = await Train(s, "r1", Arguments(6, "--freeze", "embedding"));   // a matrix patch alone could go in as a patch; this cannot
+        var applied = info["applied"]!.AsObject();
+        Assert.True((bool)applied["applied"]!, applied.ToJsonString());
+        Assert.Same(host, s.Host);
+        Assert.NotEqual(before, await Replies(s));
+        var (status, discarded) = await Send(s, HttpMethod.Delete, "/amql/models/m/trained");
+        Assert.True(status == HttpStatusCode.OK, discarded.ToJsonString());
+        Assert.Same(host, s.Host);
         Assert.Equal(print, await Fingerprint(s));
         Assert.Equal(before, await Replies(s));
     }

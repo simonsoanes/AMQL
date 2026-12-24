@@ -87,8 +87,9 @@ public sealed record TrainedWeights(string Run, WeightPatch Patch, string Identi
 
 /// <summary>How trained weights went in: by a swap while the model served, or (<paramref name="Reload"/>) not yet,
 /// since this model cannot swap its weights, or not these (<paramref name="NotSwapped"/> says why): they go in when
-/// it is loaded again with <paramref name="Next"/>.</summary>
-internal sealed record TrainedChange(WeightSwap? Swap, bool Reload, TrainedWeights? Next, string? NotSwapped = null);
+/// it is loaded again with <paramref name="Next"/>. <paramref name="Restored"/>: the swap failed part-way and the
+/// model is loaded again with the weights it had (<paramref name="Next"/>), so nothing was applied.</summary>
+internal sealed record TrainedChange(WeightSwap? Swap, bool Reload, TrainedWeights? Next, string? NotSwapped = null, bool Restored = false);
 
 /// <summary>What a run over a served model starts from: the weights' container and store (held open by the model),
 /// the patch it serves over them, the LoRAs' part of it, and the weights' version then.</summary>
@@ -253,6 +254,10 @@ public sealed partial class ModelHost
         };
     }
 
+    // Under _loraLock: as TrainedState.
+    private TrainedWeights? TrainedStateUnlocked() =>
+        _trained is null ? null : new TrainedWeights(_trainedRun ?? "", _trained, IdentityOf(_weightPath));
+
     /// <summary>The patch the model's weights are built with over the store: its trained weights and these LoRAs.</summary>
     private WeightPatch? ServedPatch(List<(LoraAdapter Adapter, double Weight)> loras, WeightPatch? trained) =>
         WeightPatch.Sum(trained, LoraAdapter.Compose(loras));
@@ -268,9 +273,12 @@ public sealed partial class ModelHost
     /// weights changed since the run started (a LoRA, a container update, another run): what it would put in place
     /// was trained over others. The swap holds the device only while it copies, when there is room beside the old
     /// weights; a model that cannot swap its weights while it serves answers <see cref="TrainedChange.Reload"/>: the
-    /// caller loads it again with them (<see cref="ModelRegistry.ReloadTrainedAsync"/>), an outage.
+    /// caller loads it again with them (<see cref="ModelRegistry.ReloadTrainedAsync"/>), an outage. A model served
+    /// by the batch scheduler is loaded again only when <paramref name="allowReload"/> says the request asked for
+    /// it, and has room for it; otherwise 409 <c>reload_needed</c> or <c>reload_would_not_fit</c>, with the served
+    /// weights untouched.
     /// </summary>
-    internal TrainedChange ApplyTrained(string run, WeightPatch trained, InSituStart start)
+    internal TrainedChange ApplyTrained(string run, WeightPatch trained, InSituStart start, bool allowReload = false)
     {
         lock (_loraLock)
         {
@@ -283,45 +291,116 @@ public sealed partial class ModelHost
                 throw new ApiException(409, $"{Id}'s weights changed while run '{run}' trained (a LoRA, a container update or another run): " +
                     "its patch is kept in the run; save it with a bake, or train again over what the model serves now", code: "weights_changed");
             }
-            return SwapTrained(WeightPatch.Retrained(_trained, trained, start.Loras), run);
+            return SwapTrained(WeightPatch.Retrained(_trained, trained, start.Loras), run, allowReload);
         }
     }
 
     /// <summary>Takes the trained weights out of the served ones (back to the container's, with the LoRAs); null when
-    /// it serves none.</summary>
-    internal TrainedChange? DiscardTrained()
+    /// it serves none. <paramref name="allowReload"/> as for <see cref="ApplyTrained"/>.</summary>
+    internal TrainedChange? DiscardTrained(bool allowReload = false)
     {
         lock (_loraLock)
         {
-            return _trained is null ? null : SwapTrained(null, null);
+            return _trained is null ? null : SwapTrained(null, null, allowReload);
         }
     }
 
+    /// <summary>
+    /// Why putting a run's result into this model would mean loading it again whatever the run trains, or null: a
+    /// model on a GPU, served by the batch scheduler, whose weights cannot be swapped at all (expert stacks in host
+    /// memory, say). Known before the run starts. A model not served by the batch scheduler (on the CPU, or with
+    /// <c>--no-batch</c>) is always loaded again for trained weights, as documented, and answers null.
+    /// </summary>
+    internal string? AlwaysReloads => Generator?.Batch is null ? null : WeightSwapRefusal;
+
+    // The matrices of a trained patch that the device holds in another form once they are changed: a matrix stored
+    // plainly as BF16 or F32 keeps its form (WeightLoader.CanMergeLive, the rule a LoRA's targets are held to), one
+    // stored in 4- or 8-bit blocks is held as its values, wider. A replacement in the stored form (Native) keeps
+    // it. How many, the first, and at most how many bytes more they take (4 a value; what they take now is not
+    // taken off, so this is an upper bound).
+    private static (int Count, string? First, long Bytes) Widened(WeightPatch? patch, OperandStore store)
+    {
+        int count = 0;
+        string? first = null;
+        long bytes = 0;
+        foreach (var entry in patch?.Entries ?? [])
+        {
+            if (entry.Native is not null || entry.Shape.Length != 2 || WeightLoader.CanMergeLive(store, entry.ObjectId, entry.TensorName, out _))
+            {
+                continue;
+            }
+            count++;
+            first ??= $"'{entry.Key}', stored as {store.DtypeOf(entry.ObjectId, entry.TensorName)}";
+            bytes += entry.Shape[0] * entry.Shape[1] * 4;
+        }
+        return (count, first, bytes);
+    }
+
     // Under _loraLock.
-    private TrainedChange SwapTrained(WeightPatch? trained, string? run)
+    private TrainedChange SwapTrained(WeightPatch? trained, string? run, bool allowReload)
     {
         var next = trained is null ? null : new TrainedWeights(run ?? "", trained, IdentityOf(_weightPath));
+        string what = trained is null ? "taking its trained weights out" : $"putting the weights run '{run}' trained into it";
+        string ask = trained is null ? "DELETE with ?reload=true" : "start or resume the run with \"reload\": true";
+        if (Generator?.Batch is not { } batch)
+        {
+            // Its weights are built once, at load (on the CPU, or with --no-batch): it is loaded again with these.
+            return new TrainedChange(null, true, next, WeightSwapRefusal);
+        }
+        // From here a reload is an outage of a model on a GPU, and may need more of its memory: only when asked for.
+        TrainedChange Reload(string why, long extra)
+        {
+            if (!allowReload)
+            {
+                throw new ApiException(409, $"{Id}: {what} needs the model loaded again, which was not asked for: {why}. " +
+                    $"It serves what it served; to have it loaded again (requests wait meanwhile), {ask}", code: "reload_needed");
+            }
+            if (batch.NoRoomFor(extra) is { } noRoom)
+            {
+                throw new ApiException(409, $"{Id}: {what} needs the model loaded again ({why}), and it would not fit: {noRoom}. It serves what it served",
+                    code: "reload_would_not_fit");
+            }
+            ServerApp.Log($"{Id}: {what} needs it loaded again ({why}): asked for, so it is");
+            return new TrainedChange(null, true, next, why);
+        }
         if (WeightSwapRefusal is { } refusal)
         {
-            // Its weights are built once, at load: it is loaded again with these.
-            return new TrainedChange(null, true, next, refusal);
+            return Reload(refusal, 0);
         }
         var store = WeightStore!;
+        // Matrices that change form with the patch (going in, or coming out): the new weights may then not fit the
+        // engine's buffers. That is found for certain by building them beside the old ones, and never by building
+        // over them, which finds it part-way.
+        var (wider, firstWider, moreBytes) = Widened(trained, store);
+        var (narrower, firstNarrower, _) = Widened(_trained, store);
         string identity = IdentityOf(_weightPath);
         string fingerprint = StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)), Prints(_loras, trained, run));
         WeightSwap swap;
         try
         {
-            swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, ServedPatch(_loras, trained)), store,
-                () => { _containerIdentity = identity; _fingerprint = fingerprint; Interlocked.Increment(ref _weightsVersion); });
+            swap = batch.SwapWeights(Generator.Weights.Over(store, ServedPatch(_loras, trained)), store,
+                () => { _containerIdentity = identity; _fingerprint = fingerprint; Interlocked.Increment(ref _weightsVersion); },
+                overwrite: wider + narrower == 0);
         }
         catch (WeightLayoutException e)
         {
-            // The device cannot hold these weights in the buffers it has: a matrix stored in a form that a change
-            // widens (4- or 8-bit blocks, say) takes more room once trained. Thrown before anything was written, so
-            // the old weights serve on; the model is loaded again with the new ones, as one that cannot swap is.
-            ServerApp.Log($"{Id}: its trained weights change how its weights are laid out on the device ({e.Message}): it is loaded again with them");
-            return new TrainedChange(null, true, next, e.Message);
+            // The device cannot hold these weights in the buffers it has. Thrown before anything was written (they
+            // were built beside the old ones, or not at all), so the old weights serve on.
+            string why = wider > 0 ? $"{wider} of the matrices it changes are held wider on the device once changed ({firstWider}), so its weight buffers change size ({e.Message})"
+                : narrower > 0 ? $"{narrower} of the matrices trained before are held wider on the device than stored ({firstNarrower}), so its weight buffers change size ({e.Message})"
+                : $"its weight buffers would change ({e.Message})";
+            return Reload(why, wider > 0 ? moreBytes : 0);
+        }
+        catch (WeightsMixedException e)
+        {
+            // Not expected: the weights were judged to keep their form, there was no room to build them beside the
+            // old ones, and one did not fit. The engine must not serve as it is: the model is loaded again, with the
+            // new weights when a reload was asked for and they fit, else with the weights it had.
+            bool take = allowReload && batch.NoRoomFor(moreBytes) is null;
+            ServerApp.Log($"{Id}: {what} failed part-way ({e.Message}): it is loaded again with {(take ? "the new weights" : "the weights it had")}");
+            return take
+                ? new TrainedChange(null, true, next, e.Message)
+                : new TrainedChange(null, true, TrainedStateUnlocked(), e.Message, Restored: true);
         }
         _trained = trained;
         _trainedRun = trained is null ? null : run;

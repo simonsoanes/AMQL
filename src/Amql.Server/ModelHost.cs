@@ -3044,7 +3044,11 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>Puts <paramref name="weights"/> in place of the engine's (see <see cref="ModelHost.SwapWeights"/>).
     /// <paramref name="applied"/> runs inside the device turn at the instant the weights apply (the batch thread
     /// cannot step during it), so a caller can publish the new state fingerprint atomically with the weights.</summary>
-    public WeightSwap SwapWeights(WeightLoader weights, OperandStore store, Action? applied = null)
+    /// <para>With <paramref name="overwrite"/> false the weights are never built over the old ones: where they cannot
+    /// be built beside them first (no room), <see cref="WeightLayoutException"/> says so and the old weights serve
+    /// on. For weights that may not fit the engine's buffers: building over the old ones finds that out part-way
+    /// (<see cref="WeightsMixedException"/>).</para>
+    public WeightSwap SwapWeights(WeightLoader weights, OperandStore store, Action? applied = null, bool overwrite = true)
     {
         if (FrozenBorrowed)
             throw new ApiException(409, "Training is using frozen weights. Retry after the run pauses or finishes.", code: "training_busy");
@@ -3087,7 +3091,11 @@ internal sealed partial class BatchScheduler : IDisposable
         using var aside = SetAside(need);
         long free = GpuEngine.DeviceMemory().Free;
         // Room for a second copy beside what active work needs: built beside, put in place in one short turn.
-        if (free - need > Math.Max(512L << 20, OwnBounds.Floor))
+        if (!StageBeside)
+        {
+            why = "staging beside the old weights is off";
+        }
+        else if (free - need > Math.Max(512L << 20, OwnBounds.Floor))
         {
             try
             {
@@ -3110,11 +3118,15 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             why = $"the device has {free >> 20} MiB free and a second copy needs {need >> 20} MiB";
         }
+        if (staged is null && !overwrite)
+        {
+            throw new WeightLayoutException($"whether they fit the engine's buffers can only be told by building them beside the old weights, and {why}");
+        }
         try
         {
             var held = WeightTurn(() =>
             {
-                var took = staged is not null ? _engine.ApplyWeights(staged) : _engine.OverwriteWeights(weights);
+                var took = staged is not null ? _engine.ApplyWeights(staged) : Overwrite(weights);
                 _engine.RefreshVision(store);
                 _weightsChanged = true;
                 applied?.Invoke();   // the new fingerprint, published before the batch thread can step with the new weights
@@ -3126,6 +3138,45 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             staged?.Dispose();
         }
+    }
+
+    // Built over the old weights: a buffer of another size is found only when the build reaches it, with those before
+    // it already written, so that failure is not WeightLayoutException's "the old weights still serve".
+    private TimeSpan Overwrite(WeightLoader weights)
+    {
+        try
+        {
+            return _engine.OverwriteWeights(weights);
+        }
+        catch (WeightLayoutException e)
+        {
+            throw new WeightsMixedException($"the new weights did not fit the engine's buffers and were being built over the old ones ({e.Message}): " +
+                                            "the engine holds a mix of both until the model is loaded again", e);
+        }
+    }
+
+    /// <summary>False: weights are never staged beside the old ones, as on a device with no room for a second copy
+    /// (for tests of that path).</summary>
+    internal bool StageBeside { get; set; } = true;
+
+    /// <summary>Why the device has no room for <paramref name="extra"/> more bytes of this model's weights, or null
+    /// when it has: free memory less the reserve active work keeps, and the server's limit on device memory.</summary>
+    internal string? NoRoomFor(long extra)
+    {
+        if (extra <= 0)
+        {
+            return null;
+        }
+        long free = GpuEngine.DeviceMemoryAvailable(), reserve = Math.Max(512L << 20, OwnBounds.Floor);
+        if (extra > free - reserve)
+        {
+            return $"they need about {extra >> 20} MiB more device memory than it holds now, and {Math.Max(0, free - reserve) >> 20} MiB is free beside the {reserve >> 20} MiB kept for requests";
+        }
+        if (ComputeBudget.GpuMemoryBytes is { } cap && _engine.WeightBytes + extra > cap)
+        {
+            return $"they need about {extra >> 20} MiB more device memory than it holds now ({_engine.WeightBytes >> 20} MiB), past the server's limit of {cap >> 20} MiB";
+        }
+        return null;
     }
 
     // A distributed model's LoRA change (only its patch changes; a container update is refused before here): every node
@@ -4627,6 +4678,11 @@ internal sealed partial class BatchScheduler : IDisposable
         }
     }
 }
+
+/// <summary>New weights were being built over the serving ones when one did not fit its buffer: the engine holds a
+/// mix of old and new weights and must be loaded again before it serves. An <see cref="InvalidOperationException"/>,
+/// so callers that load the model again after a failed swap do so for this.</summary>
+public sealed class WeightsMixedException(string message, Exception inner) : InvalidOperationException(message, inner);
 
 /// <summary>How new weights were put in place: <c>patched</c> (a LoRA change: only <paramref name="Buffers"/> device
 /// buffers, <paramref name="Bytes"/> bytes, holding its <paramref name="Tensors"/> changed tensors, rebuilt and copied
