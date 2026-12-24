@@ -95,12 +95,16 @@ internal sealed record TrainedChange(WeightSwap? Swap, bool Reload, TrainedWeigh
 /// the patch it serves over them, the LoRAs' part of it, and the weights' version then.</summary>
 internal sealed record InSituStart(string Path, Vindex3Container Container, OperandStore Store, WeightPatch? Served, WeightPatch? Loras, int Version)
 {
+    internal string Fingerprint { get; init; } = "";
+    internal string? PreviousRun { get; init; }
+    internal (string Name, string? Hash, double Weight)[] Adapters { get; init; } = [];
     internal Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
     public ServedTrainSource Source(CancellationToken stop, string promotion, double minimumGain,
         Amql.Inference.Scheduling.GpuGovernor? governor = null) => new()
     {
         Container = Container, Store = Store, Start = Served, Stop = stop, Borrow = Borrow, Governor = governor,
         Promotion = promotion, MinimumGain = minimumGain,
+        Fingerprint = Fingerprint, OriginalGeneration = Version >= 0,
     };
 }
 
@@ -231,6 +235,8 @@ public sealed partial class ModelHost
             return new InSituStart(_weightPath, container, WeightStore ?? throw new InvalidOperationException($"{Id} has no weight store"),
                 WeightPatch.Sum(_trained, loras), loras, WeightsVersion)
             {
+                Fingerprint = Fingerprint, PreviousRun = _trainedRun,
+                Adapters = _loras.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)).ToArray(),
                 Borrow = BorrowFrom(WeightsVersion),
             };
         }

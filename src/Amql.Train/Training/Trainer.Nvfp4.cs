@@ -33,18 +33,7 @@ public sealed partial class Trainer
             var codes = file.ReadBytes(info);
             if (codes.Length != raw.Elements.Length || codes.LongLength * 2 != (long)raw.Rows * raw.Cols ||
                 raw.Scales.LongLength * 16 != (long)raw.Rows * raw.Cols) return null;
-            bool unchanged = codes.AsSpan().SequenceEqual(raw.Elements);
-            if (unchanged) codes = raw.Elements;
-            // Capture only arrays, never the store or a file owned by the run.
-            var difference = new Lazy<float[]>(() =>
-            {
-                var values = DecodeHost(codes, raw.Scales, globals);
-                for (long i = 0; i < values.LongLength; i++)
-                    values[i] -= Nvfp4Codec.Decode(raw.Elements, raw.Scales, raw.Global, default, Nvfp4Residual.None, i);
-                return values;
-            });
-            return WeightPatchEntry.FromNative(operand, shape, new(codes, raw.Scales, raw.Global, raw.Rows, raw.Cols,
-                raw.Elements, difference));
+            return NativeEntry(operand, shape, codes, raw);
         });
     }
 

@@ -16,6 +16,8 @@ public sealed class ServedTrainSource
 
     /// <summary>The operand store over it, as the model's engines read it.</summary>
     public required OperandStore Store { get; init; }
+    public string? Fingerprint { get; init; }
+    public bool OriginalGeneration { get; init; } = true;
     internal string? NativeCheckpoint { get; set; }
     internal bool SelectedBest => Promotion != "latest" && SelectedStep.HasValue;
     public string Promotion { get; init; } = "latest";
