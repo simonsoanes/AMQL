@@ -369,6 +369,10 @@ public sealed partial class Trainer
     /// offsets on the run's chat-shaped data, its measurement and gate. Null: none, and nothing of it runs.</summary>
     public PersonaTrainer? Persona { get; init; }
 
+    /// <summary><c>train --validate</c> (docs/corpus-validation.md): a frozen corpus scored by class and file before the
+    /// first step, every few steps and at the last. Null: none. It picks no weights; <c>--eval</c> does that.</summary>
+    public ValidationRun? Validation { get; init; }
+
     private int[]? _orderCache;
     private int _orderEpoch = -1;
 
@@ -636,6 +640,10 @@ public sealed partial class Trainer
             }
             _log("eval", new { step = 0, loss = e0 });
         }
+        if (State.Step == 0 && Validation is { } v0)
+        {
+            v0.Run(_model, 0, _log);
+        }
 
         while (State.Step < O.Steps)
         {
@@ -801,6 +809,10 @@ public sealed partial class Trainer
                     State.BestStep = step;
                     SaveWeightsOnly(Path.Combine(_outDir, "best"));
                 }
+            }
+            if (Validation is { } validation && validation.Due(step, O.Steps))
+            {
+                validation.Run(_model, step, _log);
             }
             if (_model.PolicyLogRatios is { Count: > 0 } ratios)
             {

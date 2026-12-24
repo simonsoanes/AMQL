@@ -332,6 +332,7 @@ internal static partial class Program
                 "ngram" => NGramCommand(args[1..]),
                 "memory" => MemoryCommand(args[1..]),
                 "classify" => Classify(args[1..]),
+                "validate" => Validate(args[1..]),
                 "tool-eval" => ToolEval.Run(args[1..], OptionValue, HasOption),
                 "swe-bench" => SweBench.Run(args[1..], OptionValue, HasOption),
                 "decide" or "decisions" => Decide(args[1..]),
@@ -3668,6 +3669,22 @@ internal static partial class Program
                               (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher
                               grades every token, and the student learns from the per-token reverse KL; --batch counts
                               prompts, each giving --samples sequences)
+              amql-cli train <container> --data <file> --out <run-dir> --validate <file> [--validate <more> …] (--steps N | --epochs N)
+                              [--validate-every <eval-every>] [--validate-class-field <name>] [--validate-text-field <name>]
+                              [--validate-classify <rules.classify.json> [--validate-class-by output|label]
+                              [--validate-classify-server <url>] [--validate-classify-model <id>]] [--validate-fail-above <nats>]
+                              [--validate-limit <rows>] and the options above
+                              (corpus validation: the rows frozen into <run-dir>/validation, scored by class and file
+                              at step 0, every --validate-every steps and the last; validate lines in the log;
+                              docs/corpus-validation.md)
+              amql-cli validate <container> --data <file> [--data <more> …] [--out <folder>] [--class-field <name>]
+                              [--text-field <name>] [--classify <rules.classify.json> [--class-by output|label]
+                              [--classify-server <url>] [--classify-model <id>]] [--run <run-dir> [--best | --checkpoint <dir>]]
+                              [--patch <file>] [--baseline <report.json>] [--fail-above <nats>] [--limit <rows>]
+                              [--seq-len 512] [--batch 4] [--eos] [--device auto|cpu|cuda]
+                              (scores a corpus with the model, row by row, and sums the scores by class and by file:
+                              set.jsonl, report.json, rows.jsonl and validate.log.jsonl in the folder; a STOP file there
+                              ends it early; without --data a folder holding a set is scored again; docs/corpus-validation.md)
               amql-cli train <container> --dpo --data <pairs.jsonl> --out <run-dir> (--steps N | --epochs N)
                               [--dpo-beta 0.1] [--eval <pairs.jsonl>] and the options above
                               (preference training: each line is {"prompt", "chosen", "rejected"}; the model learns to

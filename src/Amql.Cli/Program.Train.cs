@@ -969,6 +969,12 @@ internal static partial class Program
             logWriter.WriteLine(node.ToJsonString());
             switch (kind)
             {
+                case "validate":
+                    Console.WriteLine(ValidateLine(node));
+                    break;
+                case "validate-note":
+                    Console.WriteLine($"  validate note: {(string?)node["message"]}");
+                    break;
                 case "step":
                 {
                     var r = (StepRecord)payload;
@@ -1082,9 +1088,12 @@ internal static partial class Program
             var classifyLog = classify is null ? Log : LockedLog(Log);
             using var classified = classify is null ? null
                 : OpenClassified(classify, tokenizer.EncodeToIds, o.SeqLen, eos, classifyLog, pause, () => state.Step);
-            var trainer = classified is not null ? new Trainer(model, state, classified, eval, outDir, classifyLog) { DataParallel = replicas?.Run }
+            // --validate (Program.Validate.cs): the frozen corpus scored by class and file as the run goes.
+            var validation = ValidationForTraining(args, outDir, resume, o, tokenizer, eos, classifyLog);
+            var trainer = classified is not null ? new Trainer(model, state, classified, eval, outDir, classifyLog) { DataParallel = replicas?.Run, Validation = validation }
                 : new Trainer(model, state, train, eval, outDir, Log)
             {
+                Validation = validation,
                 DataParallel = replicas?.Run,
                 RowMask = rowMask,
                 DataGroups = dataMix ? null : groups,
