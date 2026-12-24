@@ -10,8 +10,8 @@ Shared handoff. Numbers follow the original architecture review. Update your own
 | 4 | GPU resource governor | Separate agent | Governor, server and trainer side done, merged in 705ce95: pacing between kernels, memory reported and optimiser state to the host under pressure, the trainer on its own lowest-priority stream and serving streams at the highest, training (in-server runs and hot LoRA runs) waiting while any request is open and going on as the last ends, measured (docs/gpu-governor.md). Dynamic bakes keep running beside requests at --dynamic-bake-share (Simon's decision, 2026-12-24: a net benefit long term); priority measured neutral |
 | 5 | Publish changed expert blocks | Codex | Implemented, static review only |
 | 6 | Separate completion from promotion | Codex | Implemented held-out checkpoint selection, static review only |
-| 7 | Preserve exact training state across runs | Unassigned | Review only. Check frozen overlays on resident resume |
-| 8 | Immutable weight generations | Unassigned | Proposed |
+| 7 | Preserve exact training state across runs | Codex | Implemented for hot-run checkpoint continuation, static review only |
+| 8 | Immutable weight generations | Codex | Next, after the separate commit for 7 |
 
 ## Promotion API
 
@@ -31,7 +31,15 @@ For a loaded model, POST to `/amql/training/runs/{name}` with the usual data and
 - On refusal the latest export remains available, the current server weights stay in place and `applied.json` records the reason. On selection the export uses the selected checkpoint. `apply: none` skips publication. Policy and threshold persist on resume. Set the threshold back to 0 when switching away from validated promotion.
 - Check the run's `applied` object for the selected step and scores. The latest optimiser checkpoint remains the source for resume.
 
+## Checkpoint continuation
+
+Keep `training-start.safetensors` with the run when it exists. A new hot run saves the composite starting overlay once, including frozen LoRA and prior training changes. Native replacements keep their codes. The checkpoint's `Origin` binds the overlay digest, model weights, container index, graph, component and starting fingerprint. The parameter selection and optimiser remain in the checkpoint. The run records the adapter names, hashes, multipliers and prior run.
+
+Resume restores the overlay before the mutable tensors and optimiser moments. A changed served overlay disables borrowing and promotion. A missing or altered required snapshot, incompatible base, or missing resident optimiser file for a stateful optimiser stops the resume. Older runs without an origin can be upgraded on the original serving fingerprint. Use resume to continue optimiser history. Independent new runs start a new optimiser.
+
 ## Work log
+
+- #7 static review only. When permitted, compare uninterrupted and resumed weights, loss and moments with a frozen LoRA, prior native patch and tied embedding. Exercise changed adapters and missing snapshots.
 
 - #6 committed as `fd9cf7e`. Promotion is opt-in. Check absent eval, baseline wins, minimum gains in both metric directions, pauses and a changed serving version when permitted.
 - #5 committed as `7000b79`.

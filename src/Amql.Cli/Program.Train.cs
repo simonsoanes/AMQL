@@ -731,7 +731,8 @@ internal static partial class Program
         var container = served?.Container ?? ownContainer!;
         using var ownStore = served is null ? container.CreateOperandStore() : null;
         var store = served?.Store ?? ownStore!;
-        var plan = Planner.Plan(container, OptionValue(args, "--component") ?? "target", store);
+        string componentName = OptionValue(args, "--component") ?? state.Origin?.Component ?? "target";
+        var plan = Planner.Plan(container, componentName, store);
         TrainRowsFrom(args, o, resume, containerDir, plan);   // --train-rows (Program.TrainRows.cs)
         state.Model ??= container.Index.Model;
         state.Container ??= Path.GetFullPath(containerDir);
@@ -745,10 +746,23 @@ internal static partial class Program
         {
             throw new CliException("--patch applies at the start of a run only (the checkpoint already holds the weights)");
         }
-        if (served?.Start is { } servedPatch && !resume)
+        string BaseIdentity() => ContainerWeightsHash(container) + ":" + Amql.Inference.Distributed.TpIdentity.Of(containerDir);
+        if (resume && state.Origin is { } origin)
         {
-            // What the model serves over its files (its LoRAs, training applied and not saved): trained from as it is.
-            startPatch = startPatch is null ? servedPatch : throw new CliException("a served model starts from the weights it serves: no --patch");
+            // Rebuild the original inputs before Restore overwrites trainable
+            // tensors and moments. Frozen tensors never appear in that loop.
+            if (served is { OriginalGeneration: true } && origin.Fingerprint != served.Fingerprint)
+                throw new CliException("The checkpoint and the server's training record describe different starting weights.");
+            startPatch = Trainer.RestoreOrigin(outDir, latest!, origin, BaseIdentity(),
+                componentName, store, o.Optimizer);
+        }
+        else if (served is not null)
+        {
+            if (startPatch is not null) throw new CliException("a served model starts from the weights it serves: no --patch");
+            if (resume && !served.OriginalGeneration)
+                throw new CliException("This older checkpoint has no starting overlay. Resume it on the original serving weights.");
+            startPatch = served.Start;
+            state.Origin = Trainer.SaveOrigin(outDir, BaseIdentity(), componentName, served.Fingerprint, startPatch);
         }
 
         if (HasOption(args, "--dp-plan"))

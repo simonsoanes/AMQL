@@ -225,6 +225,8 @@ public sealed class TrainState
     public string? Model { get; set; }
     public string? Container { get; set; }
     public string? DataHash { get; set; }
+    // Shared by every checkpoint of this run. Null for older checkpoints.
+    public TrainingOrigin? Origin { get; set; }
     public int Step { get; set; }
     public int Epoch { get; set; }
     public int Cursor { get; set; }

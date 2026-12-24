@@ -239,9 +239,9 @@ internal static partial class TrainingRoutes
             {
                 var start = host.InSituSource();
                 // A resumed run was trained from what the model served then: applied only over the same weights.
-                if (resume && !string.Equals(startedOn, host.Fingerprint, StringComparison.Ordinal))
+                if (resume && !string.Equals(startedOn, start.Fingerprint, StringComparison.Ordinal))
                 {
-                    start = start with { Version = -1 };
+                    start = start with { Version = -1, Borrow = null };
                 }
                 var args = arguments(start);
                 File.Delete(Path.Combine(dir, "patch.safetensors"));
@@ -252,7 +252,10 @@ internal static partial class TrainingRoutes
                 var metadata = previous ?? new JsonObject
                 {
                     ["over"] = over, ["container"] = start.Path,
-                    ["fingerprint"] = host.Fingerprint, ["started"] = DateTime.UtcNow.ToString("O"),
+                    ["fingerprint"] = start.Fingerprint, ["started"] = DateTime.UtcNow.ToString("O"),
+                    ["previous_run"] = start.PreviousRun,
+                    ["adapters"] = JsonSerializer.SerializeToNode(start.Adapters.Select(a =>
+                        new { name = a.Name, sha256 = a.Hash, weight = a.Weight })),
                 };
                 metadata["apply"] = apply;
                 metadata["reload"] = reload;
