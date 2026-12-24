@@ -1312,7 +1312,9 @@ internal static partial class Program
     {
         if (OptionValue(args, "--checkpoint") is { } named)
         {
-            return named;
+            // A folder, or a checkpoint's name in the run (step-0000200).
+            string inRun = Path.Combine(outDir, "checkpoints", named);
+            return Directory.Exists(named) || !Directory.Exists(inRun) ? named : inRun;
         }
         if (HasOption(args, "--best"))
         {

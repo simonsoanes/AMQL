@@ -78,13 +78,13 @@ same numbers, apart from GPU rounding.
 
 ```powershell
 amql-cli validate containers/qwen3.5-0.8b --data corpus/a.jsonl --data corpus/b.csv --out validations/first `
-    [--class-field topic] [--classify rules/topics.classify.json] [--run runs/docs [--best | --checkpoint runs/docs/checkpoints/step-0000200]] `
+    [--class-field topic] [--classify rules/topics.classify.json] [--run runs/docs [--best | --checkpoint step-0000200]] `
     [--patch runs/docs/patch.safetensors] [--baseline validations/base/report.json] [--fail-above 3.0] `
     [--seq-len 512] [--batch 4] [--eos] [--device cuda] [--gpu-memory 12] [--limit 10000]
 ```
 
 - `--run` validates a training run's weights instead of the container's: by default its latest
-  checkpoint, or the best weights with `--best`, or the checkpoint folder named by `--checkpoint`. A run that
+  checkpoint, or the best weights with `--best`, or the checkpoint `--checkpoint` names (a folder, or a checkpoint's name in the run). A run that
   started from `--patch` keeps that patch under the weights it did not train, as it had them. A run over a served
   model's LoRAs (in-server training) is validated without them.
   `--patch` starts from a weight patch, as `train --patch` does.
