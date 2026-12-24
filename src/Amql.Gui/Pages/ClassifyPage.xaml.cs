@@ -180,6 +180,10 @@ public partial class ClassifyPage : UserControl
     /// <paramref name="problems"/> is given, says so there.</summary>
     private void ReadForm(List<string>? problems = null)
     {
+        if (_stage is { Retired: true })
+        {
+            return;     // let go by the Pipeline page: the stage's settings are no longer this page's to write
+        }
         long? Whole(TextBox box, string label, long? current, long min)
         {
             string t = box.Text.Trim();

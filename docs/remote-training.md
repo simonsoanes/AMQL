@@ -159,7 +159,8 @@ training runs folder (501 with `--no-train`).
 
 A step's `key` (its server's API key) and `start` (which can hold a Hugging Face token or a validation classifier's
 key) stay in the server's memory: `<train-runs>/.pipelines/<name>.json` holds the steps' states only. A pipeline that
-was going when the server stopped reads back as interrupted, its going step too; Studio hands what is left over again.
+was going when the server stopped reads back as interrupted, its going step too: the run is not stopped at its own
+server, only no longer followed from here; Studio hands what is left over again. Pipelines that have ended keep no key.
 
 ## Training the loaded model
 

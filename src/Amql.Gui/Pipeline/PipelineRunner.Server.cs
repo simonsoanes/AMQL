@@ -98,7 +98,8 @@ public sealed partial class PipelineRunner
             }
             Prepare(stage);
             var form = stage.Train.Form;
-            bool onServer = handed.Any(h => h.Id == stage.ModelFrom);
+            // Made by an earlier stage of this series on the same server, or by one already done there.
+            bool onServer = handed.Any(h => h.Id == stage.ModelFrom && h.Train!.Form.Target.Trim() == form.Target.Trim()) || ModelOnServer(stage);
             Say($"Sending {stage.Title}'s data to {server.Label}…");
             JsonObject body;
             try
@@ -151,7 +152,7 @@ public sealed partial class PipelineRunner
         doc.ServerPipeline = name;
         Save();
         Say(null);
-        Apply(put.Value!);
+        Apply(doc, put.Value!);
         FollowServer();
         return null;
     }
@@ -220,7 +221,7 @@ public sealed partial class PipelineRunner
             if (got.Ok)
             {
                 lost = false;
-                if (!Apply(got.Value!))
+                if (!Apply(doc, got.Value!))
                 {
                     return;
                 }
@@ -248,11 +249,11 @@ public sealed partial class PipelineRunner
     }
 
     /// <summary>The server's view of the pipeline into the stages. Answers false once the pipeline has ended there.</summary>
-    private bool Apply(ServerPipeline pipeline)
+    private bool Apply(PipelineDocument doc, ServerPipeline pipeline)
     {
-        if (Pipeline is not { } doc)
+        if (Pipeline != doc || doc.ServerPipeline != pipeline.Name)
         {
-            return false;
+            return false;       // another pipeline is open now, or this one was handed over again
         }
         string orchestrator = OrchestratorName(doc);
         foreach (var step in pipeline.Steps)
@@ -265,6 +266,7 @@ public sealed partial class PipelineRunner
             // A run the Train page shows knows more of itself while it goes (its log); the server says when it is done.
             bool shown = IsOnScreen(stage, run.Directory) && Training.IsActive;
             var reading = PipelinePlan.ServerStep(step, run, orchestrator);
+            run.Baked |= step.State == "done";
             if (!shown || reading.Status != PipelineStageStatus.Running)
             {
                 PipelinePlan.Apply(run, reading, DateTime.Now);
@@ -337,7 +339,7 @@ public sealed partial class PipelineRunner
         {
             return $"{OrchestratorName(doc)} did not take the pause: {r.Error}";
         }
-        Apply(r.Value!);
+        Apply(doc, r.Value!);
         return null;
     }
 
@@ -358,7 +360,7 @@ public sealed partial class PipelineRunner
         {
             return $"{OrchestratorName(doc)} did not stop the pipeline: {r.Error}";
         }
-        Apply(r.Value!);
+        Apply(doc, r.Value!);
         return null;
     }
 }

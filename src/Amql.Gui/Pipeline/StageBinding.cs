@@ -16,4 +16,8 @@ public sealed class StageBinding
 
     /// <summary>The stage's folder: the page's runs folder while it shows the stage.</summary>
     public string RunsFolder => PipelineStore.StageFolder(Pipeline, Stage);
+
+    /// <summary>The page was replaced or let go by the Pipeline page: it no longer writes its controls into the stage
+    /// (it would put back values the runner has since changed, as the app closes).</summary>
+    public bool Retired { get; set; }
 }

@@ -93,6 +93,7 @@ public sealed class PipelineSequence
     private readonly List<PipelineStep> _steps;
     private CancellationTokenSource? _kill;
     private bool _pauseAsked;
+    private bool _stopAsked;
 
     public PipelineSequence(string name, IReadOnlyList<PipelineStep> steps)
     {
@@ -142,6 +143,7 @@ public sealed class PipelineSequence
     {
         lock (_gate)
         {
+            _stopAsked = true;      // asked before the series has begun, it stops before the first step
             _kill?.Cancel();
         }
     }
@@ -152,6 +154,10 @@ public sealed class PipelineSequence
         lock (_gate)
         {
             _kill = kill;
+            if (_stopAsked)
+            {
+                kill.Cancel();
+            }
         }
         PipelineStepState? current = null;
         PipelineStep? step = null;
@@ -170,6 +176,7 @@ public sealed class PipelineSequence
                     End("paused", $"Paused before {Label(current)}: hand the rest over again to go on.");
                     return;
                 }
+                kill.Token.ThrowIfCancellationRequested();     // a stop asked before this step starts it not
                 var target = targets(step);
                 Set(current, "starting", null);
                 current.Started = DateTimeOffset.UtcNow;
@@ -228,6 +235,16 @@ public sealed class PipelineSequence
             }
             End("finished", null);
         }
+        catch (OperationCanceledException) when (kill.IsCancellationRequested && outer.IsCancellationRequested && !_stopAsked)
+        {
+            // This server is stopping: the run goes on at its own server (hours of training are not thrown away for a
+            // restart here); the pipeline reads as interrupted, and Studio hands what is left over again.
+            if (current is not null && current.State is "starting" or "running" or "baking")
+            {
+                Set(current, "interrupted", $"This server stopped while {current.Run} ran; it goes on at its own server.");
+            }
+            End("interrupted", "The server stopped while the pipeline ran: hand the rest over again from Studio.");
+        }
         catch (OperationCanceledException) when (kill.IsCancellationRequested)
         {
             if (current is not null && step is not null && current.State is "starting" or "running" or "baking")
@@ -244,8 +261,7 @@ public sealed class PipelineSequence
                 current.Ended = DateTimeOffset.UtcNow;
                 Set(current, "stopped", $"Stopped from the pipeline on {Host(step)}.");
             }
-            End(outer.IsCancellationRequested ? "interrupted" : "stopped",
-                outer.IsCancellationRequested ? "The server stopped while the pipeline ran: hand the rest over again." : "Stopped.");
+            End("stopped", "Stopped.");
         }
         catch (Exception e)
         {
@@ -263,6 +279,7 @@ public sealed class PipelineSequence
             lock (_gate)
             {
                 _kill = null;
+                _steps.Clear();     // the keys and start bodies are not kept past the pipeline's end
             }
             kill.Dispose();
         }
@@ -408,6 +425,10 @@ public sealed class PipelineSequence
         var list = new List<PipelineStep>();
         foreach (var s in steps.EnumerateArray())
         {
+            if (s.ValueKind != JsonValueKind.Object)
+            {
+                throw new ApiException(400, $"step {list.Count + 1} is not an object", code: "invalid_argument", param: "steps");
+            }
             string Need(string name) => Str(s, name) is { Length: > 0 } v ? v
                 : throw new ApiException(400, $"step {list.Count + 1} has no '{name}'", code: "invalid_argument", param: name);
             string url = Need("url");
@@ -573,17 +594,22 @@ internal static class PipelineRoutes
             return Path.Combine(root, name + ".json");
         }
 
+        var saving = new object();
         void Save(string file, PipelineSequence p)
         {
-            try
+            // One writer at a time (the request and the sequence's task both save); a failure is never thrown into
+            // either: the next change saves it again.
+            lock (saving)
             {
-                string tmp = file + ".tmp";
-                File.WriteAllText(tmp, p.ToJson().ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-                File.Move(tmp, file, overwrite: true);
-            }
-            catch (IOException)
-            {
-                // The next change saves it again.
+                try
+                {
+                    string tmp = file + ".tmp";
+                    File.WriteAllText(tmp, p.ToJson().ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                    File.Move(tmp, file, overwrite: true);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                }
             }
         }
 
@@ -620,7 +646,7 @@ internal static class PipelineRoutes
             var list = new JsonArray();
             foreach (var file in Directory.EnumerateFiles(root, "*.json").Order(StringComparer.OrdinalIgnoreCase))
             {
-                if (Find(root, Path.GetFileNameWithoutExtension(file)) is { } p)
+                if (TrainingRoutes.ValidName(Path.GetFileNameWithoutExtension(file)) && Find(root, Path.GetFileNameWithoutExtension(file)) is { } p)
                 {
                     list.Add(p.ToJson());
                 }

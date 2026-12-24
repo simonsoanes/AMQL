@@ -353,7 +353,8 @@ one before it completes:
 
 The keys of the servers a pipeline trains on go to the orchestrating server in the request and stay in its memory:
 what it saves (`<train-runs>/.pipelines/<name>.json`) is the steps' states only. If it restarts, the pipeline reads
-as interrupted there; continue it from Studio to hand what is left over again. A stage paused on its server is
+as interrupted there (the run going carries on at its own server, unfollowed); continue it from Studio to hand what is
+left over again. Closing Studio when it stops this computer's server on exit asks first. A stage paused on its server is
 resumed from Studio (the run is Studio's again, and Studio bakes it). A stage that trains a model made by an
 earlier stage of the same series takes it from the server's store, so it needs no copy on this computer.
 

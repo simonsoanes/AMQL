@@ -20,12 +20,24 @@ public sealed partial class TrainingSession
     /// <summary>The server has the run (its start was accepted, or it was found there): Stop goes to the server.</summary>
     private bool _remoteStarted;
 
+    /// <summary>A finished remote run's result is being put into its server's store (a bake and commit, or the loaded
+    /// model's weights saved): what comes after it (a pipeline's next stage) waits for it.</summary>
+    public bool Baking { get; private set; }
+
+    /// <summary>Why the finished run's result did not go into its server's store; null when it did, or was not asked to.</summary>
+    public string? BakeProblem { get; private set; }
+
     /// <summary>
     /// Starts a new run on the remote server <see cref="TrainingSettings.Target"/> names: the data files are sent, the
     /// run is started from the server's store copy of the container (same folder name), and its folder here mirrors it.
     /// Throws <see cref="InvalidOperationException"/> with what to fix when it cannot start.
     /// </summary>
     public void StartRemote(TrainingSettings settings) => StartRemote(settings, null);
+
+    /// <param name="containerOnServer">The container is in the server's store only (an earlier pipeline stage made it
+    /// there): it is not looked for on this computer.</param>
+    public void StartRemote(TrainingSettings settings, bool containerOnServer) =>
+        StartRemote(settings, containerOnServer ? new RemoteHandover { Orchestrator = "", ContainerOnServer = true, StartsHere = true } : null);
 
     /// <summary>What a pipeline handed to a server asks of <see cref="StartRemote(TrainingSettings, RemoteHandover?)"/>:
     /// the data is sent and the run's folder here written as for any run on the server, but the run is not started:
@@ -39,6 +51,9 @@ public sealed partial class TrainingSession
         public bool ContainerOnServer { get; init; }
 
         public TaskCompletionSource<JsonObject> Body { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Not a hand-over: the run starts from here as usual; only the container check differs.</summary>
+        public bool StartsHere { get; init; }
     }
 
     /// <summary>Sends a run's data to its server for a pipeline handed to a server (see <see cref="RemoteHandover"/>):
@@ -104,7 +119,7 @@ public sealed partial class TrainingSession
             NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
             Datasets = settings.DataList.Append(settings.EvalFile.Trim()).Concat(settings.Validation.FileList).Any(Amql.Hf.Datasets.DataFiles.IsRemote),
             SaveTrained = settings.TrainLoaded && settings.Result == TrainingResult.UpdateModel && settings.SaveLoaded,
-            Orchestrated = handover?.Orchestrator,
+            Orchestrated = handover is { StartsHere: false } ? handover.Orchestrator : null,
         };
         bool trainLoaded = settings.TrainLoaded;
         string? askedModel = settings.LoadedModel.Trim() is { Length: > 0 } m ? m : null;
@@ -256,7 +271,7 @@ public sealed partial class TrainingSession
                         }
                     }
                 }
-                if (handover is not null)
+                if (handover is { StartsHere: false })
                 {
                     // The pipeline's server starts it: the body goes to it (held in its memory only), and this ends here.
                     var body = ServerClient.StartTrainingBody(containerName, arguments, tp, persona, dp, hubToken,
@@ -460,6 +475,8 @@ public sealed partial class TrainingSession
                         {
                             _kill?.Dispose();
                             _kill = null;
+                            Baking = bake || (applied && link.SaveTrained);     // before the end is raised: who waits on it sees it
+                            BakeProblem = null;
                             OnRemoteEnd(run);
                             if (fetch)
                             {
@@ -618,9 +635,29 @@ public sealed partial class TrainingSession
         Show(link.Result == TrainingResult.NewModel
             ? $"Writing {link.NewModel} into {server}'s model store from the trained weights…"
             : $"Putting the trained weights into {link.Container} on {server}…");
-        var (_, text) = await Task.Run(() => RemoteTraining.BakeAsync(client, link, link.Result, best: false, server));
+        bool ok = false;
+        string text = "The result was not put into the store.";
+        try
+        {
+            (ok, text) = await Task.Run(() => RemoteTraining.BakeAsync(client, link, link.Result, best: false, server));
+        }
+        finally
+        {
+            Ended(generation, ok ? null : text);
+        }
         Show(text);
     }
+
+    /// <summary>The result's bake ended: <see cref="Baking"/> off, with what went wrong.</summary>
+    private void Ended(int generation, string? problem) => UiThread.Run(() =>
+    {
+        if (Current(generation))
+        {
+            BakeProblem = problem;
+            Baking = false;
+            Raise();
+        }
+    });
 
     /// <summary>A finished run over a loaded model: says whether the model took the weights, and saves them into its
     /// container when the run was started to.</summary>
@@ -642,7 +679,16 @@ public sealed partial class TrainingSession
             return;
         }
         Show(applied + $" Saving them into {link.Container}…");
-        var (_, text) = await Task.Run(() => RemoteTraining.SaveTrainedAsync(client, link, server));
+        bool ok = false;
+        string text = "The trained weights were not saved into the container.";
+        try
+        {
+            (ok, text) = await Task.Run(() => RemoteTraining.SaveTrainedAsync(client, link, server));
+        }
+        finally
+        {
+            Ended(generation, ok ? null : text);
+        }
         Show(text);
     }
 

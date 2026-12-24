@@ -50,6 +50,7 @@ public partial class MainWindow : Window
         ServerController.Instance.PropertyChanged += OnServerChanged;
         RefreshServerState();
         Navigate(AppSettings.Current.LastPage ?? "home");
+        OpenPipelineLeftOpen();
         Loaded += async (_, _) => await ServerController.Instance.DetectExternalAsync(AppSettings.Current.Server);
     }
 
@@ -376,9 +377,38 @@ public partial class MainWindow : Window
     /// A pipeline Studio is running all of: it stops advancing while Studio is closed (the stage running is left to the
     /// prompts that follow), and carries on when Studio is opened again. False when the user would rather keep it open.
     /// </summary>
+    /// <summary>The pipeline left open is followed from the start (a stage left running, Run all carrying on), not only
+    /// once its page is visited.</summary>
+    private static void OpenPipelineLeftOpen()
+    {
+        var runner = Pipeline.PipelineRunner.Instance;
+        if (runner.Pipeline is null && AppSettings.Current.Pipeline.Open is { } open && Pipeline.PipelineStore.IsPipeline(open))
+        {
+            try
+            {
+                runner.Open(open);
+            }
+            catch (Exception e) when (e is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException)
+            {
+                // the page says so when it is opened
+            }
+        }
+    }
+
     private bool ConfirmCloseWhilePipelineRuns()
     {
         var runner = Pipeline.PipelineRunner.Instance;
+        if (runner.Pipeline is { ServerPipeline: not null } handed && handed.Orchestrator == Pipeline.PipelineOrchestrators.LocalServer
+            && AppSettings.Current.Server.StopOnExit && ServerController.Instance.IsRunning)
+        {
+            var stop = MessageBox.Show(this,
+                $"{handed.Name} is handed to this computer's server, which Studio stops as it closes (Server: stop it on exit).\n\n" +
+                "OK: close. The run going on its server carries on, but no more stages start and its result is not put into the store; " +
+                "continue the pipeline when Studio is open again.\n" +
+                "Cancel: keep AMQL Studio open.",
+                "AMQL Studio", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
+            return stop == MessageBoxResult.OK;
+        }
         if (runner.Pipeline is not { RunAll: true } pipeline || !runner.StudioOrchestrates)
         {
             return true;

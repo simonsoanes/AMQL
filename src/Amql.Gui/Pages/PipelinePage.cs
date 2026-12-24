@@ -29,7 +29,20 @@ public sealed class PipelinePage : UserControl
 
     private readonly MainWindow _main;
     private readonly ContentControl _body = new() { Focusable = false };
-    private readonly Dictionary<string, (FrameworkElement Page, string Inputs)> _stagePages = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (FrameworkElement Page, string Inputs, StageBinding Binding)> _stagePages = new(StringComparer.Ordinal);
+
+    /// <summary>Lets go of a stage's kept page (all of them for null): it writes nothing into the stage after.</summary>
+    private void RetirePages(string? stageId = null)
+    {
+        foreach (var (id, kept) in _stagePages.ToList())
+        {
+            if (stageId is null || id == stageId)
+            {
+                kept.Binding.Retired = true;
+                _stagePages.Remove(id);
+            }
+        }
+    }
     private PipelineStage? _openStage;
     private bool _resultsTab;
     private bool _building;
@@ -96,7 +109,7 @@ public sealed class PipelinePage : UserControl
         {
             if (Runner.Pipeline is null)
             {
-                _stagePages.Clear();
+                RetirePages();
                 _openStage = null;
                 _body.Content = Scroll(Empty());
             }
@@ -222,7 +235,7 @@ public sealed class PipelinePage : UserControl
         {
             Directory.CreateDirectory(PipelinesFolder);
             doc.Folder = PipelineStore.NewFolder(PipelinesFolder, name);
-            _stagePages.Clear();
+            RetirePages();
             _openStage = null;
             Runner.Show(doc);
         }
@@ -256,7 +269,7 @@ public sealed class PipelinePage : UserControl
         }
         try
         {
-            _stagePages.Clear();
+            RetirePages();
             _openStage = null;
             Runner.Open(folder);
         }
@@ -901,7 +914,7 @@ public sealed class PipelinePage : UserControl
     private void ApplyInputsToPage(PipelineStage stage)
     {
         Runner.Prepare(stage);
-        _stagePages.Remove(stage.Id);
+        RetirePages(stage.Id);
         ShowStageContent();
     }
 
@@ -928,7 +941,7 @@ public sealed class PipelinePage : UserControl
         if (answer == MessageBoxResult.Yes)
         {
             doc.Remove(stage);
-            _stagePages.Remove(stage.Id);
+            RetirePages(stage.Id);
             Runner.Save();
             BackToBoard();
         }
@@ -957,6 +970,7 @@ public sealed class PipelinePage : UserControl
         {
             return kept.Page;
         }
+        RetirePages(stage.Id);
         if (idle)
         {
             Runner.Prepare(stage);
@@ -969,7 +983,7 @@ public sealed class PipelinePage : UserControl
             PipelineStageKind.Classify => new ClassifyPage(_main, binding),
             _ => new ValidatePage(_main, binding),
         };
-        _stagePages[stage.Id] = (page, inputs);
+        _stagePages[stage.Id] = (page, inputs, binding);
         return page;
     }
 

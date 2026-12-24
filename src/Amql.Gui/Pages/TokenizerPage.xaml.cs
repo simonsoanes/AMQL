@@ -186,6 +186,10 @@ public partial class TokenizerPage : UserControl
     /// <summary>Reads the controls into the settings. A box that does not hold a number keeps the last good value and says so in <paramref name="problems"/>.</summary>
     private void ReadForm(List<string>? problems = null)
     {
+        if (_stage is { Retired: true })
+        {
+            return;     // let go by the Pipeline page: the stage's settings are no longer this page's to write
+        }
         var f = Form;
         long Whole(TextBox box, string label, long current, bool wanted = true)
         {
@@ -1296,6 +1300,15 @@ public partial class TokenizerPage : UserControl
         try
         {
             var (result, report) = await TokenizerCommands.ApplyFreshAsync(TokenizerTools.Host, target, run, Form, data, dryRun: false, AppendOutput);
+            if (result.Ok && _stage is { } bound && bound.Stage.Runs.LastOrDefault(r => Pipeline.PipelinePlan.SameFolder(r.Directory, run)) is { } made)
+            {
+                // Put in from the stage's own page: the stage is done, as when the pipeline puts it in.
+                made.Applied = true;
+                made.Stats.RemoveAll(st => st.Name == "Put in the model");
+                made.Stats.Add(new("Put in the model", target));
+                bound.Save();
+                Pipeline.PipelineRunner.Instance.Refresh();
+            }
             if (report is not null)
             {
                 ShowApplied(target, report);

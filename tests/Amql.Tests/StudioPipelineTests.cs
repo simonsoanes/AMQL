@@ -198,7 +198,7 @@ public sealed class StudioPipelineTests : IDisposable
         var doc = NewPipeline();
         var pre = doc.Stages[3];
         string first = PipelinePlan.PrepareRun(doc, pre, Now);
-        Assert.Equal(Path.Combine(PipelineStore.StageFolder(doc, pre), "train-20261224-153000"), first);
+        Assert.Equal(Path.Combine(PipelineStore.StageFolder(doc, pre), $"train-{pre.Id}-20261224-153000"), first);
         Assert.Equal(first, pre.Train!.Form.RunDirectory);
         Assert.Equal(PipelineStore.StageFolder(doc, pre), pre.Train.RunsFolder);
         Assert.Equal(first, PipelinePlan.PrepareRun(doc, pre, Now));        // still free: the same
@@ -456,5 +456,39 @@ public sealed class StudioPipelineTests : IDisposable
         Assert.True(name.Length <= 64 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'));
         doc.Name = new string('x', 200);
         Assert.True(PipelinePlan.ServerPipelineName(doc, Now).Length <= 64);
+    }
+
+    [Fact]
+    public void Settle_AHandedOverRunIsDoneOnlyOnceItsServerPutItInTheStore()
+    {
+        var finished = new PipelineReading(PipelineStageStatus.Completed, "Finished", []) { OutputModel = "base" };
+        var handed = new PipelineStageRun { Orchestrated = "DGX-01", Status = PipelineStageStatus.Running };
+        var settled = PipelinePlan.Settle(handed, finished);
+        Assert.Equal(PipelineStageStatus.Failed, settled.Status);
+        Assert.Null(settled.OutputModel);
+        Assert.Contains("DGX-01", settled.Message);
+        handed.Baked = true;
+        Assert.Equal(PipelineStageStatus.Completed, PipelinePlan.Settle(handed, finished).Status);
+        // A Studio run is as its folder says.
+        Assert.Equal(PipelineStageStatus.Completed, PipelinePlan.Settle(new PipelineStageRun(), finished).Status);
+    }
+
+    [Fact]
+    public void Settle_ACompletedStageKeepsItWhenItsFolderCannotBeRead()
+    {
+        var done = new PipelineStageRun { Status = PipelineStageStatus.Completed, Summary = "Finished", OutputModel = "m", Stats = [new("Loss", "2.0")] };
+        var unread = new PipelineReading(PipelineStageStatus.NotStarted, "", []);
+        var settled = PipelinePlan.Settle(done, unread);
+        Assert.Equal(PipelineStageStatus.Completed, settled.Status);
+        Assert.Equal("m", settled.OutputModel);
+        Assert.NotNull(settled.Message);
+    }
+
+    [Fact]
+    public void RunNames_DifferBetweenStagesPreparedInTheSameSecond()
+    {
+        var doc = NewPipeline();
+        var (pre, fine) = (doc.Stages[3], doc.Stages[4]);
+        Assert.NotEqual(Path.GetFileName(PipelinePlan.PrepareRun(doc, pre, Now)), Path.GetFileName(PipelinePlan.PrepareRun(doc, fine, Now)));
     }
 }

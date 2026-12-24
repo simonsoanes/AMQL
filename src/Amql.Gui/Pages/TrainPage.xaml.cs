@@ -324,6 +324,10 @@ public partial class TrainPage : UserControl
     /// last good value and, when <paramref name="problems"/> is given, says so there.</summary>
     private void ReadForm(List<string>? problems = null)
     {
+        if (_stage is { Retired: true })
+        {
+            return;     // let go by the Pipeline page: the stage's settings are no longer this page's to write
+        }
         var f = Form;
         double Number(TextBox box, string label, double current, bool wanted = true)
         {

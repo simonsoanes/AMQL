@@ -147,16 +147,23 @@ public sealed partial class PipelineRunner
         {
             return;
         }
+        bool advance = false;
         foreach (var stage in doc.Stages)
         {
             // A run in the pipeline a server has: its state comes from that server, not from the folder here.
             if (stage.Latest is { } run && !IsOnScreen(stage, run.Directory) && !(run.Orchestrated is not null && doc.ServerPipeline is not null))
             {
-                PipelinePlan.Apply(run, Remembered(stage, run, PipelineReadings.Read(stage, run.Directory)), DateTime.Now);
+                bool was = stage.Completed;
+                PipelinePlan.Apply(run, PipelinePlan.Settle(run, Remembered(stage, run, PipelineReadings.Read(stage, run.Directory))), DateTime.Now);
+                advance |= !was && stage.Completed;
             }
         }
         Save();
         Raise();
+        if (advance)
+        {
+            Advance();      // a stage finished out of sight (a tokenizer put into its model from its page, say)
+        }
     }
 
     /// <summary>A remote run's mirror cannot tell a run still going from one that stopped (nor, for a run a server's
@@ -254,8 +261,22 @@ public sealed partial class PipelineRunner
             PipelinePlan.Started(stage, dir, DateTime.Now, RemoteServerName(kind));
         }
         var run = stage.Runs.Last(r => PipelinePlan.SameFolder(r.Directory, dir));
+        if (run.Status == PipelineStageStatus.Completed && !(kind == PipelineStageKind.Train && !active && Training.BakeProblem is not null))
+        {
+            // A completed run shown again (Show on the page re-follows a remote run, which may then fail to answer)
+            // stays completed: it is not run again. Only its result failing to go into the store undoes it.
+            return;
+        }
+        if (kind == PipelineStageKind.Train && run.Orchestrated is not null && TrainingRuns.ReadRemote(dir) is { Orchestrated: null })
+        {
+            run.Orchestrated = null;        // resumed from Studio: Studio puts its result into the store now
+        }
         var reading = PipelineReadings.Read(stage, dir);
-        reading = Session(kind, stage, reading);
+        reading = PipelinePlan.Settle(run, Session(kind, stage, reading));
+        if (kind == PipelineStageKind.Train && reading.Status == PipelineStageStatus.Completed && Training.BakeProblem is { } bake)
+        {
+            reading = reading with { Status = PipelineStageStatus.Failed, OutputModel = null, Message = $"It finished, but its result did not go into the store: {bake}" };
+        }
         PipelinePlan.Apply(run, reading, DateTime.Now);
         if (RemoteServerName(kind) is { } server)
         {
@@ -263,9 +284,10 @@ public sealed partial class PipelineRunner
         }
         Save();
         Raise();
-        if (before != PipelineStageStatus.Completed && stage.Completed)
+        if (before != PipelineStageStatus.Completed && stage.Completed
+            || before != PipelineStageStatus.Paused && stage.Status == PipelineStageStatus.Paused && NeedsApply(stage))
         {
-            Advance();
+            Advance();      // done, or a tokenizer made that Run all puts into its model next
         }
         else if (before == PipelineStageStatus.Running && stage.Status is PipelineStageStatus.Failed && doc.RunAll)
         {
@@ -384,8 +406,27 @@ public sealed partial class PipelineRunner
         _ = Task.Delay(TimeSpan.FromSeconds(1.5)).ContinueWith(_ => UiThread.Run(async () =>
         {
             _advancing = false;
-            if (Pipeline != doc || !doc.RunAll || Running is not null || Training.Fetching)
+            if (Pipeline != doc || !doc.RunAll || Running is not null)
             {
+                return;
+            }
+            if (Training.Fetching || Training.Baking)
+            {
+                // A finished remote run is still fetching its results or going into its server's store: the next stage
+                // (which may train what it made) waits for it, then goes on.
+                Say($"Run all waits for {Training.RemoteServerName ?? "the server"} to take the finished run's result…");
+                Advance();
+                return;
+            }
+            if (Message is { } waiting && waiting.StartsWith("Run all waits for", StringComparison.Ordinal))
+            {
+                Say(null);
+            }
+            if (PipelinePlan.Next(doc) is { Kind: PipelineStageKind.Train } after && after.Status == PipelineStageStatus.NotStarted
+                && PipelinePlan.Blockers(doc, after).Count > 0)
+            {
+                // e.g. the stage it takes its model from failed to put it into the store
+                StopRunAll($"Run all stopped: {string.Join(" ", PipelinePlan.Blockers(doc, after))}");
                 return;
             }
             if (PipelinePlan.Next(doc) is not { } next)
@@ -549,7 +590,8 @@ public sealed partial class PipelineRunner
     {
         var form = stage.Train!.Form;
         TrainingSession.ResolveClassifier(form);
-        var problems = TrainingArguments.Problems(form);
+        bool onServer = !form.IsLocal && ModelOnServer(stage);
+        var problems = TrainingArguments.Problems(form, onServer);
         if (problems.Count > 0)
         {
             return string.Join(Environment.NewLine, problems.Distinct());
@@ -577,8 +619,14 @@ public sealed partial class PipelineRunner
         {
             return $"{name} is not in {server.Label}'s model store, and the run trains from there. Send it from the stage's page (Send model…), then continue.";
         }
-        return Try(() => Training.StartRemote(form.Clone()));
+        return Try(() => Training.StartRemote(form.Clone(), onServer));
     }
+
+    /// <summary>The stage's model comes from an earlier training stage that ran on the same server: it is in that
+    /// server's store, not on this computer.</summary>
+    private static bool ModelOnServer(PipelineStage stage) =>
+        PipelineRunner.Instance.Pipeline?.Find(stage.ModelFrom) is { Kind: PipelineStageKind.Train, Train: { } source, Latest: { Server: not null } }
+        && string.Equals(source.Form.Target.Trim(), stage.Train!.Form.Target.Trim(), StringComparison.Ordinal);
 
     /// <summary>The Classify page's start: its working rules, given the chosen server and model, in the stage's run folder.</summary>
     private static void StartClassify(PipelineStage stage)
@@ -654,6 +702,18 @@ public sealed partial class PipelineRunner
         if (Running is not { } stage)
         {
             return null;
+        }
+        if (stage.Latest is not { } run || SessionDirectory(stage.Kind) is not { } shown || !PipelinePlan.SameFolder(shown, run.Directory)
+            || !SessionActive(stage.Kind))
+        {
+            return stage.Latest?.Orchestrated is not null && Pipeline?.ServerPipeline is not null
+                ? $"{stage.Title} runs in the pipeline on {OrchestratorName(Pipeline!)}: Stop run all to start no more after it, or pause it from its stage's Train page."
+                : $"The {PipelineText.KindPage(stage.Kind)} is not showing {stage.Title}'s run: open the stage, then pause it there.";
+        }
+        if (stage.Kind == PipelineStageKind.Validate && Pipeline is { RunAll: true })
+        {
+            // A validation stopped keeps its rows and counts as done: Run all must not take that as the stage finished.
+            StopRunAll($"Run all stopped: {stage.Title} was stopped, and keeps the rows it scored so far.");
         }
         return Try(() =>
         {

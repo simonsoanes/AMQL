@@ -85,6 +85,9 @@ public sealed class PipelineStageRun
     /// <summary>For a training run handed to a server's pipeline: that server's name (it starts, bakes and commits the
     /// run); null for a run Studio started.</summary>
     public string? Orchestrated { get; set; }
+
+    /// <summary>For a run handed to a server's pipeline: that server put its result into the store (the step is done).</summary>
+    public bool Baked { get; set; }
 }
 
 /// <summary>A stage: its kind, its page's settings, where its model and data come from, and its runs.</summary>

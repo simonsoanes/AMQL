@@ -226,6 +226,13 @@ public sealed partial class TrainingSession
         RequireIdle();
         if (TrainingRuns.ReadRemote(runDirectory) is { } link)
         {
+            if (link.Orchestrated is not null)
+            {
+                // A run a pipeline's server started ends that series when it pauses: resumed from here, it is Studio's,
+                // and Studio puts its result into the store when it finishes.
+                link = link with { Orchestrated = null };
+                TrainingRuns.WriteRemote(runDirectory, link);
+            }
             ResumeRemote(Path.GetFullPath(runDirectory), link);
             return;
         }
@@ -316,6 +323,8 @@ public sealed partial class TrainingSession
         _stopRequested = false;
         _link = null;
         _server = null;
+        Baking = false;
+        BakeProblem = null;
         _remoteCheckpoint = null;
         _remoteStarted = false;
         FetchStatus = null;

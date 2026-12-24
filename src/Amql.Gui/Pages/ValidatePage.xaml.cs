@@ -145,6 +145,10 @@ public partial class ValidatePage : UserControl
     /// <summary>Reads the controls into the settings; a box that holds no number says so in <paramref name="problems"/>.</summary>
     private void ReadForm(List<string>? problems = null)
     {
+        if (_stage is { Retired: true })
+        {
+            return;     // let go by the Pipeline page: the stage's settings are no longer this page's to write
+        }
         var f = Form;
         int? Whole(TextBox box, string label, int? current)
         {

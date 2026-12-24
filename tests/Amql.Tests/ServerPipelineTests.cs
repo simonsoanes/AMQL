@@ -204,6 +204,38 @@ public sealed class ServerPipelineTests
     }
 
     [Fact]
+    public async Task This_server_stopping_leaves_the_run_going_on_its_server()
+    {
+        var t = new FakeTarget();
+        t.States["run-a"] = new(["running"]);
+        var p = new PipelineSequence("p", [Step("a"), Step("b")]);
+        using var stopping = new CancellationTokenSource();
+        int asked = 0;
+        t.OnInfo = () =>
+        {
+            if (++asked == 2)
+            {
+                stopping.Cancel();
+            }
+        };
+        await p.RunAsync(_ => t, Fast, stopping.Token);
+        Assert.Equal("interrupted", p.State);
+        Assert.Equal("interrupted", p.States[0].State);
+        Assert.DoesNotContain("stop run-a", t.Calls);
+    }
+
+    [Fact]
+    public async Task A_stop_asked_before_the_series_begins_starts_nothing()
+    {
+        var t = new FakeTarget();
+        var p = new PipelineSequence("p", [Step("a")]);
+        p.Stop();
+        await p.RunAsync(_ => t, Fast);
+        Assert.Equal("stopped", p.State);
+        Assert.Empty(t.Calls);
+    }
+
+    [Fact]
     public void Steps_are_checked_when_handed_over()
     {
         List<PipelineStep> Parse(string json) => PipelineSequence.ParseSteps(JsonDocument.Parse(json).RootElement);
@@ -212,6 +244,7 @@ public sealed class ServerPipelineTests
         Assert.Equal("k", ok[0].Key);
         Assert.Equal("c", ok[0].Start["container"]!.GetValue<string>());
         Assert.Throws<ApiException>(() => Parse("""{"steps":[]}"""));
+        Assert.Throws<ApiException>(() => Parse("""{"steps":[1]}"""));
         Assert.Throws<ApiException>(() => Parse("""{"steps":[{"id":"s1","url":"ftp://a","run":"r1","start":{}}]}"""));
         Assert.Throws<ApiException>(() => Parse("""{"steps":[{"id":"s1","url":"http://a","run":"../x","start":{}}]}"""));
         Assert.Throws<ApiException>(() => Parse("""{"steps":[{"id":"s1","url":"http://a","run":"r1","start":{},"result":"new"}]}"""));

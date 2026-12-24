@@ -76,6 +76,30 @@ public static class PipelinePlan
         _ => form.Container.Trim() is { Length: > 0 } c ? c : null,
     };
 
+    /// <summary>
+    /// What a run's folder or session says, checked against what only the pipeline knows: a run handed to a server's
+    /// pipeline that its server did not put into the store (it failed to, or stopped following it) is not done, however
+    /// it finished; a stage already completed keeps that when its folder can no longer be read.
+    /// </summary>
+    public static PipelineReading Settle(PipelineStageRun run, PipelineReading reading)
+    {
+        if (run.Orchestrated is not null && !run.Baked && reading.Status == PipelineStageStatus.Completed)
+        {
+            return reading with
+            {
+                Status = PipelineStageStatus.Failed, OutputModel = null,
+                Message = $"It finished on its server, but the pipeline's server ({run.Orchestrated}) did not put its result into the store. " +
+                          "Put it there from the Train page (Put in the model), or run the stage again.",
+            };
+        }
+        if (run.Status == PipelineStageStatus.Completed && reading.Status == PipelineStageStatus.NotStarted)
+        {
+            return reading with { Status = PipelineStageStatus.Completed, Summary = run.Summary, Stats = run.Stats, OutputModel = run.OutputModel,
+                Message = "Its run folder cannot be read now; it is shown as it was last seen." };
+        }
+        return reading;
+    }
+
     /// <summary>A step of the pipeline's server read as its stage's run.</summary>
     public static PipelineReading ServerStep(ServerPipelineStep step, PipelineStageRun run, string orchestrator)
     {
@@ -178,8 +202,11 @@ public static class PipelinePlan
                 case PipelineStageKind.Tokenizer:
                     stage.Tokenizer!.Form.Container = model;
                     break;
+                case PipelineStageKind.Validate when !stage.Validate!.Form.IsLocal:
+                    stage.Validate.Form.RemoteContainer = RemoteTraining.ContainerName(model);     // a server scores its store's container
+                    break;
                 case PipelineStageKind.Validate:
-                    stage.Validate!.Form.Container = model;
+                    stage.Validate.Form.Container = model;
                     break;
             }
         }
@@ -212,7 +239,9 @@ public static class PipelinePlan
     {
         stage.EnsureSettings();
         string folder = PipelineStore.StageFolder(doc, stage);
-        string stem = stage.Kind.ToString().ToLowerInvariant() + "-" + now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        // The stage's id in the name: a server's runs share one namespace, and two stages prepared in the same second
+        // (a series handed over together) must not send their data to the same run there.
+        string stem = stage.Kind.ToString().ToLowerInvariant() + "-" + stage.Id + "-" + now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
         string Fresh(string current)
         {
             string name = current.Length > 0 ? Path.GetFileName(current.TrimEnd('/', '\\')) : "";
