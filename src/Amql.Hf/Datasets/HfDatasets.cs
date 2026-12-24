@@ -266,8 +266,36 @@ public static class HfDatasets
         }
     }
 
-    /// <summary>The token sent to the Hub (<see cref="HfDownloader.ResolveToken"/>); null for none.</summary>
-    public static string? Token() => HfDownloader.ResolveToken();
+    private static readonly AsyncLocal<string?> s_token = new();
+
+    /// <summary>The token sent to the Hub: the one <see cref="UseToken"/> set for this flow of work, else this machine's
+    /// (<see cref="HfDownloader.ResolveToken"/>); null for none.</summary>
+    public static string? Token() => s_token.Value ?? HfDownloader.ResolveToken();
+
+    /// <summary>
+    /// Sends <paramref name="token"/> to the Hub, in place of this machine's, for the work done until the result is
+    /// disposed (this async flow and the tasks it starts): how a server looks up a dataset with the token a client sent.
+    /// The token is held in memory only. Null or empty changes nothing.
+    /// </summary>
+    public static IDisposable UseToken(string? token)
+    {
+        string? before = s_token.Value;
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            s_token.Value = token.Trim();
+        }
+        return new Restore(() => s_token.Value = before);
+    }
+
+    private sealed class Restore(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+
+    /// <summary>What resolutions are cached under: the spec, and which token read it (a gated dataset one token can
+    /// read is not answered from the cache to another).</summary>
+    private static string CacheKey(string spec) =>
+        Token() is { } t ? spec + "\n" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(t)))[..16] : spec;
 
     /// <summary>Whether a text names a dataset (or one file of one) rather than a local path.</summary>
     public static bool IsDataset(string? input) => HfDatasetRef.TryParse(input) is not null;
@@ -286,7 +314,7 @@ public static class HfDatasets
             var file = new HfDataFile(r.Repo, r.Revision, p, Sizes.TryGetValue($"{HfDatasetRef.Scheme}{r.Repo}@{r.Revision}/{p}", out long known) ? known : -1);
             return new HfResolution { Ref = r, Files = [file] };
         }
-        string key = r.Spec;
+        string key = CacheKey(r.Spec);
         if (Resolved.TryGetValue(key, out var cached))
         {
             return cached;
@@ -767,9 +795,9 @@ public static class HfDatasets
 
     internal static void RememberSize(HfDataFile f, long size) => Sizes[f.Id] = size;
 
-    internal static bool TryRedirect(string url, out string target) => Redirects.TryGetValue(url, out target!);
+    internal static bool TryRedirect(string url, out string target) => Redirects.TryGetValue(CacheKey(url), out target!);
 
-    internal static void Redirected(string url, string target) => Redirects[url] = target;
+    internal static void Redirected(string url, string target) => Redirects[CacheKey(url)] = target;
 
-    internal static void ForgetRedirect(string url) => Redirects.TryRemove(url, out _);
+    internal static void ForgetRedirect(string url) => Redirects.TryRemove(CacheKey(url), out _);
 }

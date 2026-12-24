@@ -384,7 +384,7 @@ over what a served model runs **now**, and records that model's state fingerprin
 | Route | Does |
 |---|---|
 | `PUT /amql/adapter-runs/{name}/input/{file}` | streams an input file (a plain name); answers `{bytes, sha256}`; 409 while the run goes |
-| `POST /amql/adapter-runs/{name}` | starts it (bodies below): 201 with its state; 409 `run_exists` once it has run (delete it to run again) |
+| `POST /amql/adapter-runs/{name}` | starts it (bodies below): 201 with its state; 409 `run_exists` once it has run (delete it to run again). `data`, `eval`, `anchors`, `cases` and `silence` may name a Hugging Face dataset (`hf://datasets/…`, read with `hfToken` when sent) in place of an input file ([hf-datasets.md](hf-datasets.md), "On a server") |
 | `GET /amql/adapter-runs[/{name}]` | `{name, kind, state, step, total_steps, message, started, finished, over, over_fingerprint}`; `state` is `running`, `finished`, `failed`, `stopped`, `interrupted` (the server restarted meanwhile) or `new` |
 | `GET /amql/adapter-runs/{name}/log?from=N`, `/output?from=N` | as training runs: the run's JSONL log from a byte, the child's console lines from a line |
 | `POST /amql/adapter-runs/{name}/stop` | kills it (`stopped`); 409 `not_running` |

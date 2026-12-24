@@ -247,19 +247,20 @@ const pages = {
           <label>Name</label><input id="rname" placeholder="Spark 1">
           <label>Address</label><input id="rurl" placeholder="http://10.0.0.2:8000">
           <label>API key</label><input id="rkey" type="password" autocomplete="off" placeholder="its --api-key; empty keeps the saved one">
-          <label></label><label><input type="checkbox" id="rclear"> Forget the saved key</label></div>
+          <label></label><label><input type="checkbox" id="rclear"> Forget the saved key</label>
+          <label></label><label title="For gated and private datasets: this computer's token (HF_TOKEN, or huggingface-cli login) goes with a run that streams one; the server holds it in memory for that run only."><input type="checkbox" id="rhf"> Send my Hugging Face token with runs that stream a dataset</label></div>
           <div class="row" style="margin-top:8px"><button class="b" id="rtest">Test</button><button class="b primary" id="rsave">Save</button><button class="b" id="rcancel">Cancel</button><span id="rmsg"></span></div></div></div>
       <div id="detail"></div>`;
     let editing = null;
     const msg = (el, text, ok) => { el.className = ok === false ? 'err' : 'muted'; el.textContent = text; };
     function edit(r) {
       editing = r; $('#editor', m).hidden = false;
-      $('#rname', m).value = r?.name ?? ''; $('#rurl', m).value = r?.url ?? ''; $('#rkey', m).value = ''; $('#rclear', m).checked = false;
+      $('#rname', m).value = r?.name ?? ''; $('#rurl', m).value = r?.url ?? ''; $('#rkey', m).value = ''; $('#rclear', m).checked = false; $('#rhf', m).checked = !!r?.sendHfToken;
       $('#rclear', m).parentElement.hidden = !r?.hasKey; $('#rmsg', m).textContent = '';
     }
     $('#addbtn', m).onclick = () => edit(null);
     $('#rcancel', m).onclick = () => { $('#editor', m).hidden = true; };
-    const form = () => ({ id: editing?.id, name: $('#rname', m).value, url: $('#rurl', m).value, key: $('#rkey', m).value, clearKey: $('#rclear', m).checked });
+    const form = () => ({ id: editing?.id, name: $('#rname', m).value, url: $('#rurl', m).value, key: $('#rkey', m).value, clearKey: $('#rclear', m).checked, sendHfToken: $('#rhf', m).checked });
     $('#rtest', m).onclick = async () => { msg($('#rmsg', m), 'Checking…'); try { const c = await api('remotes/check', form()); msg($('#rmsg', m), c.message, c.reachable && c.manageable); } catch (e) { msg($('#rmsg', m), e.message, false); } };
     $('#rsave', m).onclick = async () => { try { const r = await api('remotes/save', form()); $('#editor', m).hidden = true; sel = r.id; await list(); open(sel); } catch (e) { msg($('#rmsg', m), e.message, false); } };
     let remotes = [];

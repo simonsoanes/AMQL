@@ -47,7 +47,10 @@ public sealed partial class TrainingSession
         {
             ServerName = server.Label, Container = containerName, Tp = tp, Dp = dp, Result = settings.Result,
             NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
+            Datasets = settings.DataList.Append(settings.EvalFile.Trim()).Any(Amql.Hf.Datasets.DataFiles.IsRemote),
         };
+        // The token goes only with a run that streams a dataset, and only to a server set to receive it.
+        string? hubToken = link.Datasets ? server.HubToken : null;
         TrainingRuns.WriteRemote(run, link);
         RecordStart(settings);
 
@@ -73,7 +76,7 @@ public sealed partial class TrainingSession
                     {
                         // The server streams a dataset from the Hub itself: its name goes, not its data.
                         Say(generation, $"Naming {data[i]} to {server.Label} (it streams the dataset from the Hub)…");
-                        var named = await client.PutTrainingDatasetAsync(name, "data", data[i], kill.Token, index: i);
+                        var named = await client.PutTrainingDatasetAsync(name, "data", data[i], kill.Token, index: i, hfToken: hubToken);
                         if (!named.Ok)
                         {
                             Fail(generation, $"{server.Label} cannot read the dataset {data[i]}: {named.Error}" + Hint(named));
@@ -93,7 +96,7 @@ public sealed partial class TrainingSession
                 }
                 if (eval.Length > 0 && Amql.Hf.Datasets.DataFiles.IsRemote(eval))
                 {
-                    var named = await client.PutTrainingDatasetAsync(name, "eval", eval, kill.Token);
+                    var named = await client.PutTrainingDatasetAsync(name, "eval", eval, kill.Token, hfToken: hubToken);
                     if (!named.Ok)
                     {
                         Fail(generation, $"{server.Label} cannot read the held-out dataset {eval}: {named.Error}" + Hint(named));
@@ -133,7 +136,7 @@ public sealed partial class TrainingSession
                         }
                     }
                 }
-                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona, dp);
+                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona, dp, hubToken);
                 if (!started.Ok)
                 {
                     Fail(generation, $"{server.Label} did not start the run: {started.Error}" + Hint(started));
@@ -207,7 +210,7 @@ public sealed partial class TrainingSession
             var client = server.Client;
             try
             {
-                var resumed = await client.ResumeTrainingAsync(link.Run, link.Tp, kill.Token, link.Dp);
+                var resumed = await client.ResumeTrainingAsync(link.Run, link.Tp, kill.Token, link.Dp, link.Datasets ? server.HubToken : null);
                 if (!resumed.Ok)
                 {
                     Fail(generation, $"{server.Label} did not resume the run: {resumed.Error}" + Hint(resumed));
@@ -559,7 +562,7 @@ public sealed partial class TrainingSession
 
     private static string Hint<T>(ApiResult<T> r) => r.Code switch
     {
-        "dataset_unreadable" => " The server reads the Hub with its own token: for a gated or private dataset set HF_TOKEN where the server runs.",
+        "dataset_unreadable" => " For a gated or private dataset, turn on \"Send my Hugging Face token\" for the server (Remote server, Edit), with your token set on this computer, or set HF_TOKEN where the server runs.",
         _ when r.RouteMissing && typeof(T) == typeof(StoredDataset) => " The server's version cannot stream datasets: update it.",
         "no_training" => " The server was started with --no-train.",
         "training_busy" => " The server trains one run at a time: wait for its run, or pause it.",

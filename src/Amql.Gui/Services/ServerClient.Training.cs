@@ -13,6 +13,9 @@ public sealed partial class ServerClient
 {
     private static readonly TimeSpan FileTimeout = TimeSpan.FromHours(6);
 
+    // The server asks the Hub before it answers a dataset route.
+    private static readonly TimeSpan DatasetTimeout = TimeSpan.FromMinutes(2);
+
     /// <summary><c>GET /amql/training</c>: whether the server trains (<c>--train-runs</c>), its amql-cli and its runs.</summary>
     public async Task<ApiResult<TrainingServer>> GetTrainingAsync(CancellationToken cancel = default)
     {
@@ -66,14 +69,22 @@ public sealed partial class ServerClient
     /// <summary><c>PUT /amql/training/runs/{name}/dataset/{data|eval}?index=N</c>: a Hugging Face dataset in place of a data
     /// file. Nothing is uploaded: the server looks the dataset up with its own token, keeps its files pinned to the commit
     /// it found, and the trainer streams them from the Hub, so the data takes no disk on the server.</summary>
-    public async Task<ApiResult<StoredDataset>> PutTrainingDatasetAsync(string run, string kind, string dataset, CancellationToken cancel = default, int index = 0)
+    public async Task<ApiResult<StoredDataset>> PutTrainingDatasetAsync(string run, string kind, string dataset, CancellationToken cancel = default, int index = 0,
+        string? hfToken = null)
     {
-        var r = await SendJsonAsync(HttpMethod.Put, $"{RunPath(run)}/dataset/{kind}?index={index}", new JsonObject { ["dataset"] = dataset }, ReadTimeout, cancel);
-        return r.Map(n =>
+        var r = await SendJsonAsync(HttpMethod.Put, $"{RunPath(run)}/dataset/{kind}?index={index}", DatasetBody(dataset, hfToken), DatasetTimeout, cancel);
+        return r.Map(n => StoredDataset.From(n, dataset));
+    }
+
+    /// <summary>A dataset route's body: the dataset, and the Hugging Face token to read it with when one is sent.</summary>
+    internal static JsonObject DatasetBody(string dataset, string? hfToken)
+    {
+        var body = new JsonObject { ["dataset"] = dataset };
+        if (hfToken is { Length: > 0 })
         {
-            var o = n as JsonObject ?? new JsonObject();
-            return new StoredDataset(Str(o, "dataset") ?? dataset, Str(o, "commit") ?? "", (int)(ClusterJson.Long(o, "files") ?? 0), ClusterJson.Long(o, "bytes") ?? 0);
-        });
+            body["hfToken"] = hfToken;
+        }
+        return body;
     }
 
     /// <summary><c>PUT /amql/training/runs/{name}/persona/{path}</c>: one file of the persona spec's folder (the spec, its
@@ -118,13 +129,17 @@ public sealed partial class ServerClient
 
     /// <summary><c>POST /amql/training/runs/{name}</c>: starts a run of the store's <paramref name="container"/>.</summary>
     public async Task<ApiResult<RemoteTrainingRun>> StartTrainingAsync(string run, string container, IEnumerable<string> arguments,
-        JsonObject? tp, CancellationToken cancel = default, bool persona = false, JsonObject? dp = null)
+        JsonObject? tp, CancellationToken cancel = default, bool persona = false, JsonObject? dp = null, string? hfToken = null)
     {
         var body = new JsonObject
         {
             ["container"] = container,
             ["arguments"] = new JsonArray(arguments.Select(a => (JsonNode?)a).ToArray()),
         };
+        if (hfToken is { Length: > 0 })
+        {
+            body["hfToken"] = hfToken;   // the run's child reads its datasets with it (its environment only)
+        }
         if (persona)
         {
             body["persona"] = true;     // run with the persona spec sent under persona/ (none is taken otherwise)
@@ -142,9 +157,14 @@ public sealed partial class ServerClient
     }
 
     /// <summary><c>POST …/resume</c>: continues the run from its latest checkpoint on the server.</summary>
-    public async Task<ApiResult<RemoteTrainingRun>> ResumeTrainingAsync(string run, JsonObject? tp, CancellationToken cancel = default, JsonObject? dp = null)
+    public async Task<ApiResult<RemoteTrainingRun>> ResumeTrainingAsync(string run, JsonObject? tp, CancellationToken cancel = default, JsonObject? dp = null,
+        string? hfToken = null)
     {
         var body = new JsonObject();
+        if (hfToken is { Length: > 0 })
+        {
+            body["hfToken"] = hfToken;
+        }
         if (tp is not null)
         {
             body["tp"] = tp.DeepClone();
@@ -312,7 +332,14 @@ public sealed record TrainingServer(bool Enabled, string? Cli, IReadOnlyList<Rem
 public sealed record StoredData(long Bytes, string Sha256);
 
 /// <summary>A dataset a server will stream for a run: its name, the commit its files are pinned to, how many and how large.</summary>
-public sealed record StoredDataset(string Dataset, string Commit, int Files, long Bytes);
+public sealed record StoredDataset(string Dataset, string Commit, int Files, long Bytes)
+{
+    internal static StoredDataset From(JsonNode? n, string dataset)
+    {
+        var o = n as JsonObject ?? new JsonObject();
+        return new StoredDataset((string?)o["dataset"] ?? dataset, (string?)o["commit"] ?? "", (int)(ClusterJson.Long(o, "files") ?? 0), ClusterJson.Long(o, "bytes") ?? 0);
+    }
+}
 
 /// <summary>A run as the server reports it (RunInfo).</summary>
 /// <param name="State">starting, running, pausing, paused, finished, failed, stopped or interrupted.</param>

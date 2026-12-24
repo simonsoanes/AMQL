@@ -142,6 +142,8 @@
                                 ToolTip="persona bake: the persona point written into the weights in closed form, as a patch"/>
                         <Button x:Name="FlagButton" Content="Flag data…" Click="OnFlag" Padding="12,5" Margin="0,0,8,8"
                                 ToolTip="persona flag: score a data file's rows by projection, as columns a classify rules file can sort on"/>
+                        <Button x:Name="FlagDatasetButton" Content="Flag a dataset…" Click="OnFlagDataset" Padding="12,5" Margin="0,0,8,8"
+                                ToolTip="persona flag on a Hugging Face dataset, streamed from the Hub as it is scored (on a server, by the server): nothing of it is downloaded or kept, only the flagged rows"/>
                         <Button x:Name="GenerateButton" Content="Generate data" Click="OnGenerate" Padding="12,5" Margin="0,0,8,8"
                                 ToolTip="persona generate: the steered base's replies, judged and filtered, as training data (here)"/>
                         <Button x:Name="CheckButton" Content="Check with the judge" Click="OnCheckJudge" Padding="12,5" Margin="0,0,8,8"

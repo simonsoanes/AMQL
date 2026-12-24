@@ -130,13 +130,16 @@ data page v2, no dictionary, and delta and byte-stream-split encodings. Every ro
 
 ## On a server
 
-A training run on a remote amql-server (docs/remote-training.md) streams a dataset from the Hub itself,
-so the data takes no disk on the server and nothing goes through the client:
+Training, adapter and persona flag runs on a remote amql-server stream a dataset from the Hub
+themselves, so the data takes no disk on the server and nothing goes through the client. Nobody has to
+log in to the server's machine or container: the client can send its own token with the run.
+
+### Training (`/amql/training`, docs/remote-training.md)
 
 - The client names the dataset: `PUT /amql/training/runs/{name}/dataset/{data|eval}?index=N` with
-  `{ "dataset": "hf://datasets/owner/name…" }` (or the huggingface.co address).
-- The server looks it up then, with **its own** token (`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or the
-  `huggingface-cli` token where the server runs; a client's token never travels). A dataset it cannot
+  `{ "dataset": "hf://datasets/owner/name…", "hfToken"? }` (or the huggingface.co address).
+- The server looks it up then, with the client's `hfToken` when one is sent, else its own (`HF_TOKEN`,
+  `HUGGING_FACE_HUB_TOKEN` or the `huggingface-cli` token where the server runs). A dataset it cannot
   read is refused at once with 400 `dataset_unreadable`.
 - It writes `<run>/input/<data|eval>[-N].hf`: the dataset's files pinned to the commit it found, one a
   line. That is all it stores. Naming a dataset replaces a file uploaded at that place, and the other
@@ -146,9 +149,42 @@ so the data takes no disk on the server and nothing goes through the client:
   commit. A `.hf` line that is not a pinned dataset file is refused, so the reference can never name a
   path on the server.
 - Answer: `{ dataset, commit, files, bytes, config, splits }`.
+- The start and the resume take `hfToken` too: the trainer reads the Hub with it.
 
-Studio does this for every `hf://` entry of a remote run's data and held-out lists: it shows "streamed
-by the server, not stored" with the commit and size, and uploads the local files beside them as before.
+### Persona flag (`/amql/persona-runs`)
+
+`PUT /amql/persona-runs/{name}/dataset` with `{ dataset, hfToken? }` names flag's data in place of
+uploading `input/data.jsonl`: looked up the same way, kept as `input/data.hf`. The start passes the first
+pinned file in the data's place and the rest as `--data`; `persona flag` scores them all into one
+`flagged.jsonl`, streaming each. (`amql-cli persona flag` takes a dataset, and `--data` for more inputs,
+on any computer.) The start's `hfToken` reaches the run.
+
+### Adapter runs (`/amql/adapter-runs`)
+
+In the start's body, `data`, `eval`, `anchors`, `cases` and `silence` may each name a dataset
+(`hf://datasets/…`) in place of an uploaded input file; `hfToken` reads a gated or private one. Its JSONL
+lines or Parquet rows are streamed from the Hub straight into the run's rendering (each prompt written
+with the served model's template), which is what the run trains on: the dataset itself is neither
+uploaded nor kept, only the rendered examples the run needs, as for an uploaded file.
+
+### The token
+
+`hfToken` in a body is one word of at most 4096 characters. The server holds it in memory for that
+request: a lookup reads with it there (scoped to the request, never the server's own environment, and a
+gated resolution is never answered from the cache to another token), and a run's child gets it as
+`HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` in its environment only, never its command line. It is written
+to no file of the run (`run.json`, `request.json`, the adapter spec, `.hf` references) and in no answer
+or log. A server reached over plain http carries it in clear: use https or a trusted network.
+
+### Studio
+
+Studio names every `hf://` entry of a remote training run's data and held-out lists, and the dataset of
+**Flag a dataset…** on the Persona page, instead of uploading it; it shows "streamed by the server, not
+stored" with the commit and size, and uploads the local files beside them as before. A remote server's
+settings (Connect to remote server, or its Edit; the web UI's Remote servers too) have **Send my Hugging
+Face token with runs that stream a dataset**, off by default. When it is on, a run that streams a dataset
+carries this computer's token (`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or the `huggingface-cli login`), on
+its dataset routes, its start and its resume; a run without a dataset never does.
 
 ## Studio
 
@@ -176,7 +212,6 @@ groups and finishes in 2.3 s.
 
 ## Not built
 
-- Adapter runs (`/amql/adapter-runs`) and persona runs on a server take uploaded files only.
 - Arrow IPC files and WebDataset tar shards. A dataset of those is read from the Parquet export when the
   Hub has one.
 - Parquet's page index and statistics are not used to skip within a row group. An encrypted Parquet file is

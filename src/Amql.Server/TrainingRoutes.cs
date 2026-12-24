@@ -215,21 +215,7 @@ internal static partial class TrainingRoutes
             using var doc = await ManagementRoutes.Body(ctx, required: true);
             string text = Text(doc!.RootElement, "dataset") ?? throw new ApiException(400,
                 "'dataset' names a Hugging Face dataset: hf://datasets/owner/name[@rev][/files][?config=…&split=…]", code: "invalid_argument", param: "dataset");
-            var dataset = Amql.Hf.Datasets.HfDatasetRef.TryParse(text) ?? throw new ApiException(400,
-                $"'{text}' is not a Hugging Face dataset: hf://datasets/owner/name… or its huggingface.co address", code: "invalid_argument", param: "dataset");
-            Amql.Hf.Datasets.HfResolution resolved;
-            try
-            {
-                resolved = await Task.Run(() => Amql.Hf.Datasets.HfDatasets.Resolve(dataset.Spec, ctx.RequestAborted), ctx.RequestAborted);
-            }
-            catch (Amql.Hf.Datasets.HfDatasetException e)
-            {
-                throw new ApiException(400, $"this server cannot read the dataset: {e.Message}", code: "dataset_unreadable", param: "dataset");
-            }
-            if (resolved.Files.Count == 0)
-            {
-                throw new ApiException(400, $"{dataset.Spec} has no data files for this choice", code: "dataset_unreadable", param: "dataset");
-            }
+            var resolved = await ResolveDataset(doc.RootElement, text, ctx.RequestAborted);
             string input = Path.Combine(dir, InputFolder);
             Directory.CreateDirectory(input);
             string stem = DataStem(which, index);
@@ -239,15 +225,7 @@ internal static partial class TrainingRoutes
             }
             // The files pinned to the commit looked up: the run reads exactly what was answered here.
             File.WriteAllLines(Path.Combine(input, stem + DatasetExtension), resolved.Files.Select(f => f.Id));
-            return Results.Json(new JsonObject
-            {
-                ["dataset"] = dataset.Spec,
-                ["commit"] = resolved.Files[0].Commit,
-                ["files"] = resolved.Files.Count,
-                ["bytes"] = resolved.Files.Sum(f => Math.Max(0, f.Size)),
-                ["config"] = resolved.Config,
-                ["splits"] = new JsonArray(resolved.Splits.Select(x => (JsonNode)x).ToArray()),
-            }, Json);
+            return Results.Json(DatasetAnswer(resolved), Json);
         });
 
         app.MapPut("/amql/training/runs/{name}/persona/{**path}", async (HttpContext ctx, string name, string path) =>
@@ -270,6 +248,7 @@ internal static partial class TrainingRoutes
             string container = ContainerPath(settings, containerName);
             var extra = CheckArguments(body);
             var (tp, key, nodes) = NodeArguments(body, registry);
+            var hub = HubEnvironment(body);
             if (File.Exists(Path.Combine(dir, LogFile)) || File.Exists(Path.Combine(dir, LatestFile)))
             {
                 throw new ApiException(409, $"run '{name}' has already trained: resume it, or delete it first", code: "run_exists");
@@ -312,7 +291,7 @@ internal static partial class TrainingRoutes
                     // The trainer reads the spec's files: held inside the run, as persona runs are.
                     args.InsertRange(2 + 2 * dataArgs, [.. persona, "--confine", dir]);
                 }
-                trainer.Start(name, dir, containerName, args, key, nodes);
+                trainer.Start(name, dir, containerName, args, key, nodes, hub);
                 return true;
             });
             return Results.Json(trainer.Info(name, dir), Json);
@@ -358,7 +337,7 @@ internal static partial class TrainingRoutes
             var args = new List<string> { "train", container, "--out", dir, "--resume", "--patch-only" };
             args.AddRange(extra);
             args.AddRange(tp);
-            trainer.Start(name, dir, containerName, args, key, nodes);
+            trainer.Start(name, dir, containerName, args, key, nodes, doc is null ? null : HubEnvironment(body));
             return Results.Json(trainer.Info(name, dir), Json);
         });
 
@@ -686,6 +665,79 @@ internal static partial class TrainingRoutes
         }
         return lines;
     }
+
+    /// <summary>
+    /// The client's Hugging Face token (<c>hfToken</c> in the body), for the datasets a run streams: null when none was
+    /// sent (the server's own then reads, if it has one). Like the judge's key it is held in memory only: it reaches the
+    /// run's child in <c>HF_TOKEN</c>, never its command line, a file of the run or an answer.
+    /// </summary>
+    internal static string? HubToken(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("hfToken", out var v) || v.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+        string? token = v.ValueKind == JsonValueKind.String ? v.GetString()?.Trim() : null;
+        if (token is null || token.Length > 4096 || token.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)))
+        {
+            throw new ApiException(400, "'hfToken' is a Hugging Face token: one word of text", code: "invalid_argument", param: "hfToken");
+        }
+        return token.Length == 0 ? null : token;
+    }
+
+    /// <summary>The child's environment for the client's token (<see cref="HubToken"/>): HF_TOKEN in place of the
+    /// server's own, and HUGGING_FACE_HUB_TOKEN with it, so neither of the server's is read in its place.</summary>
+    internal static Dictionary<string, string>? HubEnvironment(JsonElement body, Dictionary<string, string>? more = null)
+    {
+        if (HubToken(body) is not { } token)
+        {
+            return more;
+        }
+        var env = more ?? new Dictionary<string, string>();
+        env["HF_TOKEN"] = token;
+        env["HUGGING_FACE_HUB_TOKEN"] = token;
+        return env;
+    }
+
+    /// <summary>
+    /// Looks up a dataset a client named, with the client's token (<see cref="HubToken"/>) or else the server's: its
+    /// files pinned to the commit found. 400 <c>invalid_argument</c> for what is not a dataset, <c>dataset_unreadable</c>
+    /// for one the Hub does not let this server read.
+    /// </summary>
+    internal static async Task<Amql.Hf.Datasets.HfResolution> ResolveDataset(JsonElement body, string text, CancellationToken cancel, string param = "dataset")
+    {
+        var dataset = Amql.Hf.Datasets.HfDatasetRef.TryParse(text) ?? throw new ApiException(400,
+            $"'{text}' is not a Hugging Face dataset: hf://datasets/owner/name… or its huggingface.co address", code: "invalid_argument", param: param);
+        Amql.Hf.Datasets.HfResolution resolved;
+        try
+        {
+            using (Amql.Hf.Datasets.HfDatasets.UseToken(HubToken(body)))
+            {
+                resolved = await Task.Run(() => Amql.Hf.Datasets.HfDatasets.Resolve(dataset.Spec, cancel), cancel);
+            }
+        }
+        catch (Amql.Hf.Datasets.HfDatasetException e)
+        {
+            string whose = HubToken(body) is null ? "this server" : "the token sent";
+            throw new ApiException(400, $"{whose} cannot read the dataset: {e.Message}", code: "dataset_unreadable", param: param);
+        }
+        if (resolved.Files.Count == 0)
+        {
+            throw new ApiException(400, $"{dataset.Spec} has no data files for this choice", code: "dataset_unreadable", param: param);
+        }
+        return resolved;
+    }
+
+    /// <summary>What a dataset route answers: the dataset, the commit its files are pinned to, how many and how large.</summary>
+    internal static JsonObject DatasetAnswer(Amql.Hf.Datasets.HfResolution resolved) => new()
+    {
+        ["dataset"] = resolved.Ref.Spec,
+        ["commit"] = resolved.Files[0].Commit,
+        ["files"] = resolved.Files.Count,
+        ["bytes"] = resolved.Files.Sum(f => Math.Max(0, f.Size)),
+        ["config"] = resolved.Config,
+        ["splits"] = new JsonArray(resolved.Splits.Select(x => (JsonNode)x).ToArray()),
+    };
 
     /// <summary>A data file's place: <c>?index=N</c> (0-based, in training order); the held-out data is one.</summary>
     private static int DataIndex(HttpContext ctx, string which)

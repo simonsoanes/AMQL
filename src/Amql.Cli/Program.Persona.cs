@@ -62,7 +62,7 @@ internal static partial class Program
             }
             foreach (string option in PersonaPathOptions)
             {
-                if (OptionValue(args, option) is { } path)
+                foreach (string path in RepeatedValues(args, option))
                 {
                     PersonaConfined(path, option);
                 }
@@ -78,7 +78,8 @@ internal static partial class Program
     /// <summary>Under --confine, refuses <paramref name="path"/> unless it lies inside the folder; returns it as given.</summary>
     private static string PersonaConfined(string path, string what)
     {
-        if (_personaConfine is { } root && !PersonaPaths.IsInside(root, path))
+        // A Hugging Face dataset is read from the Hub, never from this machine's files: no path to keep inside.
+        if (_personaConfine is { } root && !Amql.Hf.Datasets.DataFiles.IsRemote(path) && !PersonaPaths.IsInside(root, path))
         {
             throw new CliException($"{what} ({path}) is outside --confine {root}");
         }

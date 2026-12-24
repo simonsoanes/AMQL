@@ -904,7 +904,7 @@ public partial class PersonaPage : UserControl
     {
         bool running = Session.Running;
         StopButton.IsEnabled = running;
-        foreach (var b in new[] { ExtractButton, MeasureButton, BakeButton, FlagButton, GenerateButton, CheckButton, ProfileButton, FromProfileButton })
+        foreach (var b in new[] { ExtractButton, MeasureButton, BakeButton, FlagButton, FlagDatasetButton, GenerateButton, CheckButton, ProfileButton, FromProfileButton })
         {
             b.IsEnabled = !running;
         }
@@ -1038,6 +1038,27 @@ public partial class PersonaPage : UserControl
         string output = Path.Combine(Path.GetDirectoryName(dialog.FileName)!, Path.GetFileNameWithoutExtension(dialog.FileName.Replace(".gz", "")) + ".flagged.jsonl");
         await RunAsync(PersonaCommands.Flag(dialog.FileName, _editor.Path!, Saved.Model, output), "Flag", data: dialog.FileName,
             fetchInto: Path.GetDirectoryName(output));
+    }
+
+    private async void OnFlagDataset(object sender, RoutedEventArgs e)
+    {
+        if (!Ready())
+        {
+            return;
+        }
+        string? last = Amql.Hf.Datasets.DataFiles.IsRemote(Saved.FlagData) ? Saved.FlagData : null;
+        var dialog = new Dialogs.HfDatasetDialog("to flag", last) { Owner = Window.GetWindow(this) };
+        if (dialog.ShowDialog() != true || dialog.Spec is not { } spec)
+        {
+            return;
+        }
+        Saved.FlagData = spec;
+        AppSettings.Current.Save();
+        // A dataset has no folder here: the flagged rows go beside the spec.
+        string folder = PersonaCommands.SpecFolder(_editor.Path!, _editor.Spec.Name);
+        Directory.CreateDirectory(folder);
+        string output = Path.Combine(folder, Amql.Hf.Datasets.DataFiles.Stem(spec) + ".flagged.jsonl");
+        await RunAsync(PersonaCommands.Flag(spec, _editor.Path!, Saved.Model, output), "Flag", data: spec, fetchInto: folder);
     }
 
     private async void OnExtract(object sender, RoutedEventArgs e)

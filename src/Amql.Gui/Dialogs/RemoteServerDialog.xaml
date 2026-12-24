@@ -15,6 +15,7 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
         <TextBlock Grid.Row="0" Text="Name" Style="{StaticResource FieldLabel}" Margin="0,6,12,6"/>
@@ -28,12 +29,16 @@
         <PasswordBox Grid.Row="2" Grid.Column="1" x:Name="KeyBox" Margin="0,3"
                      ToolTip="The server's --api-key. It is saved protected with Windows DPAPI for your account, never in clear."/>
 
-        <TextBlock Grid.Row="3" Grid.ColumnSpan="2" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,8,0,0"
+        <CheckBox Grid.Row="3" Grid.Column="1" x:Name="HfTokenBox" Margin="0,6,0,0"
+                  Content="Send my Hugging Face token with runs that stream a dataset"
+                  ToolTip="For gated and private datasets: the token set on this computer (HF_TOKEN, or huggingface-cli login) goes with a training, adapter or persona run that streams a Hugging Face dataset, so the server reads it as you can with no token set where it runs. The server holds it in memory for that run only and never writes it down. Use https or a trusted network."/>
+
+        <TextBlock Grid.Row="4" Grid.ColumnSpan="2" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,8,0,0"
                    Text="An amql-server already running on another machine. It must listen on the network (--urls http://0.0.0.0:8000) and have an API key (--api-key) to be changed from here; give it --model-store &lt;folder&gt; to send models to it. This machine's own server is not affected."/>
 
-        <TextBlock Grid.Row="4" Grid.ColumnSpan="2" x:Name="CheckText" TextWrapping="Wrap" Margin="0,8,0,0"/>
+        <TextBlock Grid.Row="5" Grid.ColumnSpan="2" x:Name="CheckText" TextWrapping="Wrap" Margin="0,8,0,0"/>
 
-        <DockPanel Grid.Row="5" Grid.ColumnSpan="2" Margin="0,14,0,0">
+        <DockPanel Grid.Row="6" Grid.ColumnSpan="2" Margin="0,14,0,0">
             <Button x:Name="TestButton" Content="Test" Width="100" Click="OnTest" DockPanel.Dock="Left"/>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                 <Button x:Name="SaveButton" Content="Connect" Width="100" IsDefault="True" Click="OnSave" Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,0"/>

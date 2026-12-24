@@ -36,6 +36,13 @@ internal sealed class StubHub : HttpMessageHandler
 
     public bool Gated { get; set; }
 
+    /// <summary>When set, a request without this token (Authorization: Bearer) is answered 401, as a gated or private
+    /// dataset is for a token that cannot read it.</summary>
+    public string? RequiredToken { get; set; }
+
+    /// <summary>The tokens requests carried, in order (null for none).</summary>
+    public System.Collections.Concurrent.ConcurrentQueue<string?> TokensSeen { get; } = new();
+
     public long BytesSent => Interlocked.Read(ref _bytesSent);
     public int RevisionCalls => _revisionCalls;
     public int FileCalls => _fileCalls;
@@ -60,6 +67,12 @@ internal sealed class StubHub : HttpMessageHandler
     protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         var uri = request.RequestUri!;
+        string? bearer = request.Headers.Authorization is { Scheme: "Bearer" } auth ? auth.Parameter : null;
+        TokensSeen.Enqueue(bearer);
+        if (RequiredToken is not null && bearer != RequiredToken)
+        {
+            return new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized) { Content = new StringContent("{\"error\":\"gated\"}") };
+        }
         string path = Uri.UnescapeDataString(uri.AbsolutePath);
         if (path.StartsWith($"/api/datasets/{Repo}/revision/", StringComparison.Ordinal))
         {

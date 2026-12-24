@@ -108,7 +108,23 @@ internal static class AdapterRunRoutes
             {
                 throw new ApiException(409, $"run '{name}' has already run: delete it first", code: "run_exists");
             }
-            var spec = StartSpec(registry, body, kind, hot, dir, out var host, out int weights);
+            JsonObject spec;
+            ModelHost host;
+            int weights;
+            // A dataset the body names is read from the Hub here, with the client's token when it sends one (held for
+            // this request only), as the inputs are rendered; the run's child reads the rendered files alone.
+            using (Amql.Hf.Datasets.HfDatasets.UseToken(TrainingRoutes.HubToken(body)))
+            {
+                try
+                {
+                    spec = StartSpec(registry, body, kind, hot, dir, out host, out weights);
+                }
+                catch (Amql.Hf.Datasets.HfDatasetException e)
+                {
+                    throw new ApiException(400, $"{(TrainingRoutes.HubToken(body) is null ? "this server" : "the token sent")} cannot read the dataset: {e.Message}",
+                        code: "dataset_unreadable", param: "dataset");
+                }
+            }
             File.WriteAllText(Path.Combine(dir, AdapterRun.SpecFile), spec.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             try
             {
@@ -235,16 +251,38 @@ internal static class AdapterRunRoutes
             _ => throw new ApiException(400, $"'{name}' is true or false", code: "invalid_argument", param: name),
         } : null;
 
-    /// <summary>An input file the client sent, by the name the body gives (null when the body names none).</summary>
+    /// <summary>An input file the client sent, by the name the body gives, or a Hugging Face dataset the body names
+    /// (<c>hf://datasets/…</c>), read from the Hub as the run's inputs are rendered (null when the body names none).</summary>
     private static string? Input(string dir, JsonElement body, string field, bool required)
     {
         if (Text(body, field) is not { } file)
         {
-            return required ? throw new ApiException(400, $"'{field}' names an input file of the run", code: "invalid_argument", param: field) : null;
+            return required ? throw new ApiException(400, $"'{field}' names an input file of the run or a Hugging Face dataset", code: "invalid_argument", param: field) : null;
+        }
+        if (Amql.Hf.Datasets.DataFiles.IsRemote(file))
+        {
+            return file;
         }
         string path = Path.Combine(dir, InputFolder, file);
         return TrainingRoutes.ValidName(file) && File.Exists(path) ? path
             : throw new ApiException(400, $"the run has no input file '{file}' (PUT …/input/{file} first)", code: "invalid_argument", param: field);
+    }
+
+    /// <summary>An input's lines: an uploaded file's, or a dataset's rows as JSON objects, streamed from the Hub file by
+    /// file (JSONL lines, Parquet rows), nothing of it written but what is rendered from it.</summary>
+    internal static IEnumerable<string> Lines(string input)
+    {
+        if (!Amql.Hf.Datasets.DataFiles.IsRemote(input))
+        {
+            return File.ReadLines(input);
+        }
+        var files = Amql.Hf.Datasets.DataFiles.Expand([input]);
+        if (files.FirstOrDefault(f => !Amql.Hf.Datasets.DataFiles.IsRecords(f)) is { } other)
+        {
+            throw new ApiException(400, $"{Amql.Hf.Datasets.DataFiles.Display(other)} is not JSON lines or Parquet: an adapter run reads rows of objects",
+                code: "invalid_argument", param: "dataset");
+        }
+        return files.SelectMany(Amql.Hf.Datasets.DataFiles.Records);
     }
 
     // ── the start: the served model's state, its template's rendering, the child's spec ──
@@ -291,7 +329,7 @@ internal static class AdapterRunRoutes
         string Render(string? input, string to, Func<JsonObject, JsonObject> line)
         {
             string path = Path.Combine(rendered, to);
-            File.WriteAllLines(path, File.ReadAllLines(input!).Where(l => l.Trim().Length > 0).Select((l, i) =>
+            File.WriteAllLines(path, Lines(input!).Where(l => l.Trim().Length > 0).Select((l, i) =>
             {
                 JsonObject o;
                 try
@@ -372,7 +410,7 @@ internal static class AdapterRunRoutes
                 // Prose: the whole file, read as it is. A .jsonl file: one text a line, {"text"} as it is, or
                 // {"prompt"|"messages"} a chat prompt rendered with the model's template.
                 string path = Path.Combine(rendered, "silence.jsonl");
-                if (silence.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
+                if (silence.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) || Amql.Hf.Datasets.DataFiles.IsRemote(silence))
                 {
                     spec["silence"] = Render(silence, "silence.jsonl", o => new JsonObject { ["text"] = (string?)o["text"] ?? Prompt(o, true) });
                 }

@@ -2004,6 +2004,7 @@ public static class TrainingRuns
             return new RemoteRunLink(server, run)
             {
                 ServerName = Text(o, "serverName"), Container = Text(o, "container"), Tp = tp, Dp = dp, Result = result, NewModel = Text(o, "newModel"),
+                Datasets = o.TryGetProperty("datasets", out var ds) && ds.ValueKind == JsonValueKind.True,
             };
         }
     }
@@ -2019,6 +2020,7 @@ public static class TrainingRuns
         if (link.Dp is { } dp) o["dp"] = dp.DeepClone();
         o["result"] = link.Result switch { TrainingResult.NewModel => "new", TrainingResult.PatchOnly => "patch", _ => "update" };
         if (link.NewModel is { } newModel) o["newModel"] = newModel;
+        if (link.Datasets) o["datasets"] = true;
         File.WriteAllText(Path.Combine(directory, RemoteFile), o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
 
@@ -2113,6 +2115,10 @@ public sealed record RemoteRunLink(string Server, string Run)
 
     /// <summary>The new container's name in the server's store, for <see cref="TrainingResult.NewModel"/>.</summary>
     public string? NewModel { get; init; }
+
+    /// <summary>The run streams a Hugging Face dataset on the server: a resume sends the Hugging Face token again when
+    /// the server is set to receive it (the server keeps none).</summary>
+    public bool Datasets { get; init; }
 }
 
 /// <summary>A quick look at a training data file: its kind and how many examples it holds.</summary>

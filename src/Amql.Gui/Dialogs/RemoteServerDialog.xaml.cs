@@ -21,6 +21,7 @@ public partial class RemoteServerDialog : Window
             NameBox.Text = existing.Settings.Name;
             UrlBox.Text = existing.Settings.Url;
             KeyBox.Password = existing.Key ?? "";
+            HfTokenBox.IsChecked = existing.Settings.SendHfToken;
         }
         Loaded += (_, _) => (existing is null ? NameBox : UrlBox).Focus();
     }
@@ -74,11 +75,11 @@ public partial class RemoteServerDialog : Window
         string name = NameBox.Text.Trim().Length > 0 ? NameBox.Text.Trim() : new Uri(url).Host;
         if (_existing is null)
         {
-            Server = RemoteServers.Add(name, url, KeyBox.Password.Trim());
+            Server = RemoteServers.Add(name, url, KeyBox.Password.Trim(), HfTokenBox.IsChecked == true);
         }
         else
         {
-            RemoteServers.Update(_existing, name, url, KeyBox.Password.Trim());
+            RemoteServers.Update(_existing, name, url, KeyBox.Password.Trim(), HfTokenBox.IsChecked == true);
             Server = _existing;
         }
         DialogResult = true;

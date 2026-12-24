@@ -66,7 +66,8 @@ Flag, in `<--train-runs>/.persona-runs/<name>/`, under the same supervisor (one 
 |---|---|
 | `GET /amql/persona-runs` | the runs: `{ name, command, container, judge, state, exitCode, message, started }` |
 | `PUT /amql/persona-runs/{name}/input/{path}` | the spec and its folder, or flag's `data.jsonl` |
-| `POST /amql/persona-runs/{name}` | `{ command: profile\|measure\|bake\|flag, container, arguments[], judge?: "<server>[:model]", judgeKey? }` → 201 |
+| `PUT /amql/persona-runs/{name}/dataset` | flag's data as a Hugging Face dataset, streamed by the run: `{ dataset, hfToken? }` ([hf-datasets.md](hf-datasets.md), "On a server") |
+| `POST /amql/persona-runs/{name}` | `{ command: profile\|measure\|bake\|flag, container, arguments[], judge?: "<server>[:model]", judgeKey?, hfToken? }` → 201 (`hfToken` reaches the child in `HF_TOKEN` only) |
 | `GET …/{name}`, `…/output?from=N`, `…/files`, `…/files/{path}`, `POST …/stop`, `DELETE …/{name}` | as training runs |
 
 The server writes the paths: the store's container, `--spec input/<spec>`, the output in `result/`
