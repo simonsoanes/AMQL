@@ -88,7 +88,7 @@ public class TrainPacingTests
 
         // A reply open and answering: training gets a small share, and a unit of no time, so the pacer drains and
         // waits at every point: after every kernel, copy and fill of every phase.
-        var governor = new GpuGovernor { Options = new GpuGovernorOptions { LightUnitMs = 0 } };
+        var governor = new GpuGovernor { Options = new GpuGovernorOptions { ShareWithReplies = true, LightUnitMs = 0 } };
         using var reply = governor.Open(GpuWork.Interactive);
         reply.Answers();
         using var pacer = new GpuPacer(governor);
@@ -128,6 +128,22 @@ public class TrainPacingTests
         gpu.Release(t);
         gpu.Pacer = null;
         gpu.Dispose();
+    }
+
+    [Fact]
+    public void The_trainer_queues_on_a_stream_of_the_lowest_priority_the_device_has()
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;
+        }
+        var (priority, least, greatest) = gpu.StreamPriority();
+        Assert.Equal(least, priority);
+        Assert.True(least >= greatest, $"range {least}..{greatest}");
+        // An engine's stream is made at the highest: where the device has a range, the GPU schedules its waiting blocks
+        // before the trainer's (a lower number is a higher priority).
+        Assert.Equal(greatest, GpuEngine.ServingStreamPriority());
     }
 
     // ── memory (GovernedMemory) ──────────────────────────────────────────

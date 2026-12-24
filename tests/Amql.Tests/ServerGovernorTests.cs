@@ -73,7 +73,7 @@ public sealed class ServerGovernorTests(ServerClusterTests.ChatModel c, ITestOut
             output.WriteLine($"saw {string.Join(", ", seen)}; batch work waited {await batch:F2} s over {points} points; {after}");
             Assert.True(answering, "no reply was seen answering");
             Assert.True(await batch > 0);
-            Assert.True(seen.Overlaps([GpuCondition.Light, GpuCondition.LatencySensitive]));
+            Assert.Contains(GpuCondition.Replies, seen);
             Assert.Equal((GpuCondition.Idle, 0, 0, 0L), (after.Turn.Condition, after.Waiting, after.Answering, after.FutureCacheBytes));
             Assert.True(after.FirstTokenMs > 0);
 

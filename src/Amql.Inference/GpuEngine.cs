@@ -5675,6 +5675,23 @@ public sealed partial class GpuEngine : IDisposable
         Check(Native.amqe_dense_cache_cap(_engine, Math.Max(0, cap - WeightBytes)), "dense cache cap");
     }
 
+    /// <summary>The priority a new engine's stream gets (the device's highest where it has a range); null without a device.</summary>
+    internal static int? ServingStreamPriority()
+    {
+        if (!CudaShim.Enabled || Native.amqe_create(out IntPtr engine) != 0)
+        {
+            return null;
+        }
+        try
+        {
+            return Native.amqe_stream_priority(engine, out int priority) == 0 ? priority : null;
+        }
+        finally
+        {
+            Native.amqe_destroy(engine);
+        }
+    }
+
     private static class Native
     {
         private const string Lib = "amql_cuda";
@@ -5692,6 +5709,7 @@ public sealed partial class GpuEngine : IDisposable
         [DllImport(Lib)] public static extern int amqe_copy_many(IntPtr e, IntPtr[] dst, IntPtr[] src, nuint[] bytes, int n);
         [DllImport(Lib)] public static extern int amqe_memset(IntPtr e, IntPtr dst, int value, nuint bytes);
         [DllImport(Lib)] public static extern int amqe_sync(IntPtr e);
+        [DllImport(Lib)] public static extern int amqe_stream_priority(IntPtr e, out int priority);
         [DllImport(Lib)] public static extern int amqe_stream_mark(IntPtr e);
         [DllImport(Lib)] public static extern int amqe_stream_wait(IntPtr e);
         [DllImport(Lib)] public static extern int amqe_download_now(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);

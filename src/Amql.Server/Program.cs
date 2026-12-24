@@ -578,7 +578,7 @@ for (int i = 0; i < args.Length; i++)
             var governor = Amql.Inference.Scheduling.GpuGovernor.Shared;
             governor.Options = flag switch
             {
-                "--training-share" => governor.Options with { MaxShare = v, MinShare = Math.Min(v, governor.Options.MinShare) },
+                "--training-share" => governor.Options with { ShareWithReplies = true, MaxShare = v, MinShare = Math.Min(v, governor.Options.MinShare) },
                 "--training-slowdown" => governor.Options with { Slowdown = v },
                 "--training-pause" => governor.Options with { MaxPauseSeconds = v },
                 "--token-target" => governor.Options with { TokenTargetMs = v },
@@ -739,10 +739,11 @@ for (int i = 0; i < args.Length; i++)
                                 two bakes the server starts by itself (default 200); one bake at a time
                   --dynamic-bake-share F  the most of the device's time a bake takes while requests run or wait
                                 (default 0.2; 1 alternates a training piece with each batch iteration); idle, it runs back to back
-                  --training-share F  the most of the GPU's time training in this process takes while replies run
-                                (default 0.5); it is cut below that when tokens slow down, and stops for speech and long prompts
-                  --training-slowdown F  how much slower tokens may come beside training before it is cut (default 1.25)
-                  --training-pause S  the longest long prompts or speech keep training from a small step (default 30; 0 no limit)
+                  --training-share F  training in this process runs beside replies, taking at most this share of the GPU's
+                                time; it is cut below that when tokens slow down, and stops for speech and long prompts.
+                                Without it (the default) training waits while any request is open and goes on as the last ends
+                  --training-slowdown F  with --training-share: how much slower tokens may come beside training before it is cut (default 1.25)
+                  --training-pause S  with --training-share: the longest long prompts or speech keep training from a small step (default 30; 0 no limit)
                   --training-ungoverned  training over a loaded model takes the GPU as it would alone (for comparison)
                   --token-target MS, --first-token-target MS   cut training too when a token, or a short prompt's first
                                 token, takes longer than this (default 0: only the slowdown counts)

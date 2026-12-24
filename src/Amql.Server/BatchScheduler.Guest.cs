@@ -42,9 +42,35 @@ internal sealed partial class BatchScheduler
     /// Runs <paramref name="work"/> on the device between two of the batch's iterations, under the device gate, on
     /// the calling thread. When requests are running or waiting, returns only once the batch has run an iteration
     /// after it, so a caller that takes turn after turn gives the batch every other one. Throws
-    /// <see cref="ObjectDisposedException"/> once the scheduler has stopped.
+    /// <see cref="ObjectDisposedException"/> once the scheduler has stopped. Training's turns
+    /// (<paramref name="training"/>) first wait while the GPU governor keeps batch work from the device (any request
+    /// open, unless <c>--training-share</c> is set), and go on as soon as it lets it. <paramref name="stop"/> ends the
+    /// wait and the turn runs: a stopped run's last turn frees its LoRA and scratch from the engine, and its other
+    /// turns check the stop themselves before they ask for one.
     /// </summary>
-    internal void GuestTurn(Action work, double share = 1.0) => Guest(() => Device(() =>
+    internal void GuestTurn(Action work, double share = 1.0, bool training = false, CancellationToken stop = default)
+    {
+        if (training)
+        {
+            WaitForReplies(stop);
+        }
+        GuestTurnNow(work, share);
+    }
+
+    private void WaitForReplies(CancellationToken stop)
+    {
+        if (Governor.Options.ShareWithReplies)
+        {
+            return;
+        }
+        // Every model's requests in the process count, as for any batch work; polled, as a guest holds no pacer.
+        while (Governor.Next().Paused && !_waiting.IsAddingCompleted && !stop.IsCancellationRequested)
+        {
+            stop.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(10));
+        }
+    }
+
+    private void GuestTurnNow(Action work, double share) => Guest(() => Device(() =>
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         using var beside = Governor.BatchRunning();   // tokens beside it are not the batch's own pace

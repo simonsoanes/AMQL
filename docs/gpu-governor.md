@@ -25,12 +25,24 @@ Kept conversations count as room: they leave when active work needs the memory.
 | Condition | Share of the time | Queued at once | |
 |---|---|---|---|
 | `idle` | all | 100 ms | a new request waits at most about this long for training's queue |
-| `light` | up to `--training-share` | 40 ms | |
-| `latency_sensitive` | the same share | 10 ms | a first token is awaited, or tokens come late |
+| `replies` | none | | the default: any request open, from its arrival to its last token |
+| `light` | up to `--training-share` | 40 ms | with `--training-share` |
+| `latency_sensitive` | the same share | 10 ms | with `--training-share`: a first token is awaited, or tokens come late |
 | `long_prompt` | none | | 4,096 tokens or more to read |
 | `speech` | none | | and for 0.3 s after |
 | `memory_pressure` | none | | and training is asked to free memory |
 | `publishing` | none | | and training is asked to free memory |
+
+By default inference comes first: while any request is open, batch work waits, however long that is, and the governor
+wakes it the moment the last one ends, with no poll (after speech, once its 0.3 s quiet time is over, within 50 ms). A
+server that is never idle never trains, and a waiting run keeps what it holds: its device memory (handed back only
+under memory pressure), the engine's weights it borrows (so a LoRA apply or a container update of that model is
+refused, `training_busy`, until it pauses or ends), and its clock (`--max-minutes` counts the wait). A hot LoRA run
+(`/amql/adapter-runs`) waits before each of its turns the same way. What the governor is not told of does not stop it:
+reading part of another node's split prompt, and shard work for a remote coordinator, open no request here.
+
+With `--training-share F` it runs beside replies instead, as follows; memory pressure and publication come first either
+way. `--training-slowdown`, `--training-pause`, `--token-target` and `--first-token-target` act only with it.
 
 The share starts at 0.1 and moves by itself. When tokens come more than `--training-slowdown` times slower than the same
 number of replies got with no training beside them, it is halved (every 250 ms, down to 0.02); otherwise it grows by
@@ -47,7 +59,8 @@ This is what gives responsiveness. A stream's priority only orders work that is 
 its end, and so does everything already queued ahead of a request on a full device. The longest wait is the unit or the
 longest single kernel, whichever is longer.
 
-Bakes of dynamic adapters take turns between the batch's steps and keep their own `--dynamic-bake-share`.
+Bakes of dynamic adapters take turns between the batch's steps and keep their own `--dynamic-bake-share`, beside
+replies too: they do not wait for requests.
 
 ## How training follows it
 
@@ -84,8 +97,57 @@ waits count against its clock, so it ends, or saves, at another step.
 never paced.
 
 `amql-cli train --profile` prints the longest single call of each kernel after the first step (from the end of the
-call before, so the host's time between two calls, a checkpoint's disk writes for example, counts too). A kernel that has started runs to its end, so the longest ones are part of what a request can wait behind,
-whatever the unit.
+call before, so the host's time between two calls, a checkpoint's disk writes for example, counts too). A kernel that
+has started runs to its end, so the longest ones are part of what a request can wait behind, whatever the unit. On
+Qwen3.5-0.8B (BF16, two sequences of 512 tokens, the upper 12 layers trained, AdamW, RTX 5090) none passes the 10 ms
+unit: the head's GEMM 6.1 ms, cross entropy 4.6 ms, the delta rule's backward 3.6 ms, a fill 2.1 ms. The head's GEMM
+and cross entropy grow with the tokens of a micro-batch and would pass 10 ms at about 1,700 of them; none is split,
+since a GEMM split by rows may get another cuBLAS algorithm and other bits.
+
+Its stream: every kernel, cuBLAS and cuSOLVER call, copy and memset of the trainer (`amql_train.cu`) is queued on one
+non-blocking stream of its own, made at the device's lowest priority, so it neither waits for nor holds up the legacy
+stream, and `amqt_sync` waits for that stream alone. A copy to or from the host waits for it, as `cudaMemcpy` did; a
+free waits for it first. Weights it borrows from the engine (`GpuEngine.Frozen.cs`) are written, with the host waiting,
+before they are lent, and the loan ends after `amqt_sync`. The trained bits are those of the legacy stream: four runs
+(AdamW f32 and 8-bit, Rowan, SOAP-Muon) on the test model give the same files byte for byte before and after.
+
+### Measured
+
+Training beside replies, with the share (`--training-share 0.5`, then the default; measured before waiting for requests
+was the default). One `amql-server` on the RTX 5090 (`--gpu-memory 14`), a throwaway Qwen3.5-0.8B container (BF16), two
+clients each streaming one reply after another (a 40 to 400 word passage to summarise, 64 tokens out, temperature 0), 90 s a state.
+The training run is in the server over the same model: two sequences of 512 tokens a step, the upper 12 layers, AdamW,
+constant learning rate. Measured 2026-12-24 with the trainer on its own stream.
+
+| State | Replies | Errors | First token p50 / p90 | Between tokens p50 / p90 / p99 | Training steps/s |
+|---|---|---|---|---|---|
+| No training | 1,051 | 0 | 34 / 49 ms | 2.79 / 4.57 / 19.8 ms | — |
+| Training, sharing | 932 | 0 | 36 / 58 ms | 2.83 / 5.31 / 22.6 ms | 0.63 |
+| Training, `--training-ungoverned` | 322 | 0 | 63 / 125 ms | 4.55 / 24.0 / 86.3 ms | 4.68 |
+| No training, again | 1,012 | 0 | 35 / 52 ms | 2.88 / 4.94 / 20.3 ms | — |
+
+Sharing, replies are close to those with no training, and training gets 13% of the steps it gets ungoverned: with
+two clients always asking, the device is rarely idle, and the light share is what it has. While it trained the run held
+2.0 GB of optimiser state and 9.5 GB of the rest, kept blocks included. One run of each, on one machine: not a spread.
+
+Waiting for requests (the default), the same server and run, 90 s a state. "Busy" is the two clients above; "sparse"
+is one client that waits 0.5 s after each reply, so training runs between replies.
+
+| State | Replies | Errors | First token p50 / p90 | Between tokens p50 / p90 / p99 | Training steps/s |
+|---|---|---|---|---|---|
+| Busy, no training | 1,060 | 0 | 33.5 / 48.6 ms | 2.78 / 4.55 / 19.3 ms | — |
+| Busy, training | 1,065 | 0 | 32.5 / 50.1 ms | 2.82 / 4.60 / 18.7 ms | 0.10 |
+| Sparse, no training | 148 | 0 | 26.0 / 42.1 ms | 1.71 / 2.71 / 6.84 ms | — |
+| Sparse, training | 145 | 0 | 29.6 / 78.0 ms | 1.69 / 2.34 / 6.72 ms | 4.17 |
+
+Busy, replies are as fast as with no training, and training gets only the gaps between replies. Sparse, it trains at 89%
+of the 4.68 steps/s it gets alone and ungoverned; the time between tokens is unchanged, and the first token is slower
+at p90 (42 to 78 ms): a request that arrives while training has queued its unit (up to 100 ms when idle) waits for it.
+
+Engine streams at the highest priority, the trainer's at the lowest, against all of them at the default: plain serving
+(busy, no training), six runs of 90 s each, interleaved, is 983 replies on average without and 980 with, first token
+p50 36 to 38 ms and between tokens p99 about 20 ms both ways. It costs nothing measurable and showed no gain either:
+sparse with training, first token p90 was 78 ms without and 93 ms with, one run each: not enough to tell either way.
 
 ## Weight publication
 
@@ -99,8 +161,9 @@ come, the room left, the memory held, the time to first token and the slowdown.
 
 ## What is not covered
 
-- Training queues on the legacy default stream, at normal priority. A non-blocking stream of its own at the lowest
-  priority waits until the -901 fault left open in commit 17ad420 is found.
+- A priority orders only blocks that wait: a kernel of training's already started, and what it queued in its last unit
+  (up to 100 ms when idle), still run when a request arrives. The micromodel's stream (`amql_micro.cu`), which both
+  predicts for replies and trains, is still made at the default priority.
 - A streamed run (`--stream`), and work a run queues from threads other than its own, are paced only at its own
   thread's kernels.
 - Under pressure only the optimiser's state leaves the device. Activations of the step in progress, the weights and

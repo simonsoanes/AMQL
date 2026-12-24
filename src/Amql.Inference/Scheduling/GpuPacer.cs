@@ -24,6 +24,9 @@ public sealed class GpuPacer : IDisposable
     /// <summary>Called when memory is short, on the work's thread with its work drained: free what can be freed.</summary>
     public Action? ReleaseMemory { get; set; }
 
+    /// <summary>How often a wait looks again with no change signalled (speech's quiet time, free memory); tests set it.</summary>
+    internal double PollSeconds { get; init; } = 0.05;
+
     /// <summary>Seconds spent waiting for foreground work so far.</summary>
     public double WaitedSeconds { get; private set; }
 
@@ -68,7 +71,10 @@ public sealed class GpuPacer : IDisposable
             // Pressure that ends and comes back within one wait is asked for again.
             released &= turn.ReleaseMemory;
             double most = _governor.Options.MaxPauseSeconds;
-            bool mustWait = turn.Condition is GpuCondition.MemoryPressure or GpuCondition.Publishing;
+            // Without sharing, a stream of long prompts or speech is waited out too, as any request is: inference
+            // first, whatever it costs batch work.
+            bool mustWait = turn.Condition is GpuCondition.MemoryPressure or GpuCondition.Publishing or GpuCondition.Replies ||
+                            (turn.Paused && !_governor.Options.ShareWithReplies);
             double owed = !turn.Paused ? took * (1 - turn.Share) / turn.Share : mustWait || most <= 0 ? double.PositiveInfinity : most;
             if (waited >= owed || _stop.IsCancellationRequested)
             {
@@ -76,7 +82,7 @@ public sealed class GpuPacer : IDisposable
                 return turn;
             }
             // Speech's quiet time and free memory change with no event: look again now and then.
-            _governor.Await(seen, TimeSpan.FromSeconds(Math.Clamp(owed - waited, 0.001, 0.05)));
+            _governor.Await(seen, TimeSpan.FromSeconds(Math.Clamp(owed - waited, 0.001, PollSeconds)));
         }
     }
 

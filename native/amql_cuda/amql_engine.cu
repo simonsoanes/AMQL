@@ -97,7 +97,7 @@ AMQE_EXPORT void amqe_set_pdl(int on) { AMQL_BIND_DEVICE(); gPdlWanted = on ? 1 
 AMQE_EXPORT int amqe_create(Engine** out)
 { AMQL_BIND_DEVICE();
     auto* e = new Engine();
-    if (cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking) != cudaSuccess) { delete e; return -1; }
+    if (amql_serving_stream(&e->stream) != cudaSuccess) { delete e; return -1; }
     if (cublasCreate(&e->blas) != CUBLAS_STATUS_SUCCESS) { cudaStreamDestroy(e->stream); delete e; return -2; }
     cublasSetStream(e->blas, e->stream);
     // Plain FP32 SGEMM: no TF32 down-conversion.
@@ -238,6 +238,9 @@ AMQE_EXPORT int amqe_memset(Engine* e, void* dst, int value, size_t bytes)
 }
 
 AMQE_EXPORT int amqe_sync(Engine* e) { AMQL_BIND_DEVICE(); return ok(cudaStreamSynchronize(e->stream)); }
+
+/// The priority the engine's stream was made at (amql_serving_stream), for the tests.
+AMQE_EXPORT int amqe_stream_priority(Engine* e, int* priority) { AMQL_BIND_DEVICE(); return ok(cudaStreamGetPriority(e->stream, priority)); }
 
 // ── a point in the stream, waited on alone ─────────────────────────────────
 //

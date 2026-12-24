@@ -3203,7 +3203,7 @@ AMQE_EXPORT int amqe_side_begin(Engine* e)
     if (m.inSide) return -100;
     if (!m.side)
     {
-        if (cudaStreamCreateWithFlags(&m.side, cudaStreamNonBlocking) != cudaSuccess) return -1;
+        if (amql_serving_stream(&m.side) != cudaSuccess) return -1;
         if (cudaEventCreateWithFlags(&m.fork, cudaEventDisableTiming) != cudaSuccess) return -1;
         if (cudaEventCreateWithFlags(&m.join, cudaEventDisableTiming) != cudaSuccess) return -1;
     }

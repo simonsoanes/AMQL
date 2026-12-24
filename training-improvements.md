@@ -7,7 +7,7 @@ Shared handoff. Numbers follow the original architecture review. Update your own
 | 1 | Share immutable frozen weights with inference | Codex | Implemented, static review only |
 | 2 | Reuse frozen lower layers | Codex | Implemented, static review only |
 | 3 | Keep patches in native representation | Codex | Implemented for resident NVFP4 matrices, static review only |
-| 4 | GPU resource governor | Separate agent | Governor and server side done (docs/gpu-governor.md). Trainer side next: yield points in the backend and tape, optimiser offload, a stream of its own |
+| 4 | GPU resource governor | Separate agent | Governor, server and trainer side done on branch `claude/governor-trainer-2ce07f` (unpushed): pacing between kernels, memory reported and optimiser state to the host under pressure, the trainer on its own lowest-priority stream and serving streams at the highest, training (in-server runs and hot LoRA runs) waiting while any request is open and going on as the last ends, measured (docs/gpu-governor.md). Open: dynamic bakes still run beside requests at --dynamic-bake-share (Simon to decide); priority measured neutral |
 | 5 | Publish changed expert blocks | Codex | Implemented, static review only |
 | 6 | Separate completion from promotion | Codex | Implemented held-out checkpoint selection, static review only |
 | 7 | Preserve exact training state across runs | Unassigned | Review only. Check frozen overlays on resident resume |
