@@ -25,13 +25,67 @@ public sealed partial class TrainingSession
     /// run is started from the server's store copy of the container (same folder name), and its folder here mirrors it.
     /// Throws <see cref="InvalidOperationException"/> with what to fix when it cannot start.
     /// </summary>
-    public void StartRemote(TrainingSettings settings)
+    public void StartRemote(TrainingSettings settings) => StartRemote(settings, null);
+
+    /// <summary>What a pipeline handed to a server asks of <see cref="StartRemote(TrainingSettings, RemoteHandover?)"/>:
+    /// the data is sent and the run's folder here written as for any run on the server, but the run is not started:
+    /// the body that starts it is given to <see cref="Body"/>, for the pipeline's server to send when its turn comes.</summary>
+    public sealed class RemoteHandover
+    {
+        /// <summary>The server orchestrating the pipeline, by name (kept in remote.json: Studio following the run bakes nothing).</summary>
+        public required string Orchestrator { get; init; }
+
+        /// <summary>The container is made on the run's server by an earlier stage of the same series.</summary>
+        public bool ContainerOnServer { get; init; }
+
+        public TaskCompletionSource<JsonObject> Body { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    /// <summary>Sends a run's data to its server for a pipeline handed to a server (see <see cref="RemoteHandover"/>):
+    /// answers the body that starts it. Throws <see cref="InvalidOperationException"/> when it cannot be sent.</summary>
+    public async Task<JsonObject> HandOverRemoteAsync(TrainingSettings settings, string orchestrator, bool containerOnServer)
+    {
+        if (settings.TrainLoaded)
+        {
+            throw new InvalidOperationException("A stage that trains the model a server has loaded cannot be handed to a pipeline's server: run it from Studio.");
+        }
+        var handover = new RemoteHandover { Orchestrator = orchestrator, ContainerOnServer = containerOnServer };
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnChanged()
+        {
+            if (!IsActive)
+            {
+                ended.TrySetResult();
+            }
+        }
+        StartRemote(settings, handover);
+        Changed += OnChanged;
+        try
+        {
+            if (await Task.WhenAny(handover.Body.Task, ended.Task) != handover.Body.Task)
+            {
+                // Ended without a body: sending the data failed or was stopped (its words are the session's message).
+                await Task.Delay(50);
+                if (!handover.Body.Task.IsCompleted)
+                {
+                    throw new InvalidOperationException(Message ?? "Sending the run's data to its server did not finish.");
+                }
+            }
+            return await handover.Body.Task;
+        }
+        finally
+        {
+            Changed -= OnChanged;
+        }
+    }
+
+    private void StartRemote(TrainingSettings settings, RemoteHandover? handover)
     {
         RequireIdle();
         var server = RemoteServers.Find(settings.Target.Trim())
                      ?? throw new InvalidOperationException("The server chosen under Run on is no longer in the list of remote servers. Choose where to train again.");
         string? validateKey = ValidationSession.ResolveTrainingClassifier(settings.Validation);
-        var problems = TrainingArguments.Problems(settings);
+        var problems = TrainingArguments.Problems(settings, handover?.ContainerOnServer == true);
         problems.AddRange(TrainingArguments.RemoteProblems(settings));
         if (problems.Count > 0)
         {
@@ -50,6 +104,7 @@ public sealed partial class TrainingSession
             NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
             Datasets = settings.DataList.Append(settings.EvalFile.Trim()).Concat(settings.Validation.FileList).Any(Amql.Hf.Datasets.DataFiles.IsRemote),
             SaveTrained = settings.TrainLoaded && settings.Result == TrainingResult.UpdateModel && settings.SaveLoaded,
+            Orchestrated = handover?.Orchestrator,
         };
         bool trainLoaded = settings.TrainLoaded;
         string? askedModel = settings.LoadedModel.Trim() is { Length: > 0 } m ? m : null;
@@ -200,6 +255,25 @@ public sealed partial class TrainingSession
                             return;
                         }
                     }
+                }
+                if (handover is not null)
+                {
+                    // The pipeline's server starts it: the body goes to it (held in its memory only), and this ends here.
+                    var body = ServerClient.StartTrainingBody(containerName, arguments, tp, persona, dp, hubToken,
+                        over, link.Result == TrainingResult.UpdateModel ? "memory" : "none", validateBlock);
+                    handover.Body.TrySetResult(body);
+                    UiThread.Run(() =>
+                    {
+                        if (Current(generation))
+                        {
+                            _kill?.Dispose();
+                            _kill = null;
+                            State = TrainingState.Stopped;
+                            Message = $"The data is on {server.Label}: the pipeline on {handover.Orchestrator} starts the run when its turn comes.";
+                            Raise();
+                        }
+                    });
+                    return;
                 }
                 var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona, dp, hubToken,
                     over, link.Result == TrainingResult.UpdateModel ? "memory" : "none", validateBlock);
@@ -376,8 +450,10 @@ public sealed partial class TrainingSession
                     // a loaded model has given it the weights (the server did): they are saved into its container when
                     // asked; a new model is baked as for any run.
                     bool finished = sawGoing && run.State == "finished";
-                    bool bake = finished && (link.Over is null ? link.Result != TrainingResult.PatchOnly : link.Result == TrainingResult.NewModel);
-                    bool applied = finished && link.Over is not null && link.Result == TrainingResult.UpdateModel;
+                    // A run handed to a pipeline's server is baked by that server: here it is only shown.
+                    bool bake = finished && link.Orchestrated is null
+                                && (link.Over is null ? link.Result != TrainingResult.PatchOnly : link.Result == TrainingResult.NewModel);
+                    bool applied = finished && link.Orchestrated is null && link.Over is not null && link.Result == TrainingResult.UpdateModel;
                     UiThread.Run(() =>
                     {
                         if (Current(generation))

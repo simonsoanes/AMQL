@@ -16,7 +16,7 @@ namespace Amql.Gui.Pipeline;
 ///
 /// <para>Everything here is on the UI thread; <see cref="Changed"/> is raised on it.</para>
 /// </summary>
-public sealed class PipelineRunner
+public sealed partial class PipelineRunner
 {
     public static PipelineRunner Instance { get; } = new();
 
@@ -87,6 +87,7 @@ public sealed class PipelineRunner
         AppSettings.Current.Save();
         Refresh();
         FollowRunning();
+        FollowServer();
         Raise();
         if (doc.RunAll)
         {
@@ -148,7 +149,8 @@ public sealed class PipelineRunner
         }
         foreach (var stage in doc.Stages)
         {
-            if (stage.Latest is { } run && !IsOnScreen(stage, run.Directory))
+            // A run in the pipeline a server has: its state comes from that server, not from the folder here.
+            if (stage.Latest is { } run && !IsOnScreen(stage, run.Directory) && !(run.Orchestrated is not null && doc.ServerPipeline is not null))
             {
                 PipelinePlan.Apply(run, Remembered(stage, run, PipelineReadings.Read(stage, run.Directory)), DateTime.Now);
             }
@@ -157,10 +159,11 @@ public sealed class PipelineRunner
         Raise();
     }
 
-    /// <summary>A remote run's mirror cannot tell a run still going from one that stopped: what was last seen
-    /// stands until it is followed again, unless the mirror shows it ended.</summary>
+    /// <summary>A remote run's mirror cannot tell a run still going from one that stopped (nor, for a run a server's
+    /// pipeline ran with Studio closed, that it ran at all): what was last seen stands until it is followed again,
+    /// unless the mirror shows it ended.</summary>
     private static PipelineReading Remembered(PipelineStage stage, PipelineStageRun run, PipelineReading reading) =>
-        run.Server is not null && reading.Status == PipelineStageStatus.Running
+        run.Server is not null && reading.Status is PipelineStageStatus.Running or PipelineStageStatus.NotStarted
         && run.Status is PipelineStageStatus.Paused or PipelineStageStatus.Failed or PipelineStageStatus.Completed
             ? reading with { Status = run.Status, Message = run.Message }
             : reading;
@@ -235,6 +238,11 @@ public sealed class PipelineRunner
             return;
         }
         bool active = SessionActive(kind);
+        if (kind == PipelineStageKind.Train && (_handingOver
+            || doc.ServerPipeline is not null && !active && stage.Latest is { Orchestrated: not null } handed && PipelinePlan.SameFolder(handed.Directory, dir)))
+        {
+            return;     // a run the pipeline's server has: how it ended comes from that server (FollowServer)
+        }
         var before = stage.Status;
         // A run started from the stage's page (or the runner) is recorded the first time it is seen going.
         if (stage.Runs.All(r => !PipelinePlan.SameFolder(r.Directory, dir)))
@@ -354,6 +362,10 @@ public sealed class PipelineRunner
         {
             doc.RunAll = false;
             Save();
+            if (doc.ServerPipeline is not null)
+            {
+                _ = PauseServerAsync();     // the stage going there carries on; no more are started
+            }
         }
         Say(why);
     }
@@ -362,7 +374,8 @@ public sealed class PipelineRunner
     /// model first). A stage left paused by hand waits for Continue.</summary>
     private void Advance()
     {
-        if (Pipeline is not { RunAll: true } doc || !StudioOrchestrates || _advancing)
+        // A series handed to a server goes on there; once it ends, the stages after it go on from here.
+        if (Pipeline is not { RunAll: true } doc || doc.ServerPipeline is not null || _advancing)
         {
             return;
         }
@@ -401,6 +414,10 @@ public sealed class PipelineRunner
     /// </summary>
     public async Task<string?> ContinueAsync(PipelineStage stage)
     {
+        if (Pipeline is { ServerPipeline: not null } doc)
+        {
+            return Fail(stage, $"Stages are handed to {OrchestratorName(doc)}: wait for them to end, or stop them there first.");
+        }
         if (NeedsApply(stage))
         {
             return await ApplyTokenizerAsync(stage);
@@ -422,6 +439,14 @@ public sealed class PipelineRunner
         if (Running is { } going && going != stage)
         {
             return Fail(stage, $"{going.Title} is running: one stage runs at a time.");
+        }
+        if (doc.ServerPipeline is not null)
+        {
+            return Fail(stage, $"Stages are handed to {OrchestratorName(doc)}: wait for them to end, or stop them there first.");
+        }
+        if (PipelinePlan.HandsOver(doc, stage))
+        {
+            return await HandOverAsync(stage);
         }
         var blockers = PipelinePlan.Blockers(doc, stage);
         if (blockers.Count > 0)
@@ -490,6 +515,15 @@ public sealed class PipelineRunner
         switch (stage.Kind)
         {
             case PipelineStageKind.Train:
+                // Resumed from here, a run a server's pipeline started is Studio's again: Studio bakes it when it finishes.
+                if (TrainingRuns.ReadRemote(directory) is { Orchestrated: not null } link)
+                {
+                    TrainingRuns.WriteRemote(directory, link with { Orchestrated = null });
+                }
+                if (stage.Latest is { } last && PipelinePlan.SameFolder(last.Directory, directory))
+                {
+                    last.Orchestrated = null;
+                }
                 Training.Resume(directory);
                 break;
             case PipelineStageKind.Tokenizer:

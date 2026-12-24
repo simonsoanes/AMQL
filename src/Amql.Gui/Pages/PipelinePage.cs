@@ -338,7 +338,8 @@ public sealed class PipelinePage : UserControl
         var running = Runner.Running;
         var next = PipelinePlan.Next(doc);
         bool studio = Runner.StudioOrchestrates;
-        if (doc.RunAll && studio)
+        bool handed = doc.ServerPipeline is not null;
+        if (doc.RunAll)
         {
             row.Children.Add(Button("Stop run all", "The stage running carries on; nothing starts after it", () => Runner.StopRunAll(), "\uE71A"));
         }
@@ -346,7 +347,12 @@ public sealed class PipelinePage : UserControl
         {
             row.Children.Add(Button("Run all", "Run each stage that is on, in turn, from the first one not completed", () => _ = RunAllAsync(), "\uE768", accent: true));
         }
-        if (next is not null && running is null)
+        if (handed)
+        {
+            row.Children.Add(Button("Stop on the server", "Stop the run going on the pipeline's server, without saving it, and start no more stages there", () => _ = StopServerAsync(),
+                "\uE71A"));
+        }
+        if (next is not null && running is null && !handed)
         {
             row.Children.Add(Button($"Continue: {next.Title}", next.Status == PipelineStageStatus.Paused ? "Continue the stage from where it stopped" : "Run this stage only",
                 () => _ = ContinueAsync(next), "\uE893"));
@@ -389,9 +395,13 @@ public sealed class PipelinePage : UserControl
             : $"Next: {next.Title} ({PipelineText.Status(next.Status).ToLowerInvariant()}).";
         stack.Children.Add(new TextBlock
         {
-            Text = $"{done} of {on} stages completed. {state}" + (doc.RunAll && studio ? " Run all is on." : ""),
+            Text = $"{done} of {on} stages completed. {state}" + (doc.RunAll ? " Run all is on." : ""),
             Margin = new Thickness(0, 10, 0, 0), FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap,
         });
+        if (Runner.ServerState is { Length: > 0 } there)
+        {
+            stack.Children.Add(new TextBlock { Text = there, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) });
+        }
         if (Runner.Message is { Length: > 0 } message)
         {
             stack.Children.Add(new TextBlock { Text = message, Foreground = Res<Brush>("WarnBrush"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) });
@@ -416,14 +426,15 @@ public sealed class PipelinePage : UserControl
 
     private static string OrchestratorHelp(PipelineDocument doc) =>
         PipelineOrchestrators.IsServer(doc.Orchestrator)
-            ? $"{PipelineText.Orchestrator(doc.Orchestrator, id => RemoteServers.Find(id)?.Label)} starts each training stage when the one before it completes, " +
-              "with Studio closed. Stages that run in Studio (tokenizer, classify, validate) run when Studio is open."
+            ? $"Training stages that run on a remote server are handed to {PipelineText.Orchestrator(doc.Orchestrator, id => RemoteServers.Find(id)?.Label)} " +
+              "together (their data is sent first): it starts each when the one before it completes, and puts its result into the store, with Studio closed. " +
+              "The other stages (tokenizer, classify, validate, and training on this computer) run from Studio while it is open."
             : "Studio starts each stage when the one before it completes, while it is open; opened again, it follows a stage left running and carries on. " +
               "Each training stage runs where its page's Run on says: this computer or a remote server.";
 
     private void ChangeOrchestrator(PipelineDocument doc, string id)
     {
-        if (Runner.Running is not null)
+        if (Runner.Running is not null || doc.ServerPipeline is not null)
         {
             Tell("A stage is running: change where the pipeline is orchestrated from once it has finished or is paused.");
             Render();
@@ -432,6 +443,20 @@ public sealed class PipelinePage : UserControl
         doc.Orchestrator = id;
         doc.RunAll = false;
         Runner.Save();
+        Render();
+    }
+
+    private async Task StopServerAsync()
+    {
+        if (MessageBox.Show(Window.GetWindow(this)!, "Stop the run going on the pipeline's server? It is stopped without saving, and no more stages start there.",
+                "Stop the pipeline", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK)
+        {
+            return;
+        }
+        if (await Runner.StopServerAsync() is { } problem)
+        {
+            Tell(problem);
+        }
         Render();
     }
 

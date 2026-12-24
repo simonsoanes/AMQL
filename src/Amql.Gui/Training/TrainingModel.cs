@@ -928,14 +928,16 @@ public static class TrainingArguments
     /// (empty when it can start). The CLI checks again; this only saves a model load
     /// before the first complaint.
     /// </summary>
-    public static List<string> Problems(TrainingSettings s)
+    /// <param name="containerOnServer">The container is made on the run's server before it starts (by an earlier stage of a
+    /// pipeline handed to a server): it is not looked for here.</param>
+    public static List<string> Problems(TrainingSettings s, bool containerOnServer = false)
     {
         var problems = new List<string>();
         if (s.Container.Trim().Length == 0)
         {
             problems.Add("Choose the model to train.");
         }
-        else if (!File.Exists(Path.Combine(s.Container.Trim(), "index.json")))
+        else if (!containerOnServer && !File.Exists(Path.Combine(s.Container.Trim(), "index.json")))
         {
             problems.Add($"{s.Container.Trim()} is not a container (it has no index.json).");
         }
@@ -2078,6 +2080,7 @@ public static class TrainingRuns
                 Datasets = o.TryGetProperty("datasets", out var ds) && ds.ValueKind == JsonValueKind.True,
                 Over = Text(o, "over"),
                 SaveTrained = o.TryGetProperty("saveTrained", out var st) && st.ValueKind == JsonValueKind.True,
+                Orchestrated = Text(o, "orchestrated"),
             };
         }
     }
@@ -2096,6 +2099,7 @@ public static class TrainingRuns
         if (link.Datasets) o["datasets"] = true;
         if (link.Over is { } over) o["over"] = over;
         if (link.SaveTrained) o["saveTrained"] = true;
+        if (link.Orchestrated is { } orchestrated) o["orchestrated"] = orchestrated;
         File.WriteAllText(Path.Combine(directory, RemoteFile), o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
 
@@ -2200,6 +2204,10 @@ public sealed record RemoteRunLink(string Server, string Run)
 
     /// <summary>For a run over a loaded model updating it: the weights it is given are saved into its container too.</summary>
     public bool SaveTrained { get; init; }
+
+    /// <summary>The run was handed to a server's pipeline, named here: that server starts it and puts its result into
+    /// the store, so Studio following it only shows it (it bakes nothing).</summary>
+    public string? Orchestrated { get; init; }
 }
 
 /// <summary>A quick look at a training data file: its kind and how many examples it holds.</summary>

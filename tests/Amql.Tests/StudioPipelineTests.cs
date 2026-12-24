@@ -374,4 +374,87 @@ public sealed class StudioPipelineTests : IDisposable
         pre.Train!.Form.Target = "a";
         Assert.Equal("DGX-01", pre.RunsOn(id => id == "a" ? "DGX-01" : null));
     }
+
+    // ── a pipeline handed to a server ───────────────────────────────────────
+
+    /// <summary>The template with its training stages on remote server "a", orchestrated from the local server.</summary>
+    private PipelineDocument HandedPipeline()
+    {
+        var doc = NewPipeline();
+        doc.Orchestrator = PipelineOrchestrators.LocalServer;
+        foreach (var s in doc.Stages.Where(s => s.Kind == PipelineStageKind.Train))
+        {
+            s.Train!.Form.Target = "a";
+            s.Train.Form.Container = @"C:\models\base";
+        }
+        return doc;
+    }
+
+    [Fact]
+    public void HandsOver_OnlyRemoteTrainingStagesOfAServerPipeline()
+    {
+        var doc = HandedPipeline();
+        var (tokenizer, pre) = (doc.Stages[0], doc.Stages[3]);
+        Assert.True(PipelinePlan.HandsOver(doc, pre));
+        Assert.False(PipelinePlan.HandsOver(doc, tokenizer));
+        pre.Train!.Form.TrainLoaded = true;
+        Assert.False(PipelinePlan.HandsOver(doc, pre));         // over a loaded model: Studio runs it
+        pre.Train.Form.TrainLoaded = false;
+        pre.Train.Form.Target = "";
+        Assert.False(PipelinePlan.HandsOver(doc, pre));         // on this computer
+        pre.Train.Form.Target = "a";
+        doc.Orchestrator = PipelineOrchestrators.Studio;
+        Assert.False(PipelinePlan.HandsOver(doc, pre));
+    }
+
+    [Fact]
+    public void HandOverSeries_TakesTheTrainingStagesInARow_StopsAtOneStudioRuns()
+    {
+        var doc = HandedPipeline();
+        var (pre, fine, check) = (doc.Stages[3], doc.Stages[4], doc.Stages[5]);
+        Assert.Equal([pre], PipelinePlan.HandOverSeries(doc, pre, runAll: false));
+        Assert.Equal([pre, fine], PipelinePlan.HandOverSeries(doc, pre, runAll: true));     // the validate stage after runs from Studio
+        // A stage taking its model from one that keeps only its patch ends the series before it.
+        pre.Train!.Form.Result = TrainingResult.PatchOnly;
+        Assert.Equal([pre], PipelinePlan.HandOverSeries(doc, pre, runAll: true));
+        pre.Train.Form.Result = TrainingResult.NewModel;
+        pre.Train.Form.NewModel = "base-pre";
+        Assert.Equal("base-pre", PipelinePlan.PlannedModel(pre));
+        // What an earlier stage of the series will leave counts as there; a stage not handed over still must be done.
+        Assert.Empty(PipelinePlan.Blockers(doc, fine, [pre]));
+        Assert.NotEmpty(PipelinePlan.Blockers(doc, fine));
+        Assert.NotEmpty(PipelinePlan.Blockers(doc, check, [pre, fine]));
+        _ = check;
+    }
+
+    [Fact]
+    public void ServerStep_ReadsAsTheStagesRun()
+    {
+        var run = new PipelineStageRun { OutputModel = "base-pre", Stats = [new("Loss", "2.1")] };
+        PipelineReading Read(string state, string? model = null) =>
+            PipelinePlan.ServerStep(new Amql.Gui.Services.ServerPipelineStep("stage-4", "r", state, null, null, null, model, 30, 100), run, "DGX-01");
+        Assert.Equal(PipelineStageStatus.NotStarted, Read("waiting").Status);
+        Assert.Contains("DGX-01", Read("waiting").Message);
+        Assert.Equal(PipelineStageStatus.Running, Read("running").Status);
+        Assert.Equal(PipelineStageStatus.Running, Read("baking").Status);
+        Assert.Equal(PipelineStageStatus.Paused, Read("paused").Status);
+        Assert.Equal(PipelineStageStatus.Failed, Read("interrupted").Status);
+        var done = Read("done", "base-pre@2");
+        Assert.Equal(PipelineStageStatus.Completed, done.Status);
+        Assert.Equal("base-pre@2", done.OutputModel);
+        Assert.Equal("base-pre", Read("done").OutputModel);                 // as planned when the server names none
+        Assert.Equal(["Steps", "Loss"], Read("running").Stats.Select(s => s.Name));
+        Assert.Equal(PipelineStageStatus.NotStarted, Read("").Status);
+    }
+
+    [Fact]
+    public void ServerPipelineName_IsOneAServerTakes()
+    {
+        var doc = NewPipeline("Chat model: v2 / test");
+        string name = PipelinePlan.ServerPipelineName(doc, Now);
+        Assert.Equal("chat-model--v2---test-20261224-153000", name);
+        Assert.True(name.Length <= 64 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'));
+        doc.Name = new string('x', 200);
+        Assert.True(PipelinePlan.ServerPipelineName(doc, Now).Length <= 64);
+    }
 }

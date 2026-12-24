@@ -135,6 +135,16 @@ public sealed partial class ServerClient
         JsonObject? tp, CancellationToken cancel = default, bool persona = false, JsonObject? dp = null, string? hfToken = null,
         string? over = null, string apply = "memory", JsonObject? validate = null)
     {
+        var body = StartTrainingBody(container, arguments, tp, persona, dp, hfToken, over, apply, validate);
+        var r = await SendJsonAsync(HttpMethod.Post, RunPath(run), body, ProbeTimeout, cancel);
+        return r.Map(n => TrainingJson.Run(n as JsonObject ?? new JsonObject()));
+    }
+
+    /// <summary>The body of <c>POST /amql/training/runs/{name}</c>, as <see cref="StartTrainingAsync"/> sends it (a pipeline
+    /// orchestrated from a server hands it over to send later).</summary>
+    public static JsonObject StartTrainingBody(string container, IEnumerable<string> arguments, JsonObject? tp, bool persona = false,
+        JsonObject? dp = null, string? hfToken = null, string? over = null, string apply = "memory", JsonObject? validate = null)
+    {
         var body = new JsonObject
         {
             ["arguments"] = new JsonArray(arguments.Select(a => (JsonNode?)a).ToArray()),
@@ -168,8 +178,7 @@ public sealed partial class ServerClient
         {
             body["dp"] = dp.DeepClone();    // copies of the model (data-parallel) in place of one model spread
         }
-        var r = await SendJsonAsync(HttpMethod.Post, RunPath(run), body, ProbeTimeout, cancel);
-        return r.Map(n => TrainingJson.Run(n as JsonObject ?? new JsonObject()));
+        return body;
     }
 
     /// <summary><c>POST …/resume</c>: continues the run from its latest checkpoint on the server.</summary>

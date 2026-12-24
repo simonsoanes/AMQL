@@ -2,6 +2,7 @@ using System.Globalization;
 using System.IO;
 using Amql.Classify;
 using Amql.Gui.Classify;
+using Amql.Gui.Services;
 using Amql.Gui.Tokenizing;
 using Amql.Gui.Training;
 
@@ -29,9 +30,102 @@ public static class PipelinePlan
     /// <summary>A stage takes a model (every kind but classify) and data (every kind).</summary>
     public static bool TakesModel(PipelineStageKind kind) => kind != PipelineStageKind.Classify;
 
+    // ── a pipeline handed to a server ───────────────────────────────────────
+
+    /// <summary>Whether the stage goes to the pipeline's server rather than being started by Studio: a training stage that
+    /// runs on a remote server (not over a model it has loaded), in a pipeline orchestrated from a server. Every other
+    /// stage runs from Studio, as when Studio orchestrates.</summary>
+    public static bool HandsOver(PipelineDocument doc, PipelineStage stage) =>
+        PipelineOrchestrators.IsServer(doc.Orchestrator) && stage.Kind == PipelineStageKind.Train && stage.Train is { } t
+        && !t.Form.IsLocal && !t.Form.TrainLoaded;
+
+    /// <summary>
+    /// The stages handed to the server together, from <paramref name="first"/>: with Run all, it and the stages on after
+    /// it that are handed over too, up to the first that is not (or that takes data from one of them, or a model from one
+    /// that leaves none); else <paramref name="first"/> alone. Completed stages are passed by, as Run all passes them.
+    /// </summary>
+    public static List<PipelineStage> HandOverSeries(PipelineDocument doc, PipelineStage first, bool runAll)
+    {
+        var series = new List<PipelineStage> { first };
+        if (!runAll)
+        {
+            return series;
+        }
+        foreach (var s in doc.Stages.SkipWhile(s => s != first).Skip(1))
+        {
+            if (!s.Enabled || s.Completed)
+            {
+                continue;
+            }
+            if (!HandsOver(doc, s) || series.Any(x => x.Id == s.DataFrom)
+                || series.FirstOrDefault(x => x.Id == s.ModelFrom) is { } source && PlannedModel(source) is null)
+            {
+                break;
+            }
+            series.Add(s);
+        }
+        return series;
+    }
+
+    /// <summary>The model a training stage will leave once its run finishes: the new model its form names, the container
+    /// it trains (updated), or null when it keeps only its patch.</summary>
+    public static string? PlannedModel(PipelineStage stage) => stage.Train?.Form is not { } form ? null : form.Result switch
+    {
+        TrainingResult.NewModel => form.NewModel.Trim() is { Length: > 0 } n ? n : null,
+        TrainingResult.PatchOnly => null,
+        _ => form.Container.Trim() is { Length: > 0 } c ? c : null,
+    };
+
+    /// <summary>A step of the pipeline's server read as its stage's run.</summary>
+    public static PipelineReading ServerStep(ServerPipelineStep step, PipelineStageRun run, string orchestrator)
+    {
+        var status = step.State switch
+        {
+            "starting" or "running" or "baking" => PipelineStageStatus.Running,
+            "done" => PipelineStageStatus.Completed,
+            "paused" => PipelineStageStatus.Paused,
+            "failed" or "stopped" or "interrupted" => PipelineStageStatus.Failed,
+            _ => PipelineStageStatus.NotStarted,      // waiting its turn
+        };
+        var stats = run.Stats.Where(s => s.Name != "Steps").ToList();
+        if (step.TotalSteps > 0)
+        {
+            stats.Insert(0, new("Steps", $"{step.Step:N0} of {step.TotalSteps:N0}"));
+        }
+        string message = step.State switch
+        {
+            "waiting" => $"Waits its turn in the pipeline on {orchestrator}.",
+            "starting" => $"{orchestrator} is starting it.",
+            "baking" => step.Message ?? $"{orchestrator} is putting its result into the store.",
+            "interrupted" => step.Message ?? $"{orchestrator} stopped while it ran: continue to hand it over again.",
+            _ => step.Message ?? "",
+        };
+        string summary = step.State switch
+        {
+            "done" => "Finished" + (step.Model is { Length: > 0 } m ? $" · into {m}" : ""),
+            "waiting" => "Handed over",
+            { Length: > 0 } state => char.ToUpperInvariant(state[0]) + state[1..],
+            _ => "Handed over",
+        };
+        return new PipelineReading(status, summary, stats)
+        {
+            Message = message.Length > 0 ? message : null,
+            OutputModel = status == PipelineStageStatus.Completed ? step.Model ?? run.OutputModel : null,
+        };
+    }
+
+    /// <summary>A pipeline name a server takes (letters, digits, '.', '_', '-'; 64 at most), unique per hand-over.</summary>
+    public static string ServerPipelineName(PipelineDocument doc, DateTime now)
+    {
+        var name = new string(doc.Name.Select(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' ? char.ToLowerInvariant(c) : '-').ToArray()).Trim('-');
+        name = name.Length == 0 ? "pipeline" : name.Length > 40 ? name[..40].TrimEnd('-') : name;
+        return $"{name}-{now:yyyyMMdd-HHmmss}";
+    }
+
     /// <summary>What stops <paramref name="stage"/> from starting now, in words: an earlier stage it uses that is not
     /// done or left nothing. Empty when it can start (its own form's problems are the page's to say).</summary>
-    public static List<string> Blockers(PipelineDocument doc, PipelineStage stage)
+    /// <param name="before">Stages handed over in the same series ahead of this one: what they will leave counts as there.</param>
+    public static List<string> Blockers(PipelineDocument doc, PipelineStage stage, IReadOnlyCollection<PipelineStage>? before = null)
     {
         var problems = new List<string>();
         void Need(string from, string what)
@@ -43,6 +137,13 @@ public static class PipelinePlan
             if (doc.Find(from) is not { } source)
             {
                 problems.Add($"{stage.Title} takes its {what} from a stage that is no longer in the pipeline: choose again.");
+            }
+            else if (before?.Contains(source) == true)
+            {
+                if (what == "model" && PlannedModel(source) is null)
+                {
+                    problems.Add($"{source.Title} keeps only its patch, so it leaves no model for {stage.Title}.");
+                }
             }
             else if (!source.Completed)
             {
