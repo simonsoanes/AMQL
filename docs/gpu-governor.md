@@ -61,6 +61,8 @@ longest single kernel, whichever is longer.
 
 Bakes of dynamic adapters take turns between the batch's steps and keep their own `--dynamic-bake-share`, beside
 replies too: they do not wait for requests.
+That is deliberate: a bake is short, and the adapter it makes saves work on later requests, so it does not pause for
+them as training does.
 
 ## How training follows it
 
