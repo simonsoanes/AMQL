@@ -110,11 +110,19 @@ public sealed partial class TrainingSession
     {
         RequireIdle();
         string? apiKey = ResolveClassifier(settings);
+        string? validateKey = ValidationSession.ResolveTrainingClassifier(settings.Validation);
         var problems = TrainingArguments.Problems(settings);
+        if (apiKey is { Length: > 0 } && validateKey is { Length: > 0 } && apiKey != validateKey)
+        {
+            // amql-cli reads both classifiers' keys from the one environment variable, and a key never goes on a command line.
+            problems.Add("The data's classifier and the validation's classifier need different API keys, and amql-cli here takes one: " +
+                         "use the same server for both, or a server with no key for one of them.");
+        }
         if (problems.Count > 0)
         {
             throw new InvalidOperationException(string.Join(Environment.NewLine, problems));
         }
+        apiKey ??= validateKey;
         string run = Path.GetFullPath(settings.RunDirectory.Trim());
         // A folder that held a run cut off before its first checkpoint keeps that log; this run's lines follow it.
         Launch(TrainingArguments.Start(settings), run, settings.Container.Trim(), replay: false, ClassifyEnvironment(apiKey));

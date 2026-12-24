@@ -499,6 +499,7 @@ public partial class TrainPage : UserControl
             if (shown.Classify.RulesFile.Length == 0) shown.Classify.RulesFile = "<rules file>";
             if (shown.Classify.Model.Length == 0) shown.Classify.Model = "<classifier model>";
         }
+        ValidationSession.ResolveTrainingClassifier(shown.Validation);     // its address only, likewise
         bool remote = !f.IsLocal;
         PartnersPanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
         DpPanel.Visibility = f.DataParallel ? Visibility.Visible : Visibility.Collapsed;
@@ -1417,6 +1418,7 @@ public partial class TrainPage : UserControl
         var problems = new List<string>();
         ReadForm(problems);
         TrainingSession.ResolveClassifier(Form);       // a server Studio knows by its id, as its address
+        ValidationSession.ResolveTrainingClassifier(Form.Validation);
         problems.AddRange(TrainingArguments.Problems(Form));
         if (problems.Count > 0)
         {

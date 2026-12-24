@@ -26,7 +26,7 @@ public enum ValidationSessionState
 /// <see cref="TrainingSession"/> starts <c>train</c>, follows <c>validate.log.jsonl</c>, and stops it with a STOP file.
 /// Everything is called on the UI thread, and <see cref="Changed"/> and <see cref="OutputLine"/> are raised on it.
 /// </summary>
-public sealed class ValidationSession
+public sealed partial class ValidationSession
 {
     private const int MaxOutputLines = 600;
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(400);
@@ -64,12 +64,18 @@ public sealed class ValidationSession
 
     public event Action<string>? OutputLine;
 
-    /// <summary>Starts a validation. Throws <see cref="InvalidOperationException"/> with what to fix when it cannot start.</summary>
+    /// <summary>Starts a validation, here or on the server <see cref="ValidateSettings.Target"/> names. Throws
+    /// <see cref="InvalidOperationException"/> with what to fix when it cannot start.</summary>
     public void Start(ValidateSettings settings)
     {
         if (IsActive)
         {
             throw new InvalidOperationException("A validation is already going. Stop it first.");
+        }
+        if (!settings.IsLocal)
+        {
+            StartRemote(settings);
+            return;
         }
         string? apiKey = ResolveClassifier(settings);
         var problems = ValidationArguments.Problems(settings);
@@ -105,6 +111,11 @@ public sealed class ValidationSession
             throw new InvalidOperationException("A validation is going. Stop it first, or wait for it to finish.");
         }
         var info = ValidationFolders.Describe(directory);
+        if (info.Remote is { } link)
+        {
+            ShowRemote(Path.GetFullPath(directory), link, info);
+            return;
+        }
         int generation = Begin(Path.GetFullPath(directory), owns: false);
         var reader = new TrainLogReader(Path.Combine(Directory!, ValidationLog.FileName));
         Progress.Apply(ValidationLog.ReadNew(reader));
@@ -139,6 +150,11 @@ public sealed class ValidationSession
         {
             return;
         }
+        if (_link is not null)
+        {
+            StopRemote();
+            return;
+        }
         if (!Progress.Started && OwnsProcess)
         {
             // Still loading: nothing is scored yet, so nothing is lost by ending the process now.
@@ -159,7 +175,7 @@ public sealed class ValidationSession
     /// <summary>For when the app closes with a validation going: asks it to stop, and does not wait.</summary>
     public void StopOnExit()
     {
-        if (IsActive && OwnsProcess && Directory is not null)
+        if (IsActive && OwnsProcess && Directory is not null && _link is null)      // one on a server goes on there
         {
             try
             {
@@ -177,6 +193,7 @@ public sealed class ValidationSession
         var p = Progress;
         return State switch
         {
+            ValidationSessionState.Starting when _link is not null => $"Starting on {RemoteServerName}: sending the files, then loading the model…",
             ValidationSessionState.Starting => "Starting: loading the model and reading the files…",
             ValidationSessionState.Running => "Validating · " + p.Summary,
             ValidationSessionState.Stopping => "Stopping after this batch · " + p.Summary,
@@ -196,15 +213,31 @@ public sealed class ValidationSession
     {
         var c = settings.Classify;
         c.ServerUrl = null;
-        if (!c.Enabled)
+        return c.Enabled ? Resolve(c.Server, c.RulesFile, url => c.ServerUrl = url) : null;
+    }
+
+    /// <summary>
+    /// The Train page's Validation card as <see cref="ResolveClassifier"/> does it: fills in the classifier server's
+    /// address when the card names one Studio knows, and returns the key that goes with it (or with the rules file's own
+    /// server), which reaches amql-cli in an environment variable or a server in the start body, never a command line.
+    /// </summary>
+    public static string? ResolveTrainingClassifier(ValidationTrainingSettings v)
+    {
+        v.ClassifyServerUrl = null;
+        if (!v.Enabled || !v.Classifies)
         {
             return null;
         }
-        if (c.Server.Trim().Length == 0)
+        return Resolve(v.ClassifyServer, v.ClassifyRules, url => v.ClassifyServerUrl = url);
+    }
+
+    private static string? Resolve(string server, string rulesFile, Action<string> setUrl)
+    {
+        if (server.Trim().Length == 0)
         {
             try
             {
-                string rules = c.RulesFile.Trim();
+                string rules = rulesFile.Trim();
                 string? own = rules.Length > 0 && File.Exists(rules) ? Amql.Classify.ClassifyRules.Load(rules).Classifier.Server : null;
                 return string.IsNullOrWhiteSpace(own) ? null : Amql.Gui.Classify.ClassifierServers.KeyFor(own.Trim());
             }
@@ -214,9 +247,9 @@ public sealed class ValidationSession
                 return null;        // Problems says what is wrong with the file
             }
         }
-        if (Amql.Gui.Classify.ClassifierServers.Resolve(c.Server.Trim()) is { } resolved)
+        if (Amql.Gui.Classify.ClassifierServers.Resolve(server.Trim()) is { } resolved)
         {
-            c.ServerUrl = resolved.Url;
+            setUrl(resolved.Url);
             string? key = resolved.ApiKey is { Length: > 0 } k ? k : Amql.Gui.Classify.ClassifierServers.KeyFor(resolved.Url);
             return string.IsNullOrEmpty(key) ? null : key;
         }
@@ -234,6 +267,9 @@ public sealed class ValidationSession
         int generation = Interlocked.Increment(ref _generation);
         Directory = directory;
         OwnsProcess = owns;
+        _link = null;
+        _server = null;
+        _remoteStarted = false;
         Progress = new ValidationProgress();
         Message = null;
         CommandLine = null;
