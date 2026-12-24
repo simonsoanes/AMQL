@@ -182,6 +182,20 @@ is applied only when the model serves what it served when the run started, judge
 (`…/stop`) or unloading the model pauses the run at the end of its step with a checkpoint; unloading waits up to
 five minutes for it.
 
+**In Studio**, the Train page (desktop and terminal) offers this with a remote server chosen under **Run on**:
+
+- **Train the model the server has loaded** trains the model it serves from the chosen model's container, in the
+  server. **Loaded model** names it when more than one is loaded from that container; left empty, Studio finds the
+  one loaded (`/v1/models` and the store listing), and refuses to start when none or several are.
+- **When it finishes** then means:
+  - **Update**: `apply: "memory"`, and with **Save the weights it is given into its container as well** (on by
+    default), Studio folds them (`"trained": true`) and commits the update once the run finishes. Off, they stay in
+    the model's memory alone.
+  - **New model**: `apply: "none"` and the usual bake into a new container.
+  - **Patch only**: `apply: "none"`, nothing more.
+- The run's `remote.json` keeps `over` and `saveTrained`. A resume goes over the same model. The page's message
+  says how the weights went in (swapped, or the model loaded again with them) and whether they were saved.
+
 ## Bake
 
 `POST …/bake` makes the run's weights (its latest checkpoint, or `best/` with `"best": true`) part of a

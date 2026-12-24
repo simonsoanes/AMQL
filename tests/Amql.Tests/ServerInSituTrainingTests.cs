@@ -2,6 +2,8 @@ using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
 using Amql.Cli;
+using Amql.Gui.Services;
+using Amql.Gui.Training;
 using Amql.Hf;
 using Amql.Inference;
 using Amql.Server;
@@ -289,5 +291,53 @@ public sealed class ServerInSituTrainingTests : IDisposable
         Assert.Null(discarded["trained"]);
         Assert.Equal(print, await Fingerprint(s));
         Assert.Equal(before, await Reply(s));
+    }
+
+    [Fact]
+    public async Task Studio_trains_the_loaded_model_finds_it_by_its_container_and_saves_its_weights_into_it()
+    {
+        string container = Container("base"), data = Data();
+        await using var s = await Serve(container);
+        var client = new ServerClient(s.Http.BaseAddress!.ToString().TrimEnd('/'), "");
+
+        // The model served from the store's container "base" and loaded; a name not loaded is refused.
+        var (model, problem) = await RemoteTraining.LoadedModelAsync(client, "base", null, "srv");
+        Assert.Equal("m", model);
+        Assert.Null(problem);
+        (model, problem) = await RemoteTraining.LoadedModelAsync(client, "base", "other", "srv");
+        Assert.Null(model);
+        Assert.Contains("no model 'other'", problem, StringComparison.Ordinal);
+
+        Assert.True((await client.PutTrainingDataAsync("st", "data", data)).Ok);
+        var started = await client.StartTrainingAsync("st", "base", Options, null, over: "m");
+        Assert.True(started.Ok, started.Error);
+        RemoteTrainingRun run;
+        do
+        {
+            await Task.Delay(200);
+            run = (await client.GetTrainingRunAsync("st")).Value!;
+        }
+        while (run.Going || run.Applied is null && run.State == "finished");
+        Assert.Equal("finished", run.State);
+        Assert.Equal("m", run.Over);
+        Assert.Equal("base", run.Container);
+        Assert.True(run.Applied!.Applied);
+        Assert.Equal("reloaded", run.Applied.Mode);
+        Assert.Contains("loaded again with them", RemoteTraining.AppliedText(run, "srv"), StringComparison.Ordinal);
+        string after = await Reply(s);
+
+        // The link a run folder keeps names the model and the save.
+        string folder = Path.Combine(_dir.Path, "mirror");
+        var link = new RemoteRunLink("id", "st") { Container = "base", Over = "m", SaveTrained = true };
+        TrainingRuns.WriteRemote(folder, link);
+        var read = TrainingRuns.ReadRemote(folder)!;
+        Assert.Equal("m", read.Over);
+        Assert.True(read.SaveTrained);
+
+        var (ok, text) = await RemoteTraining.SaveTrainedAsync(client, read, "srv");
+        Assert.True(ok, text);
+        var (_, trained) = await Send(s, HttpMethod.Get, "/amql/models/m/trained");
+        Assert.Null(trained["trained"]);
+        Assert.Equal(after, await Reply(s));
     }
 }
