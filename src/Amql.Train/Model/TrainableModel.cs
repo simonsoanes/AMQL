@@ -55,7 +55,7 @@ public sealed partial class TrainableModel : IDisposable
 
     public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
         int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false, Nvfp4NativeSettings? nvfp4Native = null,
-        bool streamed = false, Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? borrow = null,
+        bool streamed = false, Func<OperandRef, int, int, bool, WeightPatchEntry?, GpuEngine.FrozenBuffer?>? borrow = null,
         long frozenCacheBytes = 0)
     {
         var refusals = Unsupported(plan, store, nvfp4Native is not null);

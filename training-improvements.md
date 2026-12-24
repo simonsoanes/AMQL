@@ -39,6 +39,8 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 ## Work log
 
+- #9 **Share patched frozen weights**. Exact overlay comparison allows native NVFP4 and unrounded F32 loans. Rounded BF16 and mismatched overlays stay private. #8 committed as 77ad357. The historical #3 slice issue was fixed in fe933a5. Next in order are #12, #10, #11, #14, #15 and #17. Static review only.
+
 - #8 shares reference-counted, unchanged matrix allocations between compatible local GPU hosts. One prior host can drain while new requests use the promoted host. Each has its own scheduler, KV, captures and speculative state. Disk KV and prefix reuse are off for trained or overlapping loads. The fallback waits up to five minutes for readers before swapping. Existing reload opt-in still applies.
 - GET `/amql/models/{id}/trained` shows the current and previous fingerprints. POST `/amql/models/{id}/trained/rollback` exchanges them. History holds one patch in memory and expires on unload. Trained fingerprints now use patch content, so older trained fingerprints may fail the resume promotion guard. See `docs/remote-training.md`.
 - #8 static review only. When permitted, verify concurrent streams, reader retirement, low memory, cancellation, changed adapters, rollback to base, repeated swaps and unload. The old mid-reply swap test expects the previous scheduler's discard counter and needs review for the new behavior.

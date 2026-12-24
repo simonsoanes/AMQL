@@ -98,7 +98,7 @@ internal sealed record InSituStart(string Path, Vindex3Container Container, Oper
     internal string Fingerprint { get; init; } = "";
     internal string? PreviousRun { get; init; }
     internal (string Name, string? Hash, double Weight)[] Adapters { get; init; } = [];
-    internal Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
+    internal Func<OperandRef, int, int, bool, WeightPatchEntry?, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
     public ServedTrainSource Source(CancellationToken stop, string promotion, double minimumGain,
         Amql.Inference.Scheduling.GpuGovernor? governor = null) => new()
     {
@@ -242,18 +242,18 @@ public sealed partial class ModelHost
         }
     }
 
-    private Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? BorrowFrom(int version)
+    private Func<OperandRef, int, int, bool, WeightPatchEntry?, GpuEngine.FrozenBuffer?>? BorrowFrom(int version)
     {
         if (Generator?.Batch is not { } batch || Environment.GetEnvironmentVariable("AMQL_SHARE_FROZEN") == "0")
             return null;
-        return (operand, rows, cols, native) =>
+        return (operand, rows, cols, native, expected) =>
         {
             // All local swaps enter under this same lock. A swap before the
             // first loan just makes the rest of this load take private copies.
             lock (_loraLock)
             {
                 if (version != WeightsVersion || WeightStore is not { } store) return null;
-                var buffer = batch.Engine.FrozenRows(store, operand, rows, cols, native);
+                var buffer = batch.Engine.FrozenRows(store, operand, rows, cols, native, expected);
                 if (buffer.HasValue) batch.FrozenBorrowed = true;
                 return buffer;
             }

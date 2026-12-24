@@ -76,7 +76,7 @@ public sealed class ServedTrainSource
     public WeightPatch? Start { get; init; }
 
     /// <summary>Optional read-only rows held by the server for the duration of Run.</summary>
-    public Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
+    public Func<OperandRef, int, int, bool, WeightPatchEntry?, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
 
     /// <summary>Asks the run to pause at its next safe point (the end of a step), saving a checkpoint.</summary>
     public CancellationToken Stop { get; init; }

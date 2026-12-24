@@ -126,15 +126,16 @@ public sealed partial class ParameterSet : IDisposable
     private readonly IBackend _backend;
     private readonly TrainSelection _selection;
     private readonly WeightPatch? _startPatch;
-    internal Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
+    internal Func<OperandRef, int, int, bool, WeightPatchEntry?, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
     public long SharedBytes { get; private set; }
     internal Action<string>? ObserveLoad { get; set; }
 
     private GpuEngine.FrozenBuffer? Frozen(OperandRef operand, string key, int rows, int cols, bool native)
     {
-        if (Borrow is null || _selection.Trains(key) ||
-            _startPatch?.TryGet(operand.ObjectId, operand.TensorName, out _) == true) return null;
-        return Borrow(operand, rows, cols, native);
+        if (Borrow is null || _selection.Trains(key)) return null;
+        WeightPatchEntry? expected = null;
+        _startPatch?.TryGet(operand.ObjectId, operand.TensorName, out expected);
+        return Borrow(operand, rows, cols, native, expected);
     }
     private readonly IReadOnlyDictionary<OperandRef, TensorSlice>? _slices;
 

@@ -151,7 +151,7 @@ public sealed class WeightPatch
         return changed;
     }
 
-    private static bool SameValues(WeightPatchEntry x, WeightPatchEntry y)
+    internal static bool SameValues(WeightPatchEntry x, WeightPatchEntry y)
     {
         if (ReferenceEquals(x, y)) return true;
         if (!x.Shape.AsSpan().SequenceEqual(y.Shape)) return false;
