@@ -68,7 +68,10 @@ public sealed class GpuPacer : IDisposable
             // Pressure that ends and comes back within one wait is asked for again.
             released &= turn.ReleaseMemory;
             double most = _governor.Options.MaxPauseSeconds;
-            bool mustWait = turn.Condition is GpuCondition.MemoryPressure or GpuCondition.Publishing;
+            // Without sharing, a stream of long prompts or speech is waited out too, as any request is: inference
+            // first, whatever it costs batch work.
+            bool mustWait = turn.Condition is GpuCondition.MemoryPressure or GpuCondition.Publishing or GpuCondition.Replies ||
+                            (turn.Paused && !_governor.Options.ShareWithReplies);
             double owed = !turn.Paused ? took * (1 - turn.Share) / turn.Share : mustWait || most <= 0 ? double.PositiveInfinity : most;
             if (waited >= owed || _stop.IsCancellationRequested)
             {

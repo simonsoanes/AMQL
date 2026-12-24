@@ -25,12 +25,17 @@ Kept conversations count as room: they leave when active work needs the memory.
 | Condition | Share of the time | Queued at once | |
 |---|---|---|---|
 | `idle` | all | 100 ms | a new request waits at most about this long for training's queue |
-| `light` | up to `--training-share` | 40 ms | |
-| `latency_sensitive` | the same share | 10 ms | a first token is awaited, or tokens come late |
+| `replies` | none | | the default: any request open, from its arrival to its last token |
+| `light` | up to `--training-share` | 40 ms | with `--training-share` |
+| `latency_sensitive` | the same share | 10 ms | with `--training-share`: a first token is awaited, or tokens come late |
 | `long_prompt` | none | | 4,096 tokens or more to read |
 | `speech` | none | | and for 0.3 s after |
 | `memory_pressure` | none | | and training is asked to free memory |
 | `publishing` | none | | and training is asked to free memory |
+
+By default inference comes first: while any request is open, batch work waits, however long that is, and the governor
+wakes it the moment the last one ends (no polling). A server that is never idle never trains. `--training-share F`
+lets it run beside replies instead, as follows; memory pressure and publication come first either way.
 
 The share starts at 0.1 and moves by itself. When tokens come more than `--training-slowdown` times slower than the same
 number of replies got with no training beside them, it is halved (every 250 ms, down to 0.02); otherwise it grows by

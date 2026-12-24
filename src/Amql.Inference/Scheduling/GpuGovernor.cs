@@ -14,7 +14,7 @@ namespace Amql.Inference.Scheduling;
 public enum GpuWork { Speech, Interactive }
 
 /// <summary>What the device is being used for, as batch work must adapt to it.</summary>
-public enum GpuCondition { Idle, Light, LatencySensitive, LongPrompt, Speech, MemoryPressure, Publishing }
+public enum GpuCondition { Idle, Light, LatencySensitive, LongPrompt, Speech, MemoryPressure, Publishing, Replies }
 
 /// <summary>Memory set aside, or held, for something other than a request's KV cache.</summary>
 public enum GpuHold { Publication, TrainingActivations, OptimizerState }
@@ -31,7 +31,14 @@ public readonly record struct GpuTurn(GpuCondition Condition, double Share, Time
 /// <summary>The governor's limits.</summary>
 public sealed record GpuGovernorOptions
 {
-    /// <summary>The most of the device's time batch work takes while replies run.</summary>
+    /// <summary>
+    /// False (the default): batch work waits while any request is open, from its arrival to its last token, and goes on
+    /// the moment the last one ends; <see cref="MaxPauseSeconds"/> does not apply. True: it runs beside them, taking
+    /// up to <see cref="MaxShare"/> of the device's time.
+    /// </summary>
+    public bool ShareWithReplies { get; init; }
+
+    /// <summary>The most of the device's time batch work takes while replies run, with <see cref="ShareWithReplies"/>.</summary>
     public double MaxShare { get; init; } = 0.5;
 
     /// <summary>The least it is cut to for latency.</summary>
@@ -277,6 +284,10 @@ public sealed class GpuGovernor
         if (_demands.Count == 0)
         {
             return new(GpuCondition.Idle, 1, Ms(o.IdleUnitMs), false);
+        }
+        if (!o.ShareWithReplies)
+        {
+            return new(GpuCondition.Replies, 0, Ms(o.SmallUnitMs), false);
         }
         // Someone waits for a first token, or tokens come late: less at a time.
         double share = Math.Min(_share, o.MaxShare);

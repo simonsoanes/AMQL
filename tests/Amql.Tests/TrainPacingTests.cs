@@ -88,7 +88,7 @@ public class TrainPacingTests
 
         // A reply open and answering: training gets a small share, and a unit of no time, so the pacer drains and
         // waits at every point: after every kernel, copy and fill of every phase.
-        var governor = new GpuGovernor { Options = new GpuGovernorOptions { LightUnitMs = 0 } };
+        var governor = new GpuGovernor { Options = new GpuGovernorOptions { ShareWithReplies = true, LightUnitMs = 0 } };
         using var reply = governor.Open(GpuWork.Interactive);
         reply.Answers();
         using var pacer = new GpuPacer(governor);

@@ -12,7 +12,7 @@ public class GpuGovernorTests
     private long _free = 20 * GiB;
 
     private GpuGovernor Governor(GpuGovernorOptions? options = null) =>
-        new(() => _clock) { Options = options ?? new(), Memory = () => (_free, 2 * GiB) };
+        new(() => _clock) { Options = options ?? new() { ShareWithReplies = true }, Memory = () => (_free, 2 * GiB) };
 
     [Fact]
     public void Idle_gives_batch_work_the_whole_device()
@@ -152,11 +152,49 @@ public class GpuGovernorTests
     [Fact]
     public void A_late_first_token_cuts_the_share_when_a_target_is_set()
     {
-        var g = Governor(new() { FirstTokenTargetMs = 200 });
+        var g = Governor(new() { ShareWithReplies = true, FirstTokenTargetMs = 200 });
         using var request = g.Open(GpuWork.Interactive, 10);
         _clock += 1;
         request.Answers();
         Assert.Equal(GpuCondition.LatencySensitive, g.Next().Condition);
+    }
+
+    [Fact]
+    public void By_default_batch_work_waits_for_every_request_until_the_last_ends()
+    {
+        var g = Governor(new());
+        using var first = g.Open(GpuWork.Interactive, 10);
+        Assert.Equal((GpuCondition.Replies, true), (g.Next().Condition, g.Next().Paused));
+        first.Answers();
+        Assert.Equal(GpuCondition.Replies, g.Next().Condition);
+        var second = g.Open(GpuWork.Interactive, 10);
+        first.Dispose();
+        Assert.True(g.Next().Paused);
+        second.Dispose();
+        Assert.Equal((GpuCondition.Idle, 1.0), (g.Next().Condition, g.Next().Share));
+        using var publishing = g.Hold(GpuHold.Publication, 1);
+        Assert.Equal(GpuCondition.Publishing, g.Next().Condition);   // what frees memory still comes first
+    }
+
+    [Fact]
+    public async Task Waiting_work_waits_past_the_pause_limit_and_goes_on_at_once_when_the_last_request_ends()
+    {
+        var g = new GpuGovernor { Options = new() { MaxPauseSeconds = 0.05 } };
+        var request = g.Open(GpuWork.Interactive, promptTokens: 100_000);   // a long prompt too: no unit leaks through
+        var resumed = new TaskCompletionSource<double>();
+        var work = Task.Run(() =>
+        {
+            using var pacer = new GpuPacer(g);
+            pacer.Point(() => { });
+            resumed.SetResult(Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
+        });
+        await Task.Delay(400);
+        Assert.False(resumed.Task.IsCompleted, "batch work ran while a request was open");
+        double ended = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+        request.Dispose();
+        double at = await resumed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await work;
+        Assert.InRange(at - ended, 0, 0.02);   // woken by the request's end, not by a poll
     }
 
     // ── pacing, in real time ──────────────────────────────────────────────────────────────────────────────
@@ -211,7 +249,7 @@ public class GpuGovernorTests
     [Fact]
     public void Long_prompts_without_end_still_leave_a_unit_now_and_then_but_memory_pressure_does_not()
     {
-        var g = new GpuGovernor { Options = new() { MaxPauseSeconds = 0.1 } };
+        var g = new GpuGovernor { Options = new() { ShareWithReplies = true, MaxPauseSeconds = 0.1 } };
         using var request = g.Open(GpuWork.Interactive, promptTokens: 100_000);
         using var pacer = new GpuPacer(g);
         pacer.Point(() => { });
