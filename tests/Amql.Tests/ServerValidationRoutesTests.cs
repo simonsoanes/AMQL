@@ -202,6 +202,8 @@ public sealed class ServerValidationRoutesTests : IAsyncLifetime
     [Fact]
     public async Task A_remote_training_run_validates_and_its_checkpoint_is_validated_on_its_own()
     {
+        // The store's container has a second version, so the run trains on tiny@2 (its newest).
+        CopyFolder(Path.Combine(Store, "tiny"), Path.Combine(Store, "tiny@2"));
         Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/t1/data/data", Jsonl(24, 5)));
         Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/t1/data/validate?ext=csv", Csv(6, 6)));
         Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/t1/data/validate?index=1", Jsonl(5, 7)));
@@ -233,12 +235,79 @@ public sealed class ServerValidationRoutesTests : IAsyncLifetime
         (status, body) = await Send(HttpMethod.Post, "/amql/validation-runs/of-t1",
             $$"""{ "run": "t1", "weights": "step-0000002", "arguments": ["--class-field", "topic", {{Cpu}}] }""");
         Assert.True(status == HttpStatusCode.Created, body?.ToJsonString());
-        Assert.Equal("tiny", (string?)body!["container"]);
+        Assert.Equal("tiny@2", (string?)body!["container"]);
         Assert.Equal("step-0000002", (string?)body["weights"]);
         Assert.Equal("finished", (string?)(await WaitFor("/amql/validation-runs/of-t1", "finished", "failed"))["state"]);
         _output.WriteLine(await Output("/amql/validation-runs/of-t1"));
         var alone = await FetchJson("/amql/validation-runs/of-t1/files/result/report.json");
         Assert.Equal((double)step2["all"]!["loss"]!, (double)alone["all"]!["loss"]!, 5);
+
+        // A container other than the one the run trained on is refused.
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/validation-runs/other/data", Jsonl(2, 1)));
+        (status, body) = await Send(HttpMethod.Post, "/amql/validation-runs/other", """{ "run": "t1", "container": "elsewhere" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("container", (string?)body!["error"]!["param"]);
+    }
+
+    private static void CopyFolder(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (string f in Directory.GetFiles(from))
+        {
+            File.Copy(f, Path.Combine(to, Path.GetFileName(f)));
+        }
+        foreach (string d in Directory.GetDirectories(from))
+        {
+            CopyFolder(d, Path.Combine(to, Path.GetFileName(d)));
+        }
+    }
+
+    [Fact]
+    public async Task A_stop_ends_a_run_as_stopped_whether_or_not_it_was_scoring()
+    {
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/validation-runs/s1/data", Jsonl(4000, 9)));
+        var (status, _) = await Send(HttpMethod.Post, "/amql/validation-runs/s1", $$"""{ "container": "tiny", "arguments": ["--batch", "1", {{Cpu}}] }""");
+        Assert.Equal(HttpStatusCode.Created, status);
+        var (stopStatus, stopping) = await Send(HttpMethod.Post, "/amql/validation-runs/s1/stop");
+        Assert.True(stopStatus == HttpStatusCode.OK, stopping?.ToJsonString());
+        var info = await WaitFor("/amql/validation-runs/s1", "stopped", "finished", "failed");
+        _output.WriteLine(await Output("/amql/validation-runs/s1"));
+        Assert.Equal("stopped", (string?)info["state"]);
+        Assert.Equal(HttpStatusCode.Conflict, (await Send(HttpMethod.Post, "/amql/validation-runs/s1/stop")).Status);
+
+        // Once scoring: the STOP file, and a report of the rows scored.
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/validation-runs/s2/data", Jsonl(4000, 9)));
+        Assert.Equal(HttpStatusCode.Created, (await Send(HttpMethod.Post, "/amql/validation-runs/s2", $$"""{ "container": "tiny", "arguments": ["--batch", "1", {{Cpu}}] }""")).Status);
+        await WaitFor("/amql/validation-runs/s2", "running", "finished");
+        for (int i = 0; i < 600 && (long?)(await Send(HttpMethod.Get, "/amql/validation-runs/s2")).Body!["rowsOf"] is null; i++)
+        {
+            await Task.Delay(50);
+        }
+        Assert.Equal(HttpStatusCode.OK, (await Send(HttpMethod.Post, "/amql/validation-runs/s2/stop")).Status);
+        info = await WaitFor("/amql/validation-runs/s2", "stopped", "finished", "failed");
+        Assert.Equal("stopped", (string?)info["state"]);
+        var report = await FetchJson("/amql/validation-runs/s2/files/result/report.json");
+        Assert.False((bool)report["complete"]!);
+        Assert.InRange((int)report["all"]!["rows"]!, 1, 3999);
+    }
+
+    [Fact]
+    public async Task A_gap_in_the_files_is_refused_and_a_place_can_be_cleared()
+    {
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/validation-runs/g/data", Jsonl(2, 1)));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/validation-runs/g/data?index=2", Jsonl(2, 2)));
+        var (status, body) = await Send(HttpMethod.Post, "/amql/validation-runs/g", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Contains("index 1", (string?)body!["error"]!["message"]);
+        Assert.Equal(HttpStatusCode.OK, (await Send(HttpMethod.Delete, "/amql/validation-runs/g/data?index=2")).Status);
+        Assert.Equal(["data.jsonl"], Directory.GetFiles(Path.Combine(Runs, ValidationRunRoutes.Folder, "g", "input")).Select(Path.GetFileName));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/tg/data/validate?index=1", Jsonl(2, 2)));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/tg/data/data", Jsonl(2, 2)));
+        (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/tg", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("index", (string?)body!["error"]!["param"]);
+        Assert.Equal(HttpStatusCode.OK, (await Send(HttpMethod.Delete, "/amql/training/runs/tg/data/validate?index=1")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await Send(HttpMethod.Delete, "/amql/training/runs/tg/validate-rules")).Status);
     }
 
     [Fact]
@@ -292,7 +361,7 @@ public sealed class ServerValidationRoutesTests : IAsyncLifetime
     [InlineData("""{ "container": "tiny", "weights": "best" }""", "weights")]
     [InlineData("""{ "container": "tiny", "run": "no-such" }""", "run")]
     [InlineData("""{ "container": "tiny", "run": ".persona-runs" }""", "run")]
-    [InlineData("""{ "container": "tiny", "baseline": "no-such" }""", "name")]
+    [InlineData("""{ "container": "tiny", "baseline": "no-such" }""", "baseline")]
     [InlineData("""{ "container": "tiny", "classifyServer": "http://127.0.0.1:9" }""", "classifyServer")]
     [InlineData("""{ "container": "tiny", "arguments": ["--class-by", "label"] }""", "rules")]
     [InlineData("""{ "container": "missing" }""", "container")]

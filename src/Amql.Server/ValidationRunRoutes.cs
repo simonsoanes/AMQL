@@ -23,6 +23,7 @@ internal static class ValidationRunRoutes
     private const string RequestFile = "request.json";
     private const string RulesFile = "rules.json";
     private const string LogFile = "validate.log.jsonl";
+    private const string StoppedFile = "stopped";
 
     /// <summary>The options a client may pass to <c>validate</c>; nothing that names a path.</summary>
     internal static readonly HashSet<string> AllowedOptions = new(StringComparer.Ordinal)
@@ -80,12 +81,14 @@ internal static class ValidationRunRoutes
             string stem = Stem(ctx);
             NotStarted(dir, name);
             using var upload = RunGates.Upload(Key(name), () => runs.IsGoing(Key(name)), name);
+            NotStarted(dir, name);
             string input = Path.Combine(dir, InputFolder);
             Directory.CreateDirectory(input);
-            var answer = await TrainingRoutes.ReceiveInto(ctx, Path.Combine(input, $"{stem}.{ext}.upload"));
+            string received = Path.Combine(input, $"{stem}.{Guid.NewGuid():N}.upload");
+            var answer = await TrainingRoutes.ReceiveInto(ctx, received);
             // One input at each place: a .csv replacing a .jsonl (or a dataset) leaves no stale one.
             RemoveInputsAt(input, stem);
-            File.Move(Path.Combine(input, $"{stem}.{ext}.upload"), Path.Combine(input, $"{stem}.{ext}"));
+            File.Move(received, Path.Combine(input, $"{stem}.{ext}"), overwrite: true);
             return Results.Json(answer, Json);
         });
 
@@ -99,6 +102,7 @@ internal static class ValidationRunRoutes
                 "'dataset' names a Hugging Face dataset: hf://datasets/owner/name[@rev][/files][?config=…&split=…]", code: "invalid_argument", param: "dataset");
             var resolved = await TrainingRoutes.ResolveDataset(doc.RootElement, text, ctx.RequestAborted);
             using var upload = RunGates.Upload(Key(name), () => runs.IsGoing(Key(name)), name);
+            NotStarted(dir, name);
             string input = Path.Combine(dir, InputFolder);
             Directory.CreateDirectory(input);
             RemoveInputsAt(input, stem);
@@ -111,16 +115,29 @@ internal static class ValidationRunRoutes
             string dir = RunDir(Root(ctx), name, mustExist: false);
             NotStarted(dir, name);
             using var upload = RunGates.Upload(Key(name), () => runs.IsGoing(Key(name)), name);
-            string final = Path.Combine(dir, InputFolder, RulesFile);
-            var answer = await TrainingRoutes.ReceiveInto(ctx, final + ".upload");
-            if (RulesProblem(final + ".upload") is { } why)
-            {
-                File.Delete(final + ".upload");
-                throw new ApiException(400, "the rules do not load: " + why, code: "invalid_rules", param: "rules");
-            }
-            File.Move(final + ".upload", final, overwrite: true);
-            return Results.Json(answer, Json);
+            NotStarted(dir, name);
+            return Results.Json(await ReceiveRules(ctx, Path.Combine(dir, InputFolder, RulesFile)), Json);
         });
+
+        // Takes back what was sent at a place (?index=N), or the rules: before the run starts.
+        app.MapDelete("/amql/validation-runs/{name}/data", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            string stem = Stem(ctx);
+            using var upload = RunGates.Upload(Key(name), () => runs.IsGoing(Key(name)), name);
+            NotStarted(dir, name);
+            RemoveInputsAt(Path.Combine(dir, InputFolder), stem);
+            return Results.Json(new JsonObject { ["name"] = name, ["removed"] = stem }, Json);
+        }));
+
+        app.MapDelete("/amql/validation-runs/{name}/rules", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            using var upload = RunGates.Upload(Key(name), () => runs.IsGoing(Key(name)), name);
+            NotStarted(dir, name);
+            File.Delete(Path.Combine(dir, InputFolder, RulesFile));
+            return Results.Json(new JsonObject { ["name"] = name, ["removed"] = "rules" }, Json);
+        }));
 
         app.MapPost("/amql/validation-runs/{name}", async (HttpContext ctx, string name) =>
         {
@@ -148,17 +165,42 @@ internal static class ValidationRunRoutes
             {
                 throw new ApiException(400, "'weights' chooses among a training run's weights: give 'run' too", code: "invalid_argument", param: "weights");
             }
-            string containerName = Text(body, "container")
-                ?? (trainingDir is not null ? TrainingRoutes.StoreContainerOf(settings, trainingDir) : null)
-                ?? throw new ApiException(400, trainingDir is null ? "'container' names a container in the model store"
+            // A training run's weights are scored over the container folder it trained on (a version of it, maybe:
+            // the newest version could be another base); a container named with it must be that one.
+            string? asked = Text(body, "container");
+            string containerName;
+            string container;
+            if (trainingDir is not null && TrainingRoutes.StoreContainerOf(settings, trainingDir) is { } trainedOn)
+            {
+                string folder = Path.GetFileName(trainedOn);
+                if (asked is not null && !string.Equals(asked, folder, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(asked, ModelStoreRoutes.VersionOf(folder).Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new ApiException(400, $"training run '{trainingRun}' trained on '{folder}', not '{asked}': leave 'container' out", code: "invalid_argument", param: "container");
+                }
+                if (!File.Exists(Path.Combine(trainedOn, "index.json")))
+                {
+                    throw new ApiException(404, $"the container training run '{trainingRun}' trained on ('{folder}') is no longer in the store", code: "container_not_found", param: "container");
+                }
+                containerName = folder;
+                container = trainedOn;
+            }
+            else
+            {
+                containerName = asked ?? throw new ApiException(400, trainingDir is null ? "'container' names a container in the model store"
                     : "the training run does not name a container of this store: give 'container'", code: "invalid_argument", param: "container");
-            string container = Path.GetFullPath(TrainingRoutes.ContainerPath(settings, containerName));
+                container = Path.GetFullPath(TrainingRoutes.ContainerPath(settings, containerName));
+            }
 
             string? baselineName = Text(body, "baseline");
             string? baseline = null;
             if (baselineName is not null)
             {
-                string other = RunDir(root, baselineName, mustExist: true);
+                string other = RunDir(root, baselineName, mustExist: false);
+                if (!Directory.Exists(other))
+                {
+                    throw new ApiException(404, $"there is no validation run '{baselineName}'", code: "run_not_found", param: "baseline");
+                }
                 baseline = Path.Combine(other, ResultFolder, "report.json");
                 if (!File.Exists(baseline))
                 {
@@ -193,7 +235,7 @@ internal static class ValidationRunRoutes
             }
             var env = new Dictionary<string, string>();
             string rules = Path.Combine(input, RulesFile);
-            var classify = await ClassifyArguments(body, File.Exists(rules) ? rules : null, "", judgeHosts, env, ctx.RequestAborted);
+            var (classify, checkedServer) = await ClassifyArguments(body, File.Exists(rules) ? rules : null, "", judgeHosts, env, ctx.RequestAborted);
             args.AddRange(classify);
             if (classify.Count == 0 && extra.Any(a => a is "--class-by" or "--classify-model"))
             {
@@ -216,6 +258,8 @@ internal static class ValidationRunRoutes
             };
             RunGates.Start(Key(name), name, () =>
             {
+                // Under the gate no upload can begin: the rules (and so the classifier) are those checked.
+                RulesUnchanged(rules, body, checkedServer, name);
                 if (runs.IsGoing(Key(name)))
                 {
                     throw new ApiException(409, $"run '{name}' is going", code: "training_busy");
@@ -272,8 +316,12 @@ internal static class ValidationRunRoutes
             {
                 throw new ApiException(409, $"run '{name}' is not going", code: "not_running");
             }
-            if (string.Equals(ctx.Request.Query["force"].ToString(), "true", StringComparison.OrdinalIgnoreCase))
+            // Before scoring starts (the set is built: rows read, classified, the model loaded) no STOP file is read and
+            // there is nothing to report, so the process is ended.
+            bool scoring = ReadLog(Path.Combine(dir, ResultFolder, LogFile)).Of is not null;
+            if (!scoring || string.Equals(ctx.Request.Query["force"].ToString(), "true", StringComparison.OrdinalIgnoreCase))
             {
+                File.WriteAllText(Path.Combine(dir, StoppedFile), DateTime.UtcNow.ToString("o"));
                 runs.Stop(Key(name));
             }
             else
@@ -317,7 +365,7 @@ internal static class ValidationRunRoutes
     /// so the run checks each connection again. <c>classifyKey</c> goes into <paramref name="env"/> only. Empty without
     /// rules; a classifier or key without rules is refused.
     /// </summary>
-    internal static async Task<List<string>> ClassifyArguments(JsonElement body, string? rules, string prefix, Amql.Persona.JudgeHosts hosts,
+    internal static async Task<(List<string> Args, string? Checked)> ClassifyArguments(JsonElement body, string? rules, string prefix, Amql.Persona.JudgeHosts hosts,
         Dictionary<string, string> env, CancellationToken cancel)
     {
         string? server = Text(body, "classifyServer");
@@ -328,7 +376,7 @@ internal static class ValidationRunRoutes
             {
                 throw new ApiException(400, "a classifier needs rules: PUT them first", code: "invalid_argument", param: "classifyServer");
             }
-            return [];
+            return ([], null);
         }
         if (key is not null && (key.Length > 4096 || key.IndexOfAny(['\0', '\r', '\n']) >= 0))
         {
@@ -354,7 +402,18 @@ internal static class ValidationRunRoutes
         {
             env["AMQL_CLASSIFY_API_KEY"] = key;
         }
-        return args;
+        return (args, effective ?? "");
+    }
+
+    /// <summary>Under the run's start gate (no upload can begin), refuses (409) a start whose rules changed since
+    /// <see cref="ClassifyArguments"/> checked them: a different classifier, or rules added or taken away.</summary>
+    internal static void RulesUnchanged(string rules, JsonElement body, string? checkedServer, string name)
+    {
+        string? now = File.Exists(rules) ? (Text(body, "classifyServer") is { } s ? CheckServerText(s) : RulesServer(rules)) ?? "" : null;
+        if (now != checkedServer)
+        {
+            throw new ApiException(409, $"run '{name}''s rules changed as it started: start it again", code: "upload_in_progress", param: "rules");
+        }
     }
 
     /// <summary>Why a rules file does not load, or null when it does.</summary>
@@ -449,6 +508,10 @@ internal static class ValidationRunRoutes
     /// <summary>Removes what is stored at a place (<c>data-N.*</c>): an uploaded file of any kind, or a dataset.</summary>
     internal static void RemoveInputsAt(string input, string stem)
     {
+        if (!Directory.Exists(input))
+        {
+            return;
+        }
         foreach (string other in Directory.EnumerateFiles(input, stem + ".*").Where(f => !f.EndsWith(".upload", StringComparison.Ordinal) &&
                      !f.EndsWith(".partial", StringComparison.Ordinal)))
         {
@@ -459,22 +522,53 @@ internal static class ValidationRunRoutes
     /// <summary>The files at <c>stem</c>, <c>stem-1</c>, … in order, up to the first place with none.</summary>
     internal static List<string> InputFiles(string input, string stem = "data")
     {
-        var files = new List<string>();
-        for (int i = 0; Directory.Exists(input); i++)
+        // Every place sent: stem.E is 0, stem-N.E is N. A gap is refused rather than reading up to it.
+        var places = new SortedDictionary<int, string>();
+        if (Directory.Exists(input))
         {
-            string at = TrainingRoutes.DataStem(stem, i);
-            string? file = Directory.EnumerateFiles(input, at + ".*").Order(StringComparer.Ordinal).FirstOrDefault(f =>
+            foreach (string file in Directory.EnumerateFiles(input, stem + "*").Order(StringComparer.Ordinal))
             {
-                string rest = Path.GetFileName(f)[(at.Length + 1)..];
-                return Extensions.Contains(rest) || rest == TrainingRoutes.DatasetExtension[1..];
-            });
-            if (file is null)
-            {
-                break;
+                string n = Path.GetFileName(file);
+                int dot = n.IndexOf('.', stem.Length);
+                if (dot < 0)
+                {
+                    continue;
+                }
+                string place = n[stem.Length..dot], rest = n[(dot + 1)..];
+                if (!(Extensions.Contains(rest) || rest == TrainingRoutes.DatasetExtension[1..]))
+                {
+                    continue;
+                }
+                int index = place.Length == 0 ? 0
+                    : place[0] == '-' && place.Length > 1 && place[1..].All(char.IsAsciiDigit) && place[1] != '0' && place.Length <= 4 ? int.Parse(place[1..], System.Globalization.CultureInfo.InvariantCulture)
+                    : -1;
+                if (index >= 0)
+                {
+                    places.TryAdd(index, file);
+                }
             }
-            files.Add(file);
         }
-        return files;
+        if (places.Count > 0 && places.Keys.Last() != places.Count - 1)
+        {
+            var missing = Enumerable.Range(0, places.Keys.Last() + 1).Where(i => !places.ContainsKey(i));
+            throw new ApiException(400, $"the {stem} files have a gap: nothing at index {string.Join(", ", missing)} (send it, or DELETE the later ones)",
+                code: "invalid_argument", param: "index");
+        }
+        return places.Values.ToList();
+    }
+
+    /// <summary>Receives classify rules into <paramref name="final"/>, refusing (400 <c>invalid_rules</c>) rules that do not load.</summary>
+    internal static async Task<JsonObject> ReceiveRules(HttpContext ctx, string final)
+    {
+        string received = final + "." + Guid.NewGuid().ToString("N") + ".upload";
+        var answer = await TrainingRoutes.ReceiveInto(ctx, received);
+        if (RulesProblem(received) is { } why)
+        {
+            File.Delete(received);
+            throw new ApiException(400, "the rules do not load: " + why, code: "invalid_rules", param: "rules");
+        }
+        File.Move(received, final, overwrite: true);
+        return answer;
     }
 
     private static void NotStarted(string dir, string name)
@@ -610,7 +704,7 @@ internal static class ValidationRunRoutes
         else if (launched is not null)
         {
             bool byStop = end == "stopped" && reason == "STOP file";
-            state = launched.ExitCode == 0 ? byStop ? "stopped" : "finished" : "failed";
+            state = byStop ? "stopped" : launched.ExitCode == 0 ? "finished" : "failed";
             message = state == "failed" ? PersonaRunRoutes.ErrorLine(launched) ?? $"amql-cli exited with code {launched.ExitCode}" : null;
         }
         else if (request is null)
@@ -620,7 +714,8 @@ internal static class ValidationRunRoutes
         else
         {
             // Not launched by this server process: what the run folder says.
-            state = end == "finished" ? "finished" : end == "stopped" && reason == "STOP file" ? "stopped" : end == "stopped" ? "failed" : "interrupted";
+            state = end == "finished" ? "finished" : end == "stopped" && reason == "STOP file" ? "stopped" : end == "stopped" ? "failed"
+                : File.Exists(Path.Combine(dir, StoppedFile)) ? "stopped" : "interrupted";
             message = state == "failed" ? reason : null;
         }
         return new JsonObject

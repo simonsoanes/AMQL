@@ -242,20 +242,28 @@ internal static partial class TrainingRoutes
         app.MapPut("/amql/training/runs/{name}/validate-rules", async (HttpContext ctx, string name) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: false);
-            if (trainer.IsGoing(name))
-            {
-                throw new ApiException(409, $"run '{name}' is going; its files cannot change", code: "training_busy");
-            }
-            string final = Path.Combine(dir, InputFolder, ValidateRulesFile);
-            var answer = await ReceiveInto(ctx, final + ".upload");
-            if (ValidationRunRoutes.RulesProblem(final + ".upload") is { } why)
-            {
-                File.Delete(final + ".upload");
-                throw new ApiException(400, "the rules do not load: " + why, code: "invalid_rules", param: "rules");
-            }
-            File.Move(final + ".upload", final, overwrite: true);
-            return Results.Json(answer, Json);
+            // Under the run's gate, which its start takes too: the rules checked at the start are the ones it reads.
+            using var upload = RunGates.Upload(GateKey(name), () => trainer.IsGoing(name), name);
+            return Results.Json(await ValidationRunRoutes.ReceiveRules(ctx, Path.Combine(dir, InputFolder, ValidateRulesFile)), Json);
         });
+
+        // Takes back a validation file (?index=N) or the rules, so a place can be cleared before a start.
+        app.MapDelete("/amql/training/runs/{name}/data/validate", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            int index = DataIndex(ctx, "validate");
+            using var upload = RunGates.Upload(GateKey(name), () => trainer.IsGoing(name), name);
+            ValidationRunRoutes.RemoveInputsAt(Path.Combine(dir, InputFolder), DataStem("validate", index));
+            return Results.Json(new JsonObject { ["name"] = name, ["removed"] = DataStem("validate", index) }, Json);
+        }));
+
+        app.MapDelete("/amql/training/runs/{name}/validate-rules", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            using var upload = RunGates.Upload(GateKey(name), () => trainer.IsGoing(name), name);
+            File.Delete(Path.Combine(dir, InputFolder, ValidateRulesFile));
+            return Results.Json(new JsonObject { ["name"] = name, ["removed"] = "validate-rules" }, Json);
+        }));
 
         app.MapPut("/amql/training/runs/{name}/persona/{**path}", async (HttpContext ctx, string name, string path) =>
         {
@@ -302,9 +310,16 @@ internal static partial class TrainingRoutes
             {
                 throw new ApiException(400, "the run has validation rules but no validation files: PUT them to …/data/validate first", code: "invalid_argument", param: "validate");
             }
+            if (!File.Exists(rules) && extra.Any(a => a is "--validate-class-by" or "--validate-classify-model"))
+            {
+                throw new ApiException(400, "--validate-class-by and --validate-classify-model need rules: PUT them to …/validate-rules first",
+                    code: "invalid_argument", param: "rules");
+            }
             var classifyEnv = new Dictionary<string, string>();
-            args.AddRange(await ValidationRunRoutes.ClassifyArguments(body.TryGetProperty("validate", out var validate) ? validate : default,
-                File.Exists(rules) ? rules : null, "validate-", JudgeHosts(settings), classifyEnv, ctx.RequestAborted));
+            var validateBlock = body.TryGetProperty("validate", out var validate) ? validate : default;
+            var (classifyArgs, checkedServer) = await ValidationRunRoutes.ClassifyArguments(validateBlock,
+                File.Exists(rules) ? rules : null, "validate-", JudgeHosts(settings), classifyEnv, ctx.RequestAborted);
+            args.AddRange(classifyArgs);
             if (classifyEnv.Count > 0)
             {
                 hub = hub is null ? classifyEnv : new Dictionary<string, string>(hub.Concat(classifyEnv));
@@ -317,6 +332,7 @@ internal static partial class TrainingRoutes
             // what the trainer reads.
             RunGates.Start(GateKey(name), name, () =>
             {
+                ValidationRunRoutes.RulesUnchanged(rules, validateBlock, checkedServer, name);
                 var persona = PersonaArguments(input, extra, body);
                 if (persona.Count > 0)
                 {
@@ -466,8 +482,8 @@ internal static partial class TrainingRoutes
         return _judgeHosts;
     }
 
-    /// <summary>The store container a training run was started on, by its folder name; null when the run records
-    /// none, or one outside this server's store.</summary>
+    /// <summary>The store folder a training run was started on (<c>store/name</c> or a version, <c>store/name@N</c>); null
+    /// when the run records none, or one outside this server's store.</summary>
     internal static string? StoreContainerOf(ServerSettings settings, string runDir)
     {
         if (ReadRun(runDir)?.Container is not { } recorded || settings.ModelStore is not { } store)
@@ -480,7 +496,7 @@ internal static partial class TrainingRoutes
         {
             if (Path.GetDirectoryName(at) is { } parent && string.Equals(parent.TrimEnd(Path.DirectorySeparatorChar), root, StringComparison.OrdinalIgnoreCase))
             {
-                return Path.GetFileName(at);
+                return at;
             }
         }
         return null;
