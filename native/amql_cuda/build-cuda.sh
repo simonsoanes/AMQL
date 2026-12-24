@@ -17,6 +17,12 @@
 #                side by side; the same output, faster, one more core busy; 1 turns it off.
 #                ptxas also splits its optimisation over 2 threads
 #                (-Xptxas --split-compile=2: identical SASS)
+#   AMQL_NATIVE_LEAN_MB — with less memory than this available (MB, default 32000; 0: never)
+#                the build is a low-memory one: --threads 1 and no ptxas split-compile
+#                (the same code; amql_engine.cu then peaks at about 10 GB rather than
+#                over 20 GB, sm_121a on arm64), and one file at a time under a quarter
+#                of it. Either way a compile killed for memory is tried again that way,
+#                alone, after the other files.
 #   AMQL_NATIVE_CLEAN — 1: clean build (same as "build-cuda.sh clean"): drop the cached
 #                objects, skip the prebuilt library and compile every file
 #
@@ -86,6 +92,7 @@ echo "[amql-cuda] compiling -arch=$CUDA_ARCH (amql_engine.cu takes several minut
 # all objects link into the library. The build is whole-program (no -rdc): every .cu is
 # its own translation unit, so the device code is the same as one nvcc invocation.
 CUDA_ARGS="-arch=$CUDA_ARCH -O3 -std=c++17 -Xcompiler -fPIC"
+lean_mb="${AMQL_NATIVE_LEAN_MB:-32000}"
 AMQL_NVCC_THREADS="${AMQL_NVCC_THREADS:-2}"
 case "$AMQL_NVCC_THREADS" in
     ""|*[!0-9]*) echo "[amql-cuda] AMQL_NVCC_THREADS must be a number, not \"$AMQL_NVCC_THREADS\"" >&2; exit 1 ;;
@@ -95,6 +102,7 @@ bash ./build-objects.sh --tag amql-cuda \
     --sources "$AMQL_CUDA_SOURCES" \
     --compile-args "$CUDA_ARGS -Xptxas --split-compile=2" \
     --unkeyed-args "--threads $AMQL_NVCC_THREADS" \
+    --lean-compile-args "$CUDA_ARGS" --lean-unkeyed-args "--threads 1" --lean-below-mb "$lean_mb" \
     --link-args "$CUDA_ARGS --shared" \
     --libs "-lcublasLt -lcublas -lcusolver -lcudart" \
     --output bin/libamql_cuda.so --objdir "obj/amql_cuda/$CUDA_ARCH" \

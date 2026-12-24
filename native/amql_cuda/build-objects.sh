@@ -18,12 +18,22 @@
 #   build-objects.sh --compiler <nvcc> --sources "a.cu b.cu" --compile-args "..." \
 #       --link-args "..." --libs "..." --output bin/libx.so --objdir obj/x/sm_121a \
 #       [--unkeyed-args "--threads 2"] [--obj-ext .o] [--tag amql-cuda] [--jobs N] [--clean] \
+#       [--lean-compile-args "..." --lean-unkeyed-args "--threads 1" --lean-below-mb 32000] \
 #       [--cache-backend cuda --cache-arch sm_121a]
 #   Lists are space-separated (no argument may contain a space).
 #
 # Environment:
 #   AMQL_NATIVE_JOBS   compilers run at once (default 2: the CPU is shared)
 #   AMQL_NATIVE_CLEAN  1: drop the cached objects and compile everything (--clean)
+#
+# Short of memory (--lean-compile-args and --lean-unkeyed-args: what the compiler gets
+# then in place of --compile-args and --unkeyed-args. They must give the same object:
+# the key stays the one over --compile-args, so either build reuses the other's objects):
+#   - with less than --lean-below-mb MB available when the build starts (the smaller of
+#     the machine's MemAvailable and the container's limit), every file compiles with the
+#     lean arguments, and one at a time under a quarter of that;
+#   - a compile the kernel killed for memory (or that could not allocate) is compiled
+#     again once the others have finished, alone and with the lean arguments.
 #   Shared object cache (with --cache-backend/--cache-arch), beside binary-cache.sh's
 #   libraries: <root>/<target>/obj/<source>/<key>.zip
 #   AMQL_CACHE_SOURCE  fetch root: http(s) URL, file:// URL or path (default https://static.nullify.net/AMQL)
@@ -34,7 +44,7 @@
 
 set -uo pipefail
 
-compiler=""; sources=""; cargs=""; uargs=""; largs=""; libs=""; output=""; objdir=""; objext=".o"
+compiler=""; sources=""; cargs=""; uargs=""; leancargs=""; leancset=0; leanargs=""; leanset=0; leanmb=0; largs=""; libs=""; output=""; objdir=""; objext=".o"
 tag="amql-native"; jobs="${AMQL_NATIVE_JOBS:-2}"; clean="${AMQL_NATIVE_CLEAN:-0}"; cbackend=""; carch=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -42,6 +52,9 @@ while [ $# -gt 0 ]; do
     --sources) sources="$2"; shift 2 ;;
     --compile-args) cargs="$2"; shift 2 ;;
     --unkeyed-args) uargs="$2"; shift 2 ;;
+    --lean-compile-args) leancargs="$2"; leancset=1; shift 2 ;;
+    --lean-unkeyed-args) leanargs="$2"; leanset=1; shift 2 ;;
+    --lean-below-mb) leanmb="$2"; shift 2 ;;
     --link-args) largs="$2"; shift 2 ;;
     --libs) libs="$2"; shift 2 ;;
     --output) output="$2"; shift 2 ;;
@@ -58,6 +71,43 @@ done
 tag="[$tag]"
 [ -n "$compiler" ] && [ -n "$sources" ] && [ -n "$output" ] && [ -n "$objdir" ] || { echo "$tag build-objects.sh: --compiler, --sources, --output and --objdir are required" >&2; exit 1; }
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || jobs=2
+[[ "$leanmb" =~ ^[0-9]+$ ]] || leanmb=0
+[ "$leanset" = 1 ] || leanargs="$uargs"
+[ "$leancset" = 1 ] || leancargs="$cargs"
+runcargs="$cargs"   # what the compiler gets; the key is always over $cargs
+
+# mem_avail_mb: the memory a compile can still take, in MB: the machine's MemAvailable,
+# or what is left under a memory limit on this process's control group or one above it
+# (a container's, a systemd unit's) when that is less. Empty when unknown.
+mem_avail_mb() {
+    local a lim cur f g
+    local -a files=(/sys/fs/cgroup/memory/memory.limit_in_bytes)
+    a="$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null)"
+    g="$(awk -F: '$1 == 0 {print $3}' /proc/self/cgroup 2>/dev/null)"
+    while :; do
+        files+=("/sys/fs/cgroup${g%/}/memory.max")
+        [ -n "${g%/}" ] || break
+        g="${g%/*}"
+    done
+    for f in "${files[@]}"; do
+        [ -r "$f" ] || continue
+        lim="$(cat "$f" 2>/dev/null)"
+        [[ "$lim" =~ ^[0-9]+$ ]] || continue
+        cur="$(cat "${f%/*}/memory.current" "${f%/*}/memory.usage_in_bytes" 2>/dev/null | head -n1)"
+        [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+        lim=$(( (lim - cur) / 1048576 )); [ "$lim" -lt 0 ] && lim=0
+        if [ -z "$a" ] || [ "$lim" -lt "$a" ]; then a="$lim"; fi
+    done
+    echo "$a"
+}
+if [ "$leanmb" -gt 0 ]; then
+    avail="$(mem_avail_mb)"
+    if [ -n "$avail" ] && [ "$avail" -lt "$leanmb" ]; then
+        uargs="$leanargs"; runcargs="$leancargs"
+        [ "$avail" -lt $((leanmb / 4)) ] && jobs=1
+        echo "$tag $avail MB of memory available (under $leanmb): low-memory build, $jobs at once"
+    fi
+fi
 # Bump when the way objects are compiled changes, so old objects are not reused.
 schema="build-objects v1"
 
@@ -71,7 +121,7 @@ if command -v flock >/dev/null; then
     exec 9> "$objdir/.lock"
     flock -n 9 || { echo "$tag another build is using $objdir: waiting"; flock 9; }
     # Holding the lock, what a killed build left half-written can go.
-    rm -f "$objdir"/*.tmp.* "$objdir"/*.start.*
+    rm -f "$objdir"/*.tmp.* "$objdir"/*.start.* "$objdir"/*.oom
 fi
 # A killed or interrupted build stops its compilers (their objects go to temporary
 # names, so nothing half-written is ever taken for an object).
@@ -229,9 +279,11 @@ else
 fi
 
 # ── compile the stale ones, $jobs at a time ───────────────────────────
-# compile_one <source>: compile, then write the key over the dependencies it read.
+# compile_one <source> <compile args> <unkeyed args> <retry>: compile, then write the key over the
+# dependencies it read. With <retry> 1, a compile that ran out of memory leaves
+# <name>.oom and returns 0: it is compiled again after the others.
 compile_one() {
-    local src="$1" n o d k start rc to td mark changed
+    local src="$1" ca="$2" ua="$3" retry="$4" n o d k start rc to td mark changed oom
     n="${src%.*}"; n="${n##*/}"
     o="$objdir/$n$objext"; d="$objdir/$n.d"; k="$objdir/$n.key"
     to="$o.tmp.$BASHPID"; td="$d.tmp.$BASHPID"; mark="$objdir/$n.start.$BASHPID"
@@ -240,14 +292,27 @@ compile_one() {
     # object without a key: the next build compiles it again.
     : > "$mark"
     start=$SECONDS
-    "$compiler" $cargs $uargs -c "$src" -o "$to" -MD -MF "$td" > "$objdir/$n.log" 2>&1
+    "$compiler" $ca $ua -c "$src" -o "$to" -MD -MF "$td" > "$objdir/$n.log" 2>&1
     rc=$?
+    # Out of memory: the kernel killed the compiler or one of its passes (137, or nvcc's
+    # "Killed" / "died due to signal 9"), or an allocation failed.
+    oom=0
+    if [ $rc -ne 0 ] && { [ $rc -eq 137 ] || grep -q -i -E '^Killed$|died due to signal 9|out of memory|cannot allocate memory|bad_alloc' "$objdir/$n.log"; }; then oom=1; fi
     # (the host compiler echoes the file name: drop that line)
     grep -v -x -e "$src" -e "$(basename "$src")" -e "tmpxft_[^ ]*\.cpp" "$objdir/$n.log" || true
     rm -f "$objdir/$n.log"
     if [ $rc -ne 0 ]; then
-        echo "$tag FAILED $src (exit $rc, $((SECONDS - start))s)"
         rm -f "$to" "$td" "$mark" "$o" "$d"
+        if [ $oom = 1 ] && [ "$retry" = 1 ]; then
+            echo "$tag $src ran out of memory after $((SECONDS - start))s (exit $rc): it compiles again after the others, alone and with the low-memory settings"
+            : > "$objdir/$n.oom"
+            return 0
+        fi
+        if [ $oom = 1 ]; then
+            echo "$tag FAILED $src: out of memory (exit $rc, $((SECONDS - start))s; $(mem_avail_mb) MB available now). Free memory or add swap."
+        else
+            echo "$tag FAILED $src (exit $rc, $((SECONDS - start))s)"
+        fi
         return 1
     fi
     mv -f "$to" "$o" && mv -f "$td" "$d" || { rm -f "$to" "$td" "$mark"; return 1; }
@@ -274,12 +339,21 @@ for src in "${todo[@]+"${todo[@]}"}"; do
         running=$((running - 1))
     fi
     [ $failed = 1 ] && break
-    compile_one "$src" &
+    compile_one "$src" "$runcargs" "$uargs" 1 &
     running=$((running + 1))
 done
 while [ $running -gt 0 ]; do
     wait -n || failed=1
     running=$((running - 1))
+done
+# What ran out of memory compiles again, one file at a time with the lean arguments.
+for src in "${todo[@]+"${todo[@]}"}"; do
+    n="${src%.*}"; n="${n##*/}"
+    [ -f "$objdir/$n.oom" ] || continue
+    rm -f "$objdir/$n.oom"
+    [ $failed = 1 ] && continue
+    compile_one "$src" "$leancargs" "$leanargs" 0 &
+    wait $! || failed=1
 done
 if [ $failed = 1 ]; then echo "$tag compile FAILED" >&2; exit 1; fi
 [ ${#todo[@]} -gt 0 ] && echo "$tag compiled ${#todo[@]} files in $((SECONDS - started))s"

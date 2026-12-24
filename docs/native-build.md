@@ -52,6 +52,19 @@ Two further cuts were measured or estimated and not taken: dropping the embedded
 (~36% faster, but newer GPUs could no longer JIT the library) and instantiating only the gemv
 variants the default dispatch reaches (~half, but it limits the `AMQE_GEMV_*` tuning overrides).
 
+**Short of memory (Linux).** ptxas's split-compile is what costs memory: on `amql_engine.cu`
+(sm_121a, arm64, nvcc 13.3) ptxas peaks at 10.4 GB without it and 18.9 GB with it, for 46 s saved
+(913 -> 867 s); with `--threads 2` as well the compile passes 20 GB. A 16 GB machine (a GitHub
+hosted runner) cannot hold that, and the kernel kills the compiler. So `build-objects.sh` reads
+the memory available when it starts (`MemAvailable`, or what is left under a container's or
+systemd unit's limit when that is less) and, under `AMQL_NATIVE_LEAN_MB` (default 32000; 0 turns
+it off), builds with `--threads 1` and no split-compile, and one file at a time under a quarter
+of that. A compile that is killed for memory anyway (exit 137, nvcc's `Killed` / `died due to
+signal 9`, a failed allocation) is compiled again after the other files, alone and with those
+settings; only a second failure fails the build. The object's key stays the one over the normal
+flags, since split-compile gives identical SASS: a low-memory build reuses and shares the same
+objects. The Windows scripts do not do this.
+
 **Safe under edits, kills and a second build.** A file whose source or headers change while it
 compiles (an edit, a `git pull`) gets no key and is not shared: the next build compiles it again,
 and the library linked from it is not recorded as up to date. Compilers write to temporary names

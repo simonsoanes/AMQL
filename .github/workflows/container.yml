@@ -48,6 +48,16 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
+      # amql_engine.cu's device compile peaks near 10 GB with the low-memory settings the
+      # build picks on a 16 GB runner (build-objects.sh); swap is the margin above that.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /swapfile-build && sudo chmod 600 /swapfile-build \
+            && sudo mkswap /swapfile-build && sudo swapon /swapfile-build \
+            || echo "::warning::no extra swap: the build has only the runner's memory"
+          free -m
+          df -h /
+
       - name: Image name (lower case)
         run: echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
 
