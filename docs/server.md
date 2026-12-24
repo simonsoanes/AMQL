@@ -2062,6 +2062,10 @@ It is off by default, and the adapters people maintain (`adapters`, `loras`, the
 | `--dynamic-control F` | 0.05 | the control fraction for an active prefix, by session when available |
 | `--dynamic-bake-after N` | 200 | in `auto` mode, the candidates a prefix records (and in memory holds) between two bakes the server starts by itself |
 | `--dynamic-bake-share F` | 0.2 | the most of the device's time a bake on the server takes while requests are running or waiting (above 0, at most 1); idle, it runs back to back |
+| `--training-share F` | 0.5 | the most of the GPU's time training in the server's process may take while replies run; see [gpu-governor.md](gpu-governor.md) |
+| `--training-slowdown F` | 1.25 | how much slower tokens may come beside training before its share is cut |
+| `--training-pause S` | 30 | the longest long prompts or speech keep training from a small step; 0 is no limit |
+| `--token-target MS`, `--first-token-target MS` | 0 | also cut training when a token, or a short prompt's first token, takes longer than this; 0 is off |
 
 **Where it is kept.** A model's store is `DIR/{id}` with `--dynamic-adapters-dir`, else `adapters/models/{id}/dynamic-adapters` in
 its container, beside the [adapters added to it](#where-added-adapters-are-kept) (the adapter routes never list or

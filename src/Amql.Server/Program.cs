@@ -557,6 +557,32 @@ for (int i = 0; i < args.Length; i++)
             }
             dynamicAdapters = dynamicAdapters with { BakeShare = bakeShare };
             break;
+        case "--training-share" or "--training-slowdown" or "--training-pause" or "--token-target" or "--first-token-target":
+        {
+            string flag = args[i];
+            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || !double.IsFinite(v) || v < 0 ||
+                (flag == "--training-share" && v is 0 or > 1) || (flag == "--training-slowdown" && v < 1))
+            {
+                Console.Error.WriteLine($"{flag} needs {flag switch
+                {
+                    "--training-share" => "a fraction above 0, at most 1",
+                    "--training-slowdown" => "a factor of at least 1",
+                    "--training-pause" => "seconds, 0 for no limit",
+                    _ => "milliseconds, 0 for none",
+                }}");
+                return 2;
+            }
+            var governor = Amql.Inference.Scheduling.GpuGovernor.Shared;
+            governor.Options = flag switch
+            {
+                "--training-share" => governor.Options with { MaxShare = v, MinShare = Math.Min(v, governor.Options.MinShare) },
+                "--training-slowdown" => governor.Options with { Slowdown = v },
+                "--training-pause" => governor.Options with { MaxPauseSeconds = v },
+                "--token-target" => governor.Options with { TokenTargetMs = v },
+                _ => governor.Options with { FirstTokenTargetMs = v },
+            };
+            break;
+        }
         case "--vote":
             if (!int.TryParse(Next(), out voteAnswers) || voteAnswers < 0)
             {
@@ -710,6 +736,12 @@ for (int i = 0; i < args.Length; i++)
                                 two bakes the server starts by itself (default 200); one bake at a time
                   --dynamic-bake-share F  the most of the device's time a bake takes while requests run or wait
                                 (default 0.2; 1 alternates a training piece with each batch iteration); idle, it runs back to back
+                  --training-share F  the most of the GPU's time training in this process takes while replies run
+                                (default 0.5); it is cut below that when tokens slow down, and stops for speech and long prompts
+                  --training-slowdown F  how much slower tokens may come beside training before it is cut (default 1.25)
+                  --training-pause S  the longest long prompts or speech keep training from a small step (default 30; 0 no limit)
+                  --token-target MS, --first-token-target MS   cut training too when a token, or a short prompt's first
+                                token, takes longer than this (default 0: only the slowdown counts)
                   --max-tokens  default token limit per reply: 1024, or 4096 with --think
                   --temperature, --top-p, --top-k   sampling defaults for requests that leave them out
                   --no-batch    one request at a time per model, even on the GPU engine (which otherwise

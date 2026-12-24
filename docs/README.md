@@ -6,6 +6,7 @@ Deeper technical reference for the VIndex3 model container format and AMQL's arc
 
 - [VIndex3 Container Format](vindex3-overview.md) — The VINDEX3 specification: directory structure, `index.json` schema, `system_graph.json` semantic IR, segment file binary format, integrity model, and encoding support.
 - [GPU Inference Performance](gpu-performance.md) — The device-resident engine: what it covers (dense, MoE, looped, Qwen4), speeds for every model AMQL serves on an RTX 5090, prefill and decode against llama.cpp, and the graph, GEMV, expert, sparse-attention and speculation techniques behind it.
+- [The GPU governor](gpu-governor.md) — How speech, replies and training share one GPU: what the governor knows, the conditions it tells apart, and how batch work is paced by them.
 - [NVFP4 MoE performance](nvfp4-moe-perf.md) — Qwen4-35B-A3B's prompt and decode work on one GPU: fused FP4 expert GEMMs, shared prompt passes, the dense FP4 cache and the n-gram table's placement.
 - [Qwen4 speed plan](qwen4-speed-plan.md) — where a prompt chunk's time goes from 3K to 64K, seven changes ranked by what they save, and what the five built ones gave (+20% at 8K, +32% at 32K).
 - [Batched speculative decoding](batched-speculation.md) — MTP drafts for replies running together, verified as one pass, and the precision cap that keeps it lossless.
