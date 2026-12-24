@@ -318,8 +318,9 @@ public sealed partial class GpuEngine
         return new DepthMat { W = m.Ptr, Type = m.Type, Rows = readRows ?? rows, Cols = cols };
     }
 
-    private DepthExperts DepthExpertStack(OperandStore store, PackedOperand operand, int experts, int rows, int cols)
+    private DepthExperts DepthExpertStack(WeightLoader weights, PackedOperand operand, int experts, int rows, int cols)
     {
+        var store = weights.Store;
         var e = operand.Elements;
         var dtype = store.DtypeOf(e.ObjectId, e.TensorName);
         var shape = store.ShapeOf(e.ObjectId, e.TensorName);
@@ -353,7 +354,12 @@ public sealed partial class GpuEngine
                 {
                     factor[i] = amax[i] / den[0];
                 }
-                var w = UploadStored(store, e);
+                WeightPatchEntry? patch = null;
+                weights.Patch?.TryGet(e.ObjectId, e.TensorName, out patch);
+                if (patch is not null && (patch.Native is not { } replacement ||
+                    !replacement.MatchesStack(experts, rows, cols, store.Resolve(scaleRef, SegmentRead.Once).Payload, factor)))
+                    throw new InvalidOperationException($"Incompatible packed patch for {e.TensorName}");
+                var w = patch?.Native is { } native ? UploadBytes(native.Codes) : UploadStored(store, e);
                 var scales = UploadStored(store, scaleRef);
                 var fac = UploadFloats(factor);
                 long count = (long)experts * rows;
@@ -508,9 +514,8 @@ public sealed partial class GpuEngine
         }
         L.Router = DepthMatrix(weights, routed.Router, routed.NumExperts, d);
         L.SelectionBias = routed.SelectionBias is { } sb ? Vector(weights, sb, routed.NumExperts) : IntPtr.Zero;
-        var store = weights.Store;
-        L.GateUp = DepthExpertStack(store, routed.Packed!.GateUp, routed.NumExperts, 2 * routed.ExpertIntermediateSize, d);
-        L.DownExperts = DepthExpertStack(store, routed.Packed.Down, routed.NumExperts, d, routed.ExpertIntermediateSize);
+        L.GateUp = DepthExpertStack(weights, routed.Packed!.GateUp, routed.NumExperts, 2 * routed.ExpertIntermediateSize, d);
+        L.DownExperts = DepthExpertStack(weights, routed.Packed.Down, routed.NumExperts, d, routed.ExpertIntermediateSize);
         return L;
 
         (int Mode, IntPtr Conv, DepthMat? Taps) ProjectionConv(ResidualConvOp? conv) => conv switch

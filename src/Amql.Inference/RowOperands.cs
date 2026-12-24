@@ -176,7 +176,8 @@ public sealed class PackedExpertStack
         new(experts, rows, cols, RowMatrix.FromF32(values, checked(experts * rows), cols));
 
     /// <summary>Resolves a packed operand in whichever format it is stored.</summary>
-    public static PackedExpertStack Load(OperandStore store, PackedOperand operand, int experts, int rows, int cols)
+    public static PackedExpertStack Load(OperandStore store, PackedOperand operand, int experts, int rows, int cols,
+        WeightPatchEntry.NativeReplacement? native = null)
     {
         var e = operand.Elements;
         var dtype = store.DtypeOf(e.ObjectId, e.TensorName);
@@ -203,7 +204,9 @@ public sealed class PackedExpertStack
                 {
                     factor[i] = amax[i] / denominator[0];
                 }
-                return new PackedExpertStack(experts, rows, cols, Dtype.FP4, store.Resolve(e, SegmentRead.Once).Payload, scale.Payload, e8m0: false, block: 16, factor);
+                if (native is not null && !native.MatchesStack(experts, rows, cols, scale.Payload, factor))
+                    throw new ContainerException($"Incompatible packed patch for {e.TensorName}");
+                return new PackedExpertStack(experts, rows, cols, Dtype.FP4, native?.Codes ?? store.Resolve(e, SegmentRead.Once).Payload, scale.Payload, e8m0: false, block: 16, factor);
             }
             case Dtype.F8_E4M3:
             {
@@ -355,8 +358,10 @@ public sealed class RowOperands
             if (!_experts.TryGetValue(operand.Elements, out var stack))
             {
                 var e = operand.Elements;
-                if (_patch is not null && _patch.TryGet(e.ObjectId, e.TensorName, out _))
+                if (_patch is not null && _patch.TryGet(e.ObjectId, e.TensorName, out var entry))
                 {
+                    if (entry.Native is { ExpertGlobals: not null } native && _store.DtypeOf(e.ObjectId, e.TensorName) == Dtype.FP4)
+                        return _experts[e] = PackedExpertStack.Load(_store, operand, experts, rows, cols, native);
                     // A patched stack is held widened, with its delta added (a trained one).
                     var r = _store.Resolve(e, SegmentRead.Once);
                     if (operand.Scale is not null || operand.Amax is not null || operand.Denominator is not null)

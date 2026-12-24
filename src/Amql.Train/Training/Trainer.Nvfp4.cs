@@ -19,13 +19,18 @@ public sealed partial class Trainer
     /// Only native matrices whose original scales match can bypass the F32 delta.</summary>
     public static WeightPatch ServingPatch(string path, string checkpoint, OperandStore store)
     {
+        if (IsStreamed(checkpoint)) return StreamedServingPatch(path, checkpoint, store);
         using var file = SafetensorsFile.Open(Path.Combine(checkpoint, WeightsFile));
         return WeightPatch.Load(path, (operand, shape) =>
         {
             string key = operand.ObjectId + "/" + operand.TensorName;
             if (!file.Tensors.TryGetValue(key, out var info) || info.Dtype != Dtype.U8 ||
-                store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once) is not { Mxfp4: false } raw ||
                 !shape.AsSpan().SequenceEqual(store.ShapeOf(operand.ObjectId, operand.TensorName))) return null;
+            if (shape.Length == 3)
+                return PackedEntry(store, operand, shape, file.ReadBytes(info),
+                    file.ReadBytes(file.Tensors[Nvfp4ScalesPrefix + key]), file.DecodeF32(file.Tensors[Nvfp4GlobalPrefix + key]));
+            if (store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once) is not { Mxfp4: false } raw)
+                return null;
 
             var globals = file.DecodeF32(file.Tensors[Nvfp4GlobalPrefix + key]);
             if (globals.Length != 1 || globals[0] != raw.Global ||
@@ -35,6 +40,49 @@ public sealed partial class Trainer
                 raw.Scales.LongLength * 16 != (long)raw.Rows * raw.Cols) return null;
             return NativeEntry(operand, shape, codes, raw);
         });
+    }
+
+    private static WeightPatch StreamedServingPatch(string path, string checkpoint, OperandStore store)
+    {
+        var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(checkpoint, ParameterStream.ManifestFile)))!;
+        var native = root["nvfp4Native"]!.AsArray().Select(n => n!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+        string dir = root["store"]!.GetValue<string>();
+        var parts = root["parts"]!.AsArray().Where(n => n!["part"]!.GetValue<string>() == nameof(StreamPart.Weight))
+            .ToDictionary(n => n!["key"]!.GetValue<string>(), n => n!, StringComparer.Ordinal);
+        return WeightPatch.Load(path, (op, shape) =>
+        {
+            string key = op.ObjectId + "/" + op.TensorName;
+            if (!native.Contains(key) || !parts.TryGetValue(key, out var node) ||
+                !shape.AsSpan().SequenceEqual(store.ShapeOf(op.ObjectId, op.TensorName)) ||
+                store.ResolveRawFp4(op.ObjectId, op.TensorName, SegmentRead.Once) is not { Mxfp4: false } raw) return null;
+            var codes = node["file"]?.GetValue<string>() is { } name
+                ? Nvfp4Codec.Bytes(ParameterStream.ReadStoreFile(Path.Combine(dir, name), node["bytes"]!.GetValue<long>(),
+                    Convert.ToUInt64(node["checksum"]!.GetValue<string>(), 16)))[..raw.Elements.Length].ToArray()
+                : raw.Elements;
+            return NativeEntry(op, shape, codes, raw);
+        });
+    }
+
+    private static WeightPatchEntry PackedEntry(OperandStore store, OperandRef op, long[] shape, byte[] codes,
+        byte[] scales, float[] factors)
+    {
+        int rows = checked((int)(shape[0] * shape[1])), cols = checked((int)shape[2]);
+        if (store.DtypeOf(op.ObjectId, op.TensorName) != Dtype.FP4 || factors.Length != shape[0] ||
+            cols % 16 != 0 || (long)rows * cols != codes.LongLength * 2 || scales.LongLength * 8 != codes.LongLength)
+            throw new InvalidDataException($"Invalid packed expert replacement for {op.TensorName}");
+        var original = store.Resolve(op, SegmentRead.Once).Payload;
+        if (original.Length != codes.Length) throw new InvalidDataException("Packed expert byte count changed.");
+        if (codes.AsSpan().SequenceEqual(original)) codes = original;
+        var delta = new Lazy<float[]>(() =>
+        {
+            var values = DecodeHost(codes, scales, factors);
+            long per = values.LongLength / factors.Length;
+            for (long i = 0; i < values.LongLength; i++)
+                values[i] -= Nvfp4Codec.Decode(original, scales, factors[(int)(i / per)], default, Nvfp4Residual.None, i);
+            return values;
+        });
+        return WeightPatchEntry.FromNative(op, shape, new(codes, scales, 1f, rows, cols, original, delta)
+            { ExpertGlobals = factors });
     }
 
     private static List<TensorFileWriter.Entry> WeightEntries(IReadOnlyList<Parameter> trainable)

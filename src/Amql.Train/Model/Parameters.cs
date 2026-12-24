@@ -583,9 +583,12 @@ public sealed partial class ParameterSet : IDisposable
             throw new UnsupportedOperatorException($"'{key}': an NVFP4 stack of [{experts}, {rows}, {cols}] does not fit its {elements.LongLength} " +
                                                    $"element bytes, {scale.Payload.LongLength} scales, {amax.Length} amax and {denominator.Length} denominators");
         }
-        if (_startPatch is not null && _startPatch.TryGet(e.ObjectId, e.TensorName, out _))
+        if (_startPatch is not null && _startPatch.TryGet(e.ObjectId, e.TensorName, out var entry))
         {
-            throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native); a starting patch on it is not taken");
+            if (entry.Native is not { } replacement || !replacement.MatchesStack(experts, rows, cols,
+                    scale.Payload, amax.Select(v => v / denominator[0]).ToArray()))
+                throw new NotSupportedException($"'{key}' requires a matching native expert patch.");
+            elements = replacement.Codes;
         }
         bool trainable = _selection.Trains(key);
         var units = new Nvfp4Unit[experts];

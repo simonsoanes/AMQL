@@ -29,6 +29,12 @@ public sealed record WeightPatchEntry(
     public sealed record NativeReplacement(byte[] Codes, byte[] Scales, float Global, int Rows, int Cols,
         byte[] Original, Lazy<float[]> Difference)
     {
+        public float[]? ExpertGlobals { get; init; }
+        public bool MatchesStack(int experts, int rows, int cols, byte[] scales, float[] globals) =>
+            Rows == (long)experts * rows && Cols == cols && Codes.LongLength * 2 == (long)Rows * Cols &&
+            ExpertGlobals is { } factors && factors.Length == experts && factors.AsSpan().SequenceEqual(globals) &&
+            Scales.AsSpan().SequenceEqual(scales);
+
         public bool Unchanged => ReferenceEquals(Codes, Original) || Codes.AsSpan().SequenceEqual(Original);
     }
 
@@ -87,6 +93,8 @@ public sealed class WeightPatch
             if (entry.Native is { } native)
             {
                 Add(BitConverter.GetBytes(native.Global));
+                if (native.ExpertGlobals is { } factors)
+                    Add(System.Runtime.InteropServices.MemoryMarshal.AsBytes(factors.AsSpan()));
                 Add(native.Codes);
                 Add(native.Scales);
             }
@@ -158,6 +166,7 @@ public sealed class WeightPatch
         if (x.Native is not null || y.Native is not null)
             return x.Native is { } a && y.Native is { } b && a.Rows == b.Rows && a.Cols == b.Cols &&
                 BitConverter.SingleToInt32Bits(a.Global) == BitConverter.SingleToInt32Bits(b.Global) &&
+                a.ExpertGlobals.AsSpan().SequenceEqual(b.ExpertGlobals.AsSpan()) &&
                 a.Codes.AsSpan().SequenceEqual(b.Codes) && a.Scales.AsSpan().SequenceEqual(b.Scales);
         return System.Runtime.InteropServices.MemoryMarshal.AsBytes(x.Delta.AsSpan())
             .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes(y.Delta.AsSpan()));

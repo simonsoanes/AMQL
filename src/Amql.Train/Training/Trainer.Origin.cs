@@ -30,7 +30,13 @@ public sealed partial class Trainer
             string path = Path.Combine(dir, OriginFile);
             var entries = patch.Entries.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e =>
                 e.Native is { } n ? TensorFileWriter.Entry.U8(e.Key, n.Codes.LongLength, () => n.Codes)
-                : new TensorFileWriter.Entry(e.Key, e.Shape, () => e.Delta)).ToArray();
+                : new TensorFileWriter.Entry(e.Key, e.Shape, () => e.Delta)).ToList();
+            foreach (var e in patch.Entries)
+            {
+                if (e.Native is not { ExpertGlobals: { } factors } packed) continue;
+                entries.Add(TensorFileWriter.Entry.U8(Nvfp4ScalesPrefix + e.Key, packed.Scales.LongLength, () => packed.Scales));
+                entries.Add(new TensorFileWriter.Entry(Nvfp4GlobalPrefix + e.Key, [factors.Length], () => factors));
+            }
             TensorFileWriter.Write(path + ".partial", entries, new Dictionary<string, string> { ["format"] = "amql-training-start-v1" });
             hash = Digest(path + ".partial");
             File.Move(path + ".partial", path, overwrite: true);
@@ -54,6 +60,7 @@ public sealed partial class Trainer
         var entries = new List<WeightPatchEntry>();
         foreach (string key in file.TensorNames)
         {
+            if (key.StartsWith(Nvfp4ScalesPrefix, StringComparison.Ordinal) || key.StartsWith(Nvfp4GlobalPrefix, StringComparison.Ordinal)) continue;
             int slash = key.IndexOf('/');
             if (slash <= 0 || slash == key.Length - 1) throw new InvalidDataException($"Invalid starting weight '{key}'.");
             var op = new OperandRef(key[..slash], key[(slash + 1)..]);
@@ -61,6 +68,9 @@ public sealed partial class Trainer
             var info = file.GetTensor(key);
             if (info.Dtype == Dtype.F32 && info.Shape.AsSpan().SequenceEqual(shape))
                 entries.Add(new WeightPatchEntry(op.ObjectId, op.TensorName, shape, file.DecodeF32(info)));
+            else if (info.Dtype == Dtype.U8 && shape.Length == 3)
+                entries.Add(PackedEntry(store, op, shape, file.ReadBytes(info),
+                    file.ReadBytes(file.GetTensor(Nvfp4ScalesPrefix + key)), file.DecodeF32(file.GetTensor(Nvfp4GlobalPrefix + key))));
             else if (info.Dtype == Dtype.U8 &&
                      store.ResolveRawFp4(op.ObjectId, op.TensorName, SegmentRead.Once) is { Mxfp4: false } raw)
                 entries.Add(NativeEntry(op, shape, file.ReadBytes(info), raw));

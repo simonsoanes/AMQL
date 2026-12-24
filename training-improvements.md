@@ -39,6 +39,8 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 ## Work log
 
+- #11 **Preserve streamed and packed NVFP4 patches**. Streamed 2D weights read checksummed codes directly. Resident packed 3D experts carry per-expert factors through training origins, managed execution and CUDA visit loads. Scales and globals must match at use. The portable F32 export remains. This does not add streamed training of packed 3D models. #10 committed as 4e5659d. Static review only.
+
 - #10 **Reuse individual frozen examples**. Cache fully padded token sequences by exact content within the run. A mixed batch evaluates only misses and restores the original order. FrozenHits now counts examples. Different padding lengths miss. Compare mixed batches, repeated ids and MoE numerics when permitted. #12 committed as 240d90a. Static review only.
 
 - #12 **Share expert blocks across generations**. Opt in before model load with `AMQL_EXPERT_VMM=1` on 64-bit CUDA. Contiguous virtual stacks share untouched 16 MiB allocations. Native code ranges and BF16 expert projections use #5's change analysis. Unsupported allocations use ordinary buffers. A failed fork drains readers. Check driver support, memory peaks, rollback and unload before enabling broadly. #9 committed as 5bf24db. Static review only.

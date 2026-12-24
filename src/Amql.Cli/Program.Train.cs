@@ -1183,7 +1183,7 @@ internal static partial class Program
             string patchPath = Path.Combine(outDir, "patch.safetensors");
             int n = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
             if (served is not null) served.ExportedTensors = n;
-            if (served is not null && o.Nvfp4Native && (!streamed || served.SelectedBest))
+            if (served is not null && o.Nvfp4Native)
                 served.NativeCheckpoint = ckpt;
             Console.WriteLine();
             Console.WriteLine($"finished: {final.Step} steps, last loss {final.LastLoss:F4}" +
