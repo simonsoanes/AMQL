@@ -2970,6 +2970,7 @@ internal sealed partial class BatchScheduler : IDisposable
 
     /// <summary>The device engine the scheduler runs (for LoRAs loaded beside its weights, in a device turn).</summary>
     internal GpuEngine Engine => _engine;
+    internal volatile bool FrozenBorrowed;
 
     /// <summary>Why a LoRA cannot be put into or taken out of the weights in place, or null: a local engine's as
     /// <see cref="WeightSwapRefusal"/>; a distributed one's patch changes on every node (GpuEngine.ShardPatch.cs).</summary>
@@ -2980,6 +2981,8 @@ internal sealed partial class BatchScheduler : IDisposable
     /// cannot step during it), so a caller can publish the new state fingerprint atomically with the weights.</summary>
     public WeightSwap SwapWeights(WeightLoader weights, OperandStore store, Action? applied = null)
     {
+        if (FrozenBorrowed)
+            throw new ApiException(409, "Training is using frozen weights. Retry after the run pauses or finishes.", code: "training_busy");
         if (_engine.IsDistributed)
         {
             return SwapAcrossNodes(weights, applied);

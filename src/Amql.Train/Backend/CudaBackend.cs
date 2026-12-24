@@ -287,6 +287,12 @@ public sealed partial class CudaBackend : IBackend
 
     public void Release(Tensor t)
     {
+        if (t.Borrowed)
+        {
+            if (t.Packed != IntPtr.Zero) ReleaseWide(t);
+            t.Packed = t.Wide = IntPtr.Zero;
+            return;
+        }
         ReleaseWide(t);
         if (t.Packed != IntPtr.Zero)
         {

@@ -21,6 +21,9 @@ public sealed class ServedTrainSource
     /// patch it writes is measured from the store, so it holds this one too.</summary>
     public WeightPatch? Start { get; init; }
 
+    /// <summary>Optional read-only rows held by the server for the duration of Run.</summary>
+    public Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
+
     /// <summary>Asks the run to pause at its next safe point (the end of a step), saving a checkpoint.</summary>
     public CancellationToken Stop { get; init; }
 }

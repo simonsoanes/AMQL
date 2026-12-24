@@ -126,6 +126,15 @@ public sealed partial class ParameterSet : IDisposable
     private readonly IBackend _backend;
     private readonly TrainSelection _selection;
     private readonly WeightPatch? _startPatch;
+    internal Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
+    public long SharedBytes { get; private set; }
+
+    private GpuEngine.FrozenBuffer? Frozen(OperandRef operand, string key, int rows, int cols, bool native)
+    {
+        if (Borrow is null || _selection.Trains(key) ||
+            _startPatch?.TryGet(operand.ObjectId, operand.TensorName, out _) == true) return null;
+        return Borrow(operand, rows, cols, native);
+    }
     private readonly IReadOnlyDictionary<OperandRef, TensorSlice>? _slices;
 
     public ParameterSet(OperandStore store, IBackend backend, TrainSelection selection, WeightPatch? startPatch, bool nvfp4Aware = false,
@@ -191,6 +200,21 @@ public sealed partial class ParameterSet : IDisposable
         if (Deferred)
         {
             return GetDeferred(operand, key, rows, cols);
+        }
+        if (Frozen(operand, key, rows, cols, false) is { } shared)
+        {
+            var borrowed = new Tensor(_backend, rows, cols, null, shared.Bfloat ? IntPtr.Zero : shared.Data)
+            {
+                Packed = shared.Bfloat ? shared.Data : IntPtr.Zero, Borrowed = true,
+            };
+            var frozen = new Parameter
+            {
+                Ref = operand, Shape = _store.ShapeOf(operand.ObjectId, operand.TensorName),
+                Var = Var.Constant(borrowed), Trainable = false,
+            };
+            _byKey.Add(key, frozen);
+            SharedBytes += borrowed.Length * (shared.Bfloat ? 2 : 4);
+            return frozen.Var;
         }
         var resolved = _store.ResolveWidened(operand, SegmentRead.Once);
         var values = resolved.Values;
@@ -422,6 +446,26 @@ public sealed partial class ParameterSet : IDisposable
         {
             throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native); a starting patch on it is not " +
                                             "taken: bake the patch into the container first");
+        }
+        if (slice is null && layout.Rows == rows && layout.Cols == cols &&
+            Frozen(operand, key, rows, cols, true) is { } shared)
+        {
+            Tensor Bytes(IntPtr data, long length) =>
+                new(_backend, 1, checked((int)(length / 4)), null, data) { Borrowed = true };
+            var frozenUnit = new Nvfp4Unit
+            {
+                FirstRow = 0, Rows = rows, Cols = cols, Global = layout.Global,
+                Codes = Bytes(shared.Data, layout.ElementBytes), Scales = Bytes(shared.Scales, layout.ScaleBytes),
+            };
+            var frozen = new Nvfp4Native { Key = key, Rows = rows, Cols = cols, Units = [frozenUnit] };
+            var p = new Parameter
+            {
+                Ref = operand, Shape = _store.ShapeOf(operand.ObjectId, operand.TensorName),
+                Var = Var.OfNative(_backend, frozen, rows, cols, false), Trainable = false, Native = frozen,
+            };
+            _byKey.Add(key, p);
+            SharedBytes += layout.ElementBytes + layout.ScaleBytes;
+            return p.Var;
         }
         var raw = _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once)!.Value;
         byte[] codes = raw.Elements, scales = raw.Scales;

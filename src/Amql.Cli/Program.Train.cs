@@ -453,6 +453,13 @@ internal static partial class Program
     /// of amql-cli's own, which opens its container.</summary>
     private static readonly AsyncLocal<ServedTrainSource?> s_served = new();
 
+    // Includes exceptional exits during construction. Drain readers before
+    // the server releases the run's hold on the serving buffers.
+    private sealed class FrozenReaders(CudaBackend gpu) : IDisposable
+    {
+        public void Dispose() => gpu.Synchronize();
+    }
+
     /// <summary><c>train</c> over a served model's weights, in the caller's process: as the command line runs it, its
     /// errors answered as the exit code with their message, and nothing process-wide changed (no Ctrl+C handler, no
     /// time limit).</summary>
@@ -846,11 +853,16 @@ internal static partial class Program
         var nativeSettings = o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null;
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware,
             nativeSettings, o.OptimizerState);
+        var borrow = !streamed && backend is CudaBackend && GpuRuntime.Selected is not { Vendor: GpuVendor.Amd }
+            ? served?.Borrow : null;
+        using var readers = borrow is null ? null : new FrozenReaders((CudaBackend)backend);
         using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware, nativeSettings,
-            streamed)
+            streamed, borrow)
         {
             RecomputeLayers = o.Recompute,
         };
+        if (localModel?.Parameters.SharedBytes is > 0)
+            Console.WriteLine($"frozen:    {localModel.Parameters.SharedBytes:N0} bytes shared with inference");
         using var stream = streamed ? new ParameterStream(localModel!, StreamOptionsFrom(args, outDir, backend), o) : null;
         if (stream is not null)
         {

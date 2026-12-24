@@ -45,7 +45,7 @@ public sealed partial class CudaBackend
     // no view retains a pointer into an f32 block after it returns to the pool.
     internal void Pack(Tensor t)
     {
-        if (t.IsView || t.Packed != IntPtr.Zero) return;
+        if (t.IsView || t.Borrowed || t.Packed != IntPtr.Zero) return;
         var packed = Raw(t.Length * 2);
         try
         {

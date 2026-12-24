@@ -46,6 +46,8 @@ public sealed class Tensor : IDisposable
     internal float[]? Host { get; set; }
     internal Tensor Storage => _owner ?? this;
     private Tensor? _owner;
+    // The engine owns the weight. Only a temporary widened copy belongs to this backend.
+    internal bool Borrowed { get; init; }
     internal IntPtr Packed;
     internal IntPtr Wide;
     internal IntPtr Device

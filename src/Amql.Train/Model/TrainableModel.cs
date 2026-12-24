@@ -55,7 +55,7 @@ public sealed partial class TrainableModel : IDisposable
 
     public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
         int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false, Nvfp4NativeSettings? nvfp4Native = null,
-        bool streamed = false)
+        bool streamed = false, Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? borrow = null)
     {
         var refusals = Unsupported(plan, store, nvfp4Native is not null);
         if (refusals.Count > 0)
@@ -67,7 +67,11 @@ public sealed partial class TrainableModel : IDisposable
         _maxSeq = maxSeq;
         _store = store;
         // Streamed (TrainableModel.Stream.cs): the weights as shells, read when the stream first needs them.
-        Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware, nvfp4Native) { Deferred = streamed };
+        Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware, nvfp4Native)
+        {
+            Deferred = streamed,
+            Borrow = !streamed && backend is CudaBackend ? borrow : null,
+        };
         LoadAll();
         Parameters.Scope = "outer";
     }

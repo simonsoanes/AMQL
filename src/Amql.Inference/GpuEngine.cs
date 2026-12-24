@@ -636,7 +636,7 @@ public sealed partial class GpuEngine : IDisposable
     /// what <see cref="Concat"/> gives, uploaded a part at a time so the host never
     /// holds the whole. Parts that are not all 4-bit in one format go the other way.</summary>
     private DeviceMatrix Stack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts) =>
-        Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildStack(w, cols, parts));
+        RememberRows(Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildStack(w, cols, parts)), parts);
 
     private DeviceMatrix BuildStack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts)
     {
@@ -5134,7 +5134,7 @@ public sealed partial class GpuEngine : IDisposable
     }
 
     private DeviceMatrix Matrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project = false, bool linear = false) =>
-        Leaf(weights, [operand], (e, w) => e.BuildMatrix(w, operand, rows, cols, project, linear));
+        RememberRows(Leaf(weights, [operand], (e, w) => e.BuildMatrix(w, operand, rows, cols, project, linear)), [(operand, rows)]);
 
     /// <summary>A weight quantised at load to 8 bits: int8 rows, or MXFP8. One stored in
     /// fewer bits than BF16 (4-bit, MXFP8, int8 rows) keeps its form, as does an MXFP8 one
@@ -5230,7 +5230,7 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary><see cref="Concat(WeightLoader, int, ValueTuple{OperandRef, int}[])"/>; with
     /// <paramref name="stored8"/>, parts all stored MXFP8 stay so (for the linear kernels).</summary>
     private DeviceMatrix Concat(WeightLoader weights, int cols, bool stored8, params (OperandRef Operand, int Rows)[] parts) =>
-        Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildConcat(w, cols, stored8, parts));
+        RememberRows(Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildConcat(w, cols, stored8, parts)), parts);
 
     private DeviceMatrix BuildConcat(WeightLoader weights, int cols, bool stored8, (OperandRef Operand, int Rows)[] parts)
     {

@@ -64,7 +64,11 @@ internal sealed record TrainedChange(WeightSwap? Swap, bool Reload, TrainedWeigh
 /// the patch it serves over them, the LoRAs' part of it, and the weights' version then.</summary>
 internal sealed record InSituStart(string Path, Vindex3Container Container, OperandStore Store, WeightPatch? Served, WeightPatch? Loras, int Version)
 {
-    public ServedTrainSource Source(CancellationToken stop) => new() { Container = Container, Store = Store, Start = Served, Stop = stop };
+    internal Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? Borrow { get; init; }
+    public ServedTrainSource Source(CancellationToken stop) => new()
+    {
+        Container = Container, Store = Store, Start = Served, Stop = stop, Borrow = Borrow,
+    };
 }
 
 public sealed partial class ModelHost
@@ -157,6 +161,7 @@ public sealed partial class ModelHost
         {
             if (ReferenceEquals(_inSitu, training))
             {
+                if (Generator?.Batch is { } batch) batch.FrozenBorrowed = false;
                 _inSitu = null;
             }
         }
@@ -188,8 +193,29 @@ public sealed partial class ModelHost
                 container = _swapped.Count > 0 ? _swapped[^1].Container : _container;
             }
             return new InSituStart(_weightPath, container, WeightStore ?? throw new InvalidOperationException($"{Id} has no weight store"),
-                WeightPatch.Sum(_trained, loras), loras, WeightsVersion);
+                WeightPatch.Sum(_trained, loras), loras, WeightsVersion)
+            {
+                Borrow = BorrowFrom(WeightsVersion),
+            };
         }
+    }
+
+    private Func<OperandRef, int, int, bool, GpuEngine.FrozenBuffer?>? BorrowFrom(int version)
+    {
+        if (Generator?.Batch is not { } batch || Environment.GetEnvironmentVariable("AMQL_SHARE_FROZEN") == "0")
+            return null;
+        return (operand, rows, cols, native) =>
+        {
+            // All local swaps enter under this same lock. A swap before the
+            // first loan just makes the rest of this load take private copies.
+            lock (_loraLock)
+            {
+                if (version != WeightsVersion || WeightStore is not { } store) return null;
+                var buffer = batch.Engine.FrozenRows(store, operand, rows, cols, native);
+                if (buffer.HasValue) batch.FrozenBorrowed = true;
+                return buffer;
+            }
+        };
     }
 
     /// <summary>The patch the model's weights are built with over the store: its trained weights and these LoRAs.</summary>
