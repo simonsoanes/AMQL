@@ -12,6 +12,13 @@ Shared handoff. Numbers follow the original architecture review. Update your own
 | 6 | Separate completion from promotion | Codex | Implemented held-out checkpoint selection, static review only |
 | 7 | Preserve exact training state across runs | Codex | Implemented for hot-run checkpoint continuation, static review only |
 | 8 | Immutable weight generations | Codex | Implemented for hot promotion, discard and rollback, static review only |
+| 9 | Share compatible patched frozen weights | Codex | Implemented in 5bf24db, static review only |
+| 12 | Share physical expert blocks | Codex | Opt-in CUDA path in 240d90a, static review only |
+| 10 | Reuse frozen activations by example | Codex | Implemented in 4e5659d, static review only |
+| 11 | Streamed and packed native patches | Codex | Implemented in 300d964, static review only |
+| 14 | Generation-specific KV and prefix storage | Codex | Implemented in 1fa9b04, static review only |
+| 15 | Retention guard on promotion | Codex | Opt-in in dd84195, static review only |
+| 17 | Asynchronous incremental checkpoints | Codex | Opt-in for resident local training, static review only |
 
 ## Promotion API
 
@@ -38,6 +45,8 @@ Keep `training-start.safetensors` with the run when it exists. A new hot run sav
 Resume restores the overlay before the mutable tensors and optimiser moments. A changed served overlay disables borrowing and promotion. A missing or altered required snapshot, incompatible base, or missing resident optimiser file for a stateful optimiser stops the resume. Older runs without an origin can be upgraded on the original serving fingerprint. Use resume to continue optimiser history. Independent new runs start a new optimiser.
 
 ## Work log
+
+- #17 **Bounded asynchronous incremental checkpoints**. Set AMQL_CHECKPOINT_ASYNC_MB=64 to opt in. Resident single-model snapshots are copied on the training thread and queued to a writer. Skip matching 1 MiB blocks in files recycled from expired checkpoints of this run. Final save and pause wait for completion. Best-only, streamed and distributed saves are unchanged. Verify resume equivalence, write failures, pruning, pause and reusedBytes before relying on it. #15 committed as dd84195. Static review only.
 
 - #15 **Guard against forgetting**. Opt in at start with max_validation_loss_increase and a separate validate corpus. Compare the actual selected checkpoint with step zero overall, per file and per class. Missing or mismatched scores block promotion. The limit is in nats/token. The export remains available. #14 committed as 1fa9b04. Static review only.
 

@@ -562,6 +562,16 @@ public sealed partial class Trainer
 
     public TrainState Run(PauseControl pause)
     {
+        try { return RunSteps(pause); }
+        finally
+        {
+            try { FinishCheckpoint(); }
+            finally { if (_recycle is { } dir) Durable.DeleteDirectory(dir); }
+        }
+    }
+
+    private TrainState RunSteps(PauseControl pause)
+    {
         CheckObjective();   // --dpo, --reward (Trainer.Objective.cs)
         if (DataParallel is { LocalSteps: > 0 } && _model.Stream is not null)
         {
@@ -850,16 +860,18 @@ public sealed partial class Trainer
             }
             bool due = (O.SaveEvery > 0 && step % O.SaveEvery == 0) ||
                        (O.SaveMinutes > 0 && (DateTime.UtcNow - _lastSave).TotalMinutes >= O.SaveMinutes);
+            if (_pendingSave?.IsCompleted == true) FinishCheckpoint();
             if (due && !pause.Requested && step < O.Steps)
             {
-                Save();
+                if (!QueueCheckpoint()) Save();
             }
         }
 
         State.Seconds = startSeconds + session.Elapsed.TotalSeconds;
         State.Finished = State.Step >= O.Steps;
         State.StoppedBecause = State.Finished ? "finished" : pause.Reason;
-        Save();
+        if (QueueCheckpoint()) FinishCheckpoint();
+        else Save();
         _log(State.Finished ? "finished" : "paused", new { step = State.Step, reason = State.StoppedBecause, checkpoint = LatestCheckpoint(_outDir) });
         return State;
     }
@@ -1255,6 +1267,7 @@ public sealed partial class Trainer
     /// into a <c>.partial</c> directory, renamed when complete, then pointed at by latest.json.</summary>
     public string Save()
     {
+        FinishCheckpoint();
         if (_model.Stream is { } stream)
         {
             return SaveStreamed(stream);
@@ -1393,6 +1406,7 @@ public sealed partial class Trainer
         {
             if (!dir.EndsWith(keep, StringComparison.Ordinal))
             {
+                if (_recycle is not null && _writtenHere.Remove(dir)) RecycleCheckpoint(dir);
                 Durable.DeleteDirectory(dir);
             }
         }

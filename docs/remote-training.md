@@ -213,6 +213,17 @@ server restart loses them, as does a container update, which brings new weights.
 trains from them, and its result replaces the tensors it trained. `DELETE /amql/models/{id}/trained` takes them
 out.
 
+**Checkpoint I/O.** Set `AMQL_CHECKPOINT_ASYNC_MB=64` on the training process to queue up to 64 MiB
+of snapshot chunks for a background writer. The default is zero (synchronous). This applies to resident,
+single-model full checkpoints. Tensor downloads still happen on the training thread. A full queue slows
+the producer, and pause and completion wait for publication. Best-only, distributed and streamed saves
+keep their existing paths.
+
+Each checkpoint is independently readable. Once a periodic checkpoint written by this run ages out of
+retention, its tensor files become scratch space for the next save. The writer compares 1 MiB blocks and
+skips identical writes. Check `reusedBytes` in the checkpoint log. This trades reads for fewer writes and
+may cost more on slow storage or when most parameters change.
+
 **Retention check.** Upload a separate regression corpus to the run's `data/validate` endpoint before
 starting. Set `"max_validation_loss_increase": 0.02` in the start request to allow at most 0.02 nats per
 token of loss increase versus step zero, both overall and in each validation file and class. The limit

@@ -22,6 +22,15 @@ public static class TensorFileWriter
 
     public static void Write(string path, IReadOnlyList<Entry> entries, IReadOnlyDictionary<string, string>? metadata = null)
     {
+        using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
+        Emit(entries, metadata, file.Write);
+        file.Flush(flushToDisk: true);
+    }
+
+    internal delegate void WriteBytes(ReadOnlySpan<byte> bytes);
+
+    internal static void Emit(IReadOnlyList<Entry> entries, IReadOnlyDictionary<string, string>? metadata, WriteBytes write)
+    {
         var header = new JsonObject();
         if (metadata is not null)
         {
@@ -47,13 +56,9 @@ public static class TensorFileWriter
         }
         var json = Encoding.UTF8.GetBytes(header.ToJsonString(new JsonSerializerOptions { WriteIndented = false }));
         int padded = (json.Length + 7) / 8 * 8;
-        using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
-        file.Write(BitConverter.GetBytes((long)padded));
-        file.Write(json);
-        for (int i = json.Length; i < padded; i++)
-        {
-            file.WriteByte((byte)' ');
-        }
+        write(BitConverter.GetBytes((long)padded));
+        write(json);
+        if (padded > json.Length) write(Encoding.UTF8.GetBytes(new string(' ', padded - json.Length)));
         foreach (var e in entries)
         {
             if (e.Bytes is { } bytes)
@@ -63,7 +68,7 @@ public static class TensorFileWriter
                 {
                     throw new InvalidOperationException($"'{e.Name}' has {raw.LongLength} bytes for [{e.Shape[0]}]");
                 }
-                file.Write(raw);
+                write(raw);
                 continue;
             }
             var values = e.Values();
@@ -72,8 +77,7 @@ public static class TensorFileWriter
             {
                 throw new InvalidOperationException($"'{e.Name}' has {values.LongLength} values for shape [{string.Join(", ", e.Shape)}]");
             }
-            file.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()));
+            write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()));
         }
-        file.Flush(flushToDisk: true);
     }
 }
