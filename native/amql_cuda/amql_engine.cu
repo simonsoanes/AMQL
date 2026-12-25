@@ -3978,7 +3978,7 @@ __global__ void __launch_bounds__(128) gdn_scan_kernel(const float* conv, const 
 // global memory, and the rows' z-gated RMS norms, which nothing in the recurrence reads, are
 // formed together after the last row: one set of barriers for the pass, not one a row. Every
 // sum keeps its order, so each value is the same bits at any row count (a verify's rows match one-row steps).
-constexpr int kGdnFewRows = 8;
+static_assert(kGdnFewRows == 8, "amqe_gdn takes 8 rows");
 struct GdnFewArgs
 {
     const float* conv; const float* qk; const float* gb;
@@ -4018,6 +4018,21 @@ __global__ void __launch_bounds__(512) gdn_scan_few_kernel(GdnFewArgs a)
     for (int i = 0; i < KP; i++) S[i] = st[(long long)(part * KP + i) * vd + col];
     const float qScale = rsqrtf((float)KD);
     __syncthreads();
+    // For a verify that keeps only some of its rows: the state before them, and what each row does to
+    // it (its key, its decay and, below, its Δ). amqe_gdn_restore works a kept row's state out from those.
+    float* deltas = nullptr;
+    if (a.stateSnap && rows > 1)
+    {
+        float* sn = a.stateSnap + (long long)h * KD * vd;
+        #pragma unroll
+        for (int i = 0; i < KP; i++) sn[(long long)(part * KP + i) * vd + col] = S[i];
+        const GdnSnap at{ a.nk, nv, KD, vd };
+        deltas = a.stateSnap + at.deltas();
+        if (h % (nv / a.nk) == 0)
+            for (int i = threadIdx.x; i < rows * KP; i += blockDim.x)
+                reinterpret_cast<float4*>(a.stateSnap + at.keys() + (long long)(i / KP) * a.keyDim + kh * KD)[i % KP] = ks[i / KP][i % KP];
+        if (threadIdx.x < rows) a.stateSnap[at.decays() + (long long)threadIdx.x * nv + h] = db[threadIdx.x][0];
+    }
     for (int r = 0; r < rows; r++)
     {
         const float decay = db[r][0], beta = db[r][1];
@@ -4040,6 +4055,7 @@ __global__ void __launch_bounds__(512) gdn_scan_few_kernel(GdnFewArgs a)
         kvMem += __shfl_xor_sync(0xffffffffu, kvMem, 1);
         kvMem += __shfl_xor_sync(0xffffffffu, kvMem, 2);
         const float delta = (vs[r][col] - kvMem) * beta;
+        if (deltas && part == 0) deltas[(long long)r * nv * vd + h * vd + col] = delta;
         float o0 = 0.f, o1 = 0.f;
         #pragma unroll
         for (int i = 0; i < KP; i += 4)
@@ -4057,13 +4073,6 @@ __global__ void __launch_bounds__(512) gdn_scan_few_kernel(GdnFewArgs a)
         if (part == 0) os[r][col] = o;
         const float ss = warp_sum(part == 0 ? o * o : 0.f);
         if (lane == 0) sums[r][warp] = ss;
-        // The state after row r, for a verify that keeps only rows 0..r.
-        if (a.stateSnap && r < rows - 1)
-        {
-            float* sn = a.stateSnap + (long long)r * nv * KD * vd + (long long)h * KD * vd;
-            #pragma unroll
-            for (int i = 0; i < KP; i++) sn[(long long)(part * KP + i) * vd + col] = S[i];
-        }
     }
     #pragma unroll
     for (int i = 0; i < KP; i++) st[(long long)(part * KP + i) * vd + col] = S[i];

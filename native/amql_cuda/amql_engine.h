@@ -457,3 +457,17 @@ static int sm_count()
     }
     return gSms;
 }
+
+// What a verify's Gated DeltaNet leaves in its layer's snapshot (floats): the state before its rows
+// [nv, kd, vd], then for up to kGdnFewRows rows the unit keys [rows, nk·kd], Δ [rows, nv·vd] and the decays
+// [rows, nv]. Row r turns S into decay·S + k·Δ, so the state after any row follows from these with the
+// kernel's own arithmetic (amqe_gdn_restore), where a state a row was 2 MB a layer to write.
+constexpr int kGdnFewRows = 8;
+struct GdnSnap
+{
+    int nk, nv, kd, vd;
+    __host__ __device__ long long keys() const { return (long long)nv * kd * vd; }
+    __host__ __device__ long long deltas() const { return keys() + (long long)kGdnFewRows * nk * kd; }
+    __host__ __device__ long long decays() const { return deltas() + (long long)kGdnFewRows * nv * vd; }
+    __host__ __device__ long long floats() const { return (decays() + (long long)kGdnFewRows * nv + 3) & ~3LL; }
+};

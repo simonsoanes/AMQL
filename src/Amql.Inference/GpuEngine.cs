@@ -1734,8 +1734,12 @@ public sealed partial class GpuEngine : IDisposable
             if (seq.State[i] != IntPtr.Zero)
             {
                 long state = _layers[i].StateBytes + _layers[i].ConvHistoryBytes;
-                int copies = 1 + (seq.MarkState?[i] is { } m && m != IntPtr.Zero ? 1 : 0) + (seq.Earlier?.State?[i] is { } e && e != IntPtr.Zero ? 1 : 0) + (seq.SnapState?[i] is { } s && s != IntPtr.Zero ? seq.SnapRows : 0);
+                int copies = 1 + (seq.MarkState?[i] is { } m && m != IntPtr.Zero ? 1 : 0) + (seq.Earlier?.State?[i] is { } e && e != IntPtr.Zero ? 1 : 0);
                 bytes += copies * state;
+                if (seq.SnapState?[i] is { } s && s != IntPtr.Zero)
+                {
+                    bytes += SnapStateBytes(_layers[i]) + seq.SnapRows * _layers[i].ConvHistoryBytes;
+                }
             }
         }
         if (_mtp is not null)
@@ -2486,6 +2490,8 @@ public sealed partial class GpuEngine : IDisposable
             // longer than the device takes to move them.
             List<IntPtr> to = [], from = [];
             List<nuint> sizes = [];
+            List<IntPtr> states = [], snaps = [];
+            List<int> shapes = [];
             void Restore(IntPtr dst, IntPtr snap, long size)
             {
                 to.Add(dst);
@@ -2498,8 +2504,10 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     continue;
                 }
-                long sb = _layers[i].StateBytes, cb = _layers[i].ConvHistoryBytes;
-                Restore(seq.State[i], seq.SnapState![i], sb);
+                long cb = _layers[i].ConvHistoryBytes;
+                states.Add(seq.State[i]);
+                snaps.Add(seq.SnapState![i]);
+                shapes.AddRange(GdnShape(_layers[i]));
                 if (seq.Conv[i] != IntPtr.Zero)
                 {
                     Restore(seq.Conv[i], seq.SnapConv![i], cb);
@@ -2514,6 +2522,10 @@ public sealed partial class GpuEngine : IDisposable
                 var ng = _layers[i].Ngram!;
                 Restore(seq.NgramTok[i], seq.SnapNgramTok![i], ng.TokBytes);
                 Restore(seq.NgramConv[i], seq.SnapNgramConv![i], ng.ConvBytes);
+            }
+            if (states.Count > 0)
+            {
+                Check(Native.amqe_gdn_restore(_engine, [.. states], [.. snaps], [.. shapes], states.Count, rows), "accept");
             }
             Check(Native.amqe_copy_many(_engine, [.. to], [.. from], [.. sizes], to.Count), "accept");
             Check(Native.amqe_set_int(_engine, seq.Pos, seq.VerifyFrom + rows), "accept");
@@ -2927,8 +2939,8 @@ public sealed partial class GpuEngine : IDisposable
     }
 
     /// <summary>Frees what a sequence needs only while it generates: the recurrent-state
-    /// snapshots its verify passes write (several copies of every Gated DeltaNet layer's
-    /// state). A sequence kept for its prefix needs its state at the mark, not these;
+    /// snapshots its verify passes write (a copy of every Gated DeltaNet layer's state, and
+    /// what each row did to it). A sequence kept for its prefix needs its state at the mark, not these;
     /// the next verify allocates them again.</summary>
     public void Slim(GpuSequence seq)
     {
@@ -2960,7 +2972,15 @@ public sealed partial class GpuEngine : IDisposable
         _graphReady = false;
     }
 
-    /// <summary>Room for a verify's recurrent state after each of
+    private static int[] GdnShape(LayerDevice l) =>
+        l.Plan.LinearAttention is { } lin ? [lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim]
+            : throw new InvalidOperationException("a recurrent state without its layer's plan");
+
+    /// <summary>A layer's state before a verify, and what each of its rows does to it.</summary>
+    private static long SnapStateBytes(LayerDevice l) =>
+        GdnShape(l) is var s ? Native.amqe_gdn_snap_bytes(s[0], s[1], s[2], s[3]) : 0;
+
+    /// <summary>Room to go back to the recurrent state after any of a verify's first
     /// <paramref name="rows"/> rows.</summary>
     private void EnsureSnapshots(GpuSequence seq, int rows)
     {
@@ -2982,11 +3002,10 @@ public sealed partial class GpuEngine : IDisposable
             {
                 continue;
             }
-            if (seq.SnapState[i] != IntPtr.Zero)
+            if (seq.SnapState[i] == IntPtr.Zero)
             {
-                Free(seq.SnapState[i]);
+                seq.SnapState[i] = Alloc(SnapStateBytes(_layers[i]));   // as large for any verify
             }
-            seq.SnapState[i] = Alloc(rows * _layers[i].StateBytes);
             if (seq.Conv[i] != IntPtr.Zero)
             {
                 if (seq.SnapConv[i] != IntPtr.Zero)
@@ -5865,6 +5884,12 @@ public sealed partial class GpuEngine : IDisposable
             int nk, int nv, int kd, int vd, IntPtr convW, int kernel, IntPtr history,
             IntPtr aLog, IntPtr dtBias, IntPtr normW, float normEps,
             IntPtr state, IntPtr conv, IntPtr qk, IntPtr gb, IntPtr output, IntPtr stateSnap, IntPtr histSnap, int gateAct);
+
+        [DllImport(Lib)]
+        public static extern int amqe_gdn_restore(IntPtr e, IntPtr[] states, IntPtr[] snaps, int[] shapes, int n, int rows);
+
+        [DllImport(Lib)]
+        public static extern long amqe_gdn_snap_bytes(int nk, int nv, int kd, int vd);
 
         [DllImport(Lib)]
         public static extern int amqe_gdn_prompt(IntPtr e, IntPtr proj, int ldp, int rows, int keyDim, int valueDim,

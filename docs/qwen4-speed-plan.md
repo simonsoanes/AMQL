@@ -375,6 +375,12 @@ bits still do not depend on the rows beside it. `AMQE_BLOCK_GROUP=0` keeps the o
 256 wide, 4 or 8 to a KV head; any other shape runs as before. A context shorter than 2,048 tokens gains less,
 having fewer keys.
 
+**The recurrent state.** A verify saved every Gated DeltaNet layer's state after each row, 2 MB a layer and row, in
+case the drafts after it were dropped. A row only turns the state S into decay·S + k·Δ, so the state before the rows
+is saved once with each row's k, Δ and decay, and `amqe_gdn_restore` forms the state after the rows kept, for every
+layer in one launch, with the bits the rows alone would have given. A running reply also holds about 370 MB less.
+On the RTX 5090 a verify of 8 rows takes 11.5 to 11.7 ms instead of 11.8 to 12.0; not measured on a DGX Spark.
+
 On the RTX 5090 with a prompt of about 7,000 tokens (`bench --draft`, "auto", every reply the same as plain decode's):
 
 | Reply | Before | Now |

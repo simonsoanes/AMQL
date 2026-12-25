@@ -484,3 +484,63 @@ AMQE_EXPORT int amqe_gdn_prompt(Engine* e, const float* proj, int ldp, int rows,
     launch(gdnp_gate_norm_kernel, dim3(nv, (rows + 7) / 8), 256, 0, e->stream, out, valueDim, vd, rows, proj, ldp, convDim, normW, normEps, gateAct);
     return ok(cudaGetLastError());
 }
+
+// ── a verify's state after the rows it keeps ───────────────────────────────
+
+constexpr int GDN_RESTORE = 32;   // layers a launch
+struct GdnRestoreArgs { float* state[GDN_RESTORE]; const float* snap[GDN_RESTORE]; GdnSnap at[GDN_RESTORE]; int rows; };
+
+// x: the value head; y: the layer. Each element as gdn_scan_few_kernel steps it: s·decay, then k·Δ added.
+__global__ void __launch_bounds__(256) gdn_restore_kernel(GdnRestoreArgs a)
+{
+    pdl_enter();
+    const GdnSnap at = a.at[blockIdx.y];
+    const int h = blockIdx.x;
+    if (h >= at.nv) return;
+    const float* snap = a.snap[blockIdx.y];
+    const float* keys = snap + at.keys() + h / (at.nv / at.nk) * at.kd;
+    const float* deltas = snap + at.deltas() + h * at.vd;
+    const long long from = (long long)h * at.kd * at.vd;
+    float decay[kGdnFewRows];
+    for (int r = 0; r < a.rows; r++) decay[r] = snap[at.decays() + (long long)r * at.nv + h];
+    for (int i = threadIdx.x; i < at.kd * at.vd / 4; i += blockDim.x)
+    {
+        const int row = i / (at.vd / 4), col = i % (at.vd / 4) * 4;
+        float4 s = *reinterpret_cast<const float4*>(snap + from + i * 4LL);
+        for (int r = 0; r < a.rows; r++)
+        {
+            const float k = keys[(long long)r * at.nk * at.kd + row];
+            const float4 d = *reinterpret_cast<const float4*>(deltas + (long long)r * at.nv * at.vd + col);
+            s.x *= decay[r]; s.y *= decay[r]; s.z *= decay[r]; s.w *= decay[r];
+            s.x = fmaf(k, d.x, s.x); s.y = fmaf(k, d.y, s.y); s.z = fmaf(k, d.z, s.z); s.w = fmaf(k, d.w, s.w);
+        }
+        *reinterpret_cast<float4*>(a.state[blockIdx.y] + from + i * 4LL) = s;
+    }
+}
+
+/// Bytes of a layer's snapshot: what amqe_gdn's stateSnap must hold.
+AMQE_EXPORT long long amqe_gdn_snap_bytes(int nk, int nv, int kd, int vd) { return GdnSnap{ nk, nv, kd, vd }.floats() * 4; }
+
+/// states[i] = layer i's state after the first `rows` rows of the last amqe_gdn that wrote snaps[i],
+/// the same bits as had it run those rows alone. shapes: nk, nv, kd, vd a layer.
+AMQE_EXPORT int amqe_gdn_restore(Engine* e, float* const* states, const float* const* snaps, const int* shapes, int n, int rows)
+{ AMQL_BIND_DEVICE();
+    if (n < 1 || rows < 1 || rows > kGdnFewRows) return -100;
+    for (int i0 = 0; i0 < n; i0 += GDN_RESTORE)
+    {
+        GdnRestoreArgs a{};
+        a.rows = rows;
+        const int m = n - i0 < GDN_RESTORE ? n - i0 : GDN_RESTORE;
+        int heads = 0;
+        for (int i = 0; i < m; i++)
+        {
+            const int* s = shapes + 4 * (i0 + i);
+            a.state[i] = states[i0 + i];
+            a.snap[i] = snaps[i0 + i];
+            a.at[i] = GdnSnap{ s[0], s[1], s[2], s[3] };
+            if (s[1] > heads) heads = s[1];
+        }
+        launch(gdn_restore_kernel, dim3(heads, m), 256, 0, e->stream, a);
+    }
+    return ok(cudaGetLastError());
+}

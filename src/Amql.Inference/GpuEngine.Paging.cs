@@ -434,7 +434,7 @@ public sealed partial class GpuEngine
                 }
                 if (g.State[i] > 0)
                 {
-                    int copies = 1 + (seq.MarkState is not null ? 1 : 0) + (seq.Earlier?.State is not null ? 1 : 0) + (seq.SnapState is not null ? seq.SnapRows : 0);
+                    int copies = 1 + (seq.MarkState is not null ? 1 : 0) + (seq.Earlier?.State is not null ? 1 : 0) + (seq.SnapState is not null ? 2 : 0);   // a state, and what each of its rows does to it
                     bytes += copies * g.State[i];
                 }
             }
