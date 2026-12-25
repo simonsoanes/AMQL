@@ -2,7 +2,7 @@
 // of its model store or a model it has loaded. The data goes up first, a file at a time (a Hugging Face dataset is
 // named, never sent); then the start, with the options from the allow-list as arguments. The run is followed on #run.
 import { h, bytes, message, problem, confirm, ApiError } from '../lib.js';
-import { runAt, newName, nameProblem, dataList, sendData, sendFile, hubToken, keepNodes } from '../training.js';
+import { runAt, newName, nameProblem, dataList, sendData, sendFile, hubToken, keepNodes, nodesFields, specFolder } from '../training.js';
 
 const DataExts = ['jsonl', 'txt', 'parquet'];
 const ValidateExts = ['jsonl', 'jsonl.gz', 'json', 'ndjson', 'parquet', 'csv', 'csv.gz', 'tsv', 'tsv.gz', 'txt'];
@@ -54,8 +54,11 @@ export default async function (root, { server, signal, query }) {
   };
   const tf32 = h('input', { type: 'checkbox' }), eos = h('input', { type: 'checkbox' }), extra = text('', '--optimizer sven --sven-rank 4');
 
-  // ── nodes ──
-  const devices = text('', '0,1'), partners = text('', 'host:port, host:port'), capacities = text('', '24, 24');
+  // ── nodes: one model spread over them (tp) or a copy on each (dp) ──
+  const nodes = nodesFields('tr');
+
+  // ── a persona held while it trains (docs/persona-vectors.md, section 5) ──
+  const persona = specFolder('tr-persona'), personaArgs = text('', '--persona-mode pin --persona-lambda 0.1');
 
   // ── at the end ──
   const end = h('select'), newModel = text('', 'name of the new model'), apply = h('select', null, h('option', { value: 'memory' }, 'Put the trained weights into the served model'), h('option', { value: 'none' }, 'Keep them in the run only'));
@@ -105,8 +108,10 @@ export default async function (root, { server, signal, query }) {
         field('batch', 'Batch', batch), field('acc', 'Accumulation', accumulate, 'Each step learns from batch × accumulation sequences however that is split; the split changes the memory used, not the result.')),
       h('details', { class: 'gap-top' }, h('summary', null, 'Advanced'), h('div', { class: 'form gap-top' }, Object.entries(adv).flatMap(([k, el]) => field('a-' + k, '--' + k, el)),
         field('tf32', 'TF32', tf32, 'Faster matrix products on a GPU, a little less exact.'), field('eos', 'End each example with the end token', eos), field('extra', 'More arguments', extra, 'Options from the server\'s allow-list, separated by spaces; nothing that names a path.')))),
-    ...mark(containerOnly, h('details', { class: 'card' }, h('summary', null, h('b', null, 'Nodes'), h('span', { class: 'muted small' }, ' (optional) more than one device, or cluster partners')), gpus,
-      h('div', { class: 'form' }, field('dev', 'Devices', devices, 'Device ordinals on the server, such as 0,1 (--tp-local). Empty: one device.'), field('part', 'Cluster partners', partners, 'host:port of other nodes, reached with the server\'s own cluster key.'), field('cap', 'Capacities (GB)', capacities, 'Optional, one per device or node.')))),
+    ...mark(containerOnly, h('details', { class: 'card' }, h('summary', null, h('b', null, 'Nodes'), h('span', { class: 'muted small' }, ' (optional) more than one device, or cluster partners')), gpus, nodes.el)),
+    ...mark(containerOnly, h('details', { class: 'card' }, h('summary', null, h('b', null, 'Persona'), h('span', { class: 'muted small' }, ' (optional) hold a persona while it trains')),
+      h('p', { class: 'muted small' }, 'The spec\'s folder: one *.persona.json at its top and every file it names. The run creates the persona and holds it; the options below go to amql-cli train.'),
+      h('div', { class: 'form' }, h('label', { for: 'tr-persona' }, 'Spec folder'), persona.el, field('pa', 'Persona options', personaArgs, 'Such as --persona-mode, --persona-lambda, --persona-hold; nothing that names a path.')))),
     h('div', { class: 'card' }, h('h2', null, 'When it finishes'),
       h('div', { class: 'form' }, ...mark(containerOnly, ...field('end', 'Then', end, 'The run keeps a weight patch; the run\'s page bakes it into the model (staged, then committed) or into a new model when you say.')),
         ...mark(containerOnly, ...field('as', 'New model', newModel)), ...mark(overOnly, ...field('apply', 'Then', apply)),
@@ -126,6 +131,7 @@ export default async function (root, { server, signal, query }) {
     if (mix.checked) a.push('--data-mix');
     if (vfiles.items().length) { put('--validate-every', validateEvery.value); put('--validate-fail-above', failAbove.value); put('--validate-limit', validateLimit.value); put('--validate-class-field', classField.value); put('--validate-text-field', textField.value); if (!over()) put('--validate-classify-model', classifyModel.value); }
     a.push(...(extra.value.match(/"[^"]*"|\S+/g) ?? []).map(t => t.replace(/^"|"$/g, '')));
+    if (!over() && persona.chosen()) a.push(...(personaArgs.value.match(/"[^"]*"|\S+/g) ?? []).map(t => t.replace(/^"|"$/g, '')));
     return a;
   }
 
@@ -139,6 +145,9 @@ export default async function (root, { server, signal, query }) {
     if (!data.items().length) return said.say('Add the training data.', true);
     if (!over() && end.value === 'new' && !newModel.value.trim()) return said.say('Name the new model.', true);
     if (!over() && classifyModel.value.trim() && !rules.files[0]) return said.say('A classifier model is used with a rules file: choose one, or clear Classifier model.', true);
+    if (!over() && persona.problem()) return said.say(persona.problem(), true);
+    let split;
+    try { split = over() ? {} : nodes.body(); } catch (e) { return said.say(e.message, true); }
     let args;
     try { args = argumentsOf(); } catch (e) { return said.say(e.message, true); }
     const at = runAt('training', name);
@@ -155,23 +164,25 @@ export default async function (root, { server, signal, query }) {
       await sendData(server, held.items(), { file: (i, ext) => `${at}/data/eval?ext=${ext}`, dataset: () => `${at}/dataset/eval`, exts: DataExts }, say, signal);
       await sendData(server, vfiles.items(), { file: (i, ext) => `${at}/data/validate?index=${i}&ext=${ext}`, dataset: i => `${at}/dataset/validate?index=${i}`, exts: ValidateExts }, say, signal);
       if (!over() && rules.files[0]) { say('Sending the rules…'); await sendFile(server, `${at}/validate-rules`, rules.files[0], signal); }
+      if (!over() && persona.chosen()) for (const f of persona.chosen().files) { say(`Sending ${f.path}…`); await sendFile(server, `${at}/persona/${f.path.split('/').map(encodeURIComponent).join('/')}`, f.file, signal); }
       const body = { arguments: args };
       if (over()) Object.assign(body, { over: m, apply: apply.value, reload: reload.checked || undefined });
       else {
         body.container = m;
-        if (list(devices.value).length || list(partners.value).length) body.tp = { local: list(devices.value), nodes: list(partners.value), capacities: list(capacities.value).length ? list(capacities.value).map(Number) : undefined };
+        Object.assign(body, split);
+        if (persona.chosen()) body.persona = true;
         if (rules.files[0] && (classifyServer.value.trim() || classifyKey.value)) body.validate = { classifyServer: classifyServer.value.trim() || undefined, classifyKey: classifyKey.value || undefined };
       }
       if (server.hfToken && [...data.items(), ...held.items(), ...vfiles.items()].some(i => i.dataset)) body.hfToken = server.hfToken;
       if (!startIt) return { sentOnly: true };
       say('Starting…');
       return server.call('POST', at, body, { signal });
-    }, r => r.sentOnly ? `The data of ${name} is on ${server.label}. Build a pipeline to start it: the step gives its arguments; the settings, devices, classifier key and dataset token typed here are not kept.` : `Started (${r.state}).`);
+    }, r => r.sentOnly ? `The data of ${name} is on ${server.label}. Build a pipeline to start it: the step gives its arguments, devices, dataset token and classifier key; the settings typed here are not kept.` : `Started (${r.state}).`);
     free();
     if (ok?.sentOnly) return;
     if (ok) {
       classifyKey.value = '';
-      keepNodes(server, name, ok.sentOnly ? null : (over() ? null : (list(devices.value).length || list(partners.value).length ? { local: list(devices.value), nodes: list(partners.value), capacities: list(capacities.value).length ? list(capacities.value).map(Number) : undefined } : null)));
+      keepNodes(server, name, over() || !(split.tp || split.dp) ? null : split);
       const then = over() ? null : end.value === 'new' ? { then: 'new', as: newModel.value.trim() } : end.value === 'update' ? { then: 'update' } : null;
       location.hash = '#run?' + new URLSearchParams({ kind: 'training', name, ...(then ?? {}) });
     }

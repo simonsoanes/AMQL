@@ -5,6 +5,7 @@ import { h, poll, update, table, num, bytes, ago, duration, message, confirm, pr
 import { kinds, runAt, going, runState, logFollower, outputFollower, consoleView, download, lossCharts, oneAtATime, keptNodes } from '../training.js';
 import { reportView, trainingValidation } from '../validation.js';
 import { updateResult } from './container.js';
+import { personaResults } from '../persona.js';
 import { progress } from './runs.js';
 
 const filePath = p => p.split('/').map(encodeURIComponent).join('/');
@@ -94,6 +95,9 @@ export default async function (root, { server, signal, query }) {
       extra.prepend(await reportView(server, name, signal, info.baseline));
     } else if (kind === 'adapter' && list.some(f => f.path === 'report.json')) {
       extra.replaceChildren(await adapterReport(server, at, info, list));
+    } else if (kind === 'persona' && info.state === 'finished') {
+      const view = await personaResults(server, at, list, signal);
+      if (view) extra.replaceChildren(view);
     } else if (kind === 'training' && info.applied) {
       extra.replaceChildren(h('div', { class: 'card' }, h('h2', null, 'Into the served weights'), applied(info)));
     }
@@ -103,8 +107,9 @@ export default async function (root, { server, signal, query }) {
   // The devices a resume runs on are not kept by the server: they are sent again, as the desktop does, from what this
   // browser started the run with. The dataset token goes again too, where one is kept.
   function resumeBody() {
-    const body = {}, tp = keptNodes(server, name);
-    if (tp) body.tp = tp;
+    const body = {}, kept = keptNodes(server, name);
+    if (kept?.tp) body.tp = kept.tp;
+    if (kept?.dp) body.dp = kept.dp;
     if (server.hfToken) body.hfToken = server.hfToken;
     return body;
   }

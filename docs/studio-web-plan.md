@@ -12,10 +12,16 @@ Status: built (2026-12-25), all seven phases, on branch `claude/studio-web-featu
   which offers Bake with it preset when the run has finished. A run over a loaded model does take `apply` and `reload`.
 - **A run's devices are not kept by the server**: Resume takes `tp`, `dp` and the dataset token again, as the desktop
   sends them. The page keeps the devices a run was started with on that browser and sends them, and the kept token.
-- **Not offered yet** (phase 6): data-parallel nodes, training with a persona held, and the promotion settings of a run
-  over a loaded model; views of optimise and persona results (their files are saved); handing the rest of a stopped
-  pipeline over again, and a step's own devices, token or classifier key. "Send the data only" prepares a run for a
-  pipeline; its step gives the arguments.
+- **Phase 6's gaps, built afterwards**: data-parallel nodes (`dp`, with the copies' sync, outer optimiser and wire), a
+  persona held (`persona: true` and the spec under `persona/`), profile and measure results shown as the desktop's
+  Measured view reads them, a pipeline step's own nodes, dataset token, classifier and persona, and running the rest of a
+  stopped pipeline again (the steps never started, handed over as a new pipeline; there is no route to continue one).
+- **Left out, as the desktop does not offer them over a server either**: the promotion settings of a run over a loaded
+  model (`promotion`, `min_eval_gain`, `max_validation_loss_increase`: routes take them, Studio sends none, so the server's
+  defaults apply), and a view of an optimisation's report (`GET /amql/optimise/{name}/report` exists; the desktop runs
+  optimise as a local command with no report view). A flag run's rows are saved as a file.
+- **A persona held needs its vectors extracted** (`persona extract`, a GPU): on the CPU test server the run started with the
+  spec and amql-cli stopped with "the persona has no vectors yet".
 - **Persona profile and measure need a GPU** (the server answers "distil runs on the GPU engine"); the page starts them and
   shows that.
 - **Studio's cross-origin answers expose `X-Log-Length` and `Content-Range`, and allow `Range`** (`StudioRoutes.cs`): a page

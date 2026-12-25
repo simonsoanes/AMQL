@@ -34,9 +34,11 @@ What it has, by group in the navigation:
 - **Training**: **Runs** (every run of every kind; a run's page follows its log from where it was read to, with loss
   charts, validation, what `amql-cli` printed and its files, and pauses, resumes, stops, bakes and deletes), **Train** (a
   container or a loaded model, data and held-out files or Hugging Face datasets, validation, the settings, devices and
-  cluster partners, and Bake offered when it ends), **Validate** (files or datasets, classes, rules, a baseline; the report
-  by class or file and the worst rows), **Pipelines** (follow, pause, stop, delete, build and start; other servers' keys go
-  in the request only) and **Builds** (Entail and LoRA adapter builds, optimise, and the persona commands a server runs).
+  cluster partners holding one model spread over them or a copy each (data parallel), a persona held, and Bake offered
+  when it ends), **Validate** (files or datasets, classes, rules, a baseline; the report
+  by class or file and the worst rows), **Pipelines** (follow, pause, stop, delete, build and start, each step with its own
+  devices, dataset token, classifier key and persona; run the rest of a stopped one again; other servers' keys go in the
+  request only) and **Builds** (Entail and LoRA adapter builds, optimise, and the persona commands a server runs).
 - **Explorer**, for a served model and for a container in the store: the index, components and their layers, objects,
   edges, the adapters the container carries and those the model runs, an object's tensors, and a window of a tensor's
   values (at most 256 × 64 in the page) with statistics over all of it.
@@ -48,16 +50,24 @@ refused, with the route to use instead.
 
 **Not in it**, since the server has no routes for them (they are commands or work on local files): the Tokenizer and
 Classify pages; Tools (importing from Hugging Face, conversion, export); starting or configuring `amql-server` and its
-cluster listen address; the explorer's live inference display and saved traces. Of what the server can do, these are not
-offered yet: data-parallel nodes, training with a persona held, and the promotion settings of a run over a loaded model; a
-view of an optimisation's or a persona run's results (their files can be saved); handing the rest of a stopped pipeline
-over again; per-step devices, dataset token or classifier key in a pipeline. A run's devices are not kept by the server,
-so Resume sends those this browser started it with; a run started elsewhere resumes on one device.
+cluster listen address; the explorer's live inference display and saved traces. Two things the server's routes allow are
+left out because the desktop Studio does not offer them over a server either: the promotion settings of a run over a
+loaded model (`promotion`, `min_eval_gain`, `max_validation_loss_increase`; the server's defaults apply), and a view of an
+optimisation's report (the desktop runs optimise as a local command, with no report view; the report and the exported
+files can be saved from the run's page). A flag run's rows are saved as a file, as the desktop fetches them.
+
+A run's devices are not kept by the server, so Resume sends those this browser started it with (`tp` or `dp`), and the
+kept dataset token; a run started elsewhere resumes on one device. A pipeline this browser started is kept on it without
+its keys or tokens, so **Run the rest again** can hand over the steps that never started, as the desktop hands its
+remaining stages over again: the keys come from the Server list, the tokens from what the browser keeps, and a classifier
+key is asked for again. A step whose run started and did not finish is resumed from its run's page first.
 
 Tests: `StudioRoutesTests` (files, policy, origins, nodes, stream, history). Every page was used in a browser against
 `amql-server --cpu` with a tiny model: normal use, a refusal, a wrong key, no key, a server that is not there, at 375
 pixels and wide, dark and light, with no policy errors. A short training run was started, followed, paused, resumed,
-stopped and resumed, finished, baked and committed from the page, and a validation gave its scores. Not seen: anything
+stopped and resumed, finished, baked and committed from the page, and a validation gave its scores. A data-parallel
+run with a second copy on the CPU was paused and resumed with its nodes; a pipeline was paused and its rest run again; a
+container update that did not load was answered 422 `update_failed`, with the old version still serving. Not seen: anything
 on a GPU or on the DGX nodes, a real server update (stand-ins for `/amql/update` and `/amql/version` were used),
 adding, baking or folding adapters on a GPU (the CPU path keeps its adapters fixed), persona profile and measure (they
 need a GPU), saving through the file picker, and the Cluster page with a real cluster.

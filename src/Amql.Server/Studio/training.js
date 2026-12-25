@@ -72,10 +72,83 @@ export function outputFollower(server, path) {
   return follow;
 }
 
-/** The devices and partners a run was started on from this browser, kept for its resume (no key or token in them). */
-const nodesSlot = (server, run) => `amql.tp.${server.base || 'self'}.${run}`;
+/**
+ * The devices and partners a run was started on from this browser, {tp} or {dp}, kept for its resume (no key or token
+ * in them: the server joins partners with its own cluster key).
+ */
+const nodesSlot = (server, run) => `amql.nodes.${server.base || 'self'}.${run}`;
 export const keepNodes = (server, run, tp) => { try { if (tp) localStorage.setItem(nodesSlot(server, run), JSON.stringify(tp)); else localStorage.removeItem(nodesSlot(server, run)); } catch { /* storage full or off */ } };
 export const keptNodes = (server, run) => { try { return JSON.parse(localStorage.getItem(nodesSlot(server, run)) ?? 'null'); } catch { return null; } };
+
+const listOf = t => t.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+
+/**
+ * The fields of a run's nodes, as the desktop's remote Train page has them: devices on the server and cluster partners,
+ * and whether they hold one model spread over them (tp: --tp-local, --tp) or a copy each (dp: --dp-local, --dp), with
+ * how the copies are brought together. body() is {tp}, {dp} or {} for one device; it throws on a field it cannot read.
+ */
+export function nodesFields(pre) {
+  const t = (placeholder, mode) => h('input', { autocomplete: 'off', placeholder, inputmode: mode });
+  const split = h('select', { id: pre + '-split' }, h('option', { value: 'tp' }, 'One model spread over them'), h('option', { value: 'dp' }, 'A copy of the model on each (data parallel)'));
+  const devices = t('0,1'), partners = t('host:port, host:port'), capacities = t('24, 24', 'decimal');
+  const every = t('each step', 'numeric'), outer = h('select', null, h('option', { value: 'avg' }, 'Average'), h('option', { value: 'nesterov' }, 'Nesterov momentum'));
+  const outerLr = t('1', 'decimal'), momentum = t('0.9', 'decimal'), wire = h('select', null, h('option', { value: 'f32' }, 'f32'), h('option', { value: 'bf16' }, 'bf16 (half the bytes)'));
+  const capHelp = h('div', { class: 'help' });
+  const f = (id, label, input, help) => [h('label', { for: `${pre}-${id}` }, label), Object.assign(input, { id: `${pre}-${id}` }), help ? (typeof help === 'string' ? h('div', { class: 'help' }, help) : help) : null];
+  const dpOnly = [...f('every', 'Bring the copies together every', every, 'Steps each copy takes alone before they are averaged (--dp-sync every:K). Empty: every step.'),
+    ...f('outer', 'Then', outer, 'How the averaged change is applied when they take steps alone.'), ...f('olr', 'Outer learning rate', outerLr), ...f('mom', 'Outer momentum', momentum, 'Nesterov only.'),
+    ...f('wire', 'Sent between them as', wire)].filter(Boolean);
+  const shape = () => {
+    for (const el of dpOnly) el.hidden = split.value !== 'dp';
+    const steps = Number(every.value) > 1;
+    outer.disabled = outerLr.disabled = !steps; momentum.disabled = !steps || outer.value !== 'nesterov';
+    capHelp.textContent = split.value === 'dp' ? 'Optional: how much of each batch each copy takes, the server\'s own first, then each device and partner.' : 'Optional, one per device or node.';
+  };
+  split.addEventListener('change', shape); every.addEventListener('input', shape); outer.addEventListener('change', shape);
+  const el = h('div', { class: 'form' }, ...f('dev', 'Devices', devices, 'Device ordinals on the server, such as 0,1. Empty: one device.'),
+    ...f('part', 'Cluster partners', partners, 'host:port of other nodes, reached with the server\'s own cluster key.'), ...f('split', 'They hold', split),
+    ...f('cap', 'Capacities', capacities, capHelp), ...dpOnly);
+  shape();
+  function body() {
+    const local = listOf(devices.value), nodes = listOf(partners.value), caps = listOf(capacities.value);
+    if (!local.length && !nodes.length) return {};
+    const capacitiesOf = caps.length ? caps.map(c => { const n = Number(c); if (!Number.isFinite(n) || n < 0) throw new ApiError(400, `Capacity ${c} is not a number.`); return n; }) : undefined;
+    if (split.value === 'tp') return { tp: { local, nodes, capacities: capacitiesOf } };
+    const dp = { local, nodes, capacities: capacitiesOf };
+    const k = every.value.trim();
+    if (k) {
+      if (!/^\d+$/.test(k) || Number(k) < 1) throw new ApiError(400, 'Bring the copies together every 1 step or more.');
+      dp.sync = 'every:' + Number(k);
+      if (Number(k) > 1) {
+        if (outer.value === 'nesterov') dp.outer = 'nesterov';
+        const num = (input, what) => { const v = input.value.trim(); if (!v) return undefined; const n = Number(v); if (!Number.isFinite(n)) throw new ApiError(400, `${what} is not a number.`); return n; };
+        dp.outerLr = num(outerLr, 'The outer learning rate');
+        if (outer.value === 'nesterov') dp.outerMomentum = num(momentum, 'The outer momentum');
+      }
+    }
+    if (wire.value === 'bf16') dp.wire = 'bf16';
+    return { dp };
+  }
+  return { el, body, set: v => { const n = v?.tp ?? v?.dp; if (!n) return; split.value = v.dp ? 'dp' : 'tp'; devices.value = (n.local ?? []).join(','); partners.value = (n.nodes ?? []).join(', '); capacities.value = (n.capacities ?? []).join(', '); shape(); } };
+}
+
+/**
+ * A persona spec's folder chosen on this computer: one *.persona.json at its top and the files it names. chosen() is
+ * {files: [{path, file}]} or null; problem() says what is wrong with it, or null.
+ */
+export function specFolder(id) {
+  const input = h('input', { type: 'file', webkitdirectory: true, multiple: true, id }), note = h('div', { class: 'help' }, 'None: no persona is held.');
+  let chosen = null;
+  const specs = () => chosen?.files.filter(f => !f.path.includes('/') && f.path.endsWith('.persona.json')) ?? [];
+  input.addEventListener('change', () => {
+    const list = input.files;
+    chosen = list.length ? { files: Array.from(list, file => ({ path: file.webkitRelativePath.split('/').slice(1).join('/'), file })) } : null;
+    const s = specs();
+    note.textContent = !chosen ? 'None: no persona is held.' : s.length === 1 ? `${chosen.files.length} files; the spec is ${s[0].path}.` : s.length ? 'More than one *.persona.json at its top: choose a folder with one.' : 'No *.persona.json at its top.';
+  });
+  const el = h('div', null, input, note);
+  return { el, chosen: () => chosen, problem: () => chosen && specs().length !== 1 ? 'The persona folder needs exactly one *.persona.json at its top.' : null, clear: () => { input.value = ''; chosen = null; note.textContent = 'None: no persona is held.'; } };
+}
 
 /**
  * Runs work one at a time: a call while one runs waits for it, then runs once more for every caller that came meanwhile,

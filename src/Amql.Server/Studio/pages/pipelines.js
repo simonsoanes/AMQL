@@ -2,10 +2,23 @@
 // baking and committing each result, with this page closed. The runs' data is sent first (Train, Send the data only);
 // a step names its server, its run there, how to start it and what to make of it. The keys of the servers the steps
 // train on go in the request and stay in the orchestrating server's memory; this page keeps none of them.
-import { h, poll, update, table, num, ago, message, confirm, problem } from '../lib.js';
-import { runState, runLink, nameProblem } from '../training.js';
+import { h, poll, update, table, num, ago, message, confirm, problem, dialog } from '../lib.js';
+import { runState, runLink, nameProblem, runAt, nodesFields } from '../training.js';
 
 const at = n => '/amql/pipelines/' + encodeURIComponent(n);
+
+// A pipeline this browser started is kept here without its secrets (servers' keys, the dataset token, classifier keys),
+// so the rest of it can be handed over again after it stops, as the desktop hands its remaining stages over again.
+const keptSlot = (server, n) => `amql.pipeline.${server.base || 'self'}.${n}`;
+const keepPipeline = (server, n, steps) => { try { localStorage.setItem(keptSlot(server, n), JSON.stringify(steps.map(withoutSecrets))); } catch { /* storage full or off */ } };
+const keptPipeline = (server, n) => { try { return JSON.parse(localStorage.getItem(keptSlot(server, n)) ?? 'null'); } catch { return null; } };
+function withoutSecrets(step) {
+  const { key, ...rest } = step, start = { ...step.start };
+  const token = 'hfToken' in start, classifierKey = !!start.validate?.classifyKey;
+  delete start.hfToken;
+  if (start.validate) { start.validate = { ...start.validate }; delete start.validate.classifyKey; if (!Object.keys(start.validate).length) delete start.validate; }
+  return { ...rest, start, token, classifierKey };
+}
 
 export default async function (root, { server, servers, signal }) {
   const can = server.canManage, list = h('div'), said = message();
@@ -28,6 +41,7 @@ export default async function (root, { server, servers, signal }) {
       h('div', { class: 'row' },
         going(p.state) && p.state !== 'pausing' ? button('Pause', () => act('Asking it to pause…', 'POST', at(p.name) + '/pause', 'The step going is followed to its end and baked; no more start.')) : '',
         going(p.state) ? button('Stop…', async () => { if (await confirm(`Stop the pipeline ${p.name} on ${server.label}? The run going is stopped at its server without saving, and no more start.`, 'Stop')) act('Stopping…', 'POST', at(p.name) + '/stop', 'Stopped.'); }, 'danger') : '',
+        !going(p.state) && p.state !== 'finished' ? button('Run the rest again…', () => again(p)) : '',
         !going(p.state) ? button('Delete…', async () => { if (await confirm(`Forget the pipeline ${p.name} on ${server.label}? Its runs and models are kept.`, 'Delete')) act('Deleting…', 'DELETE', at(p.name), 'Deleted.'); }, 'danger') : '')),
       p.message ? h('p', { class: p.state === 'failed' ? 'bad small' : 'muted small' }, p.message) : '',
       table(['Step', 'Run', 'Server', 'State', 'Progress', 'Made', 'Ended'], (p.steps ?? []).map(s => {
@@ -36,6 +50,48 @@ export default async function (root, { server, servers, signal }) {
           h('div', null, runState(s.state), s.message ? h('div', { class: 'muted small wrap' }, s.message) : ''), s.totalSteps ? `step ${num(s.step)} of ${num(s.totalSteps)}` : s.step ? `step ${num(s.step)}` : '–', s.model ?? '–', s.ended ? ago(s.ended) : '–'];
       }), 'No steps.'), h('p', { class: 'muted small' }, `Started ${ago(p.created)}, last changed ${ago(p.updated)}.`));
   }
+  // The steps that never started, handed over again as a new pipeline with the keys and secrets asked for again. A step
+  // whose run started and ended (paused, stopped, failed) is resumed from its run's page, as the desktop resumes it from
+  // its stage; one that failed before its run started goes again if its run still waits to be started.
+  async function again(p) {
+    const kept = keptPipeline(server, p.name);
+    if (!kept) return said.say(`This browser did not start ${p.name}, so it does not hold its steps (keys and tokens are kept nowhere): build the rest below.`, true);
+    const byId = new Map((p.steps ?? []).map(s => [s.id, s])), rest = [], skipped = [];
+    for (const k of kept) {
+      const s = byId.get(k.id), there = servers.find(x => sameServer(x, k.url));
+      if (!s || s.state === 'done') continue;
+      if (s.state !== 'waiting') {
+        const run = there ? await there.get(runAt('training', k.run), { signal }).catch(() => null) : null;
+        // Finished since, from its run's page: done outside the pipeline (baked there, if at all), so it is left out.
+        if (run?.state === 'finished') { skipped.push(`${k.title || k.id} (${k.run} finished outside the pipeline: bake it from its run's page if that is not done)`); continue; }
+        if (run?.state !== 'new') return said.say(`${s.title || 'Step ' + s.id}: its run ${k.run} has started and not finished (${run?.state ?? s.state}): resume it from its run's page, then run the rest again${there ? '' : ` (${host(k.url)} is not in the Server list)`}.`, true);
+      }
+      if (!there) return said.say(`${s.title || 'Step ' + s.id} trains on ${host(k.url)}, which is not in the Server list: add it with --studio-origins, or build the rest below.`, true);
+      rest.push({ k, there });
+    }
+    if (!rest.length) return said.say(`${p.name} has no step left to run.`, true);
+    const answer = await dialog(close => {
+      const keys = rest.map(({ k }) => k.classifierKey ? h('input', { type: 'password', autocomplete: 'off', 'aria-label': `Classifier key for ${k.title || k.id}` }) : null);
+      const n = h('input', { id: 'pl-again', autocomplete: 'off', value: (p.name.replace(/-rest\d*$/, '') + '-rest').slice(0, 64) });
+      const lines = rest.map(({ k, there }, i) => h('li', null, `${k.title || k.id}: ${k.run} on ${there.label}`, k.token && !there.hfToken ? h('span', { class: 'bad small' }, ` (it read a dataset with a token: set one for ${there.label} first)`) : '',
+        keys[i] ? h('div', { class: 'row' }, h('span', { class: 'small' }, 'Classifier key'), keys[i]) : ''));
+      return h('form', { onsubmit: e => { e.preventDefault(); if (nameProblem(n.value.trim())) return n.focus(); close({ name: n.value.trim(), keys: keys.map(x => x?.value ?? '') }); } },
+        h('h2', null, `Run the rest of ${p.name} again`), h('ol', { class: 'files' }, lines), skipped.length ? h('p', { class: 'muted small' }, 'Left out: ' + skipped.join('; ') + '.') : '',
+        h('div', { class: 'form' }, h('label', { for: 'pl-again' }, 'New pipeline\'s name'), n),
+        h('p', { class: 'muted small' }, `On ${server.label}. The keys of these servers, and the dataset tokens this browser keeps for them, go with the request and stay in ${server.label}'s memory only.`),
+        h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => close(null) }, 'Cancel'), h('button', { class: 'primary' }, 'Hand them over')));
+    });
+    if (!answer) return;
+    const steps = rest.map(({ k, there }, i) => {
+      const { token, classifierKey, ...step } = k, start = { ...k.start };
+      if (token && there.hfToken) start.hfToken = there.hfToken;
+      if (classifierKey && answer.keys[i]) start.validate = { ...(start.validate ?? {}), classifyKey: answer.keys[i] };
+      return { ...step, key: there.key ?? undefined, start };
+    });
+    const r = await said.run('Handing them over…', () => server.call('PUT', at(answer.name), { steps }, { signal }), q => `${q.name} started (${q.state}).`);
+    if (r) { keepPipeline(server, answer.name, steps); list._shown = null; refresh(); }
+  }
+
   await poll(signal, 3000, refresh);
 }
 
@@ -44,6 +100,8 @@ const addressOf = s => s.base || location.origin;
 const sameServer = (server, url) => { try { return new URL(url).origin === new URL(addressOf(server)).origin; } catch { return false; } };
 
 // ── building one ────────────────────────────────────────────────────────────
+
+let stepIds = 0;
 
 function build(server, servers, signal) {
   const can = server.canManage, said = message(), steps = h('div'), name = h('input', { id: 'pl-name', autocomplete: 'off', placeholder: 'pre-train-then-tune' });
@@ -61,6 +119,11 @@ function build(server, servers, signal) {
     const run = h('select', { 'aria-label': 'Run' }), container = h('select', { 'aria-label': 'Container' }), args = h('input', { autocomplete: 'off', placeholder: '--epochs 3 --lr 1e-5 --seq-len 512', 'aria-label': 'Arguments' });
     const result = h('select', { 'aria-label': 'Result' }, h('option', { value: 'update' }, 'Update the model it trained'), h('option', { value: 'new' }, 'Make a new model'), h('option', { value: 'none' }, 'Nothing: keep the run'));
     const as = h('input', { autocomplete: 'off', placeholder: 'name of the new model', 'aria-label': 'New model', disabled: true }), best = h('input', { type: 'checkbox', 'aria-label': 'Bake the best held-out weights' }), note = h('span', { class: 'muted small' });
+    // What the desktop's stage sends in its start beside the arguments: nodes, the dataset token, the validation
+    // classifier's server and key, and the persona sent with the run's data.
+    const uid = 'pl-s' + (++stepIds), nodes = nodesFields(uid), useToken = h('input', { type: 'checkbox', 'aria-label': 'Read datasets with the dataset token kept for its server' });
+    const classifyServer = h('input', { autocomplete: 'off', placeholder: 'the rules file\'s own', 'aria-label': 'Classifier server' }), classifyKey = h('input', { type: 'password', autocomplete: 'off', 'aria-label': 'Classifier key' });
+    const holdPersona = h('input', { type: 'checkbox', 'aria-label': 'Hold the persona sent with the run' }), tokenNote = h('span', { class: 'muted small' });
     result.addEventListener('change', () => { as.disabled = result.value !== 'new'; });
     const number = h('b'), up = h('button', { type: 'button', 'aria-label': 'Up' }, '↑'), down = h('button', { type: 'button', 'aria-label': 'Down' }, '↓'), remove = h('button', { type: 'button' }, 'Remove');
     const move = d => { const i = rows.indexOf(self); rows.splice(i + d, 0, rows.splice(i, 1)[0]); draw(); };
@@ -78,6 +141,8 @@ function build(server, servers, signal) {
         container.replaceChildren(h('option', { value: '' }, 'The model the steps before make'), ...models.map(x => h('option', { value: x.name }, x.name)));
         if (models.length) container.value = models[0].name;
         note.textContent = s.key ? '' : s.config?.needs_key ? 'This server needs its key: set it from the Server list first.' : '';
+        useToken.disabled = !s.hfToken; if (!s.hfToken) useToken.checked = false;
+        tokenNote.textContent = s.hfToken ? '' : ` No token is kept for ${s.label}: set one on its Train page.`;
       } catch (e) { if (mine === loading) run.replaceChildren(h('option', { value: '' }, e.message)); }
     }
     where.addEventListener('change', load);
@@ -90,6 +155,10 @@ function build(server, servers, signal) {
       const start = { container: container.value || (rows[i - 1]?.madeName() || ''), arguments: (args.value.match(/"[^"]*"|\S+/g) ?? []).map(t => t.replace(/^"|"$/g, '')) };
       if (!start.container) throw new Error(`Step ${i + 1}: choose the container it trains.`);
       if (result.value === 'new' && !as.value.trim()) throw new Error(`Step ${i + 1}: name the new model.`);
+      try { Object.assign(start, nodes.body()); } catch (e) { throw new Error(`Step ${i + 1}: ${e.message}`); }
+      if (useToken.checked && s.hfToken) start.hfToken = s.hfToken;
+      if (classifyServer.value.trim() || classifyKey.value) start.validate = { classifyServer: classifyServer.value.trim() || undefined, classifyKey: classifyKey.value || undefined };
+      if (holdPersona.checked) start.persona = true;
       return { id: 's' + (i + 1), title: title.value.trim() || undefined, url: addressOf(s), key: s.key ?? undefined, run: run.value, start, container: start.container, result: result.value, as: result.value === 'new' ? as.value.trim() : undefined, best: best.checked || undefined };
     };
     // What this step leaves for the next: a new model's name, else the model it trained (from the steps before, where it names none).
@@ -97,7 +166,12 @@ function build(server, servers, signal) {
     self.el = h('div', { class: 'card inner' }, h('div', { class: 'head' }, number, h('div', { class: 'row' }, up, down, remove)),
       h('div', { class: 'form' }, h('label', null, 'Title'), title, h('label', null, 'Server'), where, h('label', null, 'Run'), run, h('label', null, 'Container'), container,
         h('label', null, 'Arguments'), args, h('div', { class: 'help' }, 'The options of the Train page, from the server\'s allow-list.'), h('label', null, 'Then'), result, h('label', null, 'New model'), as,
-        h('label', null, 'Bake the best held-out weights'), best), note);
+        h('label', null, 'Bake the best held-out weights'), best), note,
+      h('details', { class: 'gap-top' }, h('summary', null, 'Nodes, dataset token, classifier, persona'), nodes.el,
+        h('div', { class: 'form gap-top' }, h('label', null, 'Dataset token'), h('div', null, h('label', { class: 'small' }, useToken, ' Read its datasets with the token kept for its server'), tokenNote),
+          h('label', null, 'Classifier server'), classifyServer, h('label', null, 'Classifier key'), classifyKey, h('div', { class: 'help' }, 'For validation rules sent with the run; the key goes in the request only.'),
+          h('label', null, 'Persona'), h('label', { class: 'small' }, holdPersona, ' Hold the persona sent with the run\'s data'))));
+    self.clearSecrets = () => { classifyKey.value = ''; };
     return self;
   }
 
@@ -106,11 +180,11 @@ function build(server, servers, signal) {
     if (bad) return said.say(bad.replace("A run's name", "A pipeline's name"), true);
     let list;
     try { if (!rows.length) throw new Error('Add a step.'); list = rows.map((r, i) => r.value(i)); } catch (e) { return said.say(e.message, true); }
-    if (!await confirm(`Start the pipeline ${n} on ${server.label}: ${list.length} step${list.length === 1 ? '' : 's'}, each run baked and committed as it says? The keys of the servers the steps train on go to ${server.label} with this request, held in its memory only.`, 'Start', false)) return;
+    if (!await confirm(`Start the pipeline ${n} on ${server.label}: ${list.length} step${list.length === 1 ? '' : 's'}, each run baked and committed as it says? The keys of the servers the steps train on, and any dataset token or classifier key in them, go to ${server.label} with this request, held in its memory only.`, 'Start', false)) return;
     go.disabled = true;
     const r = await said.run('Starting…', () => server.call('PUT', at(n), { steps: list }, { signal }), p => `Started (${p.state}).`);
     go.disabled = !can;
-    if (r) { rows.length = 0; draw(); name.value = ''; }
+    if (r) { keepPipeline(server, n, list); for (const row of rows) row.clearSecrets(); rows.length = 0; draw(); name.value = ''; }
   });
   draw();
   return h('div', { class: 'card' }, h('h2', null, 'Build one'),

@@ -52,7 +52,7 @@ export function send(server, name, chosen, replace, { update = false, dropAdapte
   tell();
   run(u, files, replace || update, stop.signal, update, dropAdapters).then(r => { u.result = r; u.phase = update ? 'Served' : 'In the store'; }, e => {
     u.error = e.name === 'AbortError' ? 'Stopped. Send the same folder again to carry on.'
-      : e.code === 'update_failed' ? `${e.message} The old version is still serving, and what was sent is kept: mend it and send the update again.` : e.message;
+      : e.code === 'update_failed' ? `${e.message.replace(/[.\s]*$/, '.')} The old version is still serving, and what was sent is kept: mend it and send the update again.` : e.message;
   }).finally(() => { u.running = false; tell(); });
   return u;
 }
