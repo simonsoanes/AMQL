@@ -1,6 +1,26 @@
 # AMQL Studio on the web: the missing features
 
-Status: plan (2026-12-25), nothing here built. To be built before the web Studio is deployed.
+Status: built (2026-12-25), all seven phases, on branch `claude/studio-web-features-f2a2fb`; what is in it now is in
+[studio-web-ui.md](studio-web-ui.md). Kept for where the plan and the code turned out to differ (the code was followed):
+
+- **Dynamic adapters are not a model setting.** They are turned on by `--dynamic-adapters` or the config entry; the Settings
+  view shows what the server's groups hold, and the Dynamic adapters tab says where it is turned on.
+- **Adapters on the CPU path are fixed at load**, so adding, baking and folding adapters could be tried only as far as the
+  server's own refusal on the CPU test server (phase 2).
+- **"What to do at the end" of a training run** is not an option of the start route for a container: a run ends with its
+  checkpoints, and a bake (or a pipeline) puts them into the model. The Train page carries the choice to the run's page,
+  which offers Bake with it preset when the run has finished. A run over a loaded model does take `apply` and `reload`.
+- **A run's devices are not kept by the server**: Resume takes `tp`, `dp` and the dataset token again, as the desktop
+  sends them. The page keeps the devices a run was started with on that browser and sends them, and the kept token.
+- **Not offered yet** (phase 6): data-parallel nodes, training with a persona held, and the promotion settings of a run
+  over a loaded model; views of optimise and persona results (their files are saved); handing the rest of a stopped
+  pipeline over again, and a step's own devices, token or classifier key. "Send the data only" prepares a run for a
+  pipeline; its step gives the arguments.
+- **Persona profile and measure need a GPU** (the server answers "distil runs on the GPU engine"); the page starts them and
+  shows that.
+- **Studio's cross-origin answers expose `X-Log-Length` and `Content-Range`, and allow `Range`** (`StudioRoutes.cs`): a page
+  calling another server could not otherwise follow a log or read part of a file. No route was added.
+- **Explorer** shows at most 256 × 64 values of a tensor; the route gives up to 4096 × 1024.
 
 The web Studio ([design and what exists](studio-web-ui.md), [how to use it](server.md#studio-in-a-browser)) has six pages:
 Dashboard, Monitor, Models, Store, Playground, Cluster (`24d38997`). This is the work that brings it level with the

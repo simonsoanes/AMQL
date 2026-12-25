@@ -1,23 +1,66 @@
 # AMQL Studio on the web: a UI served by amql-server
 
-Status: built (2026-12-25), all four phases. `StudioRoutes.cs`, `MinuteHistory.cs` and `src/Amql.Server/Studio/`; how to
-use it is in [Server](server.md#studio-in-a-browser). Where it differs from the design below:
+Status: built (2026-12-25): the four phases below, then the features of [studio-web-plan.md](studio-web-plan.md), which
+bring it level with the desktop Studio for what a server can do for a browser. `StudioRoutes.cs`, `MinuteHistory.cs` and
+`src/Amql.Server/Studio/`; how to use it is in [Server](server.md#studio-in-a-browser). Where it differs from the design below:
 
 - **The Dashboard's other servers are the server's peers** (`--peers`), not its cluster partners: a partner is known only by
   its node endpoint, which does not speak HTTP, while a peer has a URL and takes this server's key.
 - **`--studio-origins` works both ways**: the servers named may call this one, and this one's page may call them and no
-  others (its Content-Security-Policy). So servers are chosen from that list; none is added in the page by URL.
+  others (its Content-Security-Policy). So servers are chosen from that list; none is added in the page by URL. A page
+  from another origin may read `X-Log-Length` and `Content-Range`, which following a log and reading part of a file need.
 - **Files are asked for again each time** (`ETag`, 304) in place of hashed names with long lifetimes: no page mixes an old
   file with a new one after an update.
 - **Hashes are computed by the page's own SHA-256** in a worker: `crypto.subtle` wants the whole file in memory, and
   browsers withhold it from pages served over plain `http` by another machine.
 - **`GET /` redirects** only browsers (`Accept: text/html`).
-- **Not there yet:** sending a container as an [update](server.md#updating-a-container-in-place-even-while-it-is-served) of one that is
-  served, the settings a model carries, adapters, micromodels' windows and server updates: the desktop app has them.
+- **Training and the explorer are in it after all** (the first version left them to the desktop): both are routes of the
+  server now, and the page is a client of those routes, adding none.
 
-Tests: `StudioRoutesTests` (files, policy, origins, nodes, stream, history). The page was used in a browser against
-three servers on the CPU with a tiny model, wide and at 375 pixels, dark and light. Its Cluster page has been seen only with
-the documented answers in place of a cluster's, and nothing of it on a GPU server.
+What it has, by group in the navigation:
+
+- **Servers**: Dashboard, Monitor, Cluster, and **Server**: version, commit and build time, Check for updates with the
+  newer commits, Update now (every server that restarts named first, peers before this one, followed through the restart
+  until a server started after the request answers), and the machine report.
+- **Models**: Models, Store, Micromodels, Playground. A model's page has its **Settings** (drawn from the server's groups:
+  unset is a state of its own, only changes are sent, Reload now where one needs it, each peer's result), **Adapters**
+  (add or replace from a folder on this computer, the store or the server's disk; remove, sync), **Dynamic adapters** (by
+  hash and count only: refresh, bake with progress and cancel, activate, delete, purge, sync), **Trained** (weights trained
+  into it here: go back a generation, take them out, fold them into the container) and **Explorer**. A container's page has
+  its Settings, **Versions** (kept, released, gone back to), **Fold adapters** and Explorer. The Store sends a container as
+  a new one, a replacement, or an **update of the served one**, sending only the 16 MiB blocks that differ. A micromodel's
+  page has its counters, rates, loss and latency each second, versions with Promote and Roll back, Snapshot, Checkpoint,
+  Train ticks, Sync, Delete, Teach it and Try it.
+- **Training**: **Runs** (every run of every kind; a run's page follows its log from where it was read to, with loss
+  charts, validation, what `amql-cli` printed and its files, and pauses, resumes, stops, bakes and deletes), **Train** (a
+  container or a loaded model, data and held-out files or Hugging Face datasets, validation, the settings, devices and
+  cluster partners, and Bake offered when it ends), **Validate** (files or datasets, classes, rules, a baseline; the report
+  by class or file and the worst rows), **Pipelines** (follow, pause, stop, delete, build and start; other servers' keys go
+  in the request only) and **Builds** (Entail and LoRA adapter builds, optimise, and the persona commands a server runs).
+- **Explorer**, for a served model and for a container in the store: the index, components and their layers, objects,
+  edges, the adapters the container carries and those the model runs, an object's tensors, and a window of a tensor's
+  values (at most 256 × 64 in the page) with statistics over all of it.
+
+A Hugging Face token is kept as the API key is (for the tab, or on that browser when told to), sent only with a dataset or
+a run that reads one, and never shown again. Large files are saved through the browser's file picker where it has one
+(the key in a header, never in an address); elsewhere a file up to 256 MiB is saved from memory and a larger one is
+refused, with the route to use instead.
+
+**Not in it**, since the server has no routes for them (they are commands or work on local files): the Tokenizer and
+Classify pages; Tools (importing from Hugging Face, conversion, export); starting or configuring `amql-server` and its
+cluster listen address; the explorer's live inference display and saved traces. Of what the server can do, these are not
+offered yet: data-parallel nodes, training with a persona held, and the promotion settings of a run over a loaded model; a
+view of an optimisation's or a persona run's results (their files can be saved); handing the rest of a stopped pipeline
+over again; per-step devices, dataset token or classifier key in a pipeline. A run's devices are not kept by the server,
+so Resume sends those this browser started it with; a run started elsewhere resumes on one device.
+
+Tests: `StudioRoutesTests` (files, policy, origins, nodes, stream, history). Every page was used in a browser against
+`amql-server --cpu` with a tiny model: normal use, a refusal, a wrong key, no key, a server that is not there, at 375
+pixels and wide, dark and light, with no policy errors. A short training run was started, followed, paused, resumed,
+stopped and resumed, finished, baked and committed from the page, and a validation gave its scores. Not seen: anything
+on a GPU or on the DGX nodes, a real server update (stand-ins for `/amql/update` and `/amql/version` were used),
+adding, baking or folding adapters on a GPU (the CPU path keeps its adapters fixed), persona profile and measure (they
+need a GPU), saving through the file picker, and the Cluster page with a real cluster.
 
 ## Why
 
