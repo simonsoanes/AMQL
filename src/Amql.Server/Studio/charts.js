@@ -27,8 +27,8 @@ export function meter(value, plain) {
   return h('span', { class: 'state-meter' }, h('span', { class: 'meter ' + (plain ? 'plain' : p >= 85 ? 'bad' : p >= 50 ? 'warn' : '') }, bar), Math.round(p) + '%');
 }
 
-/** A line over time, with the value under the pointer. show(values) draws it again; at(i) says when a point was. */
-export function lineChart({ max, format, at }) {
+/** A line over time, with the value under the pointer. show(values) draws it again; at(i) says when a point was; end names the last. */
+export function lineChart({ max, format, at, end = 'now' }) {
   const W = 300, H = 100, path = s('path'), cursor = s('line', { class: 'at', y1: 0, y2: H, visibility: 'hidden' });
   const read = h('span', { class: 'read' }), left = h('span'), right = h('span');
   const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img' }, s('line', { x1: 0, x2: W, y1: H - .5, y2: H - .5 }), path, cursor);
@@ -44,7 +44,7 @@ export function lineChart({ max, format, at }) {
     cursor.setAttribute('visibility', hover == null || last < 0 ? 'hidden' : 'visible');
     if (last >= 0) { cursor.setAttribute('x1', x(i)); cursor.setAttribute('x2', x(i)); }
     read.textContent = last < 0 ? '' : (hover == null ? '' : at(i, values.length) + ': ') + (values[i] == null ? '–' : format(values[i]));
-    left.textContent = values.length > 1 ? at(0, values.length) : ''; right.textContent = values.length ? 'now' : '';
+    left.textContent = values.length > 1 ? at(0, values.length) : ''; right.textContent = values.length ? end : '';
     svg.setAttribute('aria-label', read.textContent);
   }
   svg.addEventListener('pointermove', e => { const r = svg.getBoundingClientRect(); hover = Math.round((e.clientX - r.left) / r.width * Math.max(0, values.length - 1)); draw(); });

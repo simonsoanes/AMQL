@@ -151,17 +151,23 @@ without further work, named after its path; `McpCatalog` gives it its name, argu
 
 Open `http://host:8000/studio/` (or `http://host:8000/`) on any machine, a phone included: AMQL Studio, served by the
 server itself, with nothing to install. It has the Dashboard (this server and its [peers](#peers)), the Monitor, the
-models (load, unload, add from the store, remove), the model store (send a container folder from the browser, delete), a
-Playground (chat with thinking, images and tools, and any API request) and the cluster (peers, models across servers).
-[AMQL Studio on the web](studio-web-ui.md) says what is in it and what stays in the desktop app.
+cluster, and a Server page (version, updates checked and rolled out, the machine); the models with their settings,
+adapters, dynamic adapters, trained weights and explorer; the model store (send a container folder from the browser, as a
+new one, a replacement or an update of the served one; versions; folding adapters in); micromodels; a Playground (chat
+with thinking, images and tools, and any API request); and training: runs followed live, Train, Validate, pipelines,
+adapter builds, optimise and persona runs. [AMQL Studio on the web](studio-web-ui.md) says what is in it and what stays
+in the desktop app.
 
 - **Keys.** The page asks for the `--api-key` once and keeps it until the tab closes, or on that browser when told to. A
   server with no key is only watched from other machines; it is changed from its own, as over the API. The key travels as
   the server is reached: over plain `http` anyone on the path can read it.
 - `--no-studio` serves no page. `GET /` then answers 404 to a browser too, as it always does to an API client.
+- **A Hugging Face token** for datasets is kept as the key is and sent only with what reads a dataset. Anything that
+  deletes, stops, replaces or restarts asks first, naming the thing and the server.
 - `--studio-origins http://host:port,…` names other servers whose page may call this one, and which this one's page may
   call: a **Server** list then chooses between them. Name each on the other. Peers need none of it on the Dashboard, since
-  the server asks them itself.
+  the server asks them itself. A page from another origin may read `X-Log-Length` and `Content-Range` (a log followed
+  from where it was read to, part of a file) and send `Range`.
 
 `GET /amql/nodes` is the Dashboard's answer: `nodes`, this server first (`self`), then each peer, asked with this
 server's key: `url`, `reachable` (`error` when not), `host`, `build`, `uptime_seconds`, `generating`,
