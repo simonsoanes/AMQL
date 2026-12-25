@@ -1012,11 +1012,8 @@ public sealed partial class GpuEngine
         else
         {
             var seq = seqs[0];
-            Check(Native.amqe_gdn(_engine, _proj, inWidth, rows, lin.KeyDim, lin.ValueDim,
-                lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, seq.Conv[i],
-                l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, seq.State[i], _conv, _qk, _gb, _gdn,
-                snap ? seq.SnapState![i] : IntPtr.Zero, snap ? seq.SnapConv![i] : IntPtr.Zero,
-                lin.SigmoidGate ? 1 : 0), "gated deltanet");
+            Gdn(l, lin, _proj, inWidth, rows, seq.State[i], seq.Conv[i], _gdn,
+                snap ? seq.SnapState![i] : IntPtr.Zero, snap ? seq.SnapConv![i] : IntPtr.Zero);
         }
         Linear(l.Out!, _gdn, lin.ValueDim, rows, output, hidden, IntPtr.Zero);
     }

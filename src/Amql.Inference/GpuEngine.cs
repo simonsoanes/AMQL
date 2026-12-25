@@ -4269,12 +4269,9 @@ public sealed partial class GpuEngine : IDisposable
             for (int s = 0; s < (batch ? 0 : seqs.Length); s++)
             {
                 long at = batch ? s : SegAt(s);
-                Check(Native.amqe_gdn(_engine, _proj + (nint)(at * inWidth * 4), inWidth, batch ? 1 : SegRows(s, rows), lin.KeyDim, lin.ValueDim,
-                    lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, seqs[s].Conv[i],
-                    l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, seqs[s].State[i], _conv, _qk, _gb,
+                Gdn(l, lin, _proj + (nint)(at * inWidth * 4), inWidth, batch ? 1 : SegRows(s, rows), seqs[s].State[i], seqs[s].Conv[i],
                     _gdn + (nint)(at * lin.ValueDim * 4),
-                    snap ? seqs[s].SnapState![i] : IntPtr.Zero, snap ? seqs[s].SnapConv![i] : IntPtr.Zero,
-                    lin.SigmoidGate ? 1 : 0), "gated deltanet");
+                    snap ? seqs[s].SnapState![i] : IntPtr.Zero, snap ? seqs[s].SnapConv![i] : IntPtr.Zero);
             }
             if (stateOnly)
             {
@@ -5858,6 +5855,12 @@ public sealed partial class GpuEngine : IDisposable
             int nk, int nv, int kd, int vd, IntPtr convW, int kernel, IntPtr history,
             IntPtr aLog, IntPtr dtBias, IntPtr normW, float normEps,
             IntPtr state, IntPtr conv, IntPtr qk, IntPtr gb, IntPtr output, IntPtr stateSnap, IntPtr histSnap, int gateAct);
+
+        [DllImport(Lib)]
+        public static extern int amqe_gdn_prompt(IntPtr e, IntPtr proj, int ldp, int rows, int keyDim, int valueDim,
+            int nk, int nv, int kd, int vd, IntPtr convW, int kernel, IntPtr history,
+            IntPtr aLog, IntPtr dtBias, IntPtr normW, float normEps,
+            IntPtr state, IntPtr conv, IntPtr output, int gateAct);
 
         [DllImport(Lib)] public static extern int amqe_set_int(IntPtr e, IntPtr p, int v);
         [DllImport(Lib)] public static extern int amqe_rope_axes(IntPtr e, IntPtr axes, IntPtr pairAxis, int first, int count);

@@ -69,7 +69,7 @@ echo "[amql-cuda] target: $CUDA_ARCH ($(uname -m))"
 mkdir -p bin
 
 # The library's sources (keep in step with binary-cache.sh / binary-cache.ps1).
-AMQL_CUDA_SOURCES="amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_audio.cu amql_speech.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu amql_memory.cu amql_block_draft.cu amql_lora_train.cu"
+AMQL_CUDA_SOURCES="amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_audio.cu amql_speech.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu amql_memory.cu amql_block_draft.cu amql_lora_train.cu amql_gdn.cu"
 
 # Prebuilt binary first (binary-cache.sh; AMQL_CACHE=0 always builds). A clean build
 # ("build-cuda.sh clean" or AMQL_NATIVE_CLEAN=1) compiles every file from source.

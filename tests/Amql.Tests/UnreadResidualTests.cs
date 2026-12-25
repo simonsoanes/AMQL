@@ -187,6 +187,7 @@ public class UnreadResidualTests
         ("route", () => amqe_route_gemm(-1) == 1, v => amqe_route_gemm(v ? 1 : 0)),
         ("select", () => amqe_index_tiles(-1) == 1, v => amqe_index_tiles(v ? 1 : 0)),
         ("tile", () => amqe_route_tile(-1) == 1, v => amqe_route_tile(v ? 1 : 0)),
+        ("gdn", () => GpuEngine.GdnPromptFrom < int.MaxValue, v => GpuEngine.GdnPromptFrom = v ? 64 : int.MaxValue),
     ];
 
     private sealed class Restore(Action undo) : IDisposable

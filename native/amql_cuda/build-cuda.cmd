@@ -72,7 +72,7 @@ rem ── Output ────────────────────�
 if not exist "bin" mkdir bin
 
 rem The library's sources (keep in step with $Sources in binary-cache.ps1/.sh).
-set AMQL_CUDA_SOURCES=amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_audio.cu amql_speech.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu amql_memory.cu amql_block_draft.cu amql_lora_train.cu
+set AMQL_CUDA_SOURCES=amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_audio.cu amql_speech.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu amql_memory.cu amql_block_draft.cu amql_lora_train.cu amql_gdn.cu
 
 rem ── Prebuilt binary (binary-cache.ps1; AMQL_CACHE=0 always builds) ───
 rem A clean build compiles every file from source: no prebuilt library, no cached objects.
