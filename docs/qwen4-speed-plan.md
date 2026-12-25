@@ -379,7 +379,8 @@ having fewer keys.
 case the drafts after it were dropped. A row only turns the state S into decay·S + k·Δ, so the state before the rows
 is saved once with each row's k, Δ and decay, and `amqe_gdn_restore` forms the state after the rows kept, for every
 layer in one launch, with the bits the rows alone would have given. A running reply also holds about 370 MB less.
-On the RTX 5090 a verify of 8 rows takes 11.5 to 11.7 ms instead of 11.8 to 12.0; not measured on a DGX Spark.
+On the RTX 5090 a verify of 8 rows takes 11.5 to 11.7 ms instead of 11.8 to 12.0; it was not timed
+alone on a DGX Spark.
 
 On the RTX 5090 with a prompt of about 7,000 tokens (`bench --draft`, "auto", every reply the same as plain decode's):
 
@@ -389,5 +390,24 @@ On the RTX 5090 with a prompt of about 7,000 tokens (`bench --draft`, "auto", ev
 | C# class | 310 tok/s | 386 to 393 |
 
 The code reply differs in its text from the old kernel's (rounding), so its two figures are not of the same tokens.
-Not measured on a DGX Spark in the live server yet. By the figures above a step there should fall from about 36 ms
-to 27 ms at 5 rows and a long context.
+On a DGX Spark, through the live server (DGX-02, one reply at a time, 2026-12-25):
+
+| Reply | Before (`983f9b55`) | Now (`d2a14394`) |
+|---|---|---|
+| JSON, short prompt | 128 to 140 tok/s | 140 to 157 |
+| Code, short prompt | 106 to 109 tok/s | 124 to 130 |
+| Prose | 68 tok/s | 72 to 73 |
+| JSON after 29,800 tokens | 118 tok/s (51.4 ms a step) | 139 (45.4 ms) |
+| Code after 29,200 tokens | 88 tok/s | 90 |
+| Code after 5,200 tokens | 100 tok/s | 95 (fewer drafts kept) |
+
+**Restart points and prompts read by two servers.** In `d2a14394` a shared read stopped at 20,480 tokens to keep a
+restart point even when the rest was too short to share. `d68f48bd` stops only when the rest is shared too. Fresh
+prompts on DGX-02 with both servers idle, three each:
+
+| Prompt | `d2a14394` | `d68f48bd` |
+|---|---|---|
+| 29,250 tokens | 4,130 to 4,209 tok/s (DGX-01) | 5,417 to 5,486 |
+| 42,800 tokens | 4,999 tok/s (DGX-01, one) | 4,852 to 4,976 |
+
+The longer prompt still stops once for its point, so it is read as two shared reads.
