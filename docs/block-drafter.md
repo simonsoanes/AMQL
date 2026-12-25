@@ -44,8 +44,14 @@ The facts are recorded as `block_draft` on a `block_drafter` component; the tens
 `drafter.block`. Without `--format`, the weights stay as stored. With it, the projections
 are rounded to 4 bits, and the pair table, norms and conv bases stay as stored. When a
 container has a block drafter it drafts instead of the MTP layer. `AMQL_BLOCK_DRAFTER=0`
-uses the others. An int8 head is run over 9 rows so it takes the GEMM rather than the
-GEMV, which slows with every row (`AMQL_BLOCK_HEAD_PAD=0` turns that off).
+uses the others. An int8 head is run over a block's rows or over 9, which takes the GEMM
+rather than the GEMV: the faster is found by timing both at load, since an RTX 5090 is
+quicker padded and a DGX Spark takes 4.3 ms padded against 2.3 ms
+(`AMQL_BLOCK_HEAD_PAD=1` or `0` decides instead). On a device of 64 GB or more the drafter
+reads a 4-bit copy of an int8 head, 1.3 ms on a DGX Spark, at the cost of half the head's
+memory (`AMQL_BLOCK_HEAD_FP4=1` or `0`). Drafts are checked against the model's own head,
+so replies do not change; on the 5090 as many drafts held (47% against 49% on code, 99%
+against 98% on JSON) and the copy was no faster, so it is not used there.
 
 ## Measured (5090, Qwen4-35B-A3B NVFP4, RadixArk's DFlash 2, greedy, 256 tokens)
 

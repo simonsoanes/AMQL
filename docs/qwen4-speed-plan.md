@@ -354,3 +354,34 @@ lossless, and it is where the tensor-core experts (`AMQE_MOE_TC`) failed.
   [CUTLASS warp ops](https://docs.nvidia.com/cutlass/4.6.0/media/docs/pythonDSL/cute_dsl_api/cute_nvgpu_warp.html).
 - RTX 5090 bandwidth and L2: [TechPowerUp](https://techpowerup.com/review/nvidia-geforce-rtx-5090-founders-edition),
   [HotHardware](https://hothardware.com/reviews/nvidia-geforce-rtx-5090-review?page=1).
+
+## Checking drafts, 2026-12-25
+
+Where a verified step goes on a DGX Spark (GB10), from the kernels timed one at a time on the node, for 5 and 8
+rows (the model's 40 layers, 10 of them with indexed attention):
+
+| Part | 5 rows | 8 rows | |
+|---|---|---|---|
+| Experts | 10.6 ms | 17.1 ms | at memory speed: 220 to 240 GB/s for the distinct experts read |
+| Indexed attention, 2,048 keys, NVFP4 cache | 7.3 ms | 11.7 ms | now 1.3 and 1.9 ms |
+| Gated residual reads | 4.2 ms | 5.9 ms | |
+| Gated DeltaNet, with a state saved a row | 1.7 ms | 3.0 ms | 0.7 and 0.9 ms without the saved states |
+| The drafter's head, before the verify | 4.3 ms | 4.3 ms | now 1.3 ms |
+
+**Indexed attention.** The kernel had a block a query head, so the 8 query heads that share a KV head each decoded
+the same NVFP4 keys and values. `block_attention_group_kernel` decodes each once for all of them: 6 times as fast
+on the GB10 (1 row 156 to 38 µs a layer, 5 rows 727 to 130, 8 rows 1,168 to 195), values within 5e-7, and a row's
+bits still do not depend on the rows beside it. `AMQE_BLOCK_GROUP=0` keeps the old kernel. It takes heads 128 or
+256 wide, 4 or 8 to a KV head; any other shape runs as before. A context shorter than 2,048 tokens gains less,
+having fewer keys.
+
+On the RTX 5090 with a prompt of about 7,000 tokens (`bench --draft`, "auto", every reply the same as plain decode's):
+
+| Reply | Before | Now |
+|---|---|---|
+| JSON from a table | 481 tok/s | 562 to 573 |
+| C# class | 310 tok/s | 386 to 393 |
+
+The code reply differs in its text from the old kernel's (rounding), so its two figures are not of the same tokens.
+Not measured on a DGX Spark in the live server yet. By the figures above a step there should fall from about 36 ms
+to 27 ms at 5 rows and a long context.

@@ -47,9 +47,13 @@ public sealed partial class GpuEngine
         /// <summary>The query projection's width: the queries, and a gate beside each head's when gated.</summary>
         public int QProj => Gated ? 2 * QDim : QDim;
 
-        /// <summary>Rows the head is run over: an int8 head's GEMV slows with every row past one, and
-        /// its GEMM (from 9 rows) reads the table once, so a few rows are padded to 9 (the rows after
-        /// the block's are scratch). A draft need not match the model's own rounding.</summary>
+        /// <summary>The head its drafts come from: the model's own, or a 4-bit copy (<see cref="DraftHead4"/>).</summary>
+        public required DeviceMatrix Head;
+
+        /// <summary>Rows the head is run over: 1, or 9 for an int8 head whose GEMM (from 9 rows) is the faster on
+        /// this device than its GEMV on a block's rows (the rows after the block's are scratch). Timed once at load:
+        /// the RTX 5090 is quicker padded, the GB10 takes 4.3 ms padded and 2.3 ms not. A draft need not match the
+        /// model's own rounding.</summary>
         public int HeadRows;
         public int KvDim => KvHeads * HeadDim;
 
@@ -121,6 +125,8 @@ public sealed partial class GpuEngine
                 InvFreq = e.UploadFloats(invFreq),
                 Tokens = e.Alloc(p.Block * 4L),
                 Layers = layers,
+                Head = DraftHead4 && e._head.Type == INT8ROWS && e._plan.Output is { } output
+                    ? e.Head4(weights, output.Projection, output.StoredRows, output.HiddenSize) : e._head,
             };
             if (p.Rank > 0 && (d.Pred is not { Type: BF16 } || d.Succ is not { Type: BF16 } || d.Selector is null))
             {
@@ -142,7 +148,7 @@ public sealed partial class GpuEngine
         public void Allocate(GpuEngine e, int rows)
         {
             int b = Math.Max(Block, ManyBlockRows), w = Width;
-            HeadRows = e._head.Type == INT8ROWS && Environment.GetEnvironmentVariable("AMQL_BLOCK_HEAD_PAD") is not "0" ? 9 : 1;
+            HeadRows = Head.Type == INT8ROWS ? 9 : 1;
             TapCapacity = Math.Max(rows, MaxBatch * (MaxDrafts + 1));
             CommitRows = Math.Min(TapCapacity, Window);
             TapRows = e.Alloc((long)TapCapacity * TapWidth * 4);
@@ -167,8 +173,49 @@ public sealed partial class GpuEngine
             ManyDrafts = e.Alloc(2L * MaxBatch * MaxDrafts * 4);
             HostManyDrafts = HostAlloc(2L * MaxBatch * MaxDrafts * 4);
             Part = e.Alloc(8L * Heads * Native.amqe_attention_part_slots(Splits) * (HeadDim + 2) * 4);
+            if (HeadRows > 1 && !Padded(e))
+            {
+                HeadRows = 1;
+            }
+        }
+
+        /// <summary>Whether the head over 9 rows takes no longer than over a block's: <c>AMQL_BLOCK_HEAD_PAD</c> 1 or 0
+        /// says, else the best of three runs of each.</summary>
+        private bool Padded(GpuEngine e)
+        {
+            if (Environment.GetEnvironmentVariable("AMQL_BLOCK_HEAD_PAD") is { Length: > 0 } set)
+            {
+                return set is not "0";
+            }
+            Check(Native.amqe_memset(e._engine, H, 0, (nuint)((long)HeadRows * Width * 4)), "block head");
+            double Best(int rows)
+            {
+                double best = double.MaxValue;
+                for (int i = 0; i < 4; i++)
+                {
+                    Check(Native.amqe_sync(e._engine), "block head");
+                    long t = System.Diagnostics.Stopwatch.GetTimestamp();
+                    e.Linear(Head, H, e._hidden, rows, Logits, e._vocab, IntPtr.Zero, n: e._vocab, what: "block head");
+                    Check(Native.amqe_sync(e._engine), "block head");
+                    if (i > 0)   // the first makes scratch
+                    {
+                        best = Math.Min(best, System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds);
+                    }
+                }
+                return best;
+            }
+            return Best(HeadRows) <= Best(Block - 1);
         }
     }
+
+    /// <summary>Whether a block drafter reads a 4-bit copy of an int8 head: <c>AMQL_BLOCK_HEAD_FP4</c> 1 or 0, else on a
+    /// device of 64 GB or more, where the copy's memory (half the head's) is easily spared. Every draft is checked
+    /// against the model's own head, so replies are the same; a draft reads the whole head, in half the time.</summary>
+    internal static bool DraftHead4 { get; set; } = Environment.GetEnvironmentVariable("AMQL_BLOCK_HEAD_FP4") is { Length: > 0 } set
+        ? set is not "0" : CudaShim.TryMemoryInfo(out _, out long total) && total >= 64L << 30;
+
+    /// <summary>Whether the block drafter reads its own 4-bit copy of the head.</summary>
+    internal bool DraftsFrom4Bits => _block is { } b && !ReferenceEquals(b.Head, _head);
 
     /// <summary>The block drafter's caches for the sequence, made on first use, and its position block.</summary>
     private void EnsureBlockRing(GpuSequence seq)
@@ -440,7 +487,7 @@ public sealed partial class GpuEngine
         {
             ApplyNorm(d.FinalNorm, d.X + (nint)(((long)s * b + 1) * w * 4), d.H + (nint)((long)s * each * w * 4), each);
         }
-        Linear(_head, d.H, _hidden, Math.Max(n, d.HeadRows), d.Logits, _vocab, IntPtr.Zero, n: _vocab, what: "block head");
+        Linear(d.Head, d.H, _hidden, Math.Max(n, d.HeadRows), d.Logits, _vocab, IntPtr.Zero, n: _vocab, what: "block head");
         var output = _plan.Output!;
         if (output.Multiplier is not null || output.LogitSoftcapping is not null)
         {

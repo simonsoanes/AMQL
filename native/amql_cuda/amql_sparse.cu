@@ -701,6 +701,254 @@ static int launch_block_attention(Engine* e, const BlockAttnArgs& a, int rows, c
     return ok(cudaGetLastError());
 }
 
+// ── the same, a KV head's query heads together ──────────────────────────────
+//
+// The kernel above has a block a query head, so the G query heads that share a KV head each
+// fetch and decode the same keys and values; from an NVFP4 cache that decode is most of the
+// time (GB10, 8 rows of 16 heads over 2048 keys: 1.17 ms). Here a block takes a row, a KV head
+// and SG_KEYS of the row's keys, decodes each value once and adds it into all G heads' sums.
+// A split's sums are of its own row alone, so a row's bits do not depend on the rows beside
+// it. AMQE_BLOCK_GROUP=0 keeps the kernel above; both leave the splits to the same combine.
+
+constexpr int SG_KEYS = 128;
+constexpr int SG_THREADS = 256;
+
+// DPL neighbouring values of a key's row, fetched as one word where the cache is NVFP4.
+template <int MODE, int DPL>
+struct SgRun
+{
+    float f[MODE == SX_ROWS_NV4 ? 1 : DPL]; unsigned int code, scale;
+    __device__ __forceinline__ void fetch(const float* cache, long long key, int col, int kvDim, int d, int exact)
+    {
+        if constexpr (MODE == SX_ROWS_NV4)
+        {
+            const unsigned char* row = reinterpret_cast<const unsigned char*>(cache) + sx_row_at(key, exact, kvDim, kvDim / d);
+            if constexpr (DPL == 8) code = *reinterpret_cast<const unsigned int*>(row + (col >> 1));
+            else code = *reinterpret_cast<const unsigned short*>(row + (col >> 1));
+            scale = row[kvDim / 2 + (col >> 4)];
+        }
+        else
+        {
+            #pragma unroll
+            for (int i = 0; i < DPL; i++)
+            {
+                if constexpr (MODE == SX_ROWS_F32) f[i] = cache[key * kvDim + col + i];
+                else if constexpr (MODE == SX_ROWS_F16) f[i] = __half2float(reinterpret_cast<const __half*>(cache)[key * kvDim + col + i]);
+                else f[i] = sx_kv_at<true>(cache, key, col + i, kvDim, d, exact);
+            }
+        }
+    }
+    // What value(i, step) multiplies a code by: half the block's scale times its head's, since codes count halves.
+    __device__ __forceinline__ float step(float headScale) const
+    {
+        if constexpr (MODE == SX_ROWS_NV4) return 0.5f * (e4m3_value((unsigned char)scale) * headScale);
+        else return 1.f;
+    }
+    __device__ __forceinline__ float value(int i, float by) const
+    {
+        if constexpr (MODE == SX_ROWS_NV4)
+        {
+            const unsigned int c = code >> (4 * i);
+            const int m = (int)((0xC8643210u >> (4 * (c & 7u))) & 15u);
+            return (float)((c & 8u) ? -m : m) * by;
+        }
+        else return f[i];
+    }
+};
+
+// 32 sums a lane, each lane's share of them; lane i returns the i-th's total over the warp.
+__device__ __forceinline__ float sg_warp_totals(float (&v)[32], int lane)
+{
+    #pragma unroll
+    for (int half = 16; half > 0; half >>= 1)
+    {
+        const bool upper = (lane & half) != 0;
+        #pragma unroll
+        for (int i = 0; i < half; i++)
+        {
+            const float keep = upper ? v[i + half] : v[i], give = upper ? v[i] : v[i + half];
+            v[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, give, half);
+        }
+    }
+    return v[0];
+}
+
+template <int MODE, int G, int DPL>
+__device__ __forceinline__ void block_group_scores(const BlockAttnRun& t, const int* keyOf, const float* kHead, float* sp)
+{
+    constexpr int KU = 32 / G;   // keys a warp takes at once
+    const int at = t.lane * DPL;
+    float qv[G][DPL];
+    #pragma unroll
+    for (int h = 0; h < G; h++)
+        #pragma unroll
+        for (int i = 0; i < DPL; i++) qv[h][i] = t.q[h * t.d + at + i];
+    for (int j0 = t.warp * KU; j0 < t.n; j0 += SG_THREADS / 32 * KU)
+    {
+        SgRun<MODE, DPL> x[KU];
+        float by[KU], s[32];
+        #pragma unroll
+        for (int u = 0; u < KU; u++)
+        {
+            const int j = min(j0 + u, t.n - 1);
+            by[u] = MODE == SX_ROWS_NV4 ? kHead[j] : 0.f;
+            x[u].fetch(t.kCache, keyOf[j], t.kvh * t.d + at, t.kvDim, t.d, t.exact);
+        }
+        #pragma unroll
+        for (int u = 0; u < KU; u++)
+        {
+            const float step = x[u].step(by[u]);
+            #pragma unroll
+            for (int h = 0; h < G; h++) s[u * G + h] = 0.f;
+            #pragma unroll
+            for (int i = 0; i < DPL; i++)
+            {
+                const float k = x[u].value(i, step);
+                #pragma unroll
+                for (int h = 0; h < G; h++) s[u * G + h] = fmaf(qv[h][i], k, s[u * G + h]);
+            }
+        }
+        // Sum u·G + h is head h's score of key j0 + u, which is also its place in sp.
+        const float v = sg_warp_totals(s, t.lane) * t.scale;
+        if (j0 + t.lane / G < t.n) sp[j0 * G + t.lane] = sx_softcapped(v, t.softcap);
+    }
+}
+
+template <int MODE, int G>
+__device__ __forceinline__ void block_group_values(const BlockAttnRun& t, const int* keyOf, const float* vHead, const float* sp,
+    float* out, long long perHead)
+{
+    const int c = threadIdx.x;
+    if (c >= t.d) return;
+    const int col = t.kvh * t.d + c;
+    float acc[G];
+    #pragma unroll
+    for (int h = 0; h < G; h++) acc[h] = 0.f;
+    for (int j0 = 0; j0 < t.n; j0 += SX_AHEAD)
+    {
+        SxValue<MODE> x[SX_AHEAD];
+        #pragma unroll
+        for (int u = 0; u < SX_AHEAD; u++) x[u].fetch(t.vCache, keyOf[min(j0 + u, t.n - 1)], col, t.kvDim, t.d, t.exact);
+        #pragma unroll
+        for (int u = 0; u < SX_AHEAD; u++)
+        {
+            if (j0 + u >= t.n) continue;
+            const float v = x[u].value(col, MODE == SX_ROWS_NV4 ? vHead[j0 + u] : 0.f);
+            #pragma unroll
+            for (int h4 = 0; h4 < G; h4 += 4)
+            {
+                const float4 p = *reinterpret_cast<const float4*>(sp + (j0 + u) * G + h4);
+                acc[h4] = fmaf(p.x, v, acc[h4]); acc[h4 + 1] = fmaf(p.y, v, acc[h4 + 1]);
+                acc[h4 + 2] = fmaf(p.z, v, acc[h4 + 2]); acc[h4 + 3] = fmaf(p.w, v, acc[h4 + 3]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < G; h++) out[h * perHead + 2 + c] = acc[h];
+}
+
+// x: the KV head; y: the row; z: the split.
+template <int G, int DPL, bool FP4>
+__global__ void __launch_bounds__(SG_THREADS) block_attention_group_kernel(BlockAttnArgs a)
+{
+    pdl_enter();
+    __shared__ __align__(16) float sp[SG_KEYS * G];
+    __shared__ float kHead[SG_KEYS], vHead[SG_KEYS];
+    __shared__ int keyOf[SG_KEYS];
+    const int D = a.d, kvh = blockIdx.x, r = blockIdx.y, split = blockIdx.z;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float* kCache = a.kTab ? a.kTab[r] : a.k;
+    const float* vCache = a.vTab ? a.vTab[r] : a.v;
+    const int qPos = sx_position(a.pos, a.posTab, a.row0, r);
+    const int nb = (qPos + 1) / a.ratio;
+    const int listed = min(nb, a.topK) * a.ratio;
+    const int count = listed + (qPos + 1 - nb * a.ratio);
+    const int v0 = split * SG_KEYS, n = min(SG_KEYS, count - v0);
+    // Head h of the group's split: the floats block_attention_combine_kernel reads.
+    const long long perHead = (long long)a.nsplit * (D + 2);
+    float* out = a.part + (((long long)r * a.hq + kvh * G) * a.nsplit + split) * (D + 2);
+    if (n <= 0)
+    {
+        if (threadIdx.x < G) { out[threadIdx.x * perHead] = -INFINITY; out[threadIdx.x * perHead + 1] = 0.f; }
+        return;
+    }
+    const int* sel = a.sel + (long long)r * a.topK;
+    const int kvDim = a.hkv * D;
+    const int exact = FP4 ? (a.posTab ? a.posTab[r][1] : a.pos[1]) : 0;
+    bool plainRow = false, codedRow = false;
+    if ((int)threadIdx.x < n)
+    {
+        const int j = v0 + (int)threadIdx.x;
+        const int key = j < listed ? sel[j / a.ratio] * a.ratio + j % a.ratio : nb * a.ratio + (j - listed);
+        keyOf[threadIdx.x] = key;
+        plainRow = key < sx_ex_rows(exact);
+        codedRow = !plainRow;
+        if (FP4 && codedRow)
+        {
+            const long long at = sx_row_at(key, exact, kvDim, a.hkv) + sx_head_off(kvDim) + 4LL * kvh;
+            kHead[threadIdx.x] = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(kCache) + at);
+            vHead[threadIdx.x] = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(vCache) + at);
+        }
+    }
+    int mode = SX_ROWS_F32;
+    if (FP4)
+    {
+        const bool anyPlain = __syncthreads_or(plainRow), anyCoded = __syncthreads_or(codedRow);
+        mode = anyPlain ? (anyCoded || !sx_ex_f16(exact) ? SX_ROWS_MIXED : SX_ROWS_F16) : SX_ROWS_NV4;
+    }
+    else __syncthreads();
+    const BlockAttnRun t{ kCache, vCache, a.q + ((long long)r * a.hq + kvh * G) * D, n, kvh, kvDim, D, exact, lane, warp, a.scale, a.softcap };
+    if (!FP4) block_group_scores<SX_ROWS_F32, G, DPL>(t, keyOf, kHead, sp);
+    else if (mode == SX_ROWS_F16) block_group_scores<SX_ROWS_F16, G, DPL>(t, keyOf, kHead, sp);
+    else if (mode == SX_ROWS_NV4) block_group_scores<SX_ROWS_NV4, G, DPL>(t, keyOf, kHead, sp);
+    else block_group_scores<SX_ROWS_MIXED, G, DPL>(t, keyOf, kHead, sp);
+    __syncthreads();
+    if (warp < G)   // a warp a head
+    {
+        float m = -INFINITY, l = 0.f;
+        for (int j = lane; j < n; j += 32) m = fmaxf(m, sp[j * G + warp]);
+        m = warp_max(m);
+        for (int j = lane; j < n; j += 32)
+        {
+            const float p = __expf(sp[j * G + warp] - m);
+            sp[j * G + warp] = p;
+            l += p;
+        }
+        l = warp_sum(l);
+        if (lane == 0) { out[warp * perHead] = m; out[warp * perHead + 1] = l; }
+    }
+    __syncthreads();
+    if (!FP4) block_group_values<SX_ROWS_F32, G>(t, keyOf, vHead, sp, out, perHead);
+    else if (mode == SX_ROWS_F16) block_group_values<SX_ROWS_F16, G>(t, keyOf, vHead, sp, out, perHead);
+    else if (mode == SX_ROWS_NV4) block_group_values<SX_ROWS_NV4, G>(t, keyOf, vHead, sp, out, perHead);
+    else block_group_values<SX_ROWS_MIXED, G>(t, keyOf, vHead, sp, out, perHead);
+}
+
+static int gBlockGroup = -1;   // -1: AMQE_BLOCK_GROUP decides (0 turns it off)
+
+/// The grouped kernel on (1), off (0), or as AMQE_BLOCK_GROUP says (-1). For the parity tests.
+AMQE_EXPORT void amqe_set_block_group(int on) { gBlockGroup = on; }
+
+static bool block_group_on()
+{
+    if (gBlockGroup < 0) { const char* v = getenv("AMQE_BLOCK_GROUP"); gBlockGroup = v && v[0] == '0' ? 0 : 1; }
+    return gBlockGroup != 0;
+}
+
+template <int G, int DPL>
+static int launch_block_attention_group(Engine* e, BlockAttnArgs a, int rows, const float* gate, float* out)
+{
+    a.nsplit = (int)(((long long)(a.topK + 1) * a.ratio + SG_KEYS - 1) / SG_KEYS);
+    const dim3 grid(a.hkv, rows, a.nsplit);
+    if (e->kvFp4)
+        launch(block_attention_group_kernel<G, DPL, true>, grid, SG_THREADS, 0, e->stream, a);
+    else
+        launch(block_attention_group_kernel<G, DPL, false>, grid, SG_THREADS, 0, e->stream, a);
+    launch(block_attention_combine_kernel, dim3(a.hq, rows), a.d < 128 ? 128 : a.d, a.nsplit * sizeof(float), e->stream,
+        (const float*)a.part, gate, out, a.hq, a.d, a.nsplit);
+    return ok(cudaGetLastError());
+}
+
 /// Softmax attention of q [rows, hq·d] over each row's listed blocks and its tail,
 /// into out [rows, hq·d] (gated when gate is given). One sequence (kCache, vCache, rows
 /// at *pos + row0 + r) or a batch (kCaches[r], vCaches[r], row r at *poss[r]). sel is
@@ -713,6 +961,12 @@ AMQE_EXPORT int amqe_block_attention(Engine* e, const float* q, const float* kCa
     if (d < 1 || (d > 256 && d != 512) || rows < 1 || hkv < 1 || hq % hkv != 0 || topK < 1 || ratio < 1) return -100;
     BlockAttnArgs a{ q, kCache, vCache, kCaches, vCaches, pos, poss, row0, hq, hkv, d, scale, softcap,
         sel, topK, ratio, part, sx_splits(topK, ratio) };
+    if (block_group_on() && (d == 128 || d == 256))
+    {
+        const int g = hq / hkv;
+        if (g == 8) return d == 256 ? launch_block_attention_group<8, 8>(e, a, rows, gate, out) : launch_block_attention_group<8, 4>(e, a, rows, gate, out);
+        if (g == 4) return d == 256 ? launch_block_attention_group<4, 8>(e, a, rows, gate, out) : launch_block_attention_group<4, 4>(e, a, rows, gate, out);
+    }
     switch ((d + 31) / 32)
     {
 #define SX_CASE(n) case n: return launch_block_attention<n>(e, a, rows, gate, out);

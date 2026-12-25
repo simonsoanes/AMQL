@@ -119,6 +119,46 @@ public sealed class BatchedDraftingTests(ServerClusterTests.ChatModel chat, ITes
         }
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Drafting_from_a_4_bit_head_leaves_the_models_own_alone(bool four)
+    {
+        (bool saved, bool saved8) = (GpuEngine.DraftHead4, GpuEngine.Int8Head);
+        (GpuEngine.DraftHead4, GpuEngine.Int8Head) = (four, true);
+        try
+        {
+            WithBlockDrafter((e, ids) =>
+            {
+                Assert.Equal(four, e.DraftsFrom4Bits);
+                var prompt = Text(ids, 1, 40);
+                var plain = e.NewSequence();
+                var drafted = e.NewSequence();
+                e.Prefill(plain, prompt);
+                e.Prefill(drafted, prompt);
+                int token = ids[5];
+                for (int step = 0; step < 6; step++)
+                {
+                    int[] rows = [token, .. e.Draft(drafted, token, 3)];
+                    Assert.Equal(4, rows.Length);
+                    Assert.All(e.LastDraftShares, p => Assert.InRange(p, 0f, 1f));
+                    e.Verify(drafted, rows);
+                    var got = Enumerable.Range(0, rows.Length).Select(r => e.HostLogits(r).ToArray()).ToArray();
+                    for (int r = 0; r < rows.Length; r++)
+                    {
+                        Assert.Equal(e.Step([plain], [rows[r]])[0], got[r]);
+                    }
+                    e.Accept(drafted, rows.Length);
+                    token = ids[6 + step];
+                }
+            });
+        }
+        finally
+        {
+            (GpuEngine.DraftHead4, GpuEngine.Int8Head) = (saved, saved8);
+        }
+    }
+
     [Fact]
     public void Taps_kept_from_steps_that_were_gone_back_on_are_not_read() => WithBlockDrafter((e, ids) =>
     {

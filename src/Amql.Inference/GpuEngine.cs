@@ -4740,7 +4740,12 @@ public sealed partial class GpuEngine : IDisposable
         {
             return Matrix(weights, operand, rows, cols, project: QuantiseHead, linear: linear);
         }
-        return Leaf(weights, [operand], (e, w) =>
+        return Head4(weights, operand, rows, cols, linear);
+    }
+
+    /// <summary>A head at NVFP4 whatever the other weights are held as.</summary>
+    private DeviceMatrix Head4(WeightLoader weights, OperandRef operand, int rows, int cols, bool linear = false) =>
+        Leaf(weights, [operand], (e, w) =>
         {
             var saved = e._stackFormat;
             e._stackFormat = GpuWeightFormat.Nvfp4;
@@ -4753,7 +4758,6 @@ public sealed partial class GpuEngine : IDisposable
                 e._stackFormat = saved;
             }
         });
-    }
 
     /// <summary>Matrices the engine holds at 4 bits, and their device bytes.</summary>
     public int Fp4Matrices { get; private set; }
