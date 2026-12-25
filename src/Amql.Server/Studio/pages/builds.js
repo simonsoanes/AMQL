@@ -1,7 +1,7 @@
 // Builds (#builds): what the desktop runs over a server besides training. An adapter built over what a served model
 // runs now (docs/server.md "Adapter build runs"), an optimisation of a container (docs/optimise.md "Server"), and the
 // persona commands that run on a server (docs/remote-training.md, persona runs). Each is followed on #run.
-import { h, message, tabs, confirm, ApiError } from '../lib.js';
+import { h, message, tabs, confirm, ApiError, problem } from '../lib.js';
 import { runAt, runLink, newName, nameProblem, sendFile, datasetProblem, hubToken } from '../training.js';
 import { fromInput } from '../upload.js';
 
@@ -12,26 +12,31 @@ export default async function (root, { server, signal, query }) {
   root.append(h('div', { class: 'head' }, h('h1', null, 'Builds'), h('a', { class: 'button', href: '#runs' }, 'Runs')), t.bar, ...t.panes);
 }
 
-const field = (pre, id, label, input, help) => [h('label', { for: `${pre}-${id}` }, label), Object.assign(input, { id: `${pre}-${id}` }), help ? h('div', { class: 'help' }, help) : null];
+// The label points at the control itself: a file input's wrapper (input() below) passes the id on to its file input.
+const field = (pre, id, label, input, help) => [h('label', { for: `${pre}-${id}` }, label), (input.control ? (input.control.id = `${pre}-${id}`, input) : Object.assign(input, { id: `${pre}-${id}` })), help ? h('div', { class: 'help' }, help) : null];
 const text = (value = '', placeholder = '', mode) => h('input', { value, placeholder, autocomplete: 'off', inputmode: mode });
 const words = t => (t.match(/"[^"]*"|\S+/g) ?? []).map(x => x.replace(/^"|"$/g, ''));
-/** A file's name as an input file of a run may be called: letters, digits, '.', '_' and '-'. */
-const plainName = n => n.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[.-]+/, '').slice(-64) || 'input';
+/** The extension a file is read by on the server (.jsonl, .jsonl.gz, .txt…), kept when it is renamed for its role. */
+const extOf = n => n.toLowerCase().match(/(\.[a-z0-9]+(\.gz)?)$/)?.[1] ?? '';
 const deny = server => server.canManage ? null : 'This server is changed only with its API key.';
 
 /** A file input, or a dataset typed in its place when hub is true. value() is {file} or {dataset} or null. */
 function input(id, accept, hub) {
-  const file = h('input', { type: 'file', accept, id }), dataset = hub ? text('', 'or hf://datasets/owner/name') : null;
+  const file = h('input', { type: 'file', accept }), dataset = hub ? text('', 'or hf://datasets/owner/name') : null;
   const el = h('div', { class: 'row' }, file, dataset ? Object.assign(dataset, { 'aria-label': 'or a Hugging Face dataset' }) : '');
+  el.control = file;
   el.value = () => file.files[0] ? { file: file.files[0] } : dataset?.value.trim() ? { dataset: dataset.value.trim() } : null;
   return el;
 }
 
-/** Puts a run's input file on the server and answers its name there (a dataset is named in the body instead). */
-async function put(server, at, v, say, signal) {
+/**
+ * Puts a run's input file on the server under its role's name (data.jsonl, eval.jsonl…, its own extension kept), so two
+ * files of the same name never land on one another, and answers that name (a dataset is named in the body instead).
+ */
+async function put(server, at, v, role, say, signal) {
   if (!v) return undefined;
   if (v.dataset) { const p = datasetProblem(v.dataset); if (p) throw new ApiError(400, p); return v.dataset; }
-  const n = plainName(v.file.name);
+  const n = role + extOf(v.file.name);
   say(`Sending ${v.file.name}…`);
   await sendFile(server, `${at}/input/${encodeURIComponent(n)}`, v.file, signal);
   return n;
@@ -44,15 +49,22 @@ async function freeName(server, kind, n, said, signal) {
   if (existing === false) return false;
   if (existing && existing.state !== 'new') { said.say(`${server.label} already has a run named ${n}: choose another name.`, true); return false; }
   if (existing && !await confirm(`${server.label} has a run named ${n} that was set up but never started. Delete it and send everything again?`, 'Delete and send')) return false;
-  if (existing) await server.call('DELETE', runAt(kind, n), undefined, { signal });
+  if (existing) { try { await server.call('DELETE', runAt(kind, n), undefined, { signal }); } catch (e) { said.say(e.message, true); return false; } }
   return true;
 }
+
+/** The specs at the top of a chosen folder: the server reads the one *.persona.json at the top of the run's inputs. */
+const topSpecs = chosen => chosen?.files.filter(f => !f.path.includes('/') && f.path.endsWith('.persona.json')) ?? [];
+
+// A tab whose lists could not be read shows the server's answer in place of a form that could not work.
+function failed(pane, e, signal) { if (!signal.aborted) pane.append(problem(e)); return null; }
 
 // ── an adapter built over a served model ──
 
 async function adapterBuild(pane, server, signal) {
   const said = message(), can = server.canManage;
-  const models = await server.get('/v1/models', { signal }).then(m => m.data.filter(x => x.state === 'loaded' && x.kind !== 'micromodel' && x.capabilities?.includes('chat.completions')), () => []);
+  const models = await server.get('/v1/models', { signal }).then(m => m.data.filter(x => x.state === 'loaded' && x.kind !== 'micromodel' && x.capabilities?.includes('chat.completions')), e => failed(pane, e, signal));
+  if (!models) return;
   const over = h('select', null, models.length ? models.map(m => h('option', { value: m.id }, m.id)) : h('option', { value: '' }, 'No model is loaded'));
   const kind = h('select', null, h('option', { value: 'entail' }, 'Entail: a program, compiled'), h('option', { value: 'lora' }, 'LoRA: trained'));
   const name = text(), program = input('ab-program', '.txt,.entail'), cases = input('ab-cases', '.jsonl', true), silence = input('ab-silence', '.txt,.jsonl', true);
@@ -85,11 +97,11 @@ async function adapterBuild(pane, server, signal) {
     const r = await said.run('Sending…', async () => {
       const say = t => said.say(t), body = { kind: kind.value, over: over.value };
       if (kind.value === 'entail') {
-        Object.assign(body, { program: await put(server, at, program.value(), say, signal), cases: await put(server, at, cases.value(), say, signal), silence: await put(server, at, silence.value(), say, signal), chat: chat.checked, max_tokens: Number(maxTokens.value) || undefined });
+        Object.assign(body, { program: await put(server, at, program.value(), 'program', say, signal), cases: await put(server, at, cases.value(), 'cases', say, signal), silence: await put(server, at, silence.value(), 'silence', say, signal), chat: chat.checked, max_tokens: Number(maxTokens.value) || undefined });
         if (Object.keys(consts).length) body.constants = consts;
         if (think.value) body.think = think.value === 'true';
       } else {
-        Object.assign(body, { data: await put(server, at, data.value(), say, signal), eval: await put(server, at, evalFile.value(), say, signal), anchors: await put(server, at, anchors.value(), say, signal), arguments: words(args.value), hot: hot.checked || undefined });
+        Object.assign(body, { data: await put(server, at, data.value(), 'data', say, signal), eval: await put(server, at, evalFile.value(), 'eval', say, signal), anchors: await put(server, at, anchors.value(), 'anchors', say, signal), arguments: words(args.value), hot: hot.checked || undefined });
       }
       if (server.hfToken && [cases, silence, data, evalFile, anchors].some(x => x.value()?.dataset)) body.hfToken = server.hfToken;
       say('Starting…');
@@ -104,8 +116,9 @@ async function adapterBuild(pane, server, signal) {
 
 async function optimise(pane, server, signal) {
   const said = message(), can = server.canManage;
-  const [store, runs] = await Promise.all([server.get('/amql/containers', { signal }).then(s => s.data.filter(c => c.kind !== 'micromodel'), () => []),
+  const [store, runs] = await Promise.all([server.get('/amql/containers', { signal }).then(s => s.data.filter(c => c.kind !== 'micromodel'), e => failed(pane, e, signal)),
     server.get('/amql/training', { signal }).then(r => (r.runs ?? []).filter(x => x.name.startsWith('optimise-') && x.state === 'finished'), () => [])]);
+  if (!store) return;
   const container = h('select', null, store.map(c => h('option', { value: c.name }, c.name)));
   const mode = h('select', null, h('option', { value: 'suite' }, 'Optimise it with a suite'), h('option', { value: 'from' }, 'Export what an earlier optimisation found'));
   const judgeKind = h('select', null, h('option', { value: 'judge' }, 'A judge'), h('option', { value: 'decision' }, 'A decision or classifier container'));
@@ -143,7 +156,8 @@ async function optimise(pane, server, signal) {
 
 async function persona(pane, server, signal) {
   const said = message(), can = server.canManage;
-  const store = await server.get('/amql/containers', { signal }).then(s => s.data.filter(c => c.kind !== 'micromodel'), () => []);
+  const store = await server.get('/amql/containers', { signal }).then(s => s.data.filter(c => c.kind !== 'micromodel'), e => failed(pane, e, signal));
+  if (!store) return;
   const command = h('select', null, h('option', { value: 'profile' }, 'Profile: where the model sits on the traits'), h('option', { value: 'measure' }, 'Measure: the model against a spec'),
     h('option', { value: 'bake' }, 'Bake: the persona into weights'), h('option', { value: 'flag' }, 'Flag: rows of data that move a trait'));
   const container = h('select', null, store.map(c => h('option', { value: c.name }, c.name)));
@@ -154,7 +168,7 @@ async function persona(pane, server, signal) {
   name.addEventListener('input', () => { named = true; });
   folder.addEventListener('change', () => {
     chosen = folder.files.length ? fromInput(folder.files) : null;
-    const specs = chosen?.files.filter(f => f.path.endsWith('.persona.json')) ?? [];
+    const specs = topSpecs(chosen);
     folderNote.textContent = !chosen ? 'The spec\'s folder.' : specs.length === 1 ? `${chosen.files.length} files; the spec is ${specs[0].path}.` : specs.length ? `More than one spec in it (${specs.map(s => s.path).join(', ')}): choose a folder with one.` : 'No *.persona.json in it.';
   });
   const specRow = h('div', { class: 'form' }, field('pe', 'folder', 'Spec folder', folder), folderNote);
@@ -169,7 +183,7 @@ async function persona(pane, server, signal) {
   shape();
   go.addEventListener('click', async () => {
     const n = name.value.trim(), at = runAt('persona', n), cmd = command.value;
-    if (cmd !== 'profile' && (!chosen || chosen.files.filter(f => f.path.endsWith('.persona.json')).length !== 1)) return said.say('Choose the spec\'s folder, with one *.persona.json in it.', true);
+    if (cmd !== 'profile' && (!chosen || topSpecs(chosen).length !== 1)) return said.say('Choose the spec\'s folder, with one *.persona.json in it.', true);
     if (cmd === 'flag' && !data.value()) return said.say('Choose the rows to flag.', true);
     go.disabled = true;
     if (!await freeName(server, 'persona', n, said, signal)) { go.disabled = !can; return; }
@@ -178,7 +192,7 @@ async function persona(pane, server, signal) {
       if (cmd === 'profile') await sendFile(server, `${at}/input/profile.txt`, new Blob(['profile\n'], { type: 'text/plain' }), signal);
       else for (const f of chosen.files) { said.say(`Sending ${f.path}…`); await sendFile(server, `${at}/input/${f.path.split('/').map(encodeURIComponent).join('/')}`, f.file, signal); }
       const d = cmd === 'flag' ? data.value() : null;
-      if (d?.file) { said.say('Sending the data…'); await sendFile(server, `${at}/input/data.jsonl`, d.file, signal); }
+      if (d?.file) { said.say('Sending the data…'); await sendFile(server, `${at}/input/${/\.gz$/i.test(d.file.name) ? 'data.jsonl.gz' : 'data.jsonl'}`, d.file, signal); }
       if (d?.dataset) { const p = datasetProblem(d.dataset); if (p) throw new ApiError(400, p); await server.call('PUT', `${at}/dataset`, { dataset: d.dataset, hfToken: server.hfToken ?? undefined }, { signal }); }
       const body = { command: cmd, container: container.value, arguments: words(args.value), judge: judge.value.trim() || undefined, judgeKey: judgeKey.value || undefined };
       if (d?.dataset && server.hfToken) body.hfToken = server.hfToken;

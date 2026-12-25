@@ -2,7 +2,7 @@
 // amql-cli printed, its files, and pause, resume, stop, bake and delete. Validation runs show their report, adapter
 // builds theirs and can be added to the model they were built over.
 import { h, poll, update, table, num, bytes, ago, duration, message, confirm, problem, tile, sleep, dialog } from '../lib.js';
-import { kinds, runAt, going, runState, logFollower, outputFollower, consoleView, download, lossCharts } from '../training.js';
+import { kinds, runAt, going, runState, logFollower, outputFollower, consoleView, download, lossCharts, oneAtATime, keptNodes } from '../training.js';
 import { reportView, trainingValidation } from '../validation.js';
 import { updateResult } from './container.js';
 import { progress } from './runs.js';
@@ -25,21 +25,30 @@ export default async function (root, { server, signal, query }) {
     h('div', { class: 'card' }, h('h2', null, 'Files'), h('p', { class: 'muted small' }, kind === 'training' ? 'The results a client may fetch (never the optimiser\'s moments, which stay on the server for a resume).' : 'The results a client may fetch.'), files));
 
   const log = charts ? logFollower(server, at + '/log') : null, output = outputFollower(server, at + '/output');
-  let info = null, lastState = null, shownResult = null, filesAt = 0, offered = false;
+  let info = null, lastState = null, shownResult = null, filesAt = 0, offered = false, gone = false;
   const then = ['update', 'new'].includes(query.get('then')) ? query.get('then') : null;
 
   const act = async (doing, work, done) => { const r = await said.run(doing, work, done); if (r) await refresh(); return r; };
-  const button = (text, run, cls, title) => h('button', { class: cls, disabled: !can, title: can ? title : 'This server is changed only with its API key.', onclick: run }, text);
+  const unmanaged = 'This server is changed only with its API key.';
+  const button = (text, run, cls, title) => h('button', { class: cls, disabled: !can, title: can ? title : unmanaged, onclick: run }, text);
+  // What Stop costs, by kind: a training run loses the steps since its checkpoint; a validation stops after the batch in
+  // hand and reports the rows it scored; an adapter build or persona run ends without a result.
+  const stopCost = { training: 'At most the steps since its last checkpoint are lost.', validation: 'It stops after the batch in hand and reports the rows it has scored.',
+    adapter: 'It ends without an adapter.', persona: 'It ends without its result.' };
 
   function drawActions() {
     const s = info.state, ended = !going(s) && s !== 'new';
     const list = [];
     if (k.pause && going(s)) list.push(button('Pause', () => act('Asking it to pause at the end of the step…', () => server.call('POST', at + '/pause'), 'It pauses at the end of the step and saves.'), null, 'Stops at the end of the current step and saves; Resume continues exactly there.'));
     if (kind === 'training' && ['paused', 'interrupted', 'stopped', 'failed'].includes(s) && info.checkpointStep != null)
-      list.push(button('Resume', () => act('Resuming…', () => server.call('POST', at + '/resume'), `Resumed from step ${num(info.checkpointStep)}.`), 'primary', 'Continues from its latest checkpoint, with the options it was started with.'));
+      list.push(button('Resume', () => act('Resuming…', () => server.call('POST', at + '/resume', resumeBody()), `Resumed from step ${num(info.checkpointStep)}.`), 'primary',
+        'Continues from its latest checkpoint with its options, on the devices it was started on from this browser, with the kept dataset token.'));
     if (going(s)) list.push(button('Stop…', async () => {
-      if (await confirm(`Stop ${name} on ${server.label} now, without saving? At most the steps since its last checkpoint are lost.`, 'Stop')) act('Stopping…', () => server.call('POST', at + '/stop'), 'Stopped.');
+      if (await confirm(`Stop ${name} on ${server.label} now${kind === 'training' ? ', without saving' : ''}? ${stopCost[kind]}`, 'Stop')) act('Stopping…', () => server.call('POST', at + '/stop'), 'Asked to stop.');
     }, 'danger'));
+    if (kind === 'validation' && going(s)) list.push(button('End now…', async () => {
+      if (await confirm(`End ${name} on ${server.label} at once? Its process is ended and it reports nothing.`, 'End it')) act('Ending…', () => server.call('POST', at + '/stop?force=true'), 'Ended.');
+    }, 'danger', 'For a validation that does not stop: still building its set, say.'));
     if (kind === 'training' && ended && info.checkpointStep != null && !info.over) list.push(button('Bake…', () => bake()));
     if (!going(s)) list.push(button('Delete…', async () => {
       if (await confirm(`Delete the run ${name} and every file of it from ${server.label}? This cannot be undone.`, 'Delete')) { if (await said.run('Deleting…', () => server.call('DELETE', at), 'Deleted.')) location.hash = '#runs'; }
@@ -79,7 +88,7 @@ export default async function (root, { server, signal, query }) {
 
   async function drawResult(list) {
     if (shownResult === info.state) return;
-    shownResult = info.state;
+    const state = info.state;
     if (kind === 'validation' && list.some(f => f.path === 'result/report.json')) {
       extra.replaceChildren(h('div', { class: 'row gap-top' }, h('a', { class: 'button', href: '#validate?baseline=' + encodeURIComponent(name) }, 'Validate again with this as the baseline')));
       extra.prepend(await reportView(server, name, signal, info.baseline));
@@ -88,11 +97,24 @@ export default async function (root, { server, signal, query }) {
     } else if (kind === 'training' && info.applied) {
       extra.replaceChildren(h('div', { class: 'card' }, h('h2', null, 'Into the served weights'), applied(info)));
     }
+    shownResult = state;   // only once shown: a report that could not be read is asked for again
   }
 
-  async function refresh() {
+  // The devices a resume runs on are not kept by the server: they are sent again, as the desktop does, from what this
+  // browser started the run with. The dataset token goes again too, where one is kept.
+  function resumeBody() {
+    const body = {}, tp = keptNodes(server, name);
+    if (tp) body.tp = tp;
+    if (server.hfToken) body.hfToken = server.hfToken;
+    return body;
+  }
+
+  const refresh = oneAtATime(refreshOnce);
+  async function refreshOnce() {
+    if (gone) return;
     try {
       info = await server.get(at, { signal });
+      output.process(info.started);
       if (log) { const r = await log(signal); charts.add(r.lines, r.restarted); validation.add(r.lines, r.restarted); charts.hidden = charts.stats.step == null; }
       const o = await output(signal); out.add(o.lines, o.restarted);
       out.nextElementSibling.hidden = !out.hidden;
@@ -102,12 +124,12 @@ export default async function (root, { server, signal, query }) {
       if (then && info.state === 'finished' && info.checkpointStep != null && !offered) {
         offered = true;
         after.replaceChildren(h('div', { class: 'gap-top' }, h('p', null, then === 'new' ? `It has finished. It was started to make a new model${query.get('as') ? ', ' + query.get('as') : ''}, from what it learned.` : `It has finished. It was started to update ${stored(info.container) ?? 'its model'} with what it learned.`),
-          h('button', { class: 'primary', disabled: !can, onclick: () => bake({ into: then, as: query.get('as') }) }, 'Bake…')));
+          h('button', { class: 'primary', disabled: !can, title: can ? null : unmanaged, onclick: () => bake({ into: then, as: query.get('as') }) }, 'Bake…')));
       }
       lastState = info.state;
     } catch (e) {
       if (signal.aborted) return;
-      if (e.status === 404) { root.replaceChildren(h('p', { class: 'small' }, h('a', { href: '#runs' }, '← Runs')), problem(e)); throw e; }
+      if (e.status === 404) { gone = true; root.replaceChildren(h('p', { class: 'small' }, h('a', { href: '#runs' }, '← Runs')), problem(e)); return; }
       said.say(e.message, true);
     }
   }
@@ -130,7 +152,7 @@ export default async function (root, { server, signal, query }) {
     if (!answer) return;
     const r = await said.run('Baking: amql-cli writes the model…', () => server.call('POST', at + '/bake', answer), r => r.staged ? `An update of ${r.name} is staged.` : `${r.name} is made in the model store.`);
     if (!r) return;
-    const commit = h('button', { class: 'primary', disabled: !can }, `Commit the update of ${r.name}`), commitSaid = message(), done = h('div');
+    const commit = h('button', { class: 'primary', disabled: !can, title: can ? null : unmanaged }, `Commit the update of ${r.name}`), commitSaid = message(), done = h('div');
     commit.addEventListener('click', async () => {
       if (!await confirm(`Put the trained weights into ${r.name} on ${server.label}? The models served from it are given them; its old version is kept.`, 'Commit', false)) return;
       commit.disabled = true;
@@ -142,7 +164,7 @@ export default async function (root, { server, signal, query }) {
   }
 
   await refresh();
-  while (!signal.aborted) { await sleep(info && going(info.state) ? 1500 : 8000, signal); if (!document.hidden && !signal.aborted) await refresh(); }
+  while (!signal.aborted && !gone) { await sleep(info && going(info.state) ? 1500 : 8000, signal); if (!document.hidden && !signal.aborted) await refresh(); }
 }
 
 function applied(i) {
@@ -169,7 +191,7 @@ async function adapterReport(server, at, info, list) {
   if (!list.some(f => f.path === 'adapter.zip') || !info.over) return card;
   const n = h('input', { id: 'ad-name', autocomplete: 'off', value: at.split('/').pop() }), go = h('button', { class: 'primary', disabled: !server.canManage }, `Add to ${info.over}`), said = message();
   go.addEventListener('click', async () => {
-    const name = decodeURIComponent(n.value.trim());
+    const name = n.value.trim();
     if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) return said.say('An adapter\'s name is letters, digits, ".", "_" and "-".', true);
     const now = await server.get('/v1/models/' + encodeURIComponent(info.over) + '/adapters').catch(() => null);
     const changed = now?.fingerprint && info.over_fingerprint && now.fingerprint !== info.over_fingerprint;

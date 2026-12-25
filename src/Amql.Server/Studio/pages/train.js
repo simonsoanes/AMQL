@@ -2,7 +2,7 @@
 // of its model store or a model it has loaded. The data goes up first, a file at a time (a Hugging Face dataset is
 // named, never sent); then the start, with the options from the allow-list as arguments. The run is followed on #run.
 import { h, bytes, message, problem, confirm, ApiError } from '../lib.js';
-import { runAt, newName, nameProblem, dataList, sendData, sendFile, hubToken } from '../training.js';
+import { runAt, newName, nameProblem, dataList, sendData, sendFile, hubToken, keepNodes } from '../training.js';
 
 const DataExts = ['jsonl', 'txt', 'parquet'];
 const ValidateExts = ['jsonl', 'jsonl.gz', 'json', 'ndjson', 'parquet', 'csv', 'csv.gz', 'tsv', 'tsv.gz', 'txt'];
@@ -138,6 +138,7 @@ export default async function (root, { server, signal, query }) {
     if (bad) return said.say(bad, true);
     if (!data.items().length) return said.say('Add the training data.', true);
     if (!over() && end.value === 'new' && !newModel.value.trim()) return said.say('Name the new model.', true);
+    if (!over() && classifyModel.value.trim() && !rules.files[0]) return said.say('A classifier model is used with a rules file: choose one, or clear Classifier model.', true);
     let args;
     try { args = argumentsOf(); } catch (e) { return said.say(e.message, true); }
     const at = runAt('training', name);
@@ -165,11 +166,12 @@ export default async function (root, { server, signal, query }) {
       if (!startIt) return { sentOnly: true };
       say('Starting…');
       return server.call('POST', at, body, { signal });
-    }, r => r.sentOnly ? `The data of ${name} is on ${server.label}. Build a pipeline to start it.` : `Started (${r.state}).`);
+    }, r => r.sentOnly ? `The data of ${name} is on ${server.label}. Build a pipeline to start it: the step gives its arguments; the settings, devices, classifier key and dataset token typed here are not kept.` : `Started (${r.state}).`);
     free();
     if (ok?.sentOnly) return;
     if (ok) {
       classifyKey.value = '';
+      keepNodes(server, name, ok.sentOnly ? null : (over() ? null : (list(devices.value).length || list(partners.value).length ? { local: list(devices.value), nodes: list(partners.value), capacities: list(capacities.value).length ? list(capacities.value).map(Number) : undefined } : null)));
       const then = over() ? null : end.value === 'new' ? { then: 'new', as: newModel.value.trim() } : end.value === 'update' ? { then: 'update' } : null;
       location.hash = '#run?' + new URLSearchParams({ kind: 'training', name, ...(then ?? {}) });
     }

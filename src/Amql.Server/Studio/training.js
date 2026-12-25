@@ -51,16 +51,42 @@ export function logFollower(server, path) {
   return follow;
 }
 
-/** Follows an output route (…/output?from=N, {next, lines}): the console lines since the last call. */
+/**
+ * Follows an output route (…/output?from=N, {next, lines}): the console lines since the last call. A new process (a
+ * resume) counts its lines from 0 again, which the route does not say: it is known by its count going backwards, or by
+ * the run's started time changing (process(started) is told it each time).
+ */
 export function outputFollower(server, path) {
-  let next = 0;
-  return async signal => {
+  let next = 0, started;
+  const follow = async signal => {
     let r = await server.get(path + qs({ from: next }), { signal });
-    const restarted = r.next < next;
+    const restarted = r.next < next || follow.renewed;
+    follow.renewed = false;
     // A new process (a resume) counts its lines from 0 again: read it from its start.
     if (restarted) r = await server.get(path + qs({ from: 0 }), { signal });
     next = r.next;
     return { restarted, lines: r.lines ?? [] };
+  };
+  follow.renewed = false;
+  follow.process = s => { if (started !== undefined && s !== started && next > 0) { next = 0; follow.renewed = true; } started = s; };
+  return follow;
+}
+
+/** The devices and partners a run was started on from this browser, kept for its resume (no key or token in them). */
+const nodesSlot = (server, run) => `amql.tp.${server.base || 'self'}.${run}`;
+export const keepNodes = (server, run, tp) => { try { if (tp) localStorage.setItem(nodesSlot(server, run), JSON.stringify(tp)); else localStorage.removeItem(nodesSlot(server, run)); } catch { /* storage full or off */ } };
+export const keptNodes = (server, run) => { try { return JSON.parse(localStorage.getItem(nodesSlot(server, run)) ?? 'null'); } catch { return null; } };
+
+/**
+ * Runs work one at a time: a call while one runs waits for it, then runs once more for every caller that came meanwhile,
+ * so two refreshes never read a log from the same offset.
+ */
+export function oneAtATime(work) {
+  let running = null, again = false;
+  return function run() {
+    if (running) { again = true; return running; }
+    running = (async () => { do { again = false; await work(); } while (again); })().finally(() => { running = null; });
+    return running;
   };
 }
 
@@ -90,7 +116,8 @@ export function extension(name, allowed) {
   const double = lower.match(/\.([a-z0-9]+\.gz)$/)?.[1];
   if (double && allowed.includes(double)) return double;
   const one = lower.match(/\.([a-z0-9]+)$/)?.[1];
-  return allowed.includes(one) ? one : allowed.includes('txt') ? 'txt' : null;
+  // A name with no extension is plain text; any other extension the server does not read is refused, never sent as text.
+  return allowed.includes(one) ? one : !one && allowed.includes('txt') ? 'txt' : null;
 }
 
 /** A Hugging Face dataset as a server takes it: hf://datasets/owner/name… or its huggingface.co address. */
@@ -162,7 +189,11 @@ export function lossCharts() {
     if (restarted) { train.length = 0; held.length = 0; recent.length = 0; stats.bestEval = null; }
     let changed = restarted;
     for (const l of lines) {
-      if (l.kind === 'start') { stats.steps = l.steps ?? stats.steps; stats.start = l; stats.end = null; }
+      if (l.kind === 'start') {
+        stats.steps = l.steps ?? stats.steps; stats.start = l; stats.end = null;
+        // A resume goes on from its checkpoint, and the log keeps the steps after it that were thrown away: drop them.
+        if (Number.isFinite(l.step)) { const keep = p => p.step <= l.step; cut(train, keep); cut(held, keep); cut(recent, keep); stats.step = l.step; stats.loss = train.at(-1)?.v ?? null; stats.eval = held.at(-1)?.v ?? null; changed = true; }
+      }
       else if (l.kind === 'step' && Number.isFinite(l.loss)) {
         train.push({ step: l.step, v: l.loss }); stats.step = l.step; stats.loss = l.loss; changed = true;
         recent.push(l); if (recent.length > 50) recent.shift();
@@ -177,6 +208,7 @@ export function lossCharts() {
     stats.tokensPerSecond = seconds > 0 ? tokens / seconds : null;
     if (changed) { trainShown = thin(train); heldShown = thin(held); trainChart.show(trainShown.map(p => p.v)); heldChart.show(heldShown.map(p => p.v)); heldCard.hidden = !held.length; }
   };
+  const cut = (list, keep) => { const kept = list.filter(keep); list.length = 0; list.push(...kept); };
   // At most 600 points drawn: every k-th of a long run, the last always.
   const thin = list => { const k = Math.ceil(list.length / 600); return k <= 1 ? list.slice() : list.filter((_, i) => i % k === 0 || i === list.length - 1); };
   el.stats = stats;

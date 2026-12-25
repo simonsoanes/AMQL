@@ -70,11 +70,12 @@ export default async function (root, { server, signal, query }) {
     if (eos.checked) args.push('--eos');
     if (classByLabel.checked) args.push('--class-by', 'label');
     const at = runAt('validation', n);
+    go.disabled = true;   // before anything is asked: a second click sends nothing twice
+    const free = () => { go.disabled = !can; };
     const existing = await server.get(at, { signal }).catch(e => { if (e.status === 404) return null; said.say(e.message, true); return false; });
-    if (existing === false) return;
-    if (existing && existing.state !== 'new') return said.say(`${server.label} already has a validation named ${n}: choose another name.`, true);
-    if (existing && !await confirm(`${server.label} has a validation named ${n} that was set up but never started. Delete it and send everything again?`, 'Delete and send')) return;
-    go.disabled = true;
+    if (existing === false) return free();
+    if (existing && existing.state !== 'new') { free(); return said.say(`${server.label} already has a validation named ${n}: choose another name.`, true); }
+    if (existing && !await confirm(`${server.label} has a validation named ${n} that was set up but never started. Delete it and send everything again?`, 'Delete and send')) return free();
     const ok = await said.run('Sending…', async () => {
       if (existing) await server.call('DELETE', at, undefined, { signal });
       await sendData(server, files.items(), { file: (i, ext) => `${at}/data?index=${i}&ext=${ext}`, dataset: i => `${at}/dataset?index=${i}`, exts: Exts }, t => said.say(t), signal);

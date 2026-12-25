@@ -23,7 +23,7 @@ export default async function (root, { server, servers, signal }) {
   const going = s => ['running', 'pausing'].includes(s);
   function pipeline(p) {
     const act = (doing, method, path, done) => said.run(doing, () => server.call(method, path), done).then(r => { list._shown = null; refresh(); return r; });
-    const button = (text, run, cls) => h('button', { class: cls, disabled: !can, onclick: run }, text);
+    const button = (text, run, cls) => h('button', { class: cls, disabled: !can, title: can ? null : 'This server is changed only with its API key.', onclick: run }, text);
     return h('div', { class: 'card inner' }, h('div', { class: 'head' }, h('h3', { class: 'wrap' }, p.name, ' ', runState(p.state)),
       h('div', { class: 'row' },
         going(p.state) && p.state !== 'pausing' ? button('Pause', () => act('Asking it to pause…', 'POST', at(p.name) + '/pause', 'The step going is followed to its end and baked; no more start.')) : '',
@@ -48,7 +48,7 @@ const sameServer = (server, url) => { try { return new URL(url).origin === new U
 function build(server, servers, signal) {
   const can = server.canManage, said = message(), steps = h('div'), name = h('input', { id: 'pl-name', autocomplete: 'off', placeholder: 'pre-train-then-tune' });
   const rows = [];
-  const add = h('button', { type: 'button' }, 'Add a step'), go = h('button', { class: 'primary', disabled: !can }, 'Start the pipeline');
+  const add = h('button', { type: 'button' }, 'Add a step'), go = h('button', { class: 'primary', disabled: !can, title: can ? null : 'This server is changed only with its API key.' }, 'Start the pipeline');
   add.addEventListener('click', () => { rows.push(step(rows.length)); draw(); rows[rows.length - 1].focus(); });
 
   function draw() { steps.replaceChildren(...rows.map((r, i) => { r.number(i + 1, i > 0, i < rows.length - 1); return r.el; })); if (!rows.length) steps.append(h('p', { class: 'muted small' }, 'No steps yet.')); }
@@ -65,17 +65,20 @@ function build(server, servers, signal) {
     const number = h('b'), up = h('button', { type: 'button', 'aria-label': 'Up' }, '↑'), down = h('button', { type: 'button', 'aria-label': 'Down' }, '↓'), remove = h('button', { type: 'button' }, 'Remove');
     const move = d => { const i = rows.indexOf(self); rows.splice(i + d, 0, rows.splice(i, 1)[0]); draw(); };
     up.addEventListener('click', () => move(-1)); down.addEventListener('click', () => move(1)); remove.addEventListener('click', () => { rows.splice(rows.indexOf(self), 1); draw(); });
+    let loading = 0;
     async function load() {
-      const s = servers[Number(where.value)];
+      const s = servers[Number(where.value)], mine = ++loading;   // a later choice of server wins over an earlier answer
       run.replaceChildren(h('option', { value: '' }, 'Reading…')); container.replaceChildren();
       try {
         const [t, c] = await Promise.all([s.get('/amql/training', { signal }), s.get('/amql/containers', { signal }).catch(() => ({ data: [] }))]);
+        if (mine !== loading) return;
         const ready = (t.runs ?? []).filter(r => r.state === 'new');
         run.replaceChildren(...(ready.length ? ready.map(r => h('option', { value: r.name }, r.name)) : [h('option', { value: '' }, 'No run with its data sent and not started')]));
-        container.replaceChildren(h('option', { value: '' }, 'A model an earlier step makes (named in its New model)'), ...c.data.filter(x => x.kind !== 'micromodel').map(x => h('option', { value: x.name }, x.name)));
-        if (c.data.length) container.value = c.data[0].name;
+        const models = c.data.filter(x => x.kind !== 'micromodel');
+        container.replaceChildren(h('option', { value: '' }, 'The model the steps before make'), ...models.map(x => h('option', { value: x.name }, x.name)));
+        if (models.length) container.value = models[0].name;
         note.textContent = s.key ? '' : s.config?.needs_key ? 'This server needs its key: set it from the Server list first.' : '';
-      } catch (e) { run.replaceChildren(h('option', { value: '' }, e.message)); }
+      } catch (e) { if (mine === loading) run.replaceChildren(h('option', { value: '' }, e.message)); }
     }
     where.addEventListener('change', load);
     load();
@@ -84,12 +87,13 @@ function build(server, servers, signal) {
     self.value = i => {
       const s = servers[Number(where.value)];
       if (!run.value) throw new Error(`Step ${i + 1}: choose a run whose data has been sent (Train, Send the data only).`);
-      const start = { container: container.value || (rows[i - 1]?.madeName() ?? ''), arguments: (args.value.match(/"[^"]*"|\S+/g) ?? []).map(t => t.replace(/^"|"$/g, '')) };
+      const start = { container: container.value || (rows[i - 1]?.madeName() || ''), arguments: (args.value.match(/"[^"]*"|\S+/g) ?? []).map(t => t.replace(/^"|"$/g, '')) };
       if (!start.container) throw new Error(`Step ${i + 1}: choose the container it trains.`);
       if (result.value === 'new' && !as.value.trim()) throw new Error(`Step ${i + 1}: name the new model.`);
-      return { id: 's' + (i + 1), title: title.value.trim() || undefined, url: addressOf(s), key: s.key ?? undefined, run: run.value, start, result: result.value, as: result.value === 'new' ? as.value.trim() : undefined, best: best.checked || undefined };
+      return { id: 's' + (i + 1), title: title.value.trim() || undefined, url: addressOf(s), key: s.key ?? undefined, run: run.value, start, container: start.container, result: result.value, as: result.value === 'new' ? as.value.trim() : undefined, best: best.checked || undefined };
     };
-    self.madeName = () => result.value === 'new' ? as.value.trim() : container.value;
+    // What this step leaves for the next: a new model's name, else the model it trained (from the steps before, where it names none).
+    self.madeName = () => result.value === 'new' ? as.value.trim() : container.value || rows[rows.indexOf(self) - 1]?.madeName() || '';
     self.el = h('div', { class: 'card inner' }, h('div', { class: 'head' }, number, h('div', { class: 'row' }, up, down, remove)),
       h('div', { class: 'form' }, h('label', null, 'Title'), title, h('label', null, 'Server'), where, h('label', null, 'Run'), run, h('label', null, 'Container'), container,
         h('label', null, 'Arguments'), args, h('div', { class: 'help' }, 'The options of the Train page, from the server\'s allow-list.'), h('label', null, 'Then'), result, h('label', null, 'New model'), as,

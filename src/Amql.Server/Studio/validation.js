@@ -56,7 +56,15 @@ export function trainingValidation() {
   el.add = (lines, restarted) => {
     if (restarted) { first = latest = null; }
     let changed = restarted;
-    for (const l of lines) if (l.kind === 'validate') { first ??= l; latest = l; changed = true; }
+    for (const l of lines) {
+      if (l.kind === 'validate') { first ??= l; latest = l; changed = true; }
+      // A resume goes on from its checkpoint: a validation of the steps thrown away no longer counts.
+      else if (l.kind === 'start' && Number.isFinite(l.step)) {
+        if (latest && latest.step > l.step) { latest = null; changed = true; }
+        if (first && first.step > l.step) first = null;
+      }
+    }
+    latest ??= first;
     if (!changed) return;
     el.hidden = !latest;
     if (!latest) return el.replaceChildren();
