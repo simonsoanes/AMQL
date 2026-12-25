@@ -488,7 +488,8 @@ internal sealed partial class BatchScheduler
     /// </summary>
     private bool SpeculateAll(List<Job> active)
     {
-        if (active.Any(j => j.Run.WantsContrast))
+        // Verified one after another (a distributed model), only the last reply's rows are there to be read: plain steps.
+        if (active.Any(j => j.Run.WantsContrast) || !_engine.VerifiesTogether)
         {
             return false;
         }

@@ -974,6 +974,25 @@ the weights), is prefilled when it arrives, and then joins the running batch: ev
 requests by one token in a single pass, and a request leaves the batch the moment it finishes, so a waiting one
 takes its place at once. Up to 64 requests per model are accepted; past 8 they wait their turn.
 
+- **A long prompt does not hold the others up.** A prompt is read in slices of about 4,096 tokens. Between slices the
+  server takes in waiting requests that have at most half as much left to read, when there is memory for them, and the
+  running replies get a turn of 250 ms. The long prompt keeps at least half the time, so it ends a little later.
+  Replies beside a long prompt start soon but are written slowly until it is read.
+- **A client that leaves** frees its place at once when its request was waiting, after the current step when it was
+  replying, and at the end of the current slice when its prompt was being read. What was read of the prompt is kept and
+  marked, so the same conversation sent again goes on from there. Measured on Qwen 3.5 4B at 4 bits (RTX 5090,
+  5,900-token prompt, 70,000-token prompt of another conversation being read, 2026-12-25; time to the first token):
+
+  | Before the request | Until then | Now |
+  |---|---|---|
+  | nothing dropped | 8.9-9.3 s | 0.77-0.96 s |
+  | one dropped after 0.3 s | 8.5-8.8 s | 0.41-0.66 s |
+  | four dropped after 0.05 s each | 8.6-8.8 s | 0.69-0.79 s |
+
+  The long prompt took 10.1 s instead of 10.0 s on average.
+- **One log line per request:** `request 19: session ce79312f44d5, waited 45 ms (45 ms queued), prompt 5928 tokens, 1832 read,
+  4096 reused, first token after 232 ms, 1006 ms in all; cancelled at 23:40:50.632, stopped 8 ms later while it replied`.
+  The session is a hash of the id the client sent, so one conversation can be followed without its id being in the log.
 - **The same answers.** A request's tokens do not depend on what else is running: the projections share each
   weight read across the batch's rows, but every row keeps its own accumulation order, and attention and the
   Gated DeltaNet recurrence run per sequence. Tests hold batched logits to each sequence alone (within 1e-4,

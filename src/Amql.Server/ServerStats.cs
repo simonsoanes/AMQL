@@ -50,9 +50,9 @@ public static class ServerStats
         return null;
     }
 
-    public static RequestTrace Begin(string method, string path, string? clientId = null)
+    public static RequestTrace Begin(string method, string path, string? clientId = null, CancellationToken aborted = default)
     {
-        var trace = new RequestTrace(Interlocked.Increment(ref _nextId), method, path) { ClientId = clientId };
+        var trace = new RequestTrace(Interlocked.Increment(ref _nextId), method, path) { ClientId = clientId, Aborted = aborted };
         Active[trace.Id] = trace;
         CurrentTrace.Value = trace;
         return trace;
@@ -239,6 +239,9 @@ public sealed class RequestTrace
 
     /// <summary>The id the client gave the request in a header (<see cref="ServerStats.ClientIdHeaders"/>), if it sent one.</summary>
     public string? ClientId { get; init; }
+
+    /// <summary>Cancelled when the client leaves (a reply's own token is cancelled as well when a call ends its turn).</summary>
+    internal CancellationToken Aborted { get; init; }
     public string Method { get; }
     public string Path { get; }
     public DateTime StartedUtc { get; } = DateTime.UtcNow;

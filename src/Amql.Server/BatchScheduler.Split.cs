@@ -61,6 +61,9 @@ internal sealed partial class BatchScheduler
 
     private int _helping;
 
+    /// <summary>Whether this server reads part of a peer's prompt now (for tests).</summary>
+    internal bool Helping => Volatile.Read(ref _helping) != 0;
+
     /// <summary>A pause before each chunk after the first, for tests of a slow peer.</summary>
     internal static TimeSpan HelpDelay;
 
@@ -161,10 +164,11 @@ internal sealed partial class BatchScheduler
                     });
                     done += n;
                     job.Run.Trace?.Read(n);
+                    job.Read += n;
                 }
                 pace.Read(Stopwatch.GetElapsedTime(began));
                 spare.Writer.TryWrite(frame.Data!);
-                Between(job, active);
+                Between(job, prompt.Length - seq.Position, active);
             }
             int read = seq.Position - from;
             if (lost is not null)
@@ -182,7 +186,7 @@ internal sealed partial class BatchScheduler
                         return 0;
                     });
                     at += n;
-                    Between(job, active);
+                    Between(job, prompt.Length - at, active);
                 }
             }
             if (read == 0)
@@ -216,6 +220,14 @@ internal sealed partial class BatchScheduler
                 {
                     _engine.Reset(seq);
                     _engine.Plan(seq, planned);
+                }
+                else if (job.Run.Cancelled && seq.MarkedAt > 0)
+                {
+                    _engine.Rewind(seq);   // what was read up to there is kept (BatchScheduler.Waiting.cs)
+                }
+                else if (job.Run.Cancelled)
+                {
+                    _engine.Reset(seq);
                 }
                 return 0;
             });
@@ -303,6 +315,7 @@ internal sealed partial class BatchScheduler
             if (active.Count > 0)
             {
                 StepOnce(active);
+                TakeRows(active);
                 continue;
             }
             ServeKeptWork();
@@ -328,18 +341,13 @@ internal sealed partial class BatchScheduler
     }
 
     // What Read does between two slices.
-    private void Between(Job job, List<Job> active)
+    private void Between(Job job, int left, List<Job> active)
     {
         if (job.Run.Cancelled)
         {
             throw new OperationCanceledException();
         }
-        ServeKeptWork();
-        long start = Stopwatch.GetTimestamp();
-        while (active.Count > 0 && Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
-        {
-            StepOnce(active);
-        }
+        BetweenSlices(job, left, active);
     }
 
     private async Task ReceiveSplitAsync(Stream body, SplitAsk ask, ChannelWriter<(int, int, byte[]?, ChunkedBuffer?)> to, ChannelReader<byte[]> spare, CancellationToken cancel)

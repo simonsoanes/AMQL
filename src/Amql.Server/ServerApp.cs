@@ -213,7 +213,7 @@ public static partial class ServerApp
         app.Use(async (ctx, next) =>
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            var trace = ServerStats.Begin(ctx.Request.Method, ctx.Request.Path.Value ?? "", ServerStats.ClientIdOf(ctx.Request.Headers));
+            var trace = ServerStats.Begin(ctx.Request.Method, ctx.Request.Path.Value ?? "", ServerStats.ClientIdOf(ctx.Request.Headers), ctx.RequestAborted);
             try
             {
                 await next(ctx);

@@ -59,6 +59,10 @@ internal sealed partial class BatchScheduler
     {
         job = null!;
         int free = GpuEngine.MaxBatch - active.Sum(RowsFor);
+        if (_deferred is { Claimed: true })
+        {
+            (_deferred, _forMemory) = (null, false);   // its client went while it waited
+        }
         if (_deferred is { } deferred)
         {
             if (RowsFor(deferred) > free)
@@ -81,12 +85,17 @@ internal sealed partial class BatchScheduler
             _forMemory = false;
             _deferred = null;
             job = deferred;
-            return true;
+            return deferred.Claim() || TakeWaiting(active, out job);
         }
-        if (free <= 0 || !_waiting.TryTake(out var next))
+        Job? next;
+        do
         {
-            return false;
+            if (free <= 0 || !_waiting.TryTake(out next))
+            {
+                return false;
+            }
         }
+        while (next.Claimed);   // given up, or let in beside a long prompt (BatchScheduler.Waiting.cs)
         bool rows = RowsFor(next) <= free;
         if (!rows || !MemoryFor(next, active))
         {
@@ -99,7 +108,7 @@ internal sealed partial class BatchScheduler
             return false;
         }
         job = next;
-        return true;
+        return next.Claim() || TakeWaiting(active, out job);
     }
 
     /// <summary>Gives a reply with a contrast its second sequence, prefilled with the prompt without

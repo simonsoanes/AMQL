@@ -60,15 +60,16 @@ internal sealed partial class BatchScheduler
     /// <summary>The sequence that leaves first when memory is needed: a passed one, else the least recently used.</summary>
     private GpuSequence NextOut() => _free.FirstOrDefault(s => TagOf(s).Passed) ?? _free[0];
 
-    /// <summary>A sequence just kept: names its conversation, and marks the copies that conversation leaves behind.</summary>
-    private void Tag(GpuSequence seq, string? session)
+    /// <summary>A sequence just kept: names its conversation, and marks the copies that conversation leaves behind. One
+    /// <paramref name="partial"/>, from a request given up while its prompt was read, leaves only those it holds whole.</summary>
+    private void Tag(GpuSequence seq, string? session, bool partial = false)
     {
         _tags.AddOrUpdate(seq, new KeptTag { Session = session });
         if (!_held.TryGetValue(seq, out var held))
         {
             return;
         }
-        MarkPassed(new Newer(held, seq.MarkedAt, session, _usedAt[seq]), seq, seq.Extended, GpuEngine.LoraOf(seq), []);
+        MarkPassed(new Newer(held, seq.MarkedAt, partial ? null : session, _usedAt[seq]), seq, seq.Extended, GpuEngine.LoraOf(seq), []);
     }
 
     private void MarkPassed(Newer by, GpuSequence? self, bool extended, DeviceLora? lora, IReadOnlyList<(int Mark, DateTime UsedAt)> elsewhere)

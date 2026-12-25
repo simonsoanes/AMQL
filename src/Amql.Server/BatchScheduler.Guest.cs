@@ -216,7 +216,15 @@ internal sealed partial class BatchScheduler
     // Under the iteration lock: every reply the scheduler holds keeps its own copy of the step it has not yet read.
     private void DetachReplies()
     {
-        foreach (var job in (_running ?? []).Concat(_awaitingRoom).Append(_deferred))
+        TakeRows((_running ?? []).Concat(_awaitingRoom).Append(_deferred));
+    }
+
+    /// <summary>These replies take their own copies of the step they have not yet read: before a guest's work, and before a
+    /// prompt is read, since some of an engine's prompt passes (the few rows at a prompt's end, a distributed model's) write
+    /// where a step's rows are.</summary>
+    private static void TakeRows(IEnumerable<Job?> jobs)
+    {
+        foreach (var job in jobs)
         {
             try
             {
@@ -277,7 +285,7 @@ internal sealed partial class BatchScheduler
         _iteration.Release();
         try
         {
-            return _waiting.TryTake(out job!, timeout);
+            return _waiting.TryTake(out job!, timeout) && job.Claim();   // else it was given up while it waited
         }
         finally
         {

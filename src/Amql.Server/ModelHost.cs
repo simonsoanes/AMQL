@@ -3334,8 +3334,19 @@ internal sealed partial class BatchScheduler : IDisposable
         PeerArrived(job);     // BatchScheduler.Peers.cs
         run.Trace?.Queued();
         using var demand = job.Demand = Opened(run);
+        job.Queued = System.Diagnostics.Stopwatch.GetTimestamp();
         _waiting.Add(job);
-        return job.Done.Task.GetAwaiter().GetResult();
+        using (run.Cancel.Register(() => ClientGone(job)))   // BatchScheduler.Waiting.cs
+        {
+            try
+            {
+                return job.Done.Task.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                LogRequest(job);
+            }
+        }
     }
 
     // Through DeviceTurns, which knows this thread holds the lock: a distributed engine lets it
@@ -3363,7 +3374,10 @@ internal sealed partial class BatchScheduler : IDisposable
                 if (active.Count == 0 && _deferred is { } deferred)
                 {
                     _deferred = null;
-                    Admit(deferred, active);
+                    if (deferred.Claim())
+                    {
+                        AdmitTogether([deferred], active);
+                    }
                 }
                 else if (active.Count == 0 && TakeIdle(out var first, _free.Count > 0 || !_dropped.IsEmpty ? 1000 : _peers is null ? Timeout.Infinite : 10_000))   // a peer may leave one here meanwhile
                 {
@@ -3438,8 +3452,11 @@ internal sealed partial class BatchScheduler : IDisposable
         if (_deferred is { } left)
         {
             _deferred = null;
-            left.Run.Abort("cancelled");
-            Complete(left);
+            if (left.Claim())
+            {
+                left.Run.Abort("cancelled");
+                Complete(left);
+            }
         }
     }
 
@@ -3739,6 +3756,13 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             return;
         }
+        ReadAndBegin(a, active);
+    }
+
+    /// <summary>Reads what is left of an admitted reply's prompt, with its marks on the way, and has it join the batch.</summary>
+    private void ReadAndBegin(Admission a, List<Job> active)
+    {
+        var job = a.Job;
         try
         {
             var seqNow = job.Seq!;
@@ -3748,7 +3772,7 @@ internal sealed partial class BatchScheduler : IDisposable
             try
             {
                 // Up to each mark, save the state there, then the rest of the prompt.
-                if (PrefixReuse && a.Mark > a.Reused)
+                if (PrefixReuse && a.Mark > a.Reused && a.Mark > seqNow.Position)
                 {
                     Read(job, seqNow, a.Prompt, a.Mark, active);
                     Device(() =>
@@ -3758,7 +3782,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     });
                 }
                 CaptureAt(a);
-                if (PrefixReuse && a.Late > a.Reused)
+                if (PrefixReuse && a.Late > a.Reused && a.Late > seqNow.Position)
                 {
                     Read(job, seqNow, a.Prompt, a.Late, active);
                     Device(() =>
@@ -3774,6 +3798,10 @@ internal sealed partial class BatchScheduler : IDisposable
                 KeepResidual(null);
             }
             Begin(a, logits, active);
+        }
+        catch (OperationCanceledException) when (job.Run.Cancelled && job.Seq is not null)
+        {
+            GiveUp(job, a.Prompt);   // BatchScheduler.Waiting.cs
         }
         catch (Exception e)
         {
@@ -3795,6 +3823,20 @@ internal sealed partial class BatchScheduler : IDisposable
     /// A reply with images or one that reads hidden states is read on its own.</summary>
     private void AdmitTogether(List<Job> jobs, List<Job> active)
     {
+        _entering.AddRange(jobs);
+        try
+        {
+            TakeRows(active);
+            AdmitAll(jobs, active);
+        }
+        finally
+        {
+            _entering.RemoveAll(jobs.Contains);
+        }
+    }
+
+    private void AdmitAll(List<Job> jobs, List<Job> active)
+    {
         if (jobs.Count == 1)
         {
             Admit(jobs[0], active);
@@ -3815,46 +3857,7 @@ internal sealed partial class BatchScheduler : IDisposable
         }
         if (shared.Count > 0)
         {
-            try
-            {
-                // Each to its marks (saved there), then each to its end.
-                foreach (bool late in new[] { false, true })
-                {
-                    int To(Admission a) => late ? a.Late : a.Mark;
-                    var marked = shared.Where(a => PrefixReuse && To(a) > a.Reused).ToList();
-                    if (marked.Count > 0)
-                    {
-                        ReadTogether(marked, marked.Select(To).ToArray(), active);
-                        Device(() =>
-                        {
-                            foreach (var a in marked)
-                            {
-                                _engine.Mark(a.Job.Seq!, keepEarlier: late);
-                            }
-                            return 0;
-                        });
-                    }
-                }
-                var logits = ReadTogether(shared, shared.Select(a => a.Prompt.Length).ToArray(), active);
-                for (int s = 0; s < shared.Count; s++)
-                {
-                    try
-                    {
-                        Begin(shared[s], logits[s], active);
-                    }
-                    catch (Exception e)
-                    {
-                        Fail(shared[s].Job, e);
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                foreach (var a in shared.Where(a => !active.Contains(a.Job)))
-                {
-                    Fail(a.Job, e);
-                }
-            }
+            ReadTogether(shared, active);
         }
         foreach (var job in alone)
         {
@@ -3862,68 +3865,77 @@ internal sealed partial class BatchScheduler : IDisposable
         }
     }
 
-    /// <summary>Reads each admission's prompt from its sequence's position to its target, in
-    /// shared passes, with the running replies' turns between slices as <see cref="Read"/> gives
-    /// them; returns each one's logits after its target. A reply cancelled meanwhile fails alone.</summary>
-    private float[][] ReadTogether(List<Admission> group, int[] to, List<Job> active)
+    /// <summary>Reads the admitted replies' prompts in shared passes, with the running replies' turns between slices as
+    /// <see cref="Read"/> gives them. Each stops at its own marks (saved there) and joins the batch when its own prompt is
+    /// read, so a short one does not wait for a long one's end; the last one left is read on alone. One that is cancelled
+    /// meanwhile ends alone.</summary>
+    private void ReadTogether(List<Admission> group, List<Job> active)
     {
-        var result = new float[group.Count][];
         foreach (var a in group)
         {
             a.Job.Run.Trace?.ReadStarted(a.Prompt.Length);
+            ReadingFrom(a.Job);
         }
-        while (true)
+        int Stop(Admission a) => new[] { a.Mark, a.Late }.Where(m => PrefixReuse && m > a.Reused && m > a.Job.Seq!.Position).Append(a.Prompt.Length).Min();
+        var left = group.ToList();
+        try
         {
-            var members = new List<int>();
-            for (int s = 0; s < group.Count; s++)
+            while (left.Count > 1)
             {
-                if (group[s].Job.Seq!.Position < to[s])
+                var members = left.ToList();
+                int slice = ReadSlice;
+                var seqs = members.Select(a => a.Job.Seq!).ToList();
+                var prompts = members.Select(a => a.Prompt[a.Job.Seq!.Position..Math.Min(Stop(a), a.Job.Seq!.Position + slice)]).ToList();
+                var logits = Device(() => _engine.PrefillMany(seqs, prompts, (j, n) => members[j].Job.Run.Trace?.Read(n)));
+                for (int j = 0; j < members.Count; j++)
                 {
-                    members.Add(s);
+                    var a = members[j];
+                    var seq = seqs[j];
+                    a.Job.Read += prompts[j].Length;
+                    a.Job.Demand?.Reading(a.Prompt.Length - seq.Position);
+                    KeepRestart(seq, seq.Position - prompts[j].Length, a.Prompt.Length);
+                    if (seq.Position == a.Prompt.Length)
+                    {
+                        left.Remove(a);
+                        try
+                        {
+                            Begin(a, logits[j], active);
+                        }
+                        catch (Exception e)
+                        {
+                            Fail(a.Job, e);
+                        }
+                        continue;
+                    }
+                    if (PrefixReuse && seq.Position > a.Reused && (seq.Position == a.Mark || seq.Position == a.Late))
+                    {
+                        Device(() =>
+                        {
+                            _engine.Mark(seq, keepEarlier: seq.Position == a.Late);
+                            return 0;
+                        });
+                    }
+                }
+                GiveUpCancelled(left);
+                if (left.Count > 0)
+                {
+                    var longest = left.MaxBy(a => a.Prompt.Length - a.Job.Seq!.Position)!;
+                    BetweenSlices(longest.Job, longest.Prompt.Length - longest.Job.Seq!.Position, active);
+                    GiveUpCancelled(left);
                 }
             }
-            if (members.Count == 0)
+        }
+        catch (Exception e)
+        {
+            foreach (var a in left)
             {
-                return result;
+                Fail(a.Job, e);
             }
-            int slice = ReadSlice;
-            var seqs = members.Select(s => group[s].Job.Seq!).ToList();
-            var prompts = members.Select(s =>
-            {
-                int at = group[s].Job.Seq!.Position;
-                return group[s].Prompt[at..Math.Min(to[s], at + slice)];
-            }).ToList();
-            var logits = Device(() => _engine.PrefillMany(seqs, prompts, (j, n) => group[members[j]].Job.Run.Trace?.Read(n)));
-            for (int j = 0; j < members.Count; j++)
-            {
-                var read = group[members[j]];
-                read.Job.Demand?.Reading(read.Prompt.Length - read.Job.Seq!.Position);
-                KeepRestart(read.Job.Seq!, read.Job.Seq!.Position - prompts[j].Length, read.Prompt.Length);
-                result[members[j]] = logits[j];
-            }
-            if (members.All(s => group[s].Job.Seq!.Position >= to[s]))
-            {
-                return result;
-            }
-            if (members.Any(s => group[s].Job.Run.Cancelled))
-            {
-                throw new OperationCanceledException("a request was cancelled while its prompt was read");
-            }
-            ServeKeptWork();   // a peer waiting for a kept state does not wait for the whole prompt
-            long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            PaceFromHere();
-            while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
-            {
-                try
-                {
-                    StepAll(active);
-                    Paced(active);
-                }
-                catch (Exception e)
-                {
-                    FailAll(active, e);
-                }
-            }
+            return;
+        }
+        if (left.Count == 1)
+        {
+            ReadAndBegin(left[0], active);
         }
     }
 
@@ -3943,6 +3955,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private Admission? Prepare(Job job)
     {
         job.Run.Trace?.Admitted(_cacheGeneration);
+        job.AdmittedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         job.TrainingAtAdmission = _trainingTicks;
         _engine.PromptFourBit = FourBitOf(_g.Settings);
         if (job.Run.Cancelled)
@@ -4107,6 +4120,7 @@ internal sealed partial class BatchScheduler : IDisposable
             // This reply is active work now: what is kept beside it gives the reserve back before its prompt is read.
             TrimToBudget();
             Reserve(seqNow, prompt.Length + 1, plannedLength);
+            job.Reused = reused;
             job.Demand?.Reading(prompt.Length - reused);
             job.Demand?.Needs(_engine.GrowthBytes(seqNow, (int)Math.Min(plannedLength + 1, int.MaxValue)));
             if (prompt.Length - reused >= ReuseMissWorthLogging)
@@ -4227,12 +4241,15 @@ internal sealed partial class BatchScheduler : IDisposable
         job.Demand?.Answers();
         HiddenFor(job, firstHidden);
         BeginWithout(job);
+        job.FirstAt = System.Diagnostics.Stopwatch.GetTimestamp();
         active.Add(job);
     }
 
+    internal static int SliceRows = 4096;   // settable for tests
+
     /// <summary>Tokens of a long prompt read before the running replies get a
     /// turn (whole prompt chunks, so reading in slices changes nothing).</summary>
-    private int ReadSlice => (4096 + _engine.PromptChunkRows - 1) / _engine.PromptChunkRows * _engine.PromptChunkRows;
+    private int ReadSlice => (SliceRows + _engine.PromptChunkRows - 1) / _engine.PromptChunkRows * _engine.PromptChunkRows;
 
     /// <summary>How long after speech or a transcript last gave the device back a long prompt is still read in short
     /// turns: the gap before the next piece of a reply said or heard in pieces.</summary>
@@ -4255,6 +4272,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private float[] Read(Job job, GpuSequence seq, int[] prompt, int to, List<Job> active)
     {
         job.Run.Trace?.ReadStarted(prompt.Length);
+        ReadingFrom(job);
         while (true)
         {
             int at = seq.Position;
@@ -4283,6 +4301,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 _readRowsPerSecond = n / Math.Max(1e-3, System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
             }
             job.Run.Trace?.Read(seq.Position - at);
+            job.Read += seq.Position - at;
             job.Demand?.Reading(prompt.Length - seq.Position);
             KeepRestart(seq, at, prompt.Length);
             if (seq.Position >= to)
@@ -4293,22 +4312,44 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 throw new OperationCanceledException("the request was cancelled while its prompt was read");
             }
-            ServeKeptWork();   // a peer waiting for a kept state does not wait for the whole prompt
-            long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            PaceFromHere();
-            while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
+            BetweenSlices(job, prompt.Length - seq.Position, active);
+            if (job.Run.Cancelled)
             {
-                try
-                {
-                    StepAll(active);
-                    Paced(active);
-                }
-                catch (Exception e)
-                {
-                    FailAll(active, e);
-                }
+                throw new OperationCanceledException("the request was cancelled while its prompt was read");
             }
         }
+    }
+
+    private static void ReadingFrom(Job job) =>
+        job.ReadingSince = job.ReadingSince != 0 ? job.ReadingSince : System.Diagnostics.Stopwatch.GetTimestamp();
+
+    /// <summary>Between two slices of a long prompt: work on what is kept, requests with far less to read, and a turn of
+    /// the running replies.</summary>
+    private void BetweenSlices(Job job, int left, List<Job> active)
+    {
+        if (ReadDelay > TimeSpan.Zero)
+        {
+            Reading = true;
+            Thread.Sleep(ReadDelay);
+            Reading = false;
+        }
+        ServeKeptWork();   // a peer waiting for a kept state does not wait for the whole prompt
+        LetOthersIn(job, left, active);   // BatchScheduler.Waiting.cs
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        PaceFromHere();
+        while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
+        {
+            try
+            {
+                StepAll(active);
+                Paced(active);
+            }
+            catch (Exception e)
+            {
+                FailAll(active, e);
+            }
+        }
+        TakeRows(active);   // BatchScheduler.Guest.cs
     }
 
     /// <summary>The rows of one turn of a long prompt while urgent work waits (<see cref="UrgentTurnSeconds"/>).</summary>
@@ -4455,7 +4496,7 @@ internal sealed partial class BatchScheduler : IDisposable
     {
         var kept = job.Seq;
         Release(job);
-        if (kept is not null)
+        if (kept is not null && !job.Partial)
         {
             TellPeers(kept, job.Run.Session);
         }
@@ -4487,7 +4528,7 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 job.Run.Trace?.Training(_trainingTicks - trainingStart);
             }
-            Return(seq, job.Context, job.Run.Session);
+            Return(seq, job.Context, job.Run.Session, job.Partial);
         }
         ReturnWithout(job);
     }
@@ -4498,7 +4539,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private const int ReuseMissWorthLogging = 2048;
 
     /// <summary>A finished reply's sequence: kept for the next requests, or released.</summary>
-    private void Return(GpuSequence seq, CopyDraftIndex? context = null, string? session = null)
+    private void Return(GpuSequence seq, CopyDraftIndex? context = null, string? session = null, bool partial = false)
     {
         if (PrefixReuse && _held.ContainsKey(seq) && seq.MarkedAt > 0)
         {
@@ -4515,7 +4556,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             _free.Add(seq);
             _usedAt[seq] = DateTime.UtcNow;
-            Tag(seq, session);
+            Tag(seq, session, partial);
             TrimToBudget();
             PublishKept();
         }

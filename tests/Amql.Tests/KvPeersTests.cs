@@ -515,6 +515,55 @@ public sealed class KvPeersServerTests : IDisposable
         }
     }
 
+    /// <summary>While two servers read a prompt together: a short request is let in and answered, and when the long one's
+    /// client leaves it ends at the next chunk, both servers are free again and nothing it left behind is wrong.</summary>
+    [Theory]
+    [InlineData("f32")]
+    [InlineData("nvfp4")]
+    public async Task A_Prompt_Read_By_Two_Servers_Is_Given_Up(string kv)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        GpuEngine.RequestedKvFormat = kv;
+        await using var a = await Start();
+        await using var b = await Start("secret", a.Url);
+        a.Settings.PeerList.Set([b.Url]);
+        var (from, one) = (BatchScheduler.SplitFrom, BatchScheduler.OneServer);
+        foreach (var node in new[] { a, b })
+        {
+            node.Host.Apply(ModelSettings.Empty.With([KeyValuePair.Create("split_prompts", (JsonNode?)true)]));
+        }
+        List<ChatMessage> talk = [new("system", "Be brief."), new("user", Words(300, 1))], brief = [new("user", "A short one.")];
+        try
+        {
+            var (expected, short_) = (ReadWhole(b, talk), ReadWhole(b, brief));
+            (BatchScheduler.SplitFrom, BatchScheduler.OneServer) = (0, false);
+            BatchScheduler.ReadDelay = TimeSpan.FromMilliseconds(400);
+            using var gone = new CancellationTokenSource();
+            var dropped = Task.Factory.StartNew(() => a.Host.Generator!.Generate(a.Host.Generator.EncodePrompt(talk, false), Greedy, null, gone.Token), TaskCreationOptions.LongRunning);
+            await Until(() => a.Batch.Reading, "the prompt is never read");
+            Assert.Equal(short_, (await Task.Run(() => Say(a, brief))).Tokens.ToArray());
+            Assert.False(dropped.IsCompleted);
+            Assert.Equal(1, a.Batch.LetInBeside);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            gone.Cancel();
+            Assert.Equal("cancelled", (await dropped).FinishReason);
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 1500);
+            Assert.Equal(0, a.Batch.SplitReads);   // it was given up in the shared read
+            await Until(() => !b.Batch.Helping, "the peer goes on helping");
+            BatchScheduler.ReadDelay = TimeSpan.Zero;
+            Assert.Equal(expected, Say(a, talk).Tokens.ToArray());
+            Assert.Equal(1, a.Batch.SplitReads);   // the peer was free again
+        }
+        finally
+        {
+            BatchScheduler.ReadDelay = TimeSpan.Zero;
+            (BatchScheduler.SplitFrom, BatchScheduler.OneServer) = (from, one);
+        }
+    }
+
     /// <summary>A prompt read by two servers stops at a restart point when what follows is shared too: nothing between the
     /// two reads is read by one server alone, and a rewritten prompt reads on from the point. A shorter one is read in one go.</summary>
     [Theory]
