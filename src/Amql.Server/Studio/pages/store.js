@@ -2,6 +2,7 @@ import { h, poll, update, table, bytes, num, message, confirm, problem } from '.
 import { meter } from '../charts.js';
 import { uploads, changed, send, fromInput, fromDrop, nameProblem, travels, foldedIn } from '../upload.js';
 import { updateResult } from './container.js';
+import { badge } from './micro.js';
 
 export default async function (root, { server, signal }) {
   const can = server.canManage, list = h('div'), where = h('span', { class: 'muted small wrap' }), said = message(), sending = h('div'), chosenText = h('span', { class: 'muted' }), sendSaid = message();
@@ -78,7 +79,7 @@ export default async function (root, { server, signal }) {
       store = s.data;
       where.textContent = `${s.store} · ${bytes(s.free_bytes)} free`;
       update(list, [s.data, s.incoming], () => [table(['Container', '#Size', '#Files', 'Served as', ''], s.data.map(c => [
-        h('div', { class: 'wrap' }, h('a', { href: '#container?name=' + encodeURIComponent(c.name) }, h('b', null, c.name)), c.kind === 'micromodel' ? h('span', { class: 'muted' }, ' micromodel') : null, c.versions?.length > 1 ? h('div', { class: 'muted small' }, `${c.versions.length} versions kept`) : null),
+        h('div', { class: 'wrap' }, h('a', { href: '#container?name=' + encodeURIComponent(c.name) }, h('b', null, c.name)), c.kind === 'micromodel' ? [' ', badge()] : null, c.versions?.length > 1 ? h('div', { class: 'muted small' }, `${c.versions.length} versions kept`) : null),
         bytes(c.bytes), num(c.files), h('span', { class: 'wrap' }, c.models.join(', ')),
         h('div', { class: 'row' }, h('a', { href: '#models?add=' + encodeURIComponent(c.name) }, 'Add as a model…'),
           h('button', { class: 'danger', disabled: !can || c.models.length > 0, title: c.models.length ? 'A model is served from it: remove the model first' : null, onclick: async () => {
