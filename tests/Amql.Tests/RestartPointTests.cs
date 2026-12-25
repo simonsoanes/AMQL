@@ -108,6 +108,30 @@ public class RestartPointTests(ITestOutputHelper output)
             }
             Assert.Throws<InvalidOperationException>(() => engine.ForkAt(seq, first + 1));
 
+            // A copy keeps the rows before the point as they are, however many the new conversation wants exact.
+            if (kv == "nvfp4")
+            {
+                foreach (int exact in new[] { 40, 700 })
+                {
+                    var few = engine.NewSequence();
+                    engine.SetExactRows(few, exact);
+                    engine.Prefill(few, mine.AsSpan(0, first));
+                    engine.KeepRestart(few);
+                    engine.Prefill(few, mine.AsSpan(first, second - first));
+                    foreach (int want in new[] { 0, 40, 500, 900 })
+                    {
+                        var copy = engine.ForkAt(few, first, want);
+                        Assert.Equal(exact < first ? exact : Math.Max(first, want), copy.ExactRows);
+                        var whole = engine.NewSequence();
+                        engine.SetExactRows(whole, copy.ExactRows);
+                        Assert.Equal(Rest(whole, Text(first, 3)), Rest(copy, Text(first, 3)));
+                        engine.Release(copy);
+                        engine.Release(whole);
+                    }
+                    engine.Release(few);
+                }
+            }
+
             // Its memory is counted, and comes back.
             long with2 = engine.DeviceBytes(seq), points = engine.RestartBytes(seq);
             Assert.Equal(points, engine.DropRestarts(seq));
@@ -138,8 +162,10 @@ public class RestartPointTests(ITestOutputHelper output)
 
     private static string Words(int n, int salt) => string.Join(" ", Enumerable.Range(0, n).Select(i => $"item {i * 7 + salt} is here."));
 
-    [Fact]
-    public void A_Prompt_With_Its_Middle_Rewritten_Reads_On_From_A_Point()
+    [Theory]
+    [InlineData("f32")]
+    [InlineData("nvfp4")]
+    public void A_Prompt_With_Its_Middle_Rewritten_Reads_On_From_A_Point(string kv)
     {
         CudaShim.Reset();
         if (!CudaShim.Enabled || !TextGenerator.BatchingEnabled)
@@ -151,7 +177,7 @@ public class RestartPointTests(ITestOutputHelper output)
         var savedDisk = PrefixDisk.Defaults;
         var (at, room, gain) = (BatchScheduler.RestartAt, BatchScheduler.RestartRoom, BatchScheduler.RestartGain);
         using var model = new ServerClusterTests.ChatModel();
-        GpuEngine.RequestedKvFormat = "f32";
+        GpuEngine.RequestedKvFormat = kv;
         PrefixDisk.Defaults = new PrefixDisk { Enabled = false };
         try
         {
@@ -179,6 +205,13 @@ public class RestartPointTests(ITestOutputHelper output)
             Assert.Equal(Ask(Talk(5, 6), out _).Tokens, changed.Tokens);
             Assert.Equal(Ask(Talk(3, 4), out _).Tokens, again.Tokens);
             BatchScheduler.PrefixReuse = true;
+
+            // The first message rewritten from its middle on, and longer: more of its rows would be exact in a new cache.
+            List<ChatMessage> First(int n) => [new("system", "Be brief."), new("user", Words(100, 11) + " " + Words(n, 12)), new("assistant", "Yes."), new("user", Words(20, 13))];
+            Ask(First(20), out var before);
+            var longer = Ask(First(60).Select((m, i) => i == 1 ? m with { Content = m.Content + " more" } : m).ToList(), out var after);
+            output.WriteLine($"{before.Length} then {after.Length} tokens, agreeing for {before.AsSpan().CommonPrefixLength(after)}: {longer.CachedTokens} reused");
+            Assert.Equal(1024, longer.CachedTokens);
 
             // Switched off, the same change is read from the start.
             BatchScheduler.RestartAt = [];

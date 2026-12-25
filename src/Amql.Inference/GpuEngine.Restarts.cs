@@ -38,7 +38,9 @@ public sealed partial class GpuEngine
     }
 
     /// <summary>A copy of the sequence as it stood at one of its restart points, marked there. The sequence keeps its
-    /// marks and points; it is to be rewound before it reads again (as after <see cref="Rewind"/> with keepLater).</summary>
+    /// marks and points; it is to be rewound before it reads again (as after <see cref="Rewind"/> with keepLater).
+    /// The rows before the point stay as they were written, exact or 4-bit, as when a sequence is rewound;
+    /// <paramref name="exactRows"/> says how many first rows are to be exact only where that goes past it.</summary>
     public GpuSequence ForkAt(GpuSequence seq, int at, int? exactRows = null)
     {
         Live(seq);
@@ -52,7 +54,7 @@ public sealed partial class GpuEngine
         try
         {
             Rewind(seq, keepLater: true);
-            copy = Fork(seq, exactRows);
+            copy = Fork(seq, exactRows is null ? null : seq.ExactRows < at ? seq.ExactRows : Math.Max(at, exactRows.Value));
         }
         finally
         {
