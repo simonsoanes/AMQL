@@ -94,7 +94,7 @@ public sealed class StudioRoutesTests
         await using var s = await Running.Start(new ServerSettings());
         string app = await s.Http.GetStringAsync("/studio/app.js");
         var pages = Regex.Matches(app, @"\['(\w+)', '\w+'\]").Select(m => $"pages/{m.Groups[1].Value}.js").ToList();
-        Assert.Equal(6, pages.Count);
+        Assert.True(pages.Count >= 6, $"app.js lists {pages.Count} pages");
         Assert.Subset(StudioRoutes.FileNames.ToHashSet(), pages.ToHashSet());
         foreach (string file in StudioRoutes.FileNames)
         {

@@ -13,6 +13,13 @@ nav { width:210px; flex:none; position:sticky; top:0; height:100vh; padding:16px
 #links { display:flex; flex-direction:column; gap:2px; }
 #links a { color:var(--text); text-decoration:none; padding:8px 10px; border-radius:6px; }
 #links a:hover { background:var(--code); } #links a[aria-current] { background:var(--code); font-weight:600; }
+#links .group { display:flex; flex-direction:column; gap:2px; margin-bottom:6px; } #links .group-title { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); padding:4px 10px 2px; }
+h3 { font-size:13px; margin:14px 0 8px; } .gap-top { margin-top:12px; }
+.note { color:var(--warn); } .settings { margin-bottom:6px; }
+.setting { display:grid; grid-template-columns:minmax(150px,240px) minmax(0,1fr); gap:2px 14px; padding:8px 0; border-bottom:1px solid var(--line); align-items:start; }
+.setting:last-child { border-bottom:0; } .setting > label { padding-top:6px; font-weight:500; } .setting .control select, .setting .control input { min-width:0; width:min(320px,100%); }
+.setting .help, .setting .note { grid-column:2; font-size:12px; } .setting .help { color:var(--muted); } .setting.changed > label::after { content:" •"; color:var(--accent); }
+pre.log { max-height:320px; overflow-y:auto; margin-top:10px; }
 .foot { margin-top:auto; padding:0 8px; font-size:12px; } .foot button { margin-top:8px; }
 main { flex:1; min-width:0; padding:20px 24px; outline:none; }
 h1 { font-size:20px; margin:0 0 14px; } h2 { font-size:15px; margin:0 0 10px; }
@@ -61,7 +68,9 @@ dialog p { margin:0 0 12px; white-space:pre-line; } dialog input:not([type=check
   body { display:block; } main { padding:14px 12px; }
   nav { width:auto; height:auto; z-index:2; flex-direction:row; flex-wrap:wrap; align-items:center; gap:6px 10px; padding:10px 12px; border-right:0; border-bottom:1px solid var(--line); }
   .brand { padding:0; flex:1; } .foot { margin:0; padding:0; } .foot button { margin:0; } #notice { display:none; } .target { padding:0; }
-  #links { flex-direction:row; flex-wrap:wrap; order:9; width:100%; } #links a { padding:6px 9px; }
+  #links { flex-direction:row; flex-wrap:wrap; order:9; width:100%; gap:2px 10px; } #links a { padding:6px 9px; }
+  #links .group { flex-direction:row; flex-wrap:wrap; margin:0; align-items:center; } #links .group-title { display:none; }
+  .setting { grid-template-columns:1fr; } .setting .help, .setting .note { grid-column:1; }
   .pair { grid-template-columns:1fr; gap:0; } .form { grid-template-columns:1fr; gap:4px; } .form > input[type=checkbox] { justify-self:start; } .form .help { grid-column:1; margin:0 0 6px; }
   table.cards thead { display:none; } table.cards, table.cards tbody, table.cards tr, table.cards td { display:block; width:100%; }
   table.cards tr { border-bottom:1px solid var(--line); padding:8px 0; } table.cards tr:last-child { border-bottom:0; }

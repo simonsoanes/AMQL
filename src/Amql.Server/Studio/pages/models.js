@@ -31,7 +31,7 @@ export default async function (root, { server, signal, query }) {
       update(list, rows, () => table(['Model', 'State', 'Does', '#Context', 'Adapters', 'Across servers', ''], rows.map(m => {
         const loaded = m.state === 'loaded', moving = ['loading', 'unloading'].includes(m.state);
         const act = (doing, work, done) => said.run(`${doing} ${m.id}…`, work, `${m.id} ${done}.`).then(refresh);
-        return [h('div', { class: 'wrap' }, h('b', null, m.id), m.error ? h('div', { class: 'bad small' }, m.error) : null),
+        return [h('div', { class: 'wrap' }, h('a', { href: '#model?id=' + encodeURIComponent(m.id) }, h('b', null, m.id)), m.error ? h('div', { class: 'bad small' }, m.error) : null),
           h('div', null, state(m.state), m.busy ? h('div', { class: 'muted small' }, `${m.busy} in flight`) : null),
           [...m.does, m.images && 'images', m.tools && 'tools', m.thinking && 'thinking'].filter(Boolean).join(', ') || h('span', { class: 'muted' }, 'known once loaded'),
           num(m.context), h('span', { class: 'wrap' }, m.adapters.join(', ')),
