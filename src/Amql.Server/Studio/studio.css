@@ -79,3 +79,7 @@ dialog p { margin:0 0 12px; white-space:pre-line; } dialog input:not([type=check
 }
 .badge { display:inline-block; font-size:11px; font-weight:600; padding:0 6px; border-radius:9px; vertical-align:1px; border:1px solid currentColor; }
 .badge.micro { color:#d9822b; }
+a.button { display:inline-block; text-decoration:none; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:6px 10px; } a.button:hover { border-color:var(--accent); }
+.card .card { margin:10px 0 0; } button[aria-pressed=true] { border-color:var(--accent); font-weight:600; } details > summary { cursor:pointer; }
+ol.files { margin:0 0 8px; padding-left:22px; } ol.files li { padding:3px 0; } ol.files li > span:first-child { margin-right:8px; } ol.files li .row { display:inline-flex; vertical-align:middle; }
+.form > textarea { width:100%; font-family:ui-monospace, Consolas, monospace; font-size:12px; }

@@ -1,7 +1,8 @@
-// One model of the server: its settings, adapters and dynamic adapters (and further views as they are added).
+// One model of the server: its settings, adapters, dynamic adapters and the weights trained into it here.
 import { h, tabs, state, problem } from '../lib.js';
 import { settingsView } from '../settings.js';
 import { adaptersView, dynamicView } from '../adapters.js';
+import { trainedView } from '../trained.js';
 
 export default async function (root, { server, signal, query }) {
   const id = query.get('id');
@@ -17,6 +18,7 @@ export default async function (root, { server, signal, query }) {
     ['Settings', pane => settingsView(pane, server, path, { signal, model: id })],
     ['Adapters', pane => adaptersView(pane, server, id, ctx)],
     ['Dynamic adapters', pane => dynamicView(pane, server, id, ctx)],
+    ['Trained', pane => trainedView(pane, server, id, ctx)],
   ];
   if (!entries.length) { root.append(h('p', { class: 'muted' }, 'A micromodel has its own page.')); return; }
   const names = entries.map(e => e[0].toLowerCase().replace(/\s+/g, '-'));

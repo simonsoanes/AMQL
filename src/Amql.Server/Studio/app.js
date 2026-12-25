@@ -5,8 +5,9 @@ import { h, Server, askKey, problem } from './lib.js';
 const groups = [
   ['Servers', [['dashboard', 'Dashboard'], ['monitor', 'Monitor'], ['cluster', 'Cluster'], ['server', 'Server']]],
   ['Models', [['models', 'Models'], ['store', 'Store'], ['micro', 'Micromodels'], ['playground', 'Playground']]],
+  ['Training', [['runs', 'Runs'], ['train', 'Train'], ['validate', 'Validate'], ['pipelines', 'Pipelines'], ['builds', 'Builds']]],
 ];
-const inner = [['model', 'Model'], ['container', 'Container']];
+const inner = [['model', 'Model'], ['container', 'Container'], ['run', 'Run']];
 const pages = [...groups.flatMap(g => g[1]), ...inner];
 const $ = id => document.getElementById(id);
 const self = new Server('');
@@ -18,7 +19,7 @@ function route() {
 }
 
 function frame(name) {
-  const under = { model: 'models', container: 'store' }[name] ?? name;
+  const under = { model: 'models', container: 'store', run: 'runs' }[name] ?? name;
   $('links').replaceChildren(...groups.map(([group, list]) => h('div', { class: 'group', role: 'group', 'aria-label': group }, h('div', { class: 'group-title' }, group),
     list.map(([key, title]) => h('a', { href: '#' + key, 'aria-current': key === under ? 'page' : null }, title)))));
   $('host').textContent = current.label;

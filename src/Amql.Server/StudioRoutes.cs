@@ -114,12 +114,14 @@ internal static class StudioRoutes
             return false;
         }
         ctx.Response.Headers.AccessControlAllowOrigin = origin;
+        // A log's length and a range's extent, which the training pages read to follow a log and fetch part of a file.
+        ctx.Response.Headers.AccessControlExposeHeaders = "X-Log-Length, Content-Range";
         if (!HttpMethods.IsOptions(ctx.Request.Method) || !ctx.Request.Headers.ContainsKey("Access-Control-Request-Method"))
         {
             return false;
         }
         ctx.Response.Headers.AccessControlAllowMethods = "GET, POST, PUT, DELETE";
-        ctx.Response.Headers.AccessControlAllowHeaders = "Authorization, Content-Type";
+        ctx.Response.Headers.AccessControlAllowHeaders = "Authorization, Content-Type, Range";
         ctx.Response.Headers.AccessControlMaxAge = "600";
         ctx.Response.StatusCode = 204;
         return true;

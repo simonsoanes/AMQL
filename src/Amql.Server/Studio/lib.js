@@ -59,6 +59,13 @@ export class Server {
   get key() { return store.get(this.slot); }
   get label() { return this.config.host ?? this.base.replace(/^https?:\/\//, ''); }
   get canManage() { return this.config.can_manage !== false; }
+  /** A Hugging Face token for the datasets this server streams: kept as the key is, sent only with a dataset, never shown. */
+  get hfToken() { return store.get('amql.hf.' + (this.base || 'self')); }
+  setHfToken(token, remember) {
+    const slot = 'amql.hf.' + (this.base || 'self');
+    sessionStorage.removeItem(slot); localStorage.removeItem(slot);
+    if (token) (remember ? localStorage : sessionStorage).setItem(slot, token);
+  }
   setKey(key, remember) {
     sessionStorage.removeItem(this.slot); localStorage.removeItem(this.slot);
     if (key) (remember ? localStorage : sessionStorage).setItem(this.slot, key);
