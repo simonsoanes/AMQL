@@ -104,6 +104,13 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// <summary>Dynamic adapters (<c>--dynamic-adapters</c> and its companions; off by default). See
     /// <see cref="DynamicAdapterHost"/>.</summary>
     public DynamicAdapterSettings DynamicAdapters { get; init; } = new();
+
+    /// <summary>Serve AMQL Studio at <c>/studio/</c> (<c>--no-studio</c> turns it off). See <see cref="StudioRoutes"/>.</summary>
+    public bool Studio { get; init; } = true;
+
+    /// <summary>The other servers (<c>--studio-origins</c>: <c>http://host:port</c>) whose Studio page may call this one,
+    /// and which this one's page may call. Empty: none.</summary>
+    public IReadOnlyList<string> StudioOrigins { get; init; } = [];
 }
 
 /// <summary>Responses kept for <c>previous_response_id</c>: each response's
@@ -200,6 +207,7 @@ public static partial class ServerApp
 
         // Before everything else, so an MCP tool call passes through all of what follows (docs/server.md, "MCP").
         McpRoutes.UseMcp(app);
+        StudioRoutes.Use(app, settings);
 
         // One line per request, whatever its path: a client calling the wrong URL shows up here.
         app.Use(async (ctx, next) =>
@@ -311,10 +319,15 @@ public static partial class ServerApp
         {
             // ?client_request_id= keeps the lists to the requests a client sent under that id.
             string? asked = ctx.Request.Query["client_request_id"].FirstOrDefault();
-            var status = ServerStats.Snapshot(models.Models, string.IsNullOrEmpty(asked) ? null : asked);
-            status["kv_peers"] = kvPeers.Describe();
-            return Results.Json(status, Json);
+            return Results.Json(Status(string.IsNullOrEmpty(asked) ? null : asked), Json);
         }));
+        JsonObject Status(string? clientId)
+        {
+            var status = ServerStats.Snapshot(models.Models, clientId);
+            status["kv_peers"] = kvPeers.Describe();
+            return status;
+        }
+        StudioRoutes.Map(app, models, settings, () => Status(null));
 
         app.MapGet("/v1/models", () => Results.Json(new JsonObject
         {

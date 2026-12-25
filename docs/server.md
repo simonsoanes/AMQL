@@ -25,6 +25,7 @@ doing; everything below applies whichever way it is started.
 | Generative decoder with a chat template | `POST /v1/chat/completions`, `POST /v1/responses`, streaming (SSE) or not, with the reasoning and tools its [template](#chat-templates) writes |
 | Every model | `GET /v1/models`, `GET /v1/models/{id}` (with `capabilities` and `container`, and for chat models `context_length`, `tools`, `thinking`, `adapters` and `defaults`), `GET /health` |
 | The server itself | `GET /amql/status`: what it is doing (see [Status](#status)) |
+| Studio | `/studio/`: [AMQL Studio in a browser](#studio-in-a-browser), and `GET /amql/nodes`, `GET /amql/status/stream` |
 | Agents | `POST /mcp`: every operation as a [Model Context Protocol](#mcp) tool |
 | Management | `PUT`/`DELETE /v1/models/{id}`, `POST /v1/models/{id}/load`, `/unload` (see [Models at run time](#models-at-run-time)); the cluster routes (see [Clusters](#clusters)) |
 
@@ -138,12 +139,36 @@ claude mcp add --transport http amql http://127.0.0.1:8000/mcp --header "Authori
 - **One answer to a call.** Chat, responses, speech and transcription answer whole, whatever `stream` says. A client that asks for
   progress is told every 5 seconds that the call is still going. One that goes away ends its call, as over HTTP.
 - **Failures** are tool results marked as errors: `HTTP 404: {"error": …}`, with the route's own error.
-- **Not tools:** the two WebSockets, `/v1/realtime` and `/amql/micromodels/stream`. `transcribe`, `chat_completion` and
+- **Not tools:** `/amql/status/stream`, which never ends (`get_status` gives the same), and the two WebSockets,
+  `/v1/realtime` and `/amql/micromodels/stream`. `transcribe`, `chat_completion` and
   `speak`, and `micromodel_predict` and `micromodel_observe`, do the same work a request at a time.
 
 In the log and in `GET /amql/status` a call appears as the request to its route that it is. A new route is a tool
 without further work, named after its path; `McpCatalog` gives it its name, arguments and description, and
 `McpServerTests` fails until it does.
+
+## Studio in a browser
+
+Open `http://host:8000/studio/` (or `http://host:8000/`) on any machine, a phone included: AMQL Studio, served by the
+server itself, with nothing to install. It has the Dashboard (this server and its [peers](#peers)), the Monitor, the
+models (load, unload, add from the store, remove), the model store (send a container folder from the browser, delete), a
+Playground (chat with thinking, images and tools, and any API request) and the cluster (peers, models across servers).
+[AMQL Studio on the web](studio-web-ui.md) says what is in it and what stays in the desktop app.
+
+- **Keys.** The page asks for the `--api-key` once and keeps it until the tab closes, or on that browser when told to. A
+  server with no key is only watched from other machines; it is changed from its own, as over the API. The key travels as
+  the server is reached: over plain `http` anyone on the path can read it.
+- `--no-studio` serves no page. `GET /` then answers 404 to a browser too, as it always does to an API client.
+- `--studio-origins http://host:port,…` names other servers whose page may call this one, and which this one's page may
+  call: a **Server** list then chooses between them. Name each on the other. Peers need none of it on the Dashboard, since
+  the server asks them itself.
+
+`GET /amql/nodes` is the Dashboard's answer: `nodes`, this server first (`self`), then each peer, asked with this
+server's key: `url`, `reachable` (`error` when not), `host`, `build`, `uptime_seconds`, `generating`,
+`tokens_per_second`, `totals`, `models` (`id`, `state`, `active`), `cpu_percent`, `memory`, `gpu_percent`, `gpus` and
+`history` ([Status](#status)). `?peers=false` leaves the peers out. A caller who may not read `GET /amql/peers` gets
+this server alone, and `peers_hidden` says how many there are. `GET /amql/status/stream` sends the status document once
+a second as Server-Sent Events, until the reader leaves or the server stops.
 
 ## Memory and device
 
@@ -190,6 +215,9 @@ a second. It returns:
 
 - `process`: pid, working set, private bytes, managed heap, CPU seconds, and whether the GPU is in use.
 - `totals`: requests and failures since start, and requests and completion tokens over the last minute.
+- `history`: the last hour, one array of 60 a figure, oldest minute first, the last entry being the minute under way
+  (`minute`, UTC): `requests`, `failures` and `completion_tokens` of requests that finished in it, and the means of
+  `active` (requests in flight), `gpu_percent` and `cpu_percent`, sampled every 15 seconds (null where nothing was).
 - `models`: for each model, its capabilities, the requests in flight, requests, errors, prompt and completion
   tokens, mean decode tokens/s, last use, context length, adapters and load notes.
 - `active` and `recent` (the newest 50 of 200 kept): each request's path, model, status, prompt and

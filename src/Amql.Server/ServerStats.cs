@@ -21,6 +21,11 @@ public static class ServerStats
     private static readonly LinkedList<RequestTrace> Recent = new();
     private static long _nextId;
     private static long _requests, _failures;
+    private static readonly MinuteHistory History = new();
+
+    /// <summary>What the machine and the requests in flight are at now, for the hour's history.</summary>
+    internal static void Sample(double? gpuPercent, double? cpuPercent) =>
+        History.Sampled(DateTime.UtcNow, Active.Values.Count(t => !IsPoll(t.Path)), gpuPercent, cpuPercent);
 
     /// <summary>The request this async flow serves, if it came through the server's pipeline.</summary>
     public static RequestTrace? Current => CurrentTrace.Value;
@@ -67,6 +72,7 @@ public static class ServerStats
         {
             Interlocked.Increment(ref _failures);
         }
+        History.Finished(trace.FinishedUtc ?? DateTime.UtcNow, trace.CompletionTokens, status >= 500);
         if (trace.Model is { } id)
         {
             var c = Models.GetOrAdd(id, _ => new ModelCounters());
@@ -186,6 +192,7 @@ public static class ServerStats
                 ["requests_last_minute"] = lastMinute.Length,
                 ["completion_tokens_last_minute"] = lastMinute.Sum(t => (long)t.CompletionTokens),
             },
+            ["history"] = History.ToJson(now),
             ["models"] = modelArray,
             ["active"] = new JsonArray(active.Where(Asked).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
             ["recent"] = new JsonArray(recent.Where(Asked).Take(50).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),

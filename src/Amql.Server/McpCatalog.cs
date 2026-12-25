@@ -61,9 +61,9 @@ internal static partial class McpCatalog
         ["other"] = "routes with no description yet",
     };
 
-    /// <summary>Routes that are WebSockets, which a tool call cannot be. What they do is there another way:
-    /// transcribe, chat and speak; micromodel_predict and micromodel_observe.</summary>
-    public static readonly IReadOnlySet<string> Sockets = new HashSet<string> { "/v1/realtime", "/amql/micromodels/stream" };
+    /// <summary>Routes that are WebSockets or never end, which a tool call cannot be. What they do is there another way:
+    /// transcribe, chat and speak; micromodel_predict and micromodel_observe; get_status.</summary>
+    public static readonly IReadOnlySet<string> Sockets = new HashSet<string> { "/v1/realtime", "/amql/micromodels/stream", "/amql/status/stream" };
 
     private const string ModelField = "model The model's id (list_models); may be left out when one model serves this";
     private const string PeersNone = "peers:none 'none' changes this server only, not its peers";
@@ -443,6 +443,7 @@ internal static partial class McpCatalog
         new("system", "GET", "/health", "get_health", "Whether the server is up, its build, and its models' ids."),
         new("system", "GET", "/amql/status", "get_status", "What the server is doing: requests in flight and recent, totals and speed per model.")
             { Query = ["client_request_id:string Only the requests sent with this id in X-Request-Id (or X-Correlation-Id, X-Client-Request-Id)"] },
+        new("system", "GET", "/amql/nodes", "get_nodes", "This server and its peers side by side: load, speed, memory, models, and the last hour by minute.") { Query = ["peers:bool false leaves the peers out"] },
         new("system", "GET", "/amql/system", "get_system", "The machine: CPU, memory, GPUs, disk."),
         new("system", "GET", "/amql/version", "get_version", "This build, and whether it can update itself."),
         new("system", "POST", "/amql/update/check", "check_update", "Fetch the branch the server updates from and compare it with this build.") { Body = ["repo The checkout on the server", "ref The branch"] },

@@ -10,6 +10,12 @@
     <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.5.0" />
   </ItemGroup>
 
+  <!-- AMQL Studio in a browser (StudioRoutes): plain files, served from the assembly. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Studio\**\*" LogicalName="Studio/%(RecursiveDir)%(Filename)%(Extension)" />
+    <Content Remove="Studio\**\*" />
+  </ItemGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="Amql.Tests" />
   </ItemGroup>

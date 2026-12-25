@@ -1,6 +1,23 @@
 # AMQL Studio on the web: a UI served by amql-server
 
-Status: design, not built (2026-12-05).
+Status: built (2026-12-25), all four phases. `StudioRoutes.cs`, `MinuteHistory.cs` and `src/Amql.Server/Studio/`; how to
+use it is in [Server](server.md#studio-in-a-browser). Where it differs from the design below:
+
+- **The Dashboard's other servers are the server's peers** (`--peers`), not its cluster partners: a partner is known only by
+  its node endpoint, which does not speak HTTP, while a peer has a URL and takes this server's key.
+- **`--studio-origins` works both ways**: the servers named may call this one, and this one's page may call them and no
+  others (its Content-Security-Policy). So servers are chosen from that list; none is added in the page by URL.
+- **Files are asked for again each time** (`ETag`, 304) in place of hashed names with long lifetimes: no page mixes an old
+  file with a new one after an update.
+- **Hashes are computed by the page's own SHA-256** in a worker: `crypto.subtle` wants the whole file in memory, and
+  browsers withhold it from pages served over plain `http` by another machine.
+- **`GET /` redirects** only browsers (`Accept: text/html`).
+- **Not there yet:** sending a container as an [update](server.md#updating-a-container-in-place-even-while-it-is-served) of one that is
+  served, the settings a model carries, adapters, micromodels' windows and server updates: the desktop app has them.
+
+Tests: `StudioRoutesTests` (files, policy, origins, nodes, stream, history). The page was used in a browser against
+three servers on the CPU with a tiny model, wide and at 375 pixels, dark and light. Its Cluster page has been seen only with
+the documented answers in place of a cluster's, and nothing of it on a GPU server.
 
 ## Why
 

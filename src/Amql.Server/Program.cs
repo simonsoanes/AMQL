@@ -65,6 +65,9 @@ string? trainRuns = null;
 string? judgeHosts = null;
 // Training runs are on by default (in the model store when --train-runs is not given); --no-train turns them off.
 bool trainEnabled = true;
+// AMQL Studio in a browser at /studio/, and the other servers whose page may call this one.
+bool studio = true;
+IReadOnlyList<string> studioOrigins = [];
 // The other servers adapter changes are repeated on (--peers, AMQL_PEERS, "peers" in --config); off by default.
 IReadOnlyList<string> peers = [];
 try
@@ -159,6 +162,18 @@ for (int i = 0; i < args.Length; i++)
         case "--train-runs": trainRuns = Path.GetFullPath(Next()); break;
         case "--judge-hosts": judgeHosts = Next(); break;
         case "--no-train": trainEnabled = false; break;
+        case "--no-studio": studio = false; break;
+        case "--studio-origins":
+            try
+            {
+                studioOrigins = StudioRoutes.ParseOrigins(Next());
+            }
+            catch (ArgumentException e)
+            {
+                Console.Error.WriteLine($"--studio-origins: {e.Message}");
+                return 2;
+            }
+            break;
         case "--peers":
             try
             {
@@ -807,6 +822,9 @@ for (int i = 0; i < args.Length; i++)
                   --kv-disk-budget GB  disk each model's paged-out state may take (default 1; 16 with --kv-restart
                                 alone); oldest deleted first
                   --kv-expire S seconds after its last use paged-out state is deleted (default 1800; 0 never)
+                  --no-studio  do not serve AMQL Studio, the web page at /studio/
+                  --studio-origins URL,…  other servers (http://host:port) whose Studio page may call this one, and
+                                which this one's page may call; name each on the other (default none)
                   --no-kv-peers  do not fetch conversations from the servers in --peers, nor answer theirs. By
                                 default a prompt whose state a peer keeps in memory gets it over the network when
                                 that is quicker than reading it again, and an update leaves this server's with a peer
@@ -1140,6 +1158,8 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     TrainRuns = trainRuns,
     JudgeHosts = judgeHosts,
     PeerList = peerList,
+    Studio = studio,
+    StudioOrigins = studioOrigins,
     DynamicAdapters = dynamicAdapters,
     BackupArgs = Provisioning.PortableArgs(startArgs),
     ProvisionServe = provisionServe,
@@ -1165,6 +1185,10 @@ if (vote is not null)
     Console.WriteLine($"vote:      replies that reason get {AnswerVote.Describe(vote)}, forked where the reasoning closes; the majority answer is returned");
 }
 app.Urls.Add(urls);
+if (studio)
+{
+    Console.WriteLine($"studio:    open {urls.Split(';')[0].TrimEnd('/')}{StudioRoutes.Path}/ in a browser (--no-studio turns this off)");
+}
 Console.WriteLine($"mcp:       every operation is a tool at {McpRoutes.Path} (?groups=inference,models or ?read_only=true for fewer)");
 Console.WriteLine($"listening on {urls}{(apiKey is null ? " (no API key — requests are not authenticated)" : "")}");
 using var memoryLog = TestMemoryLog.Start();   // AMQL_TEST_MEMORY_LOG_SECONDS: a test hook, off unless set

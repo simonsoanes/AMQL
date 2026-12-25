@@ -1,0 +1,51 @@
+// The frame: which server, which page, and its key.
+import { h, Server, askKey, problem } from './lib.js';
+
+const pages = [
+  ['dashboard', 'Dashboard'], ['monitor', 'Monitor'], ['models', 'Models'], ['store', 'Store'], ['playground', 'Playground'], ['cluster', 'Cluster'],
+];
+const $ = id => document.getElementById(id);
+const self = new Server('');
+let servers = [self], current = self, leave = null;
+
+function route() {
+  const [name, query] = location.hash.slice(1).split('?');
+  return { name: pages.some(p => p[0] === name) ? name : 'dashboard', query: new URLSearchParams(query) };
+}
+
+function frame(name) {
+  $('links').replaceChildren(...pages.map(([key, title]) => h('a', { href: '#' + key, 'aria-current': key === name ? 'page' : null }, title)));
+  $('host').textContent = current.label;
+  document.title = `${pages.find(p => p[0] === name)[1]} · ${current.label} · AMQL Studio`;
+  $('key').hidden = !current.config.needs_key && !current.key;
+  $('notice').textContent = current.canManage ? '' : 'Watching only: with no API key set, this server is changed only from its own machine.';
+}
+
+async function show() {
+  leave?.abort();
+  const { signal } = leave = new AbortController();
+  const { name, query } = route();
+  frame(name);
+  const main = $('main'), root = h('div');
+  main.replaceChildren(root);
+  try {
+    const page = await import(`./pages/${name}.js`);
+    if (!signal.aborted) await page.default(root, { server: current, servers, signal, query });
+  } catch (e) {
+    if (!signal.aborted && e.name !== 'AbortError') { console.error(e); root.append(problem(e)); }
+  }
+}
+
+$('servers').addEventListener('change', e => { current = servers[e.target.selectedIndex]; show(); });
+$('key').addEventListener('click', async () => { if (await askKey(current, false)) show(); });
+addEventListener('hashchange', show);
+
+await self.loadConfig().catch(() => {});
+show();
+if (self.config.origins?.length) {
+  servers = [self, ...self.config.origins.filter(o => o !== location.origin).map(o => new Server(o))];
+  await Promise.all(servers.slice(1).map(s => s.loadConfig(AbortSignal.timeout(4000)).catch(() => {})));
+  $('servers').replaceChildren(...servers.map(s => h('option', null, s.base ? `${s.label} (${new URL(s.base).host})` : s.label)));
+  $('target').hidden = servers.length < 2;
+  if (route().name === 'dashboard') show();   // its rows are the servers
+}
