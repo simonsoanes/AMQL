@@ -180,7 +180,7 @@ public sealed partial class GpuEngine
         }
 
         /// <summary>Whether the head over 9 rows takes no longer than over a block's: <c>AMQL_BLOCK_HEAD_PAD</c> 1 or 0
-        /// says, else the best of three runs of each.</summary>
+        /// says, else the best of eight runs of each.</summary>
         private bool Padded(GpuEngine e)
         {
             if (Environment.GetEnvironmentVariable("AMQL_BLOCK_HEAD_PAD") is { Length: > 0 } set)
@@ -188,23 +188,27 @@ public sealed partial class GpuEngine
                 return set is not "0";
             }
             Check(Native.amqe_memset(e._engine, H, 0, (nuint)((long)HeadRows * Width * 4)), "block head");
-            double Best(int rows)
+            // In turn, since a device just out of idle is still raising its clocks: one timed wholly before the
+            // other would look slower than it is.
+            double padded = double.MaxValue, plain = double.MaxValue;
+            for (int i = 0; i < 12; i++)
             {
-                double best = double.MaxValue;
-                for (int i = 0; i < 4; i++)
+                double a = Time(HeadRows), b = Time(Block - 1);
+                if (i >= 4)
                 {
-                    Check(Native.amqe_sync(e._engine), "block head");
-                    long t = System.Diagnostics.Stopwatch.GetTimestamp();
-                    e.Linear(Head, H, e._hidden, rows, Logits, e._vocab, IntPtr.Zero, n: e._vocab, what: "block head");
-                    Check(Native.amqe_sync(e._engine), "block head");
-                    if (i > 0)   // the first makes scratch
-                    {
-                        best = Math.Min(best, System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds);
-                    }
+                    (padded, plain) = (Math.Min(padded, a), Math.Min(plain, b));
                 }
-                return best;
             }
-            return Best(HeadRows) <= Best(Block - 1);
+            return padded <= plain;
+
+            double Time(int rows)
+            {
+                Check(Native.amqe_sync(e._engine), "block head");
+                long t = System.Diagnostics.Stopwatch.GetTimestamp();
+                e.Linear(Head, H, e._hidden, rows, Logits, e._vocab, IntPtr.Zero, n: e._vocab, what: "block head");
+                Check(Native.amqe_sync(e._engine), "block head");
+                return System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+            }
         }
     }
 
