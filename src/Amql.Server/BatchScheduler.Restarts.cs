@@ -61,12 +61,25 @@ internal sealed partial class BatchScheduler
         });
     }
 
-    /// <summary>Where a read shared with a peer stops: the lower layers' state is the peer's until its last row, so a
-    /// point can only be kept between two such reads. The second point alone is worth the break (most prompts that part
-    /// from a kept one do so just past it).</summary>
-    private int SplitTo(GpuSequence seq, int from, int to, int length) =>
-        RestartAt.Length > 1 && NextRestart(seq, Math.Max(from, RestartAt[0]), length) is var point && point == RestartAt[1] && point < to &&
-        point - from > SplitFrom ? point : to;
+    /// <summary>Where a read shared with a peer stops to keep a point, or 0 to read on: the lower layers' state is the
+    /// peer's until its last row, so a point can only be kept between two such reads. The second point alone is worth the
+    /// break (most prompts that part from a kept one do so just past it).</summary>
+    private int SplitStop(GpuSequence seq, int from, int to, int length) =>
+        RestartAt.Length > 1 && NextRestart(seq, Math.Max(from, RestartAt[0]), length) is var point && point == RestartAt[1]
+            ? SplitStopAt(from, to, point, _engine.PromptChunkRows, SplitFrom) : 0;
+
+    /// <summary>The whole chunk of a read from <paramref name="from"/> that reaches the point, when the rows on both sides
+    /// of it are enough to share (<see cref="SplitRows"/> of at least <paramref name="least"/>); else 0. Rows left over
+    /// that are too few to share would be read by one server alone, which costs far more than the point saves.</summary>
+    internal static int SplitStopAt(int from, int to, int point, int chunk, int least)
+    {
+        int stop = from + (point - from + chunk - 1) / chunk * chunk;
+        least = Math.Max(least, 2 * chunk);
+        return stop - from >= least && SplitRows(stop, to, chunk) >= least ? stop : 0;
+    }
+
+    /// <summary>The rows of a prompt a peer shares: whole chunks, never the last row, whose logits are made here.</summary>
+    internal static int SplitRows(int from, int to, int chunk) => Math.Max(0, to - from - 1) / chunk * chunk;
 
     /// <summary>A copy of a kept sequence at its last restart point the prompt agrees up to, when that is far enough past
     /// <paramref name="mark"/>, where a mark would have it start. The kept one stays for its own conversation. Null: none,

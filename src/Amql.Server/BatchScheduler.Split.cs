@@ -86,8 +86,8 @@ internal sealed partial class BatchScheduler
     private bool ReadSplit(Job job, GpuSequence seq, int[] prompt, int to, List<Job> active)
     {
         int from = seq.Position, chunk = _engine.PromptChunkRows;
-        to = SplitTo(seq, from, to, prompt.Length);   // BatchScheduler.Restarts.cs
-        int end = from + (to - from - 1) / chunk * chunk;
+        int stop = SplitStop(seq, from, to, prompt.Length);   // BatchScheduler.Restarts.cs
+        int end = stop > 0 ? stop : from + SplitRows(from, to, chunk);
         if (job.SplitAsks >= MostSplitAsks || !Splits || end - from < Math.Max(SplitFrom, 2 * chunk) || _peers is not { Any: true } peers || job.Run.Lora is not null ||
             job.Run.Residual is not null || seq.Images is not null || (from > 0 && job.SplitAsks == 0 && seq.MarkedAt != from) ||
             _engine.IsDistributed || _engine.SplitRefusal is not null || PeerKey is not { } key)
@@ -173,9 +173,9 @@ internal sealed partial class BatchScheduler
                 peers.Failed(answer.Peer, $"left a prompt being read together ({lost})", _log);
                 SplitLost++;
                 // Its layers' part of what was read, here: the upper layers' stands.
-                for (int at = from, stop = from + read; at < stop;)
+                for (int at = from, last = from + read; at < last;)
                 {
-                    int n = Math.Min(chunk, stop - at), here = at;
+                    int n = Math.Min(chunk, last - at), here = at;
                     Device(() =>
                     {
                         _engine.ReadLowerAgain(seq, prompt.AsSpan(here, n), layer, here);
@@ -195,8 +195,12 @@ internal sealed partial class BatchScheduler
                 SplitTokens += read;
             }
             double took = Stopwatch.GetElapsedTime(start).TotalSeconds;
-            _log?.Invoke(FormattableString.Invariant($"split: read {read} of {to - from} tokens with {answer.Peer} in {took:F1} s ({read / took:F0} tokens/s; waited {pace.Waited.TotalSeconds:F1} s for it)") +
+            _log?.Invoke(FormattableString.Invariant($"split: read {read} of {(stop > 0 ? stop : to) - from} tokens with {answer.Peer} in {took:F1} s ({read / took:F0} tokens/s; waited {pace.Waited.TotalSeconds:F1} s for it)") +
                 (lost is not null ? "; it was given up and its layers were read here" : seq.Position < end ? "; it had work of its own" : ""));
+            if (seq.Position == stop)
+            {
+                KeepRestart(seq, Math.Max(from, RestartAt[0]), prompt.Length);
+            }
             return true;
         }
         catch (Exception e)

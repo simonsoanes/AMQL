@@ -1195,7 +1195,8 @@ before the change, from a copy, so the kept conversation stays for its own next 
 recurrent state (60 MiB on Qwen4) and costs no reading time. When memory is short, points go before any
 conversation does. In 30 hours of agent traffic these four would have saved 11% of all prompt tokens read
 (replayed from the log, 2026-12-25); a point every 4,096 tokens, 14%. A prompt read on two servers stops once, at the
-second point, to save it. `AMQL_RESTART_POINTS` is another list, comma separated; `0` keeps none. Not on
+second point, to save it, and only when what follows is long enough to be shared as well (about 37,000 tokens for a
+new prompt); a shorter one keeps no points, as stopping would leave its rest to one server. `AMQL_RESTART_POINTS` is another list, comma separated; `0` keeps none. Not on
 distributed or looped models, models with sliding-window layers, or past images that move the rotary positions.
 The log says `read on from a restart point`.
 

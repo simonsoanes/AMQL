@@ -162,6 +162,20 @@ public class RestartPointTests(ITestOutputHelper output)
 
     private static string Words(int n, int salt) => string.Join(" ", Enumerable.Range(0, n).Select(i => $"item {i * 7 + salt} is here."));
 
+    /// <summary>Where a prompt read by two servers stops for a point at 20,480, in chunks of 4,096 and shared from 16,384
+    /// rows on: only where both sides are shared, and at the end of a whole chunk (0: it reads on).</summary>
+    [Theory]
+    [InlineData(0, 29_249, 0)]        // 8.8K would be left for one server
+    [InlineData(0, 36_864, 0)]        // the last row is never shared: 12,288 rows would be
+    [InlineData(0, 36_865, 20_480)]   // 16,384 are
+    [InlineData(0, 42_823, 20_480)]
+    [InlineData(2_963, 42_823, 23_443)]   // chunks from where the reading begins
+    [InlineData(8_192, 60_000, 0)]    // too little before the point
+    public void A_Shared_Read_Stops_Only_Where_Both_Sides_Are_Shared(int from, int to, int stop)
+    {
+        Assert.Equal(stop, BatchScheduler.SplitStopAt(from, to, 20_480, 4_096, 16_384));
+    }
+
     [Theory]
     [InlineData("f32")]
     [InlineData("nvfp4")]

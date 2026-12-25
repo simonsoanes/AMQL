@@ -515,6 +515,78 @@ public sealed class KvPeersServerTests : IDisposable
         }
     }
 
+    /// <summary>A prompt read by two servers stops at a restart point when what follows is shared too: nothing between the
+    /// two reads is read by one server alone, and a rewritten prompt reads on from the point. A shorter one is read in one go.</summary>
+    [Theory]
+    [InlineData("f32")]
+    [InlineData("nvfp4")]
+    public async Task A_Shared_Prompt_Keeps_A_Point_Only_Between_Two_Shared_Reads(string kv)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        GpuEngine.RequestedKvFormat = kv;
+        var was = (BatchScheduler.SplitFrom, BatchScheduler.OneServer, BatchScheduler.RestartAt, BatchScheduler.RestartRoom, BatchScheduler.RestartGain);
+        await using var a = await Start();
+        await using var b = await Start("secret", a.Url);
+        a.Settings.PeerList.Set([b.Url]);
+        int chunk = a.Batch.Engine.PromptChunkRows, point = 2 * chunk;
+        List<ChatMessage> Talk(int first, int last) => [new("system", "Be brief."), new("user", Words(first, 1)), new("assistant", "It is noted."), new("user", Words(30, last))];
+        List<ChatMessage> Rewritten(int first, int last)   // the first message is another from four fifths on
+        {
+            var talk = Talk(first, last);
+            string said = talk[1].Content!;
+            talk[1] = talk[1] with { Content = said[..(said.Length * 4 / 5)] + " changed" };
+            return talk;
+        }
+        int Length(List<ChatMessage> talk) => a.Host.Generator!.EncodePrompt(talk, false).Length;
+        try
+        {
+            (BatchScheduler.SplitFrom, BatchScheduler.OneServer) = (0, false);
+            (BatchScheduler.RestartAt, BatchScheduler.RestartRoom, BatchScheduler.RestartGain) = ([100, point, 100_000], 64, 64);
+            foreach (var node in new[] { a, b })
+            {
+                node.Host.Apply(ModelSettings.Empty.With([KeyValuePair.Create("split_prompts", (JsonNode?)true)]));
+            }
+            using (var http = new HttpClient())   // see A_Peer_With_The_Start_Is_Handed_The_Rest
+            {
+                await http.GetAsync(b.Url + "/health");
+            }
+
+            // (A read is shared up to the last message, about 300 tokens here.) Too little after the point: one read, all the whole chunks, no point.
+            int words = 60;
+            while (Length(Talk(words, 3)) < point + chunk + 400)
+            {
+                words += 5;
+            }
+            Assert.True(Length(Talk(words, 3)) < point + 2 * chunk);
+            Say(a, Talk(words, 3));
+            Assert.Equal((1, 3 * chunk), (a.Batch.SplitReads, a.Batch.SplitTokens));
+            Assert.Equal(0, Say(a, Rewritten(words, 700)).CachedTokens);
+
+            // Enough on both sides: two reads that together are all the whole chunks, and the point between them.
+            while (Length(Talk(words, 3)) < point + 2 * chunk + 400)
+            {
+                words += 5;
+            }
+            var (reads, tokens) = (a.Batch.SplitReads, a.Batch.SplitTokens);
+            var one = Talk(words, 5);
+            var first = Say(a, one);
+            Assert.Equal((2, 4 * chunk), (a.Batch.SplitReads - reads, a.Batch.SplitTokens - tokens));
+            var changed = Rewritten(words, 900);
+            var after = Say(a, changed);
+            Assert.Equal(point, after.CachedTokens);
+            Assert.Equal(0, a.Batch.SplitLost);
+            Assert.Equal(ReadWhole(b, one), first.Tokens);
+            Assert.Equal(ReadWhole(b, changed), after.Tokens);
+        }
+        finally
+        {
+            (BatchScheduler.SplitFrom, BatchScheduler.OneServer, BatchScheduler.RestartAt, BatchScheduler.RestartRoom, BatchScheduler.RestartGain) = was;
+        }
+    }
+
     private static readonly string Session = KvSession.Hash("one"), Other = KvSession.Hash("two");
 
     private static GenerationResult Say(Node node, List<ChatMessage> talk, string? session) =>
