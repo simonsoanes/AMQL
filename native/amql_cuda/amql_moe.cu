@@ -767,6 +767,93 @@ static int launch_moe_group(Engine* e, const int* idx, int rows, int topK, int e
     return ok(cudaGetLastError());
 }
 
+// The same order for a chunk whose rows' bits do not fit a block: every split of the chunk
+// would read the layer's experts again. Pieces of MOE_PIECE rows rank their pairs side by
+// side, the counts are summed over the pieces, and each pair then knows its place.
+constexpr int MOE_PIECE = 1024;
+__device__ __forceinline__ int block_scan_int(int v, int* sm, int* total);
+
+// rank[pair] = the piece's earlier rows with the pair's expert; counts[piece][expert].
+__global__ void __launch_bounds__(256) moe_rank_kernel(const int* idx, int rows, int topK, int experts, int* rank, int* counts)
+{
+    pdl_enter();
+    extern __shared__ int moeSm[];
+    const int r0 = blockIdx.x * MOE_PIECE, n = min(MOE_PIECE, rows - r0), words = MOE_PIECE / 32, pairs = n * topK;
+    unsigned int* bits = reinterpret_cast<unsigned int*>(moeSm);      // [experts x words]
+    unsigned short* before = reinterpret_cast<unsigned short*>(moeSm + experts * words);
+    const int* in = idx + (long long)r0 * topK;
+    for (int i = threadIdx.x; i < experts * words; i += blockDim.x) bits[i] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < pairs; i += blockDim.x)
+    {
+        const int r = i / topK, e = in[i];
+        if (e >= 0) atomicOr(&bits[e * words + (r >> 5)], 1u << (r & 31));
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < experts; e += blockDim.x)
+    {
+        int c = 0;
+        for (int w = 0; w < words; w++) { before[e * words + w] = (unsigned short)c; c += __popc(bits[e * words + w]); }
+        counts[(long long)blockIdx.x * experts + e] = c;
+    }
+    __syncthreads();
+    int* out = rank + (long long)r0 * topK;
+    for (int i = threadIdx.x; i < pairs; i += blockDim.x)
+    {
+        const int r = i / topK, e = in[i], w = r >> 5;
+        out[i] = e < 0 ? -1 : before[e * words + w] + __popc(bits[e * words + w] & ((1u << (r & 31)) - 1u));
+    }
+}
+
+// groups[e] = the expert's pairs; counts[piece][e] becomes the piece's first entry of order.
+__global__ void __launch_bounds__(1024) moe_piece_starts_kernel(int pieces, int experts, int* counts, int* groups)
+{
+    pdl_enter();
+    __shared__ int sm[33];
+    const int per = (experts + blockDim.x - 1) / blockDim.x;
+    const int e0 = min(experts, (int)threadIdx.x * per), e1 = min(experts, e0 + per);
+    int sum = 0;
+    for (int e = e0; e < e1; e++)
+    {
+        int c = 0;
+        for (int p = 0; p < pieces; p++) c += counts[(long long)p * experts + e];
+        groups[e] = c;
+        sum += c;
+    }
+    int all, at = block_scan_int(sum, sm, &all);
+    for (int e = e0; e < e1; e++)
+        for (int p = 0; p < pieces; p++)
+        {
+            int* c = counts + (long long)p * experts + e;
+            const int n = *c;
+            *c = at;
+            at += n;
+        }
+}
+
+__global__ void moe_place_kernel(const int* idx, int pairs, int topK, int experts, const int* rank, const int* starts, int* order)
+{
+    pdl_enter();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs || idx[i] < 0) return;
+    order[starts[(long long)(i / topK / MOE_PIECE) * experts + idx[i]] + rank[i]] = i;
+}
+
+// moe_group_kernel's result with R = 0, any number of rows; scratch: groups past its first
+// `experts` entries. False: not a shape it takes, nothing launched.
+static bool launch_moe_group_pieces(Engine* e, const int* idx, int rows, int topK, int experts, int* order, int* groups)
+{
+    const int pieces = (rows + MOE_PIECE - 1) / MOE_PIECE, pairs = rows * topK;
+    const size_t smem = (size_t)experts * (MOE_PIECE / 32) * (sizeof(int) + sizeof(short));
+    if (smem > 48 * 1024 || (long long)pieces * experts > 2LL * pairs + 2LL * experts) return false;
+    int* rank = groups + experts;
+    int* counts = rank + pairs;
+    launch(moe_rank_kernel, pieces, 256, smem, e->stream, idx, rows, topK, experts, rank, counts);
+    launch(moe_piece_starts_kernel, 1, 1024, 0, e->stream, pieces, experts, counts, groups);
+    launch(moe_place_kernel, (pairs + 255) / 256, 256, 0, e->stream, idx, pairs, topK, experts, (const int*)rank, (const int*)counts, order);
+    return true;
+}
+
 struct MoeGemvArgs
 {
     const void* w; const unsigned char* wScales; const float* rowScale;
@@ -2731,10 +2818,12 @@ __global__ void __launch_bounds__(256) w4a4_glu_quant_kernel(const float* raw, i
 // DENSE: one matrix of n rows (n a multiple of 16) against topK token rows, the
 // token planes' own rows in blocks of 32, R blocks a CTA (blocks, runs and order
 // unused); token rows past topK and weight rows past n are read clamped and not stored.
-template <int R, bool RUNS, bool GATHER, bool DENSE = false>
+// SCATTER: raw is the slots, a row a pair, and each live row goes to its pair's own
+// (moe_scatter_kernel's work, rowScale as there), so the products are never written twice.
+template <int R, bool RUNS, bool GATHER, bool DENSE = false, bool SCATTER = false>
 __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned char* w, const unsigned char* wScales,
     const int* blocks, const int* runs, const int* order, int topK,
-    const unsigned char* aCodes, const unsigned char* aScales, const float* gs, int n, int k, float* raw)
+    const unsigned char* aCodes, const unsigned char* aScales, const float* gs, int n, int k, float* raw, const float* rowScale)
 {
     pdl_enter();
 #if defined(AMQL_FP4_MMA)
@@ -2742,6 +2831,7 @@ __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned ch
     extern __shared__ __align__(128) unsigned char smem[];
     __shared__ int srcRow[L::rows];
     __shared__ float rowG[L::rows];
+    __shared__ int pairOf[SCATTER ? L::rows : 1];   // -1: no pair in that row
     const int n0 = blockIdx.x * W4_N, tid = threadIdx.x;
     const int tokens = topK;   // DENSE: the token rows
     int b0, cnt;
@@ -2762,6 +2852,7 @@ __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned ch
             src = order[start + (rr < live ? rr : 0)] / topK;
         }
         srcRow[tid] = src;
+        if (SCATTER) pairOf[tid] = bi < cnt && rr < blocks[3 * (b0 + bi) + 2] ? order[blocks[3 * (b0 + bi) + 1] + rr] : -1;
         rowG[tid] = gs[src];
     }
     __syncthreads();
@@ -2864,6 +2955,26 @@ __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned ch
             const int row = mt * 16 + group + 8 * h;
             if (DENSE && b0 * MOE_BLOCK + row >= tokens) continue;
             const float g = rowG[row];
+            if (SCATTER)
+            {
+                const int pair = pairOf[row];
+                if (pair < 0) continue;
+                const int c0 = n0 + warp * 16 + 2 * tig;
+                float* o = raw + (long long)pair * n + c0;
+                #pragma unroll
+                for (int t = 0; t < 2; t++)
+                {
+                    float2 v = make_float2(acc[mt][t][2 * h] * g, acc[mt][t][2 * h + 1] * g);
+                    if (rowScale)
+                    {
+                        const float2 rs = *reinterpret_cast<const float2*>(rowScale + (long long)expert * n + c0 + 8 * t);
+                        v.x *= rs.x;
+                        v.y *= rs.y;
+                    }
+                    *reinterpret_cast<float2*>(o + 8 * t) = v;
+                }
+                continue;
+            }
             float* out = raw + ((long long)b0 * MOE_BLOCK + row) * n + n0 + warp * 16 + 2 * tig;
             #pragma unroll
             for (int t = 0; t < 2; t++)
@@ -2874,29 +2985,29 @@ __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned ch
 #endif
 }
 
-template <int R, bool RUNS, bool GATHER, bool DENSE = false>
+template <int R, bool RUNS, bool GATHER, bool DENSE = false, bool SCATTER = false>
 static void launch_w4a4_gemm(Engine* e, dim3 grid, const unsigned char* w, const unsigned char* wScales, const int* blocks,
     const int* runs, const int* order, int topK, const unsigned char* aCodes, const unsigned char* aScales, const float* gs,
-    int n, int k, float* raw)
+    int n, int k, float* raw, const float* rowScale = nullptr)
 {
     static bool set = false;
     if (!set)
     {
-        cudaFuncSetAttribute(w4a4_gemm_kernel<R, RUNS, GATHER, DENSE>, cudaFuncAttributeMaxDynamicSharedMemorySize, W4Layout<R>::smem);
+        cudaFuncSetAttribute(w4a4_gemm_kernel<R, RUNS, GATHER, DENSE, SCATTER>, cudaFuncAttributeMaxDynamicSharedMemorySize, W4Layout<R>::smem);
         set = true;
     }
-    launch(w4a4_gemm_kernel<R, RUNS, GATHER, DENSE>, grid, W4_THREADS, W4Layout<R>::smem, e->stream,
-        w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
+    launch(w4a4_gemm_kernel<R, RUNS, GATHER, DENSE, SCATTER>, grid, W4_THREADS, W4Layout<R>::smem, e->stream,
+        w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw, rowScale);
 }
 
-template <bool GATHER>
+template <bool GATHER, bool SCATTER = false>
 static void w4a4_gemm(Engine* e, int R, const unsigned char* w, const unsigned char* wScales, const int* blocks, int maxBlocks,
     const int* runs, int maxRuns, const int* order, int topK, const unsigned char* aCodes, const unsigned char* aScales,
-    const float* gs, int n, int k, float* raw)
+    const float* gs, int n, int k, float* raw, const float* rowScale = nullptr)
 {
-    if (R == 4) launch_w4a4_gemm<4, true, GATHER>(e, dim3(n / W4_N, maxRuns), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
-    else if (R == 2) launch_w4a4_gemm<2, true, GATHER>(e, dim3(n / W4_N, maxRuns), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
-    else launch_w4a4_gemm<1, false, GATHER>(e, dim3(n / W4_N, maxBlocks), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
+    if (R == 4) launch_w4a4_gemm<4, true, GATHER, false, SCATTER>(e, dim3(n / W4_N, maxRuns), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw, rowScale);
+    else if (R == 2) launch_w4a4_gemm<2, true, GATHER, false, SCATTER>(e, dim3(n / W4_N, maxRuns), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw, rowScale);
+    else launch_w4a4_gemm<1, false, GATHER, false, SCATTER>(e, dim3(n / W4_N, maxBlocks), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw, rowScale);
 }
 
 // Whether a chunk's experts take the W4A4 path: NVFP4 both, K and N in whole stages and
@@ -2996,9 +3107,7 @@ static int moe_experts_w4a4(Engine* e, MoePrompt& m,
     w4a4_gemm<true>(e, R, (const unsigned char*)gateUp, guScales, blk, maxBlocks, runs, maxRuns, order, topK, tc, ts, tg, 2 * inter, hidden, raw);
     launch(w4a4_glu_quant_kernel, (unsigned)((blockRows + 7) / 8), 256, 0, e->stream, (const float*)raw, inter, blk, (int)blockRows,
         guRowScale, 2 * inter, paired, act, gateCap, upCap, gc, gsc, gg);
-    w4a4_gemm<false>(e, R, (const unsigned char*)down, dScales, blk, maxBlocks, runs, maxRuns, order, topK, gc, gsc, gg, hidden, inter, raw);
-    const dim3 grid(maxBlocks, MOE_BLOCK);
-    launch(moe_scatter_kernel, grid, 256, 0, e->stream, (const float*)raw, hidden, order, blk, dRowScale, slots);
+    w4a4_gemm<false, true>(e, R, (const unsigned char*)down, dScales, blk, maxBlocks, runs, maxRuns, order, topK, gc, gsc, gg, hidden, inter, slots, dRowScale);
     return ok(cudaGetLastError());
 }
 
@@ -3021,13 +3130,14 @@ static int moe_experts_prompt_device(Engine* e, MoePrompt& m,
     const int rCap = moe_ws_off() ? 1 : (long long)pairs > 2LL * MOE_BLOCK * experts ? 4 : 2;
     const size_t rowsAll = (size_t)maxBlocks * MOE_BLOCK;
     const size_t inCols = hidden > inter ? hidden : inter, outCols = hidden > 2 * inter ? hidden : 2 * inter;
-    auto* raw = (float*)m.get(1, rowsAll * outCols * sizeof(float));
+    const bool w4 = w4a4_takes(e, guType, dType, gateUp, guScales, down, dScales, hidden, inter, pairs / topK);
+    auto* raw = (float*)m.get(1, rowsAll * (w4 ? 2 * inter : outCols) * sizeof(float));   // w4: down writes the slots
     auto* plan = (int*)m.get(3, (size_t)(3 * maxBlocks + 2 * maxRuns) * sizeof(int));
     if (!raw || !plan) return -2;
     int* blk = plan;
     int* runs = plan + 3 * maxBlocks;
     launch(moe_plan_kernel, 1, 1024, 0, e->stream, counts, experts, rCap, maxBlocks, maxRuns, blk, runs);
-    if (w4a4_takes(e, guType, dType, gateUp, guScales, down, dScales, hidden, inter, pairs / topK))
+    if (w4)
         return moe_experts_w4a4(e, m, gateUp, guScales, guRowScale, down, dScales, dRowScale, hidden, inter, act, x, ldx, topK, pairs,
             order, blk, maxBlocks, runs, maxRuns, rCap, raw, slots, paired, gateCap, upCap);
     auto* xb = (__nv_bfloat16*)m.get(0, rowsAll * inCols * sizeof(__nv_bfloat16));
@@ -3305,8 +3415,11 @@ static int moe_experts(Engine* e,
     if (rows >= from && !e->prefillF32 && experts <= 4096 && guType != 1 && dType != 1 && hidden % 8 == 0 && inter % 8 == 0)
     {
         // A chunk longer than one grouping holds runs as pieces of rows, each its own pass.
+        // At four bits both sides the pieces are grouped as one, which reads the experts once.
         const int most = moe_group_rows(experts);
-        if (rows > most)
+        const bool whole = rows > most && w4a4_takes(e, guType, dType, gateUp, guScales, down, dScales, hidden, inter, rows) &&
+            moe_device_plan_on() && launch_moe_group_pieces(e, idx, rows, topK, experts, order, groups);
+        if (rows > most && !whole)
         {
             const int pieces = (rows + most - 1) / most, step = (rows + pieces - 1) / pieces;
             for (int r0 = 0; r0 < rows; r0 += step)
@@ -3320,7 +3433,7 @@ static int moe_experts(Engine* e,
             }
             return 0;
         }
-        int rc = launch_moe_group(e, idx, rows, topK, experts, 0, 0, order, groups);
+        int rc = whole ? ok(cudaGetLastError()) : launch_moe_group(e, idx, rows, topK, experts, 0, 0, order, groups);
         if (!rc) rc = zero();
         if (rc) return rc;
         return moe_experts_prompt(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,

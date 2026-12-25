@@ -65,6 +65,9 @@ public class MoeW4a4Tests(ITestOutputHelper output)
     [InlineData(64, 1100, false, Kind.RowScaled)]
     [InlineData(64, 1100, false, Kind.Paired)]
     [InlineData(64, 1100, true, Kind.Range)]
+    [InlineData(256, 2500, false, Kind.Plain)]      // more rows than one grouping kernel holds
+    [InlineData(256, 2500, true, Kind.RowScaled)]
+    [InlineData(256, 2500, true, Kind.Range)]
     public void W4a4_Matches_Its_Host_Emulation(int experts, int rows, bool skewed, Kind kind)
     {
         CudaShim.Reset();

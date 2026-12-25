@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B: a plan for faster prompts, then faster decode
 
 Status, 2026-12-22: changes 1-5 and the router are built, on by default and measured ([below](#built)).
-The decode work is built too ([below](#decode)). 6 and 7 are design; their savings are estimates.
+The decode work is built too ([below](#decode)). 2026-12-25: 6 is built, and 7's experts are faster
+([below](#gated-deltanet-and-4-bit-experts-2026-12-25)).
 Companion to [nvfp4-moe-perf.md](nvfp4-moe-perf.md) (what has been tried) and
 [gpu-performance.md](gpu-performance.md) (how the engine works).
 
@@ -81,6 +82,33 @@ The skip changes no bits. The others round differently, not more.
 
 Launches of the same build differ by up to 14% (8,200 to 9,380 tok/s), so only arms alternated inside one
 process can show effects of this size: `Prefill_Switches_Alternated_On_A_Real_Container`.
+
+### Gated DeltaNet and 4-bit experts, 2026-12-25
+
+With experts and dense products at 4 bits both sides (`prompt_precision: all`) and 4,096-row chunks, as the
+DGX nodes run. Kernels timed alone, one layer, 4,096 rows, synthetic input:
+
+| Part | DGX (GB10) | RTX 5090 |
+|---|---|---|
+| Gated DeltaNet recurrence | 11.4 to **5.0 ms** | 1.85 to **1.19 ms** |
+| Experts and their join | 14.9 to **6.9 ms** | not timed alone |
+
+16,384 tokens of the real model on the 5090, whole prompts in one process: 1,061 to **830 ms**, 15,446 to
+**19,744 tok/s** (+28%). The DGX figure for a whole prompt is still to be measured; the kernel times
+suggest about 500 ms off a chunk of about 1.6 s.
+
+- **Gated DeltaNet** (`amql_gdn.cu`, from 64 rows): convolution, norms and gates in one pass, then the
+  recurrence with its state held in registers and shared memory. Output is as far from the old paths as they
+  are from each other (1.5e-6). `AMQE_GDN_PROMPT=0` restores the old path.
+- **A chunk's rows are sorted by expert in one go.** The sort held at most 1,568 rows for 256 experts, so
+  a 4,096-row chunk ran as three, and each read the layer's ~450 MB of expert weights again. Now pieces of
+  1,024 rows are ranked side by side and joined. Same order, same bits. 10.9 to 5.6 ms on the DGX.
+- **The down product writes each row to its own slot**, not to a buffer that a second launch copies. Same
+  bits. 14.0 to 10.9 ms on the DGX.
+- The expert changes have no switch of their own: the model setting `prompt_precision` returns prompts to
+  the 16-bit path, which they do not touch.
+
+The gate (KL from f32 over 2,560 positions) with the new recurrence: 0.0395, against 0.0409 without it.
 
 ## Where a chunk's time goes
 
@@ -303,6 +331,7 @@ lossless, and it is where the tensor-core experts (`AMQE_MOE_TC`) failed.
 | Union attention at 64-row tiles through cuBLAS | no faster than the mask |
 | Tensor-core experts for decode | verify 8.0 against 8.06 ms, and not lossless |
 | 8-bit gated residual | no faster than BF16 (see Decode) |
+| Gated residual in two passes, the norm folded into the down product | no faster on the DGX (3.64 against 3.65 ms at 4,096 rows): storing the residual costs 1.2 ms either way. Reading all four streams side by side was 2.8 times slower |
 | Shrinking the dense cache to afford bigger chunks | loses more than it gains |
 
 ## How each change is accepted
