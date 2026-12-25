@@ -1,8 +1,9 @@
-// One model of the server: its settings, adapters, dynamic adapters and the weights trained into it here.
+// One model of the server: its settings, adapters, dynamic adapters, the weights trained into it here, and what its container holds.
 import { h, tabs, state, problem } from '../lib.js';
 import { settingsView } from '../settings.js';
 import { adaptersView, dynamicView } from '../adapters.js';
 import { trainedView } from '../trained.js';
+import { explorerView } from '../explorer.js';
 
 export default async function (root, { server, signal, query }) {
   const id = query.get('id');
@@ -19,6 +20,7 @@ export default async function (root, { server, signal, query }) {
     ['Adapters', pane => adaptersView(pane, server, id, ctx)],
     ['Dynamic adapters', pane => dynamicView(pane, server, id, ctx)],
     ['Trained', pane => trainedView(pane, server, id, ctx)],
+    ['Explorer', pane => explorerView(pane, server, '/amql/models/' + encodeURIComponent(id) + '/explore', ctx)],
   ];
   if (!entries.length) { root.append(h('p', { class: 'muted' }, 'A micromodel has its own page.')); return; }
   const names = entries.map(e => e[0].toLowerCase().replace(/\s+/g, '-'));

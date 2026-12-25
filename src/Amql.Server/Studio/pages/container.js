@@ -2,6 +2,7 @@
 // adapters into it (docs/server.md, "Folding adapters into the container", "Keeping an old version").
 import { h, tabs, table, bytes, num, message, confirm, problem, update, poll } from '../lib.js';
 import { settingsView } from '../settings.js';
+import { explorerView } from '../explorer.js';
 
 const at = n => '/amql/containers/' + encodeURIComponent(n);
 
@@ -26,6 +27,7 @@ export default async function (root, { server, signal, query }) {
     ['Settings', pane => settingsView(pane, server, at(name), { signal })],
     ['Versions', pane => versions(pane, server, name, signal)],
     ['Fold adapters', pane => fold(pane, server, name, signal)],
+    ['Explorer', pane => explorerView(pane, server, at(name) + '/explore', { signal })],
   ];
   const names = entries.map(e => e[0].toLowerCase().replace(/\s+/g, '-'));
   const t = tabs(entries, Math.max(0, names.indexOf(query.get('tab'))), i => history.replaceState(null, '', `#container?name=${encodeURIComponent(name)}&tab=${names[i]}`));
