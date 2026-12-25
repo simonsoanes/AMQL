@@ -175,7 +175,7 @@ async function persona(pane, server, signal) {
   const dataRow = h('div', { class: 'form' }, field('pe', 'data', 'Data', data, 'Flag\'s rows: JSONL, or a dataset streamed by the server.'));
   const shape = () => { specRow.hidden = command.value === 'profile'; dataRow.hidden = command.value !== 'flag'; if (!named) name.value = newName(container.value, command.value); };
   command.addEventListener('change', shape); container.addEventListener('change', shape);
-  pane.append(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'The persona commands that run on a server. Extract, Generate and Check run in the desktop app, and so does training with a persona held.'),
+  pane.append(h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'The persona commands that run on a server. Extract, Generate and Check run in the desktop app; training with a persona held is on the Train page.'),
     h('div', { class: 'form' }, field('pe', 'cmd', 'Command', command), field('pe', 'c', 'Model', container), field('pe', 'name', 'Run name', name)), h('div', { class: 'gap-top' }, specRow, dataRow),
     h('div', { class: 'form gap-top' }, field('pe', 'judge', 'Judge', judge, 'A server the run asks to judge replies; its host must be one the server\'s --judge-hosts allows. Empty: none.'),
       field('pe', 'jk', 'Judge key', judgeKey, 'Sent with the start, reaches the run alone, and is kept nowhere.'), field('pe', 'args', 'Arguments', args, 'The options the server allows for the command.')),

@@ -60,7 +60,9 @@ A run's devices are not kept by the server, so Resume sends those this browser s
 kept dataset token; a run started elsewhere resumes on one device. A pipeline this browser started is kept on it without
 its keys or tokens, so **Run the rest again** can hand over the steps that never started, as the desktop hands its
 remaining stages over again: the keys come from the Server list, the tokens from what the browser keeps, and a classifier
-key is asked for again. A step whose run started and did not finish is resumed from its run's page first.
+key is asked for again. A step whose run started and did not finish is resumed from its run's page first; one
+whose run then finished outside the pipeline was not baked by it, so the steps after it are built again below (unless it
+was to make nothing). Each step's nodes are kept under its run, so its Resume sends them.
 
 Tests: `StudioRoutesTests` (files, policy, origins, nodes, stream, history). Every page was used in a browser against
 `amql-server --cpu` with a tiny model: normal use, a refusal, a wrong key, no key, a server that is not there, at 375

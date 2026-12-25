@@ -78,7 +78,14 @@ export function outputFollower(server, path) {
  */
 const nodesSlot = (server, run) => `amql.nodes.${server.base || 'self'}.${run}`;
 export const keepNodes = (server, run, tp) => { try { if (tp) localStorage.setItem(nodesSlot(server, run), JSON.stringify(tp)); else localStorage.removeItem(nodesSlot(server, run)); } catch { /* storage full or off */ } };
-export const keptNodes = (server, run) => { try { return JSON.parse(localStorage.getItem(nodesSlot(server, run)) ?? 'null'); } catch { return null; } };
+export const keptNodes = (server, run) => {
+  try {
+    const kept = JSON.parse(localStorage.getItem(nodesSlot(server, run)) ?? 'null');
+    if (kept) return kept;
+    const older = JSON.parse(localStorage.getItem(`amql.tp.${server.base || 'self'}.${run}`) ?? 'null');   // kept as a bare tp by an earlier build
+    return older ? { tp: older } : null;
+  } catch { return null; }
+};
 
 const listOf = t => t.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
 
@@ -112,7 +119,7 @@ export function nodesFields(pre) {
   function body() {
     const local = listOf(devices.value), nodes = listOf(partners.value), caps = listOf(capacities.value);
     if (!local.length && !nodes.length) return {};
-    const capacitiesOf = caps.length ? caps.map(c => { const n = Number(c); if (!Number.isFinite(n) || n < 0) throw new ApiError(400, `Capacity ${c} is not a number.`); return n; }) : undefined;
+    const capacitiesOf = caps.length ? caps.map(c => { const n = Number(c); if (!Number.isFinite(n) || n < 0) throw new ApiError(400, `Capacity ${c} is not a number.`); if (split.value === 'tp' && n === 0) throw new ApiError(400, 'A capacity is above 0.'); return n; }) : undefined;
     if (split.value === 'tp') return { tp: { local, nodes, capacities: capacitiesOf } };
     const dp = { local, nodes, capacities: capacitiesOf };
     const k = every.value.trim();
@@ -147,7 +154,15 @@ export function specFolder(id) {
     note.textContent = !chosen ? 'None: no persona is held.' : s.length === 1 ? `${chosen.files.length} files; the spec is ${s[0].path}.` : s.length ? 'More than one *.persona.json at its top: choose a folder with one.' : 'No *.persona.json at its top.';
   });
   const el = h('div', null, input, note);
-  return { el, chosen: () => chosen, problem: () => chosen && specs().length !== 1 ? 'The persona folder needs exactly one *.persona.json at its top.' : null, clear: () => { input.value = ''; chosen = null; note.textContent = 'None: no persona is held.'; } };
+  // The server takes a path of letters, digits, ".", "_" and "-" segments, at most six deep (TrainingRoutes.InputPath).
+  const badPath = () => chosen?.files.find(f => { const parts = f.path.split('/'); return parts.length > 6 || parts.some(x => !/^[A-Za-z0-9._-]+$/.test(x) || x === '.' || x === '..'); });
+  const problem = () => {
+    if (!chosen) return null;
+    if (specs().length !== 1) return 'The persona folder needs exactly one *.persona.json at its top.';
+    const bad = badPath();
+    return bad ? `The persona folder holds ${bad.path}: the server takes names of letters, digits, ".", "_" and "-", at most six folders deep. Take it out, or choose a folder with the spec and the files it names only.` : null;
+  };
+  return { el, chosen: () => chosen, problem, clear: () => { input.value = ''; chosen = null; note.textContent = 'None: no persona is held.'; } };
 }
 
 /**

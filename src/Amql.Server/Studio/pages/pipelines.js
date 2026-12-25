@@ -3,14 +3,24 @@
 // a step names its server, its run there, how to start it and what to make of it. The keys of the servers the steps
 // train on go in the request and stay in the orchestrating server's memory; this page keeps none of them.
 import { h, poll, update, table, num, ago, message, confirm, problem, dialog } from '../lib.js';
-import { runState, runLink, nameProblem, runAt, nodesFields } from '../training.js';
+import { runState, runLink, nameProblem, runAt, nodesFields, keepNodes } from '../training.js';
 
 const at = n => '/amql/pipelines/' + encodeURIComponent(n);
 
 // A pipeline this browser started is kept here without its secrets (servers' keys, the dataset token, classifier keys),
 // so the rest of it can be handed over again after it stops, as the desktop hands its remaining stages over again.
 const keptSlot = (server, n) => `amql.pipeline.${server.base || 'self'}.${n}`;
-const keepPipeline = (server, n, steps) => { try { localStorage.setItem(keptSlot(server, n), JSON.stringify(steps.map(withoutSecrets))); } catch { /* storage full or off */ } };
+const keepKept = (server, n, kept) => { try { localStorage.setItem(keptSlot(server, n), JSON.stringify(kept)); } catch { /* storage full or off */ } };
+const forgetPipeline = (server, n) => { try { localStorage.removeItem(keptSlot(server, n)); } catch { /* storage off */ } };
+// Each step's nodes are kept under its run on its server too, so Resume on the run's page sends them again, as the
+// desktop writes a handed-over stage's tp or dp into the run's link.
+function keepPipeline(server, servers, n, steps, kept = steps.map(withoutSecrets)) {
+  keepKept(server, n, kept);
+  for (const st of steps) {
+    const there = servers.find(x => sameServer(x, st.url));
+    if (there && (st.start.tp || st.start.dp)) keepNodes(there, st.run, st.start.tp ? { tp: st.start.tp } : { dp: st.start.dp });
+  }
+}
 const keptPipeline = (server, n) => { try { return JSON.parse(localStorage.getItem(keptSlot(server, n)) ?? 'null'); } catch { return null; } };
 function withoutSecrets(step) {
   const { key, ...rest } = step, start = { ...step.start };
@@ -42,7 +52,7 @@ export default async function (root, { server, servers, signal }) {
         going(p.state) && p.state !== 'pausing' ? button('Pause', () => act('Asking it to pause…', 'POST', at(p.name) + '/pause', 'The step going is followed to its end and baked; no more start.')) : '',
         going(p.state) ? button('Stop…', async () => { if (await confirm(`Stop the pipeline ${p.name} on ${server.label}? The run going is stopped at its server without saving, and no more start.`, 'Stop')) act('Stopping…', 'POST', at(p.name) + '/stop', 'Stopped.'); }, 'danger') : '',
         !going(p.state) && p.state !== 'finished' ? button('Run the rest again…', () => again(p)) : '',
-        !going(p.state) ? button('Delete…', async () => { if (await confirm(`Forget the pipeline ${p.name} on ${server.label}? Its runs and models are kept.`, 'Delete')) act('Deleting…', 'DELETE', at(p.name), 'Deleted.'); }, 'danger') : '')),
+        !going(p.state) ? button('Delete…', async () => { if (await confirm(`Forget the pipeline ${p.name} on ${server.label}? Its runs and models are kept.`, 'Delete')) { const r = await act('Deleting…', 'DELETE', at(p.name), 'Deleted.'); if (r !== undefined) forgetPipeline(server, p.name); } }, 'danger') : '')),
       p.message ? h('p', { class: p.state === 'failed' ? 'bad small' : 'muted small' }, p.message) : '',
       table(['Step', 'Run', 'Server', 'State', 'Progress', 'Made', 'Ended'], (p.steps ?? []).map(s => {
         const here = sameServer(server, s.url);
@@ -50,34 +60,49 @@ export default async function (root, { server, servers, signal }) {
           h('div', null, runState(s.state), s.message ? h('div', { class: 'muted small wrap' }, s.message) : ''), s.totalSteps ? `step ${num(s.step)} of ${num(s.totalSteps)}` : s.step ? `step ${num(s.step)}` : '–', s.model ?? '–', s.ended ? ago(s.ended) : '–'];
       }), 'No steps.'), h('p', { class: 'muted small' }, `Started ${ago(p.created)}, last changed ${ago(p.updated)}.`));
   }
-  // The steps that never started, handed over again as a new pipeline with the keys and secrets asked for again. A step
-  // whose run started and ended (paused, stopped, failed) is resumed from its run's page, as the desktop resumes it from
-  // its stage; one that failed before its run started goes again if its run still waits to be started.
+  // The steps whose runs never started, handed over again as a new pipeline, with the keys and secrets put back or asked
+  // for again. A step whose run started and did not finish is resumed from its run's page, as the desktop resumes it
+  // from its stage; one that finished outside the pipeline was not baked by it, so the steps after it are not started
+  // on a model it may not have made (the desktop marks such a stage failed and blocks the stages that read its model).
   async function again(p) {
     const kept = keptPipeline(server, p.name);
     if (!kept) return said.say(`This browser did not start ${p.name}, so it does not hold its steps (keys and tokens are kept nowhere): build the rest below.`, true);
     const byId = new Map((p.steps ?? []).map(s => [s.id, s])), rest = [], skipped = [];
+    const named = k => k.title || 'Step ' + k.id;
     for (const k of kept) {
-      const s = byId.get(k.id), there = servers.find(x => sameServer(x, k.url));
-      if (!s || s.state === 'done') continue;
-      if (s.state !== 'waiting') {
-        const run = there ? await there.get(runAt('training', k.run), { signal }).catch(() => null) : null;
-        // Finished since, from its run's page: done outside the pipeline (baked there, if at all), so it is left out.
-        if (run?.state === 'finished') { skipped.push(`${k.title || k.id} (${k.run} finished outside the pipeline: bake it from its run's page if that is not done)`); continue; }
-        if (run?.state !== 'new') return said.say(`${s.title || 'Step ' + s.id}: its run ${k.run} has started and not finished (${run?.state ?? s.state}): resume it from its run's page, then run the rest again${there ? '' : ` (${host(k.url)} is not in the Server list)`}.`, true);
-      }
-      if (!there) return said.say(`${s.title || 'Step ' + s.id} trains on ${host(k.url)}, which is not in the Server list: add it with --studio-origins, or build the rest below.`, true);
-      rest.push({ k, there });
+      const s = byId.get(k.id);
+      if (!s || s.run !== k.run || !sameUrl(s.url, k.url)) return said.say(`The steps this browser kept for ${p.name} are not the ones ${server.label} has (another start of that name?): build the rest below.`, true);
+      if (s.state === 'done') continue;
+      const there = servers.find(x => sameServer(x, k.url));
+      if (!there) return said.say(`${named(k)} trains on ${host(k.url)}, which is not in the Server list: add it with --studio-origins, or build the rest below.`, true);
+      if (!there.key && there.config?.needs_key) return said.say(`${named(k)} trains on ${there.label}, which needs its key: set it from the Server list first.`, true);
+      let run;
+      try { run = await there.get(runAt('training', k.run), { signal }); } catch (e) { if (signal.aborted) return; return said.say(`${named(k)}: its run ${k.run} on ${there.label} could not be read: ${e.message}`, true); }
+      if (run.state === 'new') { rest.push({ k, there }); continue; }
+      if (run.state === 'finished' && k.result === 'none') { skipped.push(`${named(k)} (${k.run} finished outside the pipeline; it made nothing for the steps after it)`); continue; }
+      if (run.state === 'finished') return said.say(`${named(k)}: its run ${k.run} has finished outside the pipeline, which did not bake it. Bake and commit it from its run's page, then build the steps after it below.`, true);
+      if (['running', 'starting', 'pausing', 'stopping'].includes(run.state)) return said.say(`${named(k)}: its run ${k.run} is still going (${run.state}): wait for it to end.`, true);
+      return said.say(`${named(k)}: its run ${k.run} has started and not finished (${run.state}): resume it from its run's page, then run the rest again.`, true);
     }
     if (!rest.length) return said.say(`${p.name} has no step left to run.`, true);
+    let taken;
+    try { taken = new Set(((await server.get('/amql/pipelines', { signal })).pipelines ?? []).map(x => x.name)); } catch (e) { if (signal.aborted) return; return said.say(e.message, true); }
+    const stem = (p.name.replace(/-rest\d*$/, '') + '-rest').slice(0, 60);
+    let proposed = stem;
+    for (let i = 2; taken.has(proposed); i++) proposed = stem + i;
     const answer = await dialog(close => {
-      const keys = rest.map(({ k }) => k.classifierKey ? h('input', { type: 'password', autocomplete: 'off', 'aria-label': `Classifier key for ${k.title || k.id}` }) : null);
-      const n = h('input', { id: 'pl-again', autocomplete: 'off', value: (p.name.replace(/-rest\d*$/, '') + '-rest').slice(0, 64) });
-      const lines = rest.map(({ k, there }, i) => h('li', null, `${k.title || k.id}: ${k.run} on ${there.label}`, k.token && !there.hfToken ? h('span', { class: 'bad small' }, ` (it read a dataset with a token: set one for ${there.label} first)`) : '',
+      const keys = rest.map(({ k }) => k.classifierKey ? h('input', { type: 'password', autocomplete: 'off', required: true, 'aria-label': `Classifier key for ${named(k)}` }) : null);
+      const n = h('input', { id: 'pl-again', autocomplete: 'off', value: proposed }), why = h('div', { class: 'help', role: 'status' });
+      const lines = rest.map(({ k, there }, i) => h('li', null, `${named(k)}: ${k.run} on ${there.label}`, k.token && !there.hfToken ? h('span', { class: 'bad small' }, ` (it read a dataset with a token: set one for ${there.label} first)`) : '',
         keys[i] ? h('div', { class: 'row' }, h('span', { class: 'small' }, 'Classifier key'), keys[i]) : ''));
-      return h('form', { onsubmit: e => { e.preventDefault(); if (nameProblem(n.value.trim())) return n.focus(); close({ name: n.value.trim(), keys: keys.map(x => x?.value ?? '') }); } },
+      return h('form', { onsubmit: e => {
+        e.preventDefault();
+        const name = n.value.trim(), bad = nameProblem(name);
+        if (bad || taken.has(name)) { why.textContent = bad ? bad.replace("A run's name", "A pipeline's name") : `${server.label} has a pipeline named ${name}: choose another name.`; return n.focus(); }
+        close({ name, keys: keys.map(x => x?.value ?? '') });
+      } },
         h('h2', null, `Run the rest of ${p.name} again`), h('ol', { class: 'files' }, lines), skipped.length ? h('p', { class: 'muted small' }, 'Left out: ' + skipped.join('; ') + '.') : '',
-        h('div', { class: 'form' }, h('label', { for: 'pl-again' }, 'New pipeline\'s name'), n),
+        h('div', { class: 'form' }, h('label', { for: 'pl-again' }, 'New pipeline\'s name'), n, why),
         h('p', { class: 'muted small' }, `On ${server.label}. The keys of these servers, and the dataset tokens this browser keeps for them, go with the request and stay in ${server.label}'s memory only.`),
         h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => close(null) }, 'Cancel'), h('button', { class: 'primary' }, 'Hand them over')));
     });
@@ -89,7 +114,8 @@ export default async function (root, { server, servers, signal }) {
       return { ...step, key: there.key ?? undefined, start };
     });
     const r = await said.run('Handing them over…', () => server.call('PUT', at(answer.name), { steps }, { signal }), q => `${q.name} started (${q.state}).`);
-    if (r) { keepPipeline(server, answer.name, steps); list._shown = null; refresh(); }
+    // The kept copy keeps the steps' own needs (a token, a classifier key), whether or not this hand-over had them.
+    if (r) { keepPipeline(server, servers, answer.name, steps, steps.map((st, i) => ({ ...withoutSecrets(st), token: rest[i].k.token, classifierKey: rest[i].k.classifierKey }))); list._shown = null; refresh(); }
   }
 
   await poll(signal, 3000, refresh);
@@ -98,6 +124,7 @@ export default async function (root, { server, servers, signal }) {
 const host = url => { try { return new URL(url).host; } catch { return url ?? '–'; } };
 const addressOf = s => s.base || location.origin;
 const sameServer = (server, url) => { try { return new URL(url).origin === new URL(addressOf(server)).origin; } catch { return false; } };
+const sameUrl = (a, b) => { try { return new URL(a).origin === new URL(b).origin; } catch { return a === b; } };
 
 // ── building one ────────────────────────────────────────────────────────────
 
@@ -184,7 +211,7 @@ function build(server, servers, signal) {
     go.disabled = true;
     const r = await said.run('Starting…', () => server.call('PUT', at(n), { steps: list }, { signal }), p => `Started (${p.state}).`);
     go.disabled = !can;
-    if (r) { keepPipeline(server, n, list); for (const row of rows) row.clearSecrets(); rows.length = 0; draw(); name.value = ''; }
+    if (r) { keepPipeline(server, servers, n, list); for (const row of rows) row.clearSecrets(); rows.length = 0; draw(); name.value = ''; }
   });
   draw();
   return h('div', { class: 'card' }, h('h2', null, 'Build one'),

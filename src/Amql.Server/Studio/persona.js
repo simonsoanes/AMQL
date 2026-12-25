@@ -28,7 +28,7 @@ function profileView(p) {
   const m = p.model ?? {}, a = p.assistant ?? {}, j = p.judge ?? {};
   const out = [h('div', { class: 'tiles' }, tile('Model', h('span', { class: 'wrap' }, m.name ?? '–'), m.patch ? h('span', { class: 'wrap' }, 'with ' + m.patch) : null),
     tile('Judge', h('span', { class: 'wrap' }, j.model ?? '–'), j.selfAgreement != null ? `agrees with itself ${n(j.selfAgreement * 100, 0)}%` : null),
-    tile('Traits', num((p.traits ?? []).length)), p.artefacts ? tile('Artefacts', `${p.artefacts.set ?? '–'} v${p.artefacts.version ?? '–'}`) : '')];
+    tile('Traits', num((p.traits ?? []).length)), p.artefacts ? tile('Artefacts', p.artefacts.set ?? '–') : '')];
   out.push(table(['Trait', 'Sense', 'Status', 'Judged score', 'Coherence', 'Position (u)', '#Tap', 'Held-out AUC'], (p.traits ?? []).map(t => {
     const b = t.behaviour ?? {}, act = t.activation ?? {};
     return [h('b', null, t.name ?? '–'), t.sense ?? '–', h('span', { class: t.status === 'agree' ? 'good' : t.status ? 'warn' : '' }, t.status ?? '–'),
