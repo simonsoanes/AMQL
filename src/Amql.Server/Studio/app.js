@@ -3,7 +3,7 @@ import { h, Server, askKey, problem } from './lib.js';
 
 // The navigation, in groups; then the pages reached from others (a model, a container), which it does not list.
 const groups = [
-  ['Servers', [['dashboard', 'Dashboard'], ['monitor', 'Monitor'], ['cluster', 'Cluster']]],
+  ['Servers', [['dashboard', 'Dashboard'], ['monitor', 'Monitor'], ['cluster', 'Cluster'], ['server', 'Server']]],
   ['Models', [['models', 'Models'], ['store', 'Store'], ['micro', 'Micromodels'], ['playground', 'Playground']]],
 ];
 const inner = [['model', 'Model'], ['container', 'Container']];
