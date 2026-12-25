@@ -1019,6 +1019,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         foreach (var ptr in seq.K.Concat(seq.V).Concat(seq.State).Concat(seq.Conv).Concat(seq.MarkState ?? []).Concat(seq.MarkConv ?? [])
                      .Concat(seq.Earlier?.Buffers() ?? [])
+                     .Concat((seq.Restarts ?? []).SelectMany(p => p.Buffers()))
                      .Concat(seq.SnapState ?? []).Concat(seq.SnapConv ?? [])
                      .Concat(seq.NgramTok).Concat(seq.NgramConv)
                      .Concat(seq.MarkNgramTok ?? []).Concat(seq.MarkNgramConv ?? [])
@@ -1058,6 +1059,7 @@ public sealed partial class GpuEngine : IDisposable
         seq.WinBase = 0;
         seq.MarkWinRows = 0;
         seq.Earlier?.Forget();
+        ForgetRestartsPast(seq, 0);
         UploadWinPos(seq, 0);
         if (seq.MtpPos != IntPtr.Zero)
         {
@@ -1266,6 +1268,10 @@ public sealed partial class GpuEngine : IDisposable
         UploadWinPos(seq, seq.MarkedAt);
         Check(Native.amqe_sync(_engine), "rewind");
         seq.Position = seq.MarkedAt;
+        if (!keepLater)
+        {
+            ForgetRestartsPast(seq, seq.Position);
+        }
         if (_shard is not null)
         {
             Mirror(TpCallKind.Rewind, seq, earlier ? 1 : 0, keepLater ? 1 : 0);
@@ -1740,7 +1746,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             bytes += _hidden * 4L;   // the hidden state a drafter that reads the caches drafts from
         }
-        return bytes + IndexDeviceBytes(seq) + PackedBytes(seq);
+        return bytes + IndexDeviceBytes(seq) + PackedBytes(seq) + RestartBytes(seq);
     }
 
     // A saved mark's header: its position, whether the drafter kept up, the exact rows.
@@ -6093,10 +6099,18 @@ public sealed class GpuSequence
 
     internal EarlierMark? Earlier;
 
+    // States saved at other places of the prompt (GpuEngine.Restarts.cs); a slot no longer valid stands at -1.
+    internal List<EarlierMark>? Restarts;
+
+    /// <summary>The positions of the sequence's restart points (<see cref="GpuEngine.KeepRestart"/>).</summary>
+    public IEnumerable<int> RestartPoints => (Restarts ?? []).Where(p => p.At > 0).Select(p => p.At);
+
     /// <summary>The last mark and the one beside it, exchanged: the engine's code works on the last one.</summary>
-    internal void SwapMarks()
+    internal void SwapMarks() => SwapMarks(Earlier ??= new EarlierMark());
+
+    /// <summary>The last mark and the one in a slot, exchanged.</summary>
+    internal void SwapMarks(EarlierMark e)
     {
-        var e = Earlier ??= new EarlierMark();
         (MarkedAt, e.At) = (e.At, MarkedAt);
         (MarkState, e.State) = (e.State, MarkState);
         (MarkConv, e.Conv) = (e.Conv, MarkConv);

@@ -1182,6 +1182,17 @@ carries on bit for bit as the one saved, drafter included (`KvPagingTests`).
 
 The log (stderr) names each page-out, restore, expiry and release.
 
+**Restart points.** Besides the marks at its newest message, a kept conversation holds its state at up to four
+places of the prompt: 4,096, 20,480, 49,152 and 98,304 tokens. A client that rewrites part of the history sends a
+prompt that agrees with the kept one for a long way but not up to a mark; it is now read on from the last point
+before the change, from a copy, so the kept conversation stays for its own next turn. A point is a copy of the
+recurrent state (60 MiB on Qwen4) and costs no reading time. When memory is short, points go before any
+conversation does. In 30 hours of agent traffic these four would have saved 11% of all prompt tokens read
+(replayed from the log, 2026-12-25); a point every 4,096 tokens, 14%. A prompt read on two servers stops once, at the
+second point, to save it. `AMQL_RESTART_POINTS` is another list, comma separated; `0` keeps none. Not on
+distributed or looped models, models with sliding-window layers, or past images that move the rotary positions.
+The log says `read on from a restart point`.
+
 **Keeping conversations across a restart** (off by default). `--kv-restart` writes to disk only when the model closes:
 the conversations in GPU memory go to `kv-cache` in its container when the server stops, when the model is unloaded,
 or when a self-update hands over, and a prompt that goes on from one loads it instead of being read again. Nothing is

@@ -3898,6 +3898,7 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 var read = group[members[j]];
                 read.Job.Demand?.Reading(read.Prompt.Length - read.Job.Seq!.Position);
+                KeepRestart(read.Job.Seq!, read.Job.Seq!.Position - prompts[j].Length, read.Prompt.Length);
                 result[members[j]] = logits[j];
             }
             if (members.All(s => group[s].Job.Seq!.Position >= to[s]))
@@ -4045,7 +4046,12 @@ internal sealed partial class BatchScheduler : IDisposable
                     reused = seq.Position;
                     fromDisk = true;
                 }
-                if (!fromDisk && seq is not null)
+                if (!fromDisk && !whole && RestartFor(prompt, seqAt, _engine.Extends(plannedLength), lora) is { } part)
+                {
+                    seq = part;   // BatchScheduler.Restarts.cs: a copy from part way up a kept conversation
+                    reused = seq.Position;
+                }
+                else if (!fromDisk && seq is not null)
                 {
                     // Its adapters' readers, those kept at its marks of the prompt it still holds.
                     job.Readers = _readers.TryGetValue(seq, out var readers) && _held.TryGetValue(seq, out var holds)
@@ -4265,6 +4271,7 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 n = cut.Start - at;
             }
+            n = ToRestart(seq, at, n, prompt.Length);   // BatchScheduler.Restarts.cs
             long began = 0;
             var logits = Device(() =>
             {
@@ -4277,6 +4284,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             job.Run.Trace?.Read(seq.Position - at);
             job.Demand?.Reading(prompt.Length - seq.Position);
+            KeepRestart(seq, at, prompt.Length);
             if (seq.Position >= to)
             {
                 return logits;
@@ -4346,6 +4354,10 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             catch (InvalidOperationException) when (_free.Count > 0)
             {
+                if (ShedRestarts() > 0)
+                {
+                    continue;
+                }
                 Evict(NextOut(), "making room for a longer prompt");
             }
         }
@@ -4575,6 +4587,12 @@ internal sealed partial class BatchScheduler : IDisposable
         int working = Volatile.Read(ref s_working);
         while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && bounds.Leaves(free, total, working))))
         {
+            if (ShedRestarts() is var shed and > 0)   // BatchScheduler.Restarts.cs: these before any conversation
+            {
+                total -= shed;
+                free += shed;
+                continue;
+            }
             var oldest = NextOut();
             long bytes = _engine.DeviceBytes(oldest);
             bool overCap = cap > 0 && total > cap;

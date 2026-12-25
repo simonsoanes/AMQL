@@ -85,7 +85,9 @@ internal sealed partial class BatchScheduler
     /// was read is made up here and the prompt goes on, with another peer or alone. False when nothing was read.</summary>
     private bool ReadSplit(Job job, GpuSequence seq, int[] prompt, int to, List<Job> active)
     {
-        int from = seq.Position, chunk = _engine.PromptChunkRows, end = from + (to - from - 1) / chunk * chunk;
+        int from = seq.Position, chunk = _engine.PromptChunkRows;
+        to = SplitTo(seq, from, to, prompt.Length);   // BatchScheduler.Restarts.cs
+        int end = from + (to - from - 1) / chunk * chunk;
         if (job.SplitAsks >= MostSplitAsks || !Splits || end - from < Math.Max(SplitFrom, 2 * chunk) || _peers is not { Any: true } peers || job.Run.Lora is not null ||
             job.Run.Residual is not null || seq.Images is not null || (from > 0 && job.SplitAsks == 0 && seq.MarkedAt != from) ||
             _engine.IsDistributed || _engine.SplitRefusal is not null || PeerKey is not { } key)

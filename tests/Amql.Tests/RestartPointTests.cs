@@ -1,0 +1,196 @@
+using Amql.Cli;
+using Amql.Hf;
+using Amql.Inference;
+using Amql.Merge;
+using Amql.Server;
+using Amql.Vindex3;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// Restart points (GpuEngine.Restarts.cs, BatchScheduler.Restarts.cs): a copy taken at one gives the logits of a prompt
+/// read straight through, the sequence it came from still has its marks and points, its memory is counted and given
+/// back, and a prompt that rewrites the middle of a kept conversation reads on from the last point before the change.
+/// </summary>
+[Collection("gpu")]
+public class RestartPointTests(ITestOutputHelper output)
+{
+    [Theory]
+    [InlineData("qwen3", false, "f32", false)]
+    [InlineData("qwen3_5-gdn", false, "f32", false)]
+    [InlineData("qwen3_5-gdn", true, "f32", false)]
+    [InlineData("qwen3_5-gdn", true, "nvfp4", false)]
+    [InlineData("qwen3_5-gdn", false, "nvfp4", true)]
+    [InlineData("qwen3_5-gdn", true, "fp16", true)]
+    public void A_Copy_From_A_Point_Is_As_If_Read_Straight_Through(string family, bool mtp, string kv, bool indexed)
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            output.WriteLine("skipped: no CUDA device");
+            return;
+        }
+        const int first = 301, second = 602, mark = 900, length = 1000;
+        string saved = GpuEngine.RequestedKvFormat;
+        GpuEngine.RequestedKvFormat = kv;
+        try
+        {
+            using var dir = new TempDir();
+            string path = indexed ? IndexedFixture.Encode(dir, family: family, mtp: mtp) : Path.Combine(dir.Path, "c");
+            if (!indexed)
+            {
+                ModelToContainer.Encode(Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", family), path, family,
+                    new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = mtp });
+            }
+            if (mtp)
+            {
+                string with = Path.Combine(dir.Path, "mtp");
+                GenerateMtp.Transform(path, with, Array.Empty<int>());
+                path = with;
+            }
+            using var container = Vindex3Container.Open(path);
+            using var store = container.CreateOperandStore();
+            var (ids, _) = ArchZooTests.Golden(family);
+            using var host = new DecodeSession(Planner.Plan(container, "target", store), store);
+            host.Prefill(new[] { ids[0] });
+            var engine = host.DeviceEngine()!;
+            engine.ExactPrefill = true;
+            Assert.True(engine.KeepsRestarts);
+            int[] Text(int from, int salt) => Enumerable.Range(0, length).Select(i => ids[(i * 7 + i / 50 + (i < from ? 0 : salt)) % ids.Length]).ToArray();
+            int[] mine = Text(0, 0);
+            // Reads to each stop in turn, then the rest and one step.
+            float[] Rest(GpuSequence s, int[] text)
+            {
+                foreach (int stop in new[] { first, second, mark, length })
+                {
+                    if (s.Position < stop)
+                    {
+                        engine.Prefill(s, text.AsSpan(s.Position, stop - s.Position));
+                    }
+                }
+                return engine.Step(new[] { s }, new[] { text[5] })[0];
+            }
+            float[] Straight(int[] text)
+            {
+                var s = engine.NewSequence();
+                var logits = Rest(s, text);
+                engine.Release(s);
+                return logits;
+            }
+
+            var seq = engine.NewSequence();
+            engine.Prefill(seq, mine.AsSpan(0, first));
+            engine.KeepRestart(seq);
+            engine.KeepRestart(seq);   // once is enough
+            engine.Prefill(seq, mine.AsSpan(first, second - first));
+            engine.KeepRestart(seq);
+            engine.Prefill(seq, mine.AsSpan(second, mark - second));
+            engine.Mark(seq);
+            Assert.Equal(new[] { first, second }, seq.RestartPoints);
+            Assert.Equal((-1, mark), (seq.EarlierMarkedAt, seq.MarkedAt));
+            var expected = Straight(mine);
+            Assert.Equal(expected, Rest(seq, mine));
+
+            foreach (int at in new[] { second, first, second })
+            {
+                int[] other = Text(at, 3);
+                var copy = engine.ForkAt(seq, at);
+                Assert.Equal((at, at), (copy.Position, copy.MarkedAt));
+                Assert.Equal(new[] { at }, copy.RestartPoints);
+                Assert.Equal(Straight(other), Rest(copy, other));
+                engine.Release(copy);
+                Assert.Equal(new[] { first, second }, seq.RestartPoints);
+                engine.Rewind(seq);
+                Assert.Equal(mark, seq.Position);
+                Assert.Equal(expected, Rest(seq, mine));
+            }
+            Assert.Throws<InvalidOperationException>(() => engine.ForkAt(seq, first + 1));
+
+            // Its memory is counted, and comes back.
+            long with2 = engine.DeviceBytes(seq), points = engine.RestartBytes(seq);
+            Assert.Equal(points, engine.DropRestarts(seq));
+            Assert.Equal(with2 - points, engine.DeviceBytes(seq));
+            Assert.Equal(family == "qwen3" ? 0 : 1, Math.Sign(points));
+            Assert.Empty(seq.RestartPoints);
+            engine.Rewind(seq);
+            Assert.Equal(expected, Rest(seq, mine));
+
+            // Points past where a sequence goes back to are gone.
+            engine.Reset(seq);
+            engine.Prefill(seq, mine.AsSpan(0, first));
+            engine.Mark(seq);
+            engine.KeepRestart(seq);
+            engine.Prefill(seq, mine.AsSpan(first, second - first));
+            engine.KeepRestart(seq);
+            engine.Rewind(seq);
+            Assert.Equal(new[] { first }, seq.RestartPoints);
+            engine.Reset(seq);
+            Assert.Empty(seq.RestartPoints);
+            engine.Release(seq);
+        }
+        finally
+        {
+            GpuEngine.RequestedKvFormat = saved;
+        }
+    }
+
+    private static string Words(int n, int salt) => string.Join(" ", Enumerable.Range(0, n).Select(i => $"item {i * 7 + salt} is here."));
+
+    [Fact]
+    public void A_Prompt_With_Its_Middle_Rewritten_Reads_On_From_A_Point()
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled || !TextGenerator.BatchingEnabled)
+        {
+            output.WriteLine("skipped: no CUDA device or batching off");
+            return;
+        }
+        string saved = GpuEngine.RequestedKvFormat;
+        var savedDisk = PrefixDisk.Defaults;
+        var (at, room, gain) = (BatchScheduler.RestartAt, BatchScheduler.RestartRoom, BatchScheduler.RestartGain);
+        using var model = new ServerClusterTests.ChatModel();
+        GpuEngine.RequestedKvFormat = "f32";
+        PrefixDisk.Defaults = new PrefixDisk { Enabled = false };
+        try
+        {
+            using var host = ModelHost.Load("lm", model.Lm);
+            var g = host.Generator!;
+            var p = new GenerationParams(8, 0f, 1f, 0, Array.Empty<string>());
+            g.Generate(g.EncodePrompt([new ChatMessage("user", "hi")], false), p, null, CancellationToken.None);
+            List<ChatMessage> Talk(int middle, int last) => [new("system", "Be brief."), new("user", Words(120, 1)),
+                new("assistant", "It is noted."), new("user", Words(30, middle)), new("assistant", "Yes."), new("user", Words(30, last))];
+            GenerationResult Ask(List<ChatMessage> talk, out int[] prompt) =>
+                g.Generate(prompt = g.EncodePrompt(talk, false), p, null, CancellationToken.None);
+
+            BatchScheduler.RestartAt = [512, 1024, 100_000];
+            (BatchScheduler.RestartRoom, BatchScheduler.RestartGain) = (64, 64);
+            Ask(Talk(3, 4), out var one);
+            var changed = Ask(Talk(5, 6), out var two);
+            int agrees = one.AsSpan().CommonPrefixLength(two);
+            output.WriteLine($"{one.Length} then {two.Length} tokens, agreeing for {agrees}: {changed.CachedTokens} reused");
+            Assert.True(agrees > 1024, $"the prompts agree for {agrees} tokens only");
+            Assert.Equal(1024, changed.CachedTokens);
+            // The first conversation is still kept whole.
+            var again = Ask(Talk(3, 4), out _);
+            Assert.True(again.CachedTokens > agrees, $"{again.CachedTokens} reused of the first conversation");
+            BatchScheduler.PrefixReuse = false;
+            Assert.Equal(Ask(Talk(5, 6), out _).Tokens, changed.Tokens);
+            Assert.Equal(Ask(Talk(3, 4), out _).Tokens, again.Tokens);
+            BatchScheduler.PrefixReuse = true;
+
+            // Switched off, the same change is read from the start.
+            BatchScheduler.RestartAt = [];
+            Ask(Talk(7, 8), out _);
+            Assert.Equal(0, Ask(Talk(9, 10), out _).CachedTokens);
+        }
+        finally
+        {
+            BatchScheduler.PrefixReuse = true;
+            (BatchScheduler.RestartAt, BatchScheduler.RestartRoom, BatchScheduler.RestartGain) = (at, room, gain);
+            GpuEngine.RequestedKvFormat = saved;
+            PrefixDisk.Defaults = savedDisk;
+        }
+    }
+}
