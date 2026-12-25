@@ -63,7 +63,7 @@ const fmt = v => v == null ? '–' : Number(v).toPrecision(5);
 
 function components(list) {
   if (!list.length) return h('p', { class: 'muted' }, 'No components.');
-  return list.map(c => h('div', { class: 'gap-top' }, h('h3', { class: 'wrap' }, `${c.id}`, h('span', { class: 'muted small' }, ` ${c.role ?? ''}${c.source ? ' · from ' + c.source : ''}`)),
+  return list.map(c => h('div', { class: 'gap-top' }, h('h3', { class: 'wrap' }, `${c.id}`, h('span', { class: 'muted small' }, ` ${c.role ?? ''}${c.source ? ` · from ${c.source}` : ''}`)),
     h('p', { class: 'small' }, `Hidden size ${num(c.hidden_size)}, ${num(c.num_layers)} layers.`),
     c.layers?.length ? h('details', null, h('summary', null, 'Layers'), table(['#Layer', 'Operator', 'Span', '#Window', 'Position', '#KV heads', '#Head size'], c.layers.map((l, k) => [
       String(k), l.operator ?? '–', l.span ?? '–', l.window == null ? '–' : num(l.window), short(l.position), num(l.kv_heads), num(l.head_dim)]), '')) : ''));
