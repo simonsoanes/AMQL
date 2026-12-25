@@ -1,9 +1,14 @@
 // The frame: which server, which page, and its key.
 import { h, Server, askKey, problem } from './lib.js';
 
-const pages = [
-  ['dashboard', 'Dashboard'], ['monitor', 'Monitor'], ['models', 'Models'], ['store', 'Store'], ['playground', 'Playground'], ['cluster', 'Cluster'],
+// The navigation, in groups; then the pages reached from others (a model, a container), which it does not list.
+const groups = [
+  ['Servers', [['dashboard', 'Dashboard'], ['monitor', 'Monitor'], ['cluster', 'Cluster'], ['server', 'Server']]],
+  ['Models', [['models', 'Models'], ['store', 'Store'], ['micro', 'Micromodels'], ['playground', 'Playground']]],
+  ['Training', [['runs', 'Runs'], ['train', 'Train'], ['validate', 'Validate'], ['pipelines', 'Pipelines'], ['builds', 'Builds']]],
 ];
+const inner = [['model', 'Model'], ['container', 'Container'], ['run', 'Run']];
+const pages = [...groups.flatMap(g => g[1]), ...inner];
 const $ = id => document.getElementById(id);
 const self = new Server('');
 let servers = [self], current = self, leave = null;
@@ -14,7 +19,9 @@ function route() {
 }
 
 function frame(name) {
-  $('links').replaceChildren(...pages.map(([key, title]) => h('a', { href: '#' + key, 'aria-current': key === name ? 'page' : null }, title)));
+  const under = { model: 'models', container: 'store', run: 'runs' }[name] ?? name;
+  $('links').replaceChildren(...groups.map(([group, list]) => h('div', { class: 'group', role: 'group', 'aria-label': group }, h('div', { class: 'group-title' }, group),
+    list.map(([key, title]) => h('a', { href: '#' + key, 'aria-current': key === under ? 'page' : null }, title)))));
   $('host').textContent = current.label;
   document.title = `${pages.find(p => p[0] === name)[1]} · ${current.label} · AMQL Studio`;
   $('key').hidden = !current.config.needs_key && !current.key;

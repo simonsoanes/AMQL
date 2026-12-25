@@ -32,7 +32,7 @@ export const build = b => b?.replace(/(\+[0-9a-f]{8})[0-9a-f]+/, '$1') ?? '–';
 export const ago = iso => iso ? duration(Math.max(0, (Date.now() - Date.parse(iso)) / 1000)) + ' ago' : '–';
 
 const Good = ['loaded', 'ready'], Warn = ['loading', 'unloading', 'waiting', 'forming'], Bad = ['failed', 'lost', 'unreachable', 'refused'];
-export const state = s => h('span', { class: 'state ' + (Good.includes(s) ? 'good' : Warn.includes(s) ? 'warn' : Bad.includes(s) ? 'bad' : '') }, s ?? 'unknown');
+export const state = (s, label) => h('span', { class: 'state ' + (Good.includes(s) ? 'good' : Warn.includes(s) ? 'warn' : Bad.includes(s) ? 'bad' : '') }, label ?? s ?? 'unknown');
 export const tile = (k, v, d) => h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v), d ? h('div', { class: 'd' }, d) : null);
 
 /** A table; on a phone each row becomes a card, its cells labelled by their headings. A heading starting '#' is a number. */
@@ -59,6 +59,13 @@ export class Server {
   get key() { return store.get(this.slot); }
   get label() { return this.config.host ?? this.base.replace(/^https?:\/\//, ''); }
   get canManage() { return this.config.can_manage !== false; }
+  /** A Hugging Face token for the datasets this server streams: kept as the key is, sent only with a dataset, never shown. */
+  get hfToken() { return store.get('amql.hf.' + (this.base || 'self')); }
+  setHfToken(token, remember) {
+    const slot = 'amql.hf.' + (this.base || 'self');
+    sessionStorage.removeItem(slot); localStorage.removeItem(slot);
+    if (token) (remember ? localStorage : sessionStorage).setItem(slot, token);
+  }
   setKey(key, remember) {
     sessionStorage.removeItem(this.slot); localStorage.removeItem(this.slot);
     if (key) (remember ? localStorage : sessionStorage).setItem(this.slot, key);
@@ -116,7 +123,7 @@ export async function* events(response) {
 
 // ── dialogs ─────────────────────────────────────────────────────────────────
 
-function dialog(build) {
+export function dialog(build) {
   return new Promise(resolve => {
     const d = h('dialog', { onclose: () => { resolve(d.answer ?? null); d.remove(); } });
     d.append(build(answer => { d.answer = answer; d.close(); }));
@@ -174,3 +181,35 @@ export function message() {
 }
 
 export const problem = e => h('div', { class: 'card bad' }, e.message);
+
+/** Tabs whose panes are built the first time each is shown: [[title, build(pane)]]. pick(i) shows one. */
+export function tabs(entries, first = 0, onpick) {
+  const built = new Set(), panes = entries.map(() => h('div', { role: 'tabpanel', hidden: true }));
+  const buttons = entries.map(([title], i) => h('button', { role: 'tab', type: 'button', onclick: () => pick(i) }, title));
+  function pick(i) {
+    buttons.forEach((b, k) => b.setAttribute('aria-selected', k === i)); panes.forEach((p, k) => { p.hidden = k !== i; });
+    if (!built.has(i)) { built.add(i); Promise.resolve(entries[i][1](panes[i])).catch(e => { if (e?.name !== 'AbortError') panes[i].append(problem(e)); }); }
+    onpick?.(i);
+  }
+  const bar = h('div', { class: 'tabs', role: 'tablist' }, buttons);
+  bar.addEventListener('keydown', e => {
+    const i = buttons.indexOf(document.activeElement), n = buttons.length;
+    if (i < 0 || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    const j = (i + (e.key === 'ArrowRight' ? 1 : n - 1)) % n; buttons[j].focus(); pick(j);
+  });
+  pick(Math.min(Math.max(0, first), entries.length - 1));
+  return { bar, panes, pick };
+}
+
+/** Whether someone is typing in a field inside el: a poll then leaves it be. */
+export const typing = el => el.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+
+/** A query string from an object, leaving out what is null or ''. */
+export const qs = o => { const p = new URLSearchParams(); for (const [k, v] of Object.entries(o)) if (v != null && v !== '') p.set(k, v); const t = p.toString(); return t ? '?' + t : ''; };
+
+/** What each peer did with a change the server repeated on it ({address, model, state, detail}). */
+export function peerResults(peers) {
+  if (!peers?.length) return null;
+  return table(['Peer', 'Model', 'Result'], peers.map(p => [h('span', { class: 'wrap' }, p.address ?? p.url ?? '–'), p.model ?? '–',
+    h('div', { class: 'wrap' }, state(p.state === 'changed' || p.state === 'unchanged' ? 'ready' : p.state === 'no_model' ? 'idle' : 'failed', p.state), p.detail ? h('div', { class: 'muted small' }, p.detail) : null)]), '');
+}

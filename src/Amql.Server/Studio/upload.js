@@ -44,46 +44,80 @@ export async function fromDrop(items) {
   return { folder: root.name, files };
 }
 
-export function send(server, name, chosen, replace) {
+export function send(server, name, chosen, replace, { update = false, dropAdapters = [] } = {}) {
   const files = chosen.filter(f => travels(f.path)).sort((a, b) => a.path < b.path ? -1 : 1);
   const stop = new AbortController();
-  const u = { server, name, total: files.reduce((a, f) => a + f.file.size, 0), done: 0, sent: 0, began: performance.now(), phase: 'Starting', running: true, error: null, stop: () => stop.abort() };
+  const u = { server, name, update, total: files.reduce((a, f) => a + f.file.size, 0), done: 0, sent: 0, skipped: 0, began: performance.now(), phase: 'Starting', running: true, error: null, result: null, stop: () => stop.abort() };
   uploads.unshift(u);
   tell();
-  run(u, files, replace, stop.signal).then(() => { u.phase = 'In the store'; }, e => {
-    u.error = e.name === 'AbortError' ? 'Stopped. Send the same folder again to carry on.' : e.message;
+  run(u, files, replace || update, stop.signal, update, dropAdapters).then(r => { u.result = r; u.phase = update ? 'Served' : 'In the store'; }, e => {
+    u.error = e.name === 'AbortError' ? 'Stopped. Send the same folder again to carry on.'
+      : e.code === 'update_failed' ? `${e.message.replace(/[.\s]*$/, '.')} The old version is still serving, and what was sent is kept: mend it and send the update again.` : e.message;
   }).finally(() => { u.running = false; tell(); });
   return u;
 }
 
-async function run(u, files, replace, signal) {
+async function run(u, files, replace, signal, update, dropAdapters) {
   const at = '/amql/containers/' + encodeURIComponent(u.name), { server } = u;
-  const begun = await server.call('POST', at + '/upload', { files: files.map(f => ({ path: f.path, bytes: f.file.size })), replace }, { signal });
-  const received = new Map(begun.files.map(f => [f.path, f.received ?? 0]));
-  const worker = new Worker(new URL('sha256.js', import.meta.url), { type: 'module' });
-  const ask = (data, transfer) => new Promise((ok, no) => { worker.onmessage = e => ok(e.data); worker.onerror = () => no(new Error('the files could not be hashed')); worker.postMessage(data, transfer ?? []); });
+  const begun = await server.call('POST', at + '/upload', { files: files.map(f => ({ path: f.path, bytes: f.file.size })), replace, update: update || undefined }, { signal });
+  const received = new Map(begun.files.map(f => [f.path, f.received ?? 0])), base = new Set(begun.files.filter(f => f.base).map(f => f.path));
+  const worker = hasher(), blocks = update ? hasher() : null;
   const sums = [];
   try {
     for (const { path, file } of files) {
-      const have = Math.min(received.get(path) ?? 0, file.size);
       u.phase = path;
-      for (let offset = 0; offset < file.size || (offset === 0 && file.size === 0); offset += Piece) {
-        const piece = file.slice(offset, offset + Piece), end = offset + piece.size;
-        const hashed = piece.arrayBuffer().catch(() => { throw new Error(`${path} could not be read`); }).then(b => ask(b, [b]));
-        // What arrived before is read again only for its hash.
-        const put = end <= have && file.size > 0 ? null : putPiece(server, `${at}/files?path=${encodeURIComponent(path)}&offset=${offset}`, piece, signal).then(() => { u.sent += piece.size; });
-        await Promise.all([hashed, put]);
+      tell();
+      // An update's file the server already has: seed it from the served copy, then send only the blocks that differ.
+      const seeded = base.has(path) ? await server.call('POST', `${at}/files/base?path=${encodeURIComponent(path)}`, undefined, { signal }) : null;
+      const theirs = seeded?.seeded ? seeded.blocks : null, have = theirs ? 0 : Math.min(received.get(path) ?? 0, file.size);
+      const piece = theirs ? seeded.block_bytes : Piece;
+      for (let offset = 0; offset < file.size || (offset === 0 && file.size === 0); offset += piece) {
+        const part = file.slice(offset, offset + piece), end = offset + part.size;
+        const bytes = await part.arrayBuffer().catch(() => { throw new Error(`${path} could not be read`); });
+        let put = null, same = false;
+        if (theirs) {
+          const mine = await blocks.ask(bytes.slice(0), true);
+          same = mine === theirs[offset / piece];
+          if (!same) put = putPiece(server, `${at}/files?path=${encodeURIComponent(path)}&offset=${offset}&patch=1`, part, signal);
+        } else if (!(end <= have && file.size > 0)) {
+          // What arrived before is read again only for its hash.
+          put = putPiece(server, `${at}/files?path=${encodeURIComponent(path)}&offset=${offset}`, part, signal);
+        } else same = true;
+        await Promise.all([worker.ask(bytes), put]);
         signal.throwIfAborted();
-        u.done += piece.size;
+        if (put) u.sent += part.size; else if (same) u.skipped += part.size;
+        u.done += part.size;
         tell();
         if (file.size === 0) break;
       }
-      sums.push({ path, sha256: await ask('end') });
+      sums.push({ path, sha256: await worker.end() });
     }
-  } finally { worker.terminate(); }
-  u.phase = 'Checking on the server';
+  } finally { worker.stop(); blocks?.stop(); }
+  u.phase = update ? 'Checking on the server, then serving it' : 'Checking on the server';
   tell();
-  await server.call('POST', at + '/commit', { files: sums, replace }, { signal });
+  return server.call('POST', at + '/commit', { files: sums, replace, update: update || undefined, drop_adapters: update && dropAdapters.length ? dropAdapters : undefined }, { signal });
+}
+
+/** The page's SHA-256 in a worker: ask(buffer) takes a piece (end it with true for that piece's own digest), end() the whole. */
+function hasher() {
+  const worker = new Worker(new URL('sha256.js', import.meta.url), { type: 'module' });
+  let queue = Promise.resolve();
+  const post = data => new Promise((ok, no) => { worker.onmessage = e => ok(e.data); worker.onerror = () => no(new Error('the files could not be hashed')); worker.postMessage(data, data instanceof ArrayBuffer ? [data] : []); });
+  const turn = work => (queue = queue.then(work, work));
+  return {
+    ask: (buffer, alone) => turn(async () => { await post(buffer); return alone ? post('end') : null; }),
+    end: () => turn(() => post('end')),
+    stop: () => worker.terminate(),
+  };
+}
+
+/** The adapters an update's index.json says were folded into it, by name. */
+export async function foldedIn(chosen) {
+  const index = chosen.find(f => f.path === 'index.json');
+  try {
+    const folded = JSON.parse(await index.file.text()).folded ?? [];
+    return [...new Set(folded.flatMap(f => [...(f.loras ?? []), ...(f.entail ?? [])].map(a => a.name)).filter(Boolean))];
+  } catch { return []; }
 }
 
 async function putPiece(server, path, piece, signal) {
