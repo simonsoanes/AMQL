@@ -377,6 +377,11 @@ public static class AuthorParser
                     return Node("if", type, path, depth, args[0], args[1], args[2]);
                 }
             }
+            if (name is "and" or "or" && args.Count >= 2)
+                throw new AuthorException(AuthorFault.UnsupportedSyntax,
+                    $"{path}: '{name}' is written between its operands, not called: write {string.Join($" {name} ", args.Select(x => "(" + Plain(x) + ")"))}");
+            if (name == "not" && args.Count == 1)
+                throw new AuthorException(AuthorFault.UnsupportedSyntax, $"{path}: write not ({Plain(args[0])}), not not(...)");
             if (!scope.Calls.TryGetValue(name, out var op))
                 throw new AuthorException(AuthorFault.UnsupportedSyntax,
                     $"{path}: unknown operation '{name}'{(scope.Calls.Count > 0 ? $" (verified: {string.Join(", ", scope.Calls.Keys)})" : "")}");

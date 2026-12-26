@@ -303,7 +303,8 @@ public class EntailAuthorTests
     [InlineData("__import__('os')", AuthorFault.UnsupportedSyntax)]
     [InlineData("lambda: a", AuthorFault.UnsupportedSyntax)]
     [InlineData("c or a", AuthorFault.UnsupportedSyntax)]        // a slot the operation does not have
-    [InlineData("a == b == a", AuthorFault.UnsupportedSyntax)]   // no chained comparisons
+    [InlineData("a == b == a", AuthorFault.UnsupportedSyntax)]
+    [InlineData("and(a, b)", AuthorFault.UnsupportedSyntax)]          // an infix word called like a function   // no chained comparisons
     public void ABadRuleIsRejectedWithItsFault(string expression, AuthorFault fault)
     {
         var contract = Load("entry_permission.json");

@@ -601,10 +601,10 @@ public static class AuthorRunner
 /// <summary>The prompts a proposer sees. Versioned: a change here is recorded in every new run's manifest.</summary>
 public static class AuthorPrompts
 {
-    public const string Version = "prompts-1";
+    public const string Version = "prompts-2";
 
     private const string Syntax =
-        "Use only: and, or, not, true, false, whole numbers, + and -, <=, <, >=, >, ==, !=, min(x, y, ...), max(x, y, ...), abs(x), " +
+        "Use only: and, or, not (written between or before operands, as in \"x and not y\", never and(x, y)), true, false, whole numbers, + and -, <=, <, >=, >, ==, !=, min(x, y, ...), max(x, y, ...), abs(x), " +
         "if(condition, x, y) and parentheses.";
 
     public static string Rule(AuthorOperation op, string? feedback)
