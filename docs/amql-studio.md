@@ -864,7 +864,7 @@ tensors open in a value grid. **Run and display inference…** runs a prompt and
 A model a server runs (the search icon beside it) shows every adapter it has, with a box to tick for each: those it runs;
 **Not running**, those switched off, those the container carries that it was not given, and those a finished build made for it;
 and **Dynamic, learned while serving**, the versions of its [dynamic adapters](server.md#dynamic-adapters). Ticking one
-runs it and unticking keeps it for later, on [peers](server.md#adapters-on-every-peer) too
+runs it and unticking keeps it for later, once you confirm, on [peers](server.md#adapters-on-every-peer) too
 ([docs](server.md#switching-an-adapter-off-and-on)). In the text UI, it is an action of the adapter's row. A container on this
 machine lists what servers gave its models, to look at only.
 

@@ -54,6 +54,13 @@ public abstract class ExplorerSource
     /// <summary>Whether adapters are switched on and off here (a model a server runs).</summary>
     public virtual bool Switches => false;
 
+    /// <summary>What to ask before an adapter is switched: a server's replies change at once.</summary>
+    internal static string SwitchQuestion(ExplorerSource source, ExplorerNode node) =>
+        $"Switch {(node.IsOn ? "off" : "on")} {node.Label}\non {source.Title}?\n\nThis changes the replies that follow, for everyone using the server, and on its peers. "
+        + (node.IsOn ? "The adapter is kept, to switch on again."
+            : node.Switch is { Version: not null } ? "It is served in place of the version its prompts have now, if any."
+            : "A model that is not loaded is loaded for it.");
+
     /// <summary>Switches an adapter on or off, keeping it; answers what was done.</summary>
     public virtual Task<string> SwitchAdapterAsync(AdapterSwitch adapter, bool on, CancellationToken cancel = default) =>
         throw new InvalidOperationException("adapters are switched on a model a server runs");

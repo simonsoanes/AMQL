@@ -171,6 +171,7 @@ internal sealed class ExplorerPageTui : ITuiPage
 
     private async Task SwitchAdapterAsync(ExplorerSource source, ExplorerNode node)
     {
+        if (!TuiKit.Confirm(node.IsOn ? "Switch adapter off" : "Switch adapter on", ExplorerSource.SwitchQuestion(source, node))) return;
         TuiKit.Say(await source.SwitchAdapterAsync(node.Switch!, !node.IsOn));
         await ReadAgainAsync(source);
     }

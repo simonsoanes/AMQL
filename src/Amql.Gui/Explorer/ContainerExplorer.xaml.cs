@@ -399,13 +399,18 @@ public partial class ContainerExplorer : UserControl
     {
         if (sender is not CheckBox { DataContext: ExplorerNode node } box) return;
         await SwitchAdapterAsync(node);
-        // The tree is drawn again from what the server now runs; a refused change leaves this node, so its tick goes back.
+        // The tree is drawn again from what the server now runs; a change refused or not confirmed leaves this node, so its tick goes back.
         box.SetCurrentValue(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty, node.IsOn);
     }
 
     private async Task SwitchAdapterAsync(ExplorerNode? node)
     {
-        if (node?.Switch is not { } adapter || _model.Source is not { Switches: true } source) return;
+        if (_busy || node?.Switch is not { } adapter || _model.Source is not { Switches: true } source) return;
+        if (MessageBox.Show(Window.GetWindow(this), ExplorerSource.SwitchQuestion(source, node), node.IsOn ? "Switch adapter off" : "Switch adapter on",
+                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+        {
+            return;
+        }
         string done = "";
         if (await RunAsync($"Switching {node.Label} {(node.IsOn ? "off" : "on")}…", async () =>
             {
