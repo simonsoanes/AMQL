@@ -206,3 +206,62 @@ fell to 27/35 with clarify 0/8. Clarify weight 2.5 gave clarify 8/8 but
 broke ledger and answer lock on one seed. The 0.8B is not settled. Its
 clarify result flips between seeds, and it needs its own sweep (lr 1e-4,
 more seeds, perhaps more steps).
+
+## The routine (one call, or none)
+
+A routine is one adapter run, `"kind": "self-train"`, that needs nothing
+but a server. A hosted agent starts it with a single POST, or the server
+starts it by itself (`--self-train auto|load`). It works like this:
+
+1. **What to teach.** The programs and interfaces sent as run inputs. If
+   none are sent, the model's own Entail adapters that have a
+   `program.interface.json` beside `program.entail.txt` are used.
+2. **Data from the programs alone.** One data set per seed (default
+   `[1234, 2, 3]`). All of them are scored on the first seed's 90 dev and
+   36 test requests.
+3. **Recipes in rounds.** Each seed is trained hot on the served model.
+   The first round uses the swept recipe. If no candidate reaches **70% in
+   every class on dev**, the next round runs: `--lr 0.0003`, then
+   `--lr 0.0001 --steps 720`. Send `rounds` to replace them.
+4. **Choice on dev.** The winner is the best dev score among candidates
+   that clear the dev floor. Ties go to the one that sends the fewest
+   incomplete, then ordinary, requests to a program.
+5. **The gate, read once.** The winner is judged on the sealed test
+   against the unchanged model. It must beat the unchanged model by at
+   least 5%, lose no class by more than one, send no more incomplete or
+   ordinary requests to a program, and reach **50% in every class**. Send
+   `gate` to change these.
+6. **Result.** `routine.json` holds every candidate's dev score per class,
+   the test before and after, the decision and its reasons. `adapter.zip`
+   is the winner. With `"load": true` (or an adapter name), a winner that
+   passes is loaded when the model is idle.
+
+The automatic loop (`--self-train auto`) looks every
+`--self-train-every` seconds (600 by default). It starts a routine over an
+idle model when what that model would teach (programs, interfaces,
+container) differs from its last routine. A marker under
+`.self-train-auto/` stops a refused or failed routine from repeating.
+`auto` keeps the candidate without loading it; `load` loads one that
+passes.
+
+**Do not use `load` on production yet.** Serving does not read the
+learned label: nothing at inference asks the model which program to use
+and then switches it on. The LoRA applies to every reply until that
+exists.
+
+### Results (2026-12-26, all over the server API)
+
+| Model | Rounds | Sealed test | Time |
+|---|---|---:|---:|
+| Qwen4-35B-A3B, seeds 1234/2/3 | 1 | 22 → 34/36 | 2 min 44 s |
+| Qwen3.5-0.8B, 5 seeds | 2 (lr 3e-4) | 9 → 35/36 | about 9 min |
+| Qwen3.5-0.8B, automatic, nothing sent | 2 (lr 3e-4) | 9 → 35/36, loaded | 4 min 56 s |
+
+With the first recipe the 0.8B left one class behind on every seed
+(ledger on four, clarify on one). It answers "missing a fact" for complete
+ledger requests. Before the floors existed, a 29/36 candidate with ledger
+at 0/5 passed the gate. Before the dev margin, a candidate at ledger 7/13
+on dev was chosen and fell to 2/5 on the test (refused). With both floors
+the second recipe gives three of five seeds at 85-86/90 dev. The same
+seeds give the same scores: the API run and the automatic run match to the
+request.

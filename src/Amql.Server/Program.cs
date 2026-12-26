@@ -65,6 +65,8 @@ string? trainRuns = null;
 string? judgeHosts = null;
 // Training runs are on by default (in the model store when --train-runs is not given); --no-train turns them off.
 bool trainEnabled = true;
+bool selfTrainAuto = false, selfTrainLoad = false;
+int selfTrainEvery = 600;
 // AMQL Studio in a browser at /studio/, and the other servers whose page may call this one.
 bool studio = true;
 IReadOnlyList<string> studioOrigins = [];
@@ -162,6 +164,16 @@ for (int i = 0; i < args.Length; i++)
         case "--train-runs": trainRuns = Path.GetFullPath(Next()); break;
         case "--judge-hosts": judgeHosts = Next(); break;
         case "--no-train": trainEnabled = false; break;
+        case "--self-train":
+            (selfTrainAuto, selfTrainLoad) = Next() switch
+            {
+                "auto" => (true, false),
+                "load" => (true, true),
+                "off" => (false, false),
+                var other => throw new ArgumentException($"--self-train is auto, load or off, not '{other}'"),
+            };
+            break;
+        case "--self-train-every": selfTrainEvery = int.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture); break;
         case "--no-studio": studio = false; break;
         case "--studio-origins":
             try
@@ -673,6 +685,9 @@ for (int i = 0; i < args.Length; i++)
                                             server only (localhost,127.0.0.0/8,::1). Link-local never; loopback
                                             and private addresses only when their range is listed
                   --no-train                do not run training: every /amql/training route answers 501
+                  --self-train auto|load|off auto: self-train each idle model's Entail adapters that have interfaces whenever
+                                            they change (a gated candidate); load: and load one that passes, when idle;
+                                            --self-train-every S (600)
                   --state FILE              keep run-time changes here (models added, distributions set or removed,
                                             which models are wanted loaded; never keys) and apply them at the next
                                             start, after --model/--config. An unreadable file is reported and ignored
@@ -1156,6 +1171,9 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     ModelStore = modelStore,
     VoiceStore = voiceStore,
     TrainRuns = trainRuns,
+    SelfTrainAuto = selfTrainAuto,
+    SelfTrainLoad = selfTrainLoad,
+    SelfTrainEvery = TimeSpan.FromSeconds(Math.Max(30, selfTrainEvery)),
     JudgeHosts = judgeHosts,
     PeerList = peerList,
     Studio = studio,
@@ -1175,6 +1193,11 @@ Console.WriteLine($"store:     containers are received into and listed from {mod
 if (trainRuns is not null)
 {
     Console.WriteLine($"training:  runs go in {trainRuns} (/amql/training; --no-train turns this off)");
+    if (selfTrainAuto)
+    {
+        Console.WriteLine($"self-train: automatic every {Math.Max(30, selfTrainEvery)} s for idle models whose Entail adapters have interfaces" +
+                          (selfTrainLoad ? "; a candidate that passes is loaded" : "; candidates are kept, not loaded"));
+    }
 }
 if (peerList.Current.Count > 0)
 {

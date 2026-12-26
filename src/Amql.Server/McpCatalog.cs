@@ -226,17 +226,22 @@ internal static partial class McpCatalog
 
         new("adapters", "GET", "/amql/adapter-runs", "list_adapter_runs", "List the adapter build runs."),
         new("adapters", "PUT", "/amql/adapter-runs/{name}/input/{file}", "put_adapter_run_input", "Send an input file of an adapter run (its program, data, cases…).") { Raw = "application/octet-stream" },
-        new("adapters", "POST", "/amql/adapter-runs/{name}", "start_adapter_run", "Build an Entail adapter or train a LoRA over what a model runs now, from inputs sent before.")
+        new("adapters", "POST", "/amql/adapter-runs/{name}", "start_adapter_run", "Build an Entail adapter, train a LoRA, or run a self-train routine (teach the model when to use its Entail programs: several seeds, chosen on dev, gated on a sealed test) over what a model runs now.")
         {
             BodyRequired = true,
             Body =
             [
-                "kind!:entail|lora What to build", "over!:string The served model it is built over",
+                "kind!:entail|lora|self-train What to build", "over!:string The served model it is built over",
                 "program entail: the input file with the program", "constants:object entail: names and values set in it",
                 "cases entail: input file of cases to answer", "silence entail: input file it should stay silent on",
                 "chat:bool entail: render prompts with the chat template", "think:bool Whether prompts are rendered thinking", "max_tokens:int entail: tokens a case",
                 "data lora: input file, or an hf:// dataset", "eval lora: held-out file or dataset", "anchors lora: replies to keep",
-                "hot:bool lora: train on the serving model", "arguments:strings lora: lora-train options, e.g. [\"--steps\", \"200\"]", HfToken,
+                "hot:bool lora: train on the serving model", "arguments:strings lora/self-train: lora-train options, e.g. [\"--steps\", \"200\"]",
+                "programs:strings self-train: input files of Entail programs (default: the model's own adapters that have an interface)",
+                "interfaces:strings self-train: their interface files", "seeds:array self-train: one candidate each (default [1234, 2, 3])",
+                "train_count:int self-train: training requests (300)", "gate:object self-train: {min_gain, max_class_drop, no_more_false_executions, min_class_rate, dev_class_rate}",
+                "rounds:array self-train: recipes (lists of lora-train options) tried in turn while no candidate clears the floor on dev",
+                "load:any self-train: true or an adapter name: load a candidate that passes, when idle", HfToken,
             ],
         },
         new("adapters", "GET", "/amql/adapter-runs/{name}", "get_adapter_run", "An adapter run's state."),
@@ -516,7 +521,7 @@ internal static partial class McpCatalog
     [GeneratedRegex(@"\{(?<all>\*\*)?(?<name>\w+)(?::(?<type>\w+))?\}")]
     public static partial Regex RouteValue();
 
-    [GeneratedRegex(@"^(?<name>\w+)(?:@(?<wire>\w+))?(?<must>!)?(?::(?<type>[\w|]+))? (?<about>.+)$", RegexOptions.Singleline)]
+    [GeneratedRegex(@"^(?<name>\w+)(?:@(?<wire>\w+))?(?<must>!)?(?::(?<type>[\w|-]+))? (?<about>.+)$", RegexOptions.Singleline)]
     private static partial Regex Written();
 
     /// <summary>One argument, read from how the catalogue writes it.</summary>

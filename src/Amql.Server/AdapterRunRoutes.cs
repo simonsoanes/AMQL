@@ -52,6 +52,12 @@ internal static class AdapterRunRoutes
             return root;
         }
 
+        if (settings.SelfTrainAuto && settings.TrainRuns is { } trainRoot)
+        {
+            var stopping = app.Lifetime.ApplicationStopping;
+            _ = Task.Run(() => AutoSelfTrain(registry, runs, settings, Path.Combine(trainRoot, Folder), stopping));
+        }
+
         app.MapGet("/amql/adapter-runs", (Delegate)((HttpContext ctx) =>
         {
             string root = Root(ctx);
@@ -93,62 +99,7 @@ internal static class AdapterRunRoutes
         {
             string dir = RunDir(Root(ctx), name, mustExist: true);
             using var doc = await ManagementRoutes.Body(ctx, required: true);
-            var body = doc!.RootElement;
-            string kind = Text(body, "kind") is "entail" or "lora" or "self-train" ? Text(body, "kind")!
-                : throw new ApiException(400, "'kind' is \"entail\", \"lora\" or \"self-train\"", code: "invalid_argument", param: "kind");
-            // Self-train always trains on the engine the model serves from: nothing is loaded a second time.
-            if (kind == "self-train" && Bool(body, "hot") == false)
-            {
-                throw new ApiException(400, "a self-train run trains on the served engine only (\"hot\" cannot be false)", code: "invalid_argument", param: "hot");
-            }
-            bool hot = kind == "self-train" || (Bool(body, "hot") ?? false);
-            if (hot && kind == "entail")
-            {
-                throw new ApiException(400, "only a LoRA is trained hot (an Entail adapter is compiled, not trained)", code: "invalid_argument", param: "hot");
-            }
-            if (runs.IsGoing(Key(name)))
-            {
-                throw new ApiException(409, $"run '{name}' is going", code: "training_busy");
-            }
-            if (File.Exists(Path.Combine(dir, AdapterRun.SpecFile)))
-            {
-                throw new ApiException(409, $"run '{name}' has already run: delete it first", code: "run_exists");
-            }
-            JsonObject spec;
-            ModelHost host;
-            int weights;
-            // A dataset the body names is read from the Hub here, with the client's token when it sends one (held for
-            // this request only), as the inputs are rendered; the run's child reads the rendered files alone.
-            using (Amql.Hf.Datasets.HfDatasets.UseToken(TrainingRoutes.HubToken(body)))
-            {
-                try
-                {
-                    spec = StartSpec(registry, body, kind, hot, dir, out host, out weights);
-                }
-                catch (Amql.Hf.Datasets.HfDatasetException e)
-                {
-                    throw new ApiException(400, $"{(TrainingRoutes.HubToken(body) is null ? "this server" : "the token sent")} cannot read the dataset: {e.Message}",
-                        code: "dataset_unreadable", param: "dataset");
-                }
-            }
-            File.WriteAllText(Path.Combine(dir, AdapterRun.SpecFile), spec.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-            try
-            {
-                if (hot)
-                {
-                    StartHot(runs, name, dir, (string)spec["over"]!, host, weights, settings);
-                }
-                else
-                {
-                    runs.Start(Key(name), dir, (string)spec["over"]!, ["--cpu", "adapter-run", dir], null, null);
-                }
-            }
-            catch
-            {
-                File.Delete(Path.Combine(dir, AdapterRun.SpecFile));
-                throw;
-            }
-            ServerApp.Log($"adapter-runs: '{name}' ({kind}{(hot ? ", on the served engine" : "")}) started over {spec["over"]} ({spec["over_fingerprint"]})");
+            StartRun(registry, runs, settings, name, dir, doc!.RootElement);
             return Results.Json(Info(runs, name, dir), Json, statusCode: 201);
         });
 
@@ -205,8 +156,156 @@ internal static class AdapterRunRoutes
         }));
     }
 
+
+    /// <summary>
+    /// <c>--self-train auto</c>: every so often, each loaded model whose Entail adapters have interfaces, and that is idle, gets a
+    /// self-train routine when what it would teach (programs, interfaces, model) differs from its last one. One marker per
+    /// model (<c>.self-train-auto/&lt;id&gt;.json</c>) records it, so a refusal or a failure is not retried until that changes.
+    /// The routine's candidate is gated and kept; nothing is loaded.
+    /// </summary>
+    private static async Task AutoSelfTrain(ModelRegistry registry, TrainingRoutes.RunSupervisor runs, ServerSettings settings, string root,
+        CancellationToken stopping)
+    {
+        string markers = Path.Combine(root, ".self-train-auto");
+        Directory.CreateDirectory(markers);
+        ServerApp.Log($"self-train: automatic, looking every {settings.SelfTrainEvery.TotalSeconds:0} s");
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(Math.Min(60, settings.SelfTrainEvery.TotalSeconds)), stopping);
+            while (!stopping.IsCancellationRequested)
+            {
+                foreach (var model in registry.Models)
+                {
+                    try
+                    {
+                        AutoSelfTrainOne(registry, runs, settings, root, markers, model);
+                    }
+                    catch (Exception e) when (e is not OperationCanceledException)
+                    {
+                        ServerApp.Log($"self-train: {model.Id}: {e.Message}");
+                    }
+                }
+                await Task.Delay(settings.SelfTrainEvery, stopping);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private static void AutoSelfTrainOne(ModelRegistry registry, TrainingRoutes.RunSupervisor runs, ServerSettings settings, string root, string markers,
+        ServedModel model)
+    {
+        ModelHost? host;
+        lock (model.Sync)
+        {
+            host = model.State == ModelState.Loaded ? model.Host : null;
+        }
+        if (host?.Generator is null || host.HotTrainingRefusal is not null || model.InFlight > 0)
+        {
+            return;
+        }
+        var (programs, interfaces) = SelfTrainRun.Discover(host.AdapterDirs, out _);
+        if (programs.Count == 0)
+        {
+            return;
+        }
+        string hash = SelfTrainRun.TeachingHash(programs, interfaces) + "/" + host.ContainerIdentity;
+        string safe = new string(model.Id.Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_').ToArray());
+        string marker = Path.Combine(markers, safe + ".json");
+        if (File.Exists(marker) && (string?)JsonNode.Parse(File.ReadAllText(marker))?["hash"] == hash)
+        {
+            return;
+        }
+        string name = $"auto-self-train-{safe}-{DateTime.UtcNow:yyyyMMdd-HHmmss}";
+        if (name.Length > 64)
+        {
+            name = name[..43] + name[^21..];
+        }
+        string dir = RunDir(root, name, mustExist: false);
+        using var body = JsonDocument.Parse(new JsonObject { ["kind"] = "self-train", ["over"] = model.Id, ["load"] = settings.SelfTrainLoad }.ToJsonString());
+        var record = new JsonObject { ["hash"] = hash, ["run"] = name, ["started"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) };
+        try
+        {
+            StartRun(registry, runs, settings, name, dir, body.RootElement);
+            ServerApp.Log($"self-train: {model.Id}: routine '{name}' started over {programs.Count} program(s)");
+        }
+        catch (ApiException e) when (e.Status == 409 && e.Code == "training_busy")
+        {
+            Directory.Delete(dir, recursive: true);
+            return;   // another run trains on it now: next time
+        }
+        catch (ApiException e)
+        {
+            record["refused"] = e.Message;
+            ServerApp.Log($"self-train: {model.Id}: not started: {e.Message}");
+        }
+        File.WriteAllText(marker, record.ToJsonString());
+    }
+
+    /// <summary>Starts a run whose inputs are in <paramref name="dir"/>: the POST route, and the automatic self-train.</summary>
+    private static void StartRun(ModelRegistry registry, TrainingRoutes.RunSupervisor runs, ServerSettings settings, string name, string dir, JsonElement body)
+    {
+        string kind = Text(body, "kind") is "entail" or "lora" or "self-train" ? Text(body, "kind")!
+            : throw new ApiException(400, "'kind' is \"entail\", \"lora\" or \"self-train\"", code: "invalid_argument", param: "kind");
+        // Self-train always trains on the engine the model serves from: nothing is loaded a second time.
+        if (kind == "self-train" && Bool(body, "hot") == false)
+        {
+            throw new ApiException(400, "a self-train run trains on the served engine only (\"hot\" cannot be false)", code: "invalid_argument", param: "hot");
+        }
+        bool hot = kind == "self-train" || (Bool(body, "hot") ?? false);
+        if (hot && kind == "entail")
+        {
+            throw new ApiException(400, "only a LoRA is trained hot (an Entail adapter is compiled, not trained)", code: "invalid_argument", param: "hot");
+        }
+        if (runs.IsGoing(Key(name)))
+        {
+            throw new ApiException(409, $"run '{name}' is going", code: "training_busy");
+        }
+        if (File.Exists(Path.Combine(dir, AdapterRun.SpecFile)))
+        {
+            throw new ApiException(409, $"run '{name}' has already run: delete it first", code: "run_exists");
+        }
+        JsonObject spec;
+        ModelHost host;
+        int weights;
+        // A dataset the body names is read from the Hub here, with the client's token when it sends one (held for
+        // this request only), as the inputs are rendered; the run's child reads the rendered files alone.
+        using (Amql.Hf.Datasets.HfDatasets.UseToken(TrainingRoutes.HubToken(body)))
+        {
+            try
+            {
+                spec = StartSpec(registry, body, kind, hot, dir, out host, out weights);
+            }
+            catch (Amql.Hf.Datasets.HfDatasetException e)
+            {
+                throw new ApiException(400, $"{(TrainingRoutes.HubToken(body) is null ? "this server" : "the token sent")} cannot read the dataset: {e.Message}",
+                    code: "dataset_unreadable", param: "dataset");
+            }
+        }
+        File.WriteAllText(Path.Combine(dir, AdapterRun.SpecFile), spec.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        try
+        {
+            if (hot)
+            {
+                StartHot(registry, runs, name, dir, (string)spec["over"]!, host, weights, settings, spec);
+            }
+            else
+            {
+                runs.Start(Key(name), dir, (string)spec["over"]!, ["--cpu", "adapter-run", dir], null, null);
+            }
+        }
+        catch
+        {
+            File.Delete(Path.Combine(dir, AdapterRun.SpecFile));
+            throw;
+        }
+        ServerApp.Log($"adapter-runs: '{name}' ({kind}{(hot ? ", on the served engine" : "")}) started over {spec["over"]} ({spec["over_fingerprint"]})");
+    }
+
     // A LoRA run in this process on the engine the model serves from. One bake or run trains on it at a time.
-    private static void StartHot(TrainingRoutes.RunSupervisor runs, string name, string dir, string over, ModelHost host, int weights, ServerSettings settings)
+    private static void StartHot(ModelRegistry registry, TrainingRoutes.RunSupervisor runs, string name, string dir, string over, ModelHost host, int weights,
+        ServerSettings settings, JsonObject spec)
     {
         var cancel = new CancellationTokenSource();
         runs.StartHere(Key(name), over, cancel, () =>
@@ -224,10 +323,37 @@ internal static class AdapterRunRoutes
                     int code = AdapterRun.ExecuteHot(dir, new HotLoraHost(training.Lease, generator.Tokenizer, generator.StopTokenIds,
                         DynamicAdapterHost.LowerCacheBudget(), output, cancel.Token));
                     ServerApp.Log($"adapter-runs: '{name}' {(code == 0 ? "finished" : "failed")}");
+                    if (code == 0 && spec["load"] is JsonValue load && (string?)load is { Length: > 0 } adapterName)
+                    {
+                        _ = Task.Run(() => LoadIfPassed(registry, settings, over, adapterName, dir));
+                    }
                     return code;
                 }
             };
         });
+    }
+
+    /// <summary>A self-train routine asked to load: its candidate goes into the model, when idle, only if it passed the gate.
+    /// The outcome is added to routine.json ("loaded" or "load_error").</summary>
+    private static async Task LoadIfPassed(ModelRegistry registry, ServerSettings settings, string over, string adapterName, string dir)
+    {
+        string file = Path.Combine(dir, "routine.json");
+        var routine = ReadObject(file);
+        if (routine is null || (bool?)routine["passed"] != true || !File.Exists(Path.Combine(dir, AdapterRun.ZipFile)))
+        {
+            return;
+        }
+        try
+        {
+            routine["loaded"] = await AdapterRoutes.LoadLoraWhenIdle(registry, settings, over, adapterName, Path.Combine(dir, AdapterRun.ZipFile),
+                TimeSpan.FromMinutes(30), CancellationToken.None);
+        }
+        catch (Exception e)
+        {
+            routine["load_error"] = e.Message;
+            ServerApp.Log($"adapter-runs: self-train candidate for {over} was not loaded: {e.Message}");
+        }
+        File.WriteAllText(file, routine.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
 
     private static string RunDir(string root, string name, bool mustExist)
@@ -259,6 +385,40 @@ internal static class AdapterRunRoutes
 
     /// <summary>An input file the client sent, by the name the body gives, or a Hugging Face dataset the body names
     /// (<c>hf://datasets/…</c>), read from the Hub as the run's inputs are rendered (null when the body names none).</summary>
+    /// <summary>A self-train candidate's lora-train arguments: the swept defaults (docs/entail-self-train.md, "Sweep") unless the
+    /// client passes its own, this candidate's seed, and the eval scored only at the first and last step.</summary>
+    private static JsonArray SelfTrainArguments(JsonArray given, int seed)
+    {
+        var named = given.Select(a => (string?)a).ToHashSet();
+        string steps = "360";
+        for (int i = 0; i + 1 < given.Count; i++)
+            if ((string?)given[i] == "--steps")
+                steps = (string)given[i + 1]!;
+        var arguments = new JsonArray();
+        foreach (var (option, value) in new[] { ("--steps", "360"), ("--rank", "8"), ("--alpha", "16"), ("--lr", "0.001"), ("--batch", "4"),
+                     ("--target-loss", "0"), ("--optimizer", "adam") })
+            if (!named.Contains(option))
+            {
+                arguments.Add(option);
+                arguments.Add(value);
+            }
+        for (int i = 0; i < given.Count; i++)
+        {
+            string? a = (string?)given[i];
+            if (a is "--eval-every" or "--seed")
+            {
+                i++;
+                continue;
+            }
+            arguments.Add(given[i]!.DeepClone());
+        }
+        arguments.Add("--seed");
+        arguments.Add(seed.ToString(CultureInfo.InvariantCulture));
+        arguments.Add("--eval-every");
+        arguments.Add(steps);
+        return arguments;
+    }
+
     /// <summary>A list of the run's input files (plain names, PUT first).</summary>
     private static List<string> Inputs(string dir, JsonElement body, string field, bool required)
     {
@@ -449,61 +609,110 @@ internal static class AdapterRunRoutes
         }
         else if (kind == "self-train")
         {
-            // The data come from the programs alone (functional, no model): generated, executed, checked and rendered with
-            // this model's tokenizer and template; then the run is a LoRA run on train, scored on dev and test at the
-            // first and last step only (docs/entail-self-train.md).
-            var programs = Inputs(dir, body, "programs", required: true);
-            var interfaces = Inputs(dir, body, "interfaces", required: false);
+            // A routine (docs/entail-self-train.md): the data come from the programs alone (functional, no model), one candidate
+            // per seed, all scored on the same dev and test requests; the run trains each on the served engine, picks the best
+            // on dev, and gates it on the sealed test. Without "programs", the model's own Entail adapters that have an interface.
+            List<string> programs, interfaces;
+            if (body.TryGetProperty("programs", out _))
+            {
+                programs = Inputs(dir, body, "programs", required: true);
+                interfaces = Inputs(dir, body, "interfaces", required: false);
+            }
+            else
+            {
+                (programs, interfaces) = SelfTrainRun.Discover(host.AdapterDirs, out var missing);
+                if (programs.Count == 0)
+                {
+                    throw new ApiException(400, $"'{over}' has no Entail adapter with an interface to teach" +
+                        (missing.Count > 0 ? $" ({string.Join(", ", missing)} have no program.interface.json)" : "") +
+                        "; send \"programs\" (and \"interfaces\") as run inputs instead", code: "nothing_to_teach", param: "programs");
+                }
+            }
             int Count(string field, int fallback) => body.TryGetProperty(field, out var v) && v.TryGetInt32(out int n) && n is >= 0 and <= 100_000 ? n
                 : body.TryGetProperty(field, out _) ? throw new ApiException(400, $"'{field}' is 0 to 100000", code: "invalid_argument", param: field) : fallback;
-            var settings = new SelfTrainSettings
+            var seeds = body.TryGetProperty("seeds", out var seedList) && seedList.ValueKind == JsonValueKind.Array
+                ? seedList.EnumerateArray().Select(e => e.TryGetInt32(out int v) ? v
+                    : throw new ApiException(400, "'seeds' lists integers", code: "invalid_argument", param: "seeds")).Distinct().ToList()
+                : new List<int> { Count("seed", 1234), 2, 3 };
+            if (seeds.Count is 0 or > 16)
             {
-                Seed = Count("seed", 1234), TrainCount = Count("train_count", 300), DevCount = Count("dev_count", 12), TestCount = Count("test_count", 36),
-            };
-            string selfTrain = Path.Combine(dir, SelfTrainRun.Folder);
-            var output = new StringWriter();
-            (string Train, string Eval) data;
-            try
-            {
-                data = SelfTrainRun.Prepare(container, programs, interfaces, selfTrain, settings, output);
+                throw new ApiException(400, "'seeds' lists 1 to 16 integers", code: "invalid_argument", param: "seeds");
             }
-            catch (Exception e) when (e is InvalidDataException or EntailException or IOException)
-            {
-                File.WriteAllText(Path.Combine(dir, "self-train.log"), output.ToString());
-                throw new ApiException(400, $"self-train cannot start: {e.Message}\n{output}", code: "invalid_argument", param: "programs");
-            }
-            File.WriteAllText(Path.Combine(dir, "self-train.log"), output.ToString());
-            spec["kind"] = "lora";
-            spec["self_train"] = selfTrain;
-            spec["data"] = data.Train;
-            spec["eval"] = data.Eval;
-            // The pilot's settings unless the client passes its own; the test is scored only at the first and last step.
             var given = LoraArguments(body);
-            var arguments = new JsonArray();
-            var named = given.Select(a => (string?)a).ToHashSet();
-            string steps = "360";
-            for (int i = 0; i < given.Count; i++)
-                if ((string?)given[i] == "--steps" && i + 1 < given.Count)
-                    steps = (string)given[i + 1]!;
-            foreach (var (option, value) in new[] { ("--steps", "360"), ("--rank", "8"), ("--alpha", "16"), ("--lr", "0.001"), ("--batch", "4"),
-                         ("--target-loss", "0"), ("--optimizer", "adam"), ("--seed", settings.Seed.ToString()) })
-                if (!named.Contains(option))
+            var candidates = new JsonArray();
+            string? fixedEval = null;
+            string log = "";
+            foreach (int seed in seeds)
+            {
+                var settings = new SelfTrainSettings
                 {
-                    arguments.Add(option);
-                    arguments.Add(value);
-                }
-            foreach (var a in given)
-                if ((string?)a != "--eval-every")
-                    arguments.Add(a!.DeepClone());
-            for (int i = arguments.Count - 1; i >= 0; i--)
-                if (i > 0 && (string?)arguments[i - 1] == "--eval-every")
+                    Seed = seed, TrainCount = Count("train_count", 300), DevCount = Count("dev_count", 90), TestCount = Count("test_count", 36),
+                    EvalRecords = fixedEval,
+                };
+                string candidateDir = Path.Combine(dir, SelfTrainRun.Folder, "seed-" + seed);
+                var output = new StringWriter();
+                (string Train, string Eval) data;
+                try
                 {
-                    arguments.RemoveAt(i);
-                    arguments.RemoveAt(i - 1);
+                    data = SelfTrainRun.Prepare(container, programs, interfaces, candidateDir, settings, output);
                 }
-            arguments.Add("--eval-every");
-            arguments.Add(steps);
-            spec["arguments"] = arguments;
+                catch (Exception e) when (e is InvalidDataException or EntailException or IOException)
+                {
+                    File.WriteAllText(Path.Combine(dir, "self-train.log"), log + output);
+                    throw new ApiException(400, $"self-train cannot start: {e.Message}\n{output}", code: "invalid_argument", param: "programs");
+                }
+                log += $"── seed {seed}\n{output}";
+                // Every later candidate is scored on the first one's dev and test requests: one yardstick.
+                fixedEval ??= Path.Combine(candidateDir, "records.jsonl");
+                candidates.Add(new JsonObject
+                {
+                    ["seed"] = seed, ["dir"] = candidateDir, ["data"] = data.Train, ["eval"] = data.Eval,
+                    ["arguments"] = SelfTrainArguments(given, seed),
+                });
+            }
+            File.WriteAllText(Path.Combine(dir, "self-train.log"), log);
+            spec["candidates"] = candidates;
+            spec["teaching_hash"] = SelfTrainRun.TeachingHash(programs, interfaces);
+            spec["programs"] = new JsonArray(programs.Select(p => (JsonNode?)p).ToArray());
+            var gate = new JsonObject();
+            if (body.TryGetProperty("gate", out var g) && g.ValueKind == JsonValueKind.Object)
+            {
+                if (g.TryGetProperty("min_gain", out var mg) && mg.TryGetDouble(out double gain) && gain is >= -1 and <= 1)
+                    gate["min_gain"] = gain;
+                if (g.TryGetProperty("max_class_drop", out var md) && md.TryGetInt32(out int drop) && drop >= 0)
+                    gate["max_class_drop"] = drop;
+                if (g.TryGetProperty("no_more_false_executions", out var nf) && nf.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    gate["no_more_false_executions"] = nf.GetBoolean();
+                if (g.TryGetProperty("min_class_rate", out var mc) && mc.TryGetDouble(out double floor) && floor is >= 0 and <= 1)
+                    gate["min_class_rate"] = floor;
+                if (g.TryGetProperty("dev_class_rate", out var dc) && dc.TryGetDouble(out double devFloor) && devFloor is >= 0 and <= 1)
+                    gate["dev_class_rate"] = devFloor;
+            }
+            spec["gate"] = gate;
+            // Recipes tried in turn while no candidate clears the floor on dev: the swept recipe, then gentler ones, which
+            // the 0.8B needed (docs/entail-self-train.md). "rounds": [[options…], …] replaces them.
+            spec["rounds"] = body.TryGetProperty("rounds", out var r) && r.ValueKind == JsonValueKind.Array
+                ? new JsonArray(r.EnumerateArray().Select(round => (JsonNode?)new JsonArray(round.ValueKind == JsonValueKind.Array
+                    ? round.EnumerateArray().Select(a => (JsonNode?)(a.ValueKind == JsonValueKind.String ? a.GetString()
+                        : throw new ApiException(400, "'rounds' lists lists of lora-train options", code: "invalid_argument", param: "rounds"))).ToArray()
+                    : throw new ApiException(400, "'rounds' lists lists of lora-train options", code: "invalid_argument", param: "rounds"))).ToArray())
+                : new JsonArray(new JsonArray(), new JsonArray("--lr", "0.0003"), new JsonArray("--lr", "0.0001", "--steps", "720"));
+            // "load": a name, or true for "self-train": a candidate that passes goes into the model, when idle, under that name.
+            if (body.TryGetProperty("load", out var load))
+            {
+                string? adapterName = load.ValueKind switch
+                {
+                    JsonValueKind.True => "self-train",
+                    JsonValueKind.False or JsonValueKind.Null => null,
+                    JsonValueKind.String => load.GetString(),
+                    _ => throw new ApiException(400, "'load' is true, false or an adapter name", code: "invalid_argument", param: "load"),
+                };
+                if (adapterName is not null)
+                {
+                    ModelStoreRoutes.CheckName(adapterName);
+                    spec["load"] = adapterName;
+                }
+            }
         }
         else
         {
@@ -682,7 +891,7 @@ internal static class AdapterRunRoutes
         var list = new List<TrainingRoutes.ResultFile>();
         foreach (var relative in new[] { AdapterRun.ZipFile, AdapterRun.ReportFile, AdapterRun.LogFile, LoraLog,
                      // A self-train run's report and the data it generated (no source or interface: those are the client's own inputs).
-                     "report.md", "self-train.log", "self-train/records.jsonl", "self-train/rejected.jsonl", "self-train/contracts.json",
+                     "report.md", "routine.json", "self-train.log", "self-train/records.jsonl", "self-train/rejected.jsonl", "self-train/contracts.json",
                      "self-train/labels.json", "self-train/manifest.json", "self-train/train.jsonl", "self-train/dev.jsonl", "self-train/test.jsonl" })
         {
             var info = new FileInfo(Path.Combine(dir, relative.Replace('/', Path.DirectorySeparatorChar)));
@@ -704,6 +913,13 @@ internal static class AdapterRunRoutes
             int at = args.IndexOf("--steps");
             total = at >= 0 && at + 1 < args.Count && int.TryParse(args[at + 1], out int t) ? t : 60;
         }
+        bool routine = (string?)spec?["kind"] == "self-train";
+        if (routine)
+        {
+            // a routine's progress is candidates started, of at most all its rounds' candidates
+            total = (spec!["candidates"] as JsonArray)?.Count * Math.Max(1, (spec["rounds"] as JsonArray)?.Count ?? 1);
+            step = 0;
+        }
         string log = LogPath(dir);
         if (!File.Exists(log))
         {
@@ -719,6 +935,11 @@ internal static class AdapterRunRoutes
                 {
                     if (JsonNode.Parse(line) is not JsonObject o)
                     {
+                        continue;
+                    }
+                    if (routine)
+                    {
+                        step += (string?)o["kind"] == "candidate" ? 1 : 0;
                         continue;
                     }
                     if ((string?)o["kind"] is "case" or "step" && o["step"] is { } s)

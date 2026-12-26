@@ -78,6 +78,16 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// <c>/amql/training</c>. Null: those routes answer 501.</summary>
     public string? TrainRuns { get; init; }
 
+    /// <summary><c>--self-train auto</c>: each loaded model whose Entail adapters have interfaces is self-trained, when idle,
+    /// whenever what it would teach changes (docs/entail-self-train.md, "Automatic"). The candidate is gated, never loaded.</summary>
+    public bool SelfTrainAuto { get; init; }
+
+    /// <summary><c>--self-train load</c>: as auto, and a candidate that passes the gate goes into the model (as "self-train") when idle.</summary>
+    public bool SelfTrainLoad { get; init; }
+
+    /// <summary>How often the automatic self-train looks (<c>--self-train-every</c> seconds, 600 by default).</summary>
+    public TimeSpan SelfTrainEvery { get; init; } = TimeSpan.FromMinutes(10);
+
     /// <summary>The judge (and generator) servers a persona run may reach (<c>--judge-hosts</c>: exact host names,
     /// addresses and CIDR ranges, comma-separated); null: the server itself (<see cref="Amql.Persona.JudgeHosts.Default"/>).
     /// Link-local addresses never; loopback and private ones only when their range is listed.</summary>

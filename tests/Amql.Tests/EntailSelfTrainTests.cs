@@ -253,4 +253,110 @@ public class EntailSelfTrainTests
         Assert.Equal("L", (string?)line["completion"]);
         Assert.Equal(1, (int)line["max_tokens"]!);
     }
+
+    // ── The routine: scoring a candidate's report, choosing on dev, the gate on the sealed test, finding what to teach.
+
+    private static string RoutineFixture(string dir, params (string Id, string Expected, string Before, string After)[] cases)
+    {
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "labels.json"),
+            """{"labels":{"ledger":"L","goal-stack":"G","clarify":"Q","normal":"N"}}""");
+        var eval = new System.Text.Json.Nodes.JsonArray(cases.Select(c => (System.Text.Json.Nodes.JsonNode?)new System.Text.Json.Nodes.JsonObject
+        {
+            ["id"] = c.Id, ["expected"] = c.Expected, ["before"] = c.Before, ["after"] = c.After,
+        }).ToArray());
+        string report = Path.Combine(dir, "report.json");
+        File.WriteAllText(report, new System.Text.Json.Nodes.JsonObject { ["eval"] = eval }.ToJsonString());
+        return report;
+    }
+
+    [Fact]
+    public void A_routine_scores_only_its_split_reads_the_first_word_and_counts_false_executions()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "st-routine-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string report = RoutineFixture(dir,
+                ("dev-1", "L", "N", "L and more"), ("dev-2", "Q", "L", "Q"), ("dev-3", "N", "G", "N"),
+                ("test-1", "Q", "L", "G"), ("test-2", "N", "N", "L"), ("test-3", "L", "L", "L"));
+            var devBefore = SelfTrainRun.ScoreOf(dir, report, "dev", "before");
+            var devAfter = SelfTrainRun.ScoreOf(dir, report, "dev", "after");
+            var testAfter = SelfTrainRun.ScoreOf(dir, report, "test", "after");
+            Assert.Equal((0, 3, 1, 1), (devBefore.Correct, devBefore.Of, devBefore.IncompleteExecuted, devBefore.OrdinaryExecuted));
+            Assert.Equal((3, 3, 0, 0), (devAfter.Correct, devAfter.Of, devAfter.IncompleteExecuted, devAfter.OrdinaryExecuted));
+            Assert.Equal((1, 3, 1, 1), (testAfter.Correct, testAfter.Of, testAfter.IncompleteExecuted, testAfter.OrdinaryExecuted));
+            Assert.Equal((1, 1), testAfter.Classes["ledger"]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static SelfTrainRun.Score S(int correct, int of, int incomplete = 0, int ordinary = 0, params (string, int, int)[] classes) =>
+        new(correct, of, classes.ToDictionary(c => c.Item1, c => (c.Item2, c.Item3)), incomplete, ordinary);
+
+    [Fact]
+    public void The_winner_is_best_on_dev_then_fewest_false_executions_then_first()
+    {
+        Assert.Equal(1, SelfTrainRun.PickWinner([S(70, 84), S(80, 84), S(79, 84)]));
+        Assert.Equal(2, SelfTrainRun.PickWinner([S(80, 84, 2), S(80, 84, 1, 1), S(80, 84, 1, 0)]));
+        Assert.Equal(0, SelfTrainRun.PickWinner([S(80, 84), S(80, 84)]));
+        // With a floor, a candidate that clears it beats a higher score that leaves a class behind.
+        Assert.Equal(1, SelfTrainRun.PickWinner([S(50, 60, 0, 0, ("ledger", 1, 9)), S(49, 59, 0, 0, ("ledger", 9, 9), ("clarify", 7, 12))], 0.5));
+    }
+
+    [Fact]
+    public void The_gate_needs_a_gain_no_class_collapse_and_no_new_false_executions()
+    {
+        var gate = new SelfTrainRun.Gate();
+        var before = S(20, 36, 3, 2, ("clarify", 4, 9), ("ledger", 3, 6));
+        Assert.True(SelfTrainRun.Check(before, S(33, 35, 2, 0, ("clarify", 8, 8), ("ledger", 6, 6)), gate, out var none));
+        Assert.Empty(none);
+
+        Assert.False(SelfTrainRun.Check(before, S(21, 36, 0, 0, ("clarify", 8, 9), ("ledger", 6, 6)), gate, out var small));
+        Assert.Contains(small, r => r.Contains("not 5% above"));
+
+        // The 0.8B seed that lost clarify: a big overall gain that the gate still refuses.
+        Assert.False(SelfTrainRun.Check(before, S(27, 35, 8, 0, ("clarify", 0, 8), ("ledger", 6, 6)), gate, out var collapse));
+        Assert.Contains(collapse, r => r.StartsWith("clarify fell"));
+        Assert.Contains(collapse, r => r.StartsWith("more incomplete"));
+
+        // The 0.8B candidate that passed before the floor: 29/36, but it never picks ledger.
+        Assert.False(SelfTrainRun.Check(before, S(29, 36, 0, 0, ("clarify", 7, 8), ("ledger", 0, 5)), gate, out var floor));
+        Assert.Contains("ledger is 0/5, below the floor of 50%", floor.Select(r => r.Replace("50 %", "50%")));
+
+        Assert.False(SelfTrainRun.Check(before, S(0, 0), gate, out var noTest));
+        Assert.Contains(noTest, r => r.Contains("empty"));
+    }
+
+    [Fact]
+    public void Discover_finds_adapters_with_an_interface_and_names_those_without()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "st-discover-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            foreach (var (name, face) in new[] { ("ledger", "program.interface.json"), ("goal-stack", "goal-stack.interface.json"), ("calc", null), ("lora", "") })
+            {
+                string d = Path.Combine(root, name);
+                Directory.CreateDirectory(d);
+                if (face != "")
+                    File.WriteAllText(Path.Combine(d, "program.entail.txt"), "x");
+                if (face is { Length: > 0 })
+                    File.WriteAllText(Path.Combine(d, face), "{}");
+            }
+            var (programs, interfaces) = SelfTrainRun.Discover(Directory.GetDirectories(root).Order(), out var missing);
+            Assert.Equal(["goal-stack", "ledger"], programs.Select(p => Path.GetFileName(Path.GetDirectoryName(p))));
+            Assert.Equal(2, interfaces.Count);
+            Assert.Equal(["calc"], missing);
+            string hash = SelfTrainRun.TeachingHash(programs, interfaces);
+            Assert.Equal(hash, SelfTrainRun.TeachingHash(programs.AsEnumerable().Reverse(), interfaces.AsEnumerable().Reverse()));
+            File.WriteAllText(interfaces[0], "{\"changed\":1}");
+            Assert.NotEqual(hash, SelfTrainRun.TeachingHash(programs, interfaces));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

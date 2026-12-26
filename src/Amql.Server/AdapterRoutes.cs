@@ -273,6 +273,49 @@ internal static class AdapterRoutes
         return settings.Peers.Count > 0 && peers != "none";
     }
 
+    /// <summary>
+    /// Loads a trained LoRA (an <c>adapter.zip</c>) into a served model when it is next idle, as a PUT with <c>when=idle</c>
+    /// would, into a new folder of the container's. Used by a self-train routine whose candidate passed and was asked to load.
+    /// </summary>
+    internal static async Task<string> LoadLoraWhenIdle(ModelRegistry registry, ServerSettings settings, string id, string name, string zip,
+        TimeSpan within, CancellationToken cancel)
+    {
+        var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+        var gate = Locks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancel);
+        try
+        {
+            string container;
+            lock (model.Sync)
+            {
+                container = model.Host?.ContainerFolder ?? throw new ApiException(409, $"{id} is not loaded", code: "model_not_loaded");
+            }
+            string dir = UploadDir(container, id, name);
+            System.IO.Compression.ZipFile.ExtractToDirectory(zip, dir);
+            try
+            {
+                return await registry.ChangeWhenIdleAsync(model, within, host =>
+                {
+                    var before = Folders(host, name);
+                    var change = host.AddLora(name, dir, 1.0);
+                    registry.Readapt(model, host);
+                    Sweep(settings, id, before, host);
+                    ServerApp.Log($"adapters: {id}: lora '{name}' {(change.Replaced ? "replaced" : "added")} from {dir} (self-train)");
+                    return Task.FromResult(dir);
+                }, cancel);
+            }
+            catch
+            {
+                Directory.Delete(dir, recursive: true);
+                throw;
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     /// <summary>A new folder for an adapter sent to a model, in the model's container.</summary>
     private static string UploadDir(string container, string id, string name)
     {

@@ -454,6 +454,160 @@ internal static partial class Program
         Console.WriteLine($"candidate: {candidate} (from the server's run {name}; not loaded on the server)");
     }
 
+    /// <summary>
+    /// A self-train routine run (spec kind "self-train", always on the served engine): each candidate (one per seed, all
+    /// scored on the same dev and test requests) is trained as a LoRA run in its own folder; the best on dev is chosen,
+    /// only it is read on the sealed test, and the gate decides. The winner's adapter.zip and report.json become the run's,
+    /// with routine.json (every candidate's dev score, the test before and after, the decision) and report.md.
+    /// A candidate that fails is recorded and the others go on.
+    /// </summary>
+    private static int SelfTrainRoutineOf(string dir, JsonObject spec, Action<JsonObject> log, Action<string, string?> result, HotLoraHost? hot)
+    {
+        if (hot is null)
+            throw new CliException("a self-train routine runs on the served engine only");
+        var o = hot.Output;
+        var candidates = spec["candidates"]!.AsArray();
+        var gateJson = spec["gate"] as JsonObject;
+        var gate = new SelfTrainRun.Gate((double?)gateJson?["min_gain"] ?? 0.05, (int?)gateJson?["max_class_drop"] ?? 1,
+            (bool?)gateJson?["no_more_false_executions"] ?? true, (double?)gateJson?["min_class_rate"] ?? 0.5,
+            (double?)gateJson?["dev_class_rate"] ?? 0.7);
+        // Rounds: the same data, a recipe each (extra lora-train options over the candidates' own). The next round runs only
+        // when no candidate so far clears the floor on dev; the sealed test is not read until the end.
+        var rounds = (spec["rounds"] as JsonArray)?.Select(r => r!.AsArray().Select(a => (string)a!).ToList()).ToList() ?? [];
+        if (rounds.Count == 0)
+            rounds.Add([]);
+        var done = new List<(JsonObject Candidate, string Folder, SelfTrainRun.Score Dev, int Round)>();
+        var failures = new JsonArray();
+        int total = rounds.Count * candidates.Count, started = 0;
+        for (int round = 0; round < rounds.Count; round++)
+        {
+            if (round > 0 && done.Any(d => SelfTrainRun.ClearsFloor(d.Dev, gate.DevClassRate)))
+                break;
+            if (round > 0)
+                o.WriteLine($"self-train: no candidate clears the floor on dev; round {round + 1} with {string.Join(' ', rounds[round])}");
+            foreach (var node in candidates)
+            {
+                var c = node!.AsObject();
+                started++;
+                string folder = Path.Combine(dir, $"candidate-r{round + 1}-{(int)c["seed"]!}");
+                Directory.CreateDirectory(folder);
+                var sub = (JsonObject)spec.DeepClone();
+                sub.Remove("candidates");
+                sub.Remove("rounds");
+                sub["kind"] = "lora";
+                sub["data"] = c["data"]!.DeepClone();
+                sub["eval"] = c["eval"]!.DeepClone();
+                sub["self_train"] = c["dir"]!.DeepClone();
+                sub["arguments"] = Override(c["arguments"]!.AsArray(), rounds[round]);
+                File.WriteAllText(Path.Combine(folder, AdapterRun.SpecFile), sub.ToJsonString(SelfTrainJson));
+                o.WriteLine($"self-train: round {round + 1}, candidate seed {c["seed"]} ({started} of at most {total})");
+                log(new JsonObject { ["kind"] = "candidate", ["seed"] = c["seed"]!.DeepClone(), ["round"] = round + 1 });
+                int code = AdapterRunCommand([folder], hot);
+                string report = Path.Combine(folder, "trained", "report.json");
+                if (code != 0 || !File.Exists(report))
+                {
+                    string why = File.Exists(Path.Combine(folder, AdapterRun.ResultFile))
+                        ? (string?)JsonNode.Parse(File.ReadAllText(Path.Combine(folder, AdapterRun.ResultFile)))?["message"] ?? $"exit {code}" : $"exit {code}";
+                    failures.Add(new JsonObject { ["seed"] = c["seed"]!.DeepClone(), ["round"] = round + 1, ["message"] = why });
+                    o.WriteLine($"  failed: {why}");
+                    continue;
+                }
+                var dev = SelfTrainRun.ScoreOf((string)c["dir"]!, report, "dev", "after");
+                o.WriteLine($"  dev {dev.Correct}/{dev.Of}{(SelfTrainRun.ClearsFloor(dev, gate.DevClassRate) ? "" : " (below the dev floor)")}, " +
+                            $"incomplete executed {dev.IncompleteExecuted}, ordinary executed {dev.OrdinaryExecuted}");
+                done.Add((c, folder, dev, round + 1));
+            }
+        }
+        if (done.Count == 0)
+        {
+            result("failed", $"every candidate failed: {failures.ToJsonString()}");
+            return AdapterRun.ExitFailed;
+        }
+
+        int w = SelfTrainRun.PickWinner(done.Select(d => d.Dev).ToList(), gate.DevClassRate);
+        var (winner, winnerFolder, winnerDev, winnerRound) = done[w];
+        string winnerReport = Path.Combine(winnerFolder, "trained", "report.json");
+        var testBefore = SelfTrainRun.ScoreOf((string)winner["dir"]!, winnerReport, "test", "before");
+        var testAfter = SelfTrainRun.ScoreOf((string)winner["dir"]!, winnerReport, "test", "after");
+        bool passed = SelfTrainRun.Check(testBefore, testAfter, gate, out var reasons);
+        var devBefore = SelfTrainRun.ScoreOf((string)winner["dir"]!, winnerReport, "dev", "before");
+
+        foreach (var file in new[] { AdapterRun.ZipFile, AdapterRun.ReportFile, "report.md" })
+            if (File.Exists(Path.Combine(winnerFolder, file)))
+                File.Copy(Path.Combine(winnerFolder, file), Path.Combine(dir, file), overwrite: true);
+        var routine = new JsonObject
+        {
+            ["passed"] = passed,
+            ["reasons"] = new JsonArray(reasons.Select(r => (JsonNode?)r).ToArray()),
+            ["winner_seed"] = winner["seed"]!.DeepClone(),
+            ["winner_round"] = winnerRound,
+            ["gate"] = new JsonObject { ["min_gain"] = gate.MinGain, ["max_class_drop"] = gate.MaxClassDrop,
+                ["no_more_false_executions"] = gate.NoMoreFalseExecutions, ["min_class_rate"] = gate.MinClassRate, ["dev_class_rate"] = gate.DevClassRate },
+            ["dev_before"] = devBefore.ToJson(),
+            ["candidates"] = new JsonArray(done.Select(d => (JsonNode?)new JsonObject
+                { ["seed"] = d.Candidate["seed"]!.DeepClone(), ["round"] = d.Round, ["dev"] = d.Dev.ToJson() }).ToArray()),
+            ["failed"] = failures,
+            ["test_before"] = testBefore.ToJson(),
+            ["test_after"] = testAfter.ToJson(),
+            ["teaching_hash"] = spec["teaching_hash"]?.DeepClone(),
+            ["over_fingerprint"] = spec["over_fingerprint"]?.DeepClone(),
+        };
+        File.WriteAllText(Path.Combine(dir, "routine.json"), routine.ToJsonString(SelfTrainJson));
+        string verdict = passed
+            ? $"PASSED: seed {winner["seed"]} (round {winnerRound}) chosen on dev ({winnerDev.Correct}/{winnerDev.Of}); sealed test {testBefore.Correct}/{testBefore.Of} -> {testAfter.Correct}/{testAfter.Of}"
+            : $"NOT PASSED: seed {winner["seed"]} (round {winnerRound}) chosen on dev ({winnerDev.Correct}/{winnerDev.Of}); {string.Join("; ", reasons)}";
+        string md = Path.Combine(dir, "report.md");
+        File.WriteAllText(md, $"# Self-train routine\n\n{verdict}\n\n" +
+            string.Join("\n", done.Select(d => $"- round {d.Round}, seed {d.Candidate["seed"]}: dev {d.Dev.Correct}/{d.Dev.Of}" +
+                (SelfTrainRun.ClearsFloor(d.Dev, gate.DevClassRate) ? "" : " (below the dev floor)"))) + "\n\n" +
+            (File.Exists(md) ? File.ReadAllText(md) : ""));
+        o.WriteLine($"self-train: {verdict}");
+        log(new JsonObject { ["kind"] = "finished", ["passed"] = passed });
+        result("finished", verdict);
+        return ExitOk;
+    }
+
+    /// <summary>A candidate's lora-train arguments with a round's options in place of the same ones (each option then its value).</summary>
+    private static JsonArray Override(JsonArray arguments, List<string> round)
+    {
+        var replaced = new HashSet<string>(round.Where(a => a.StartsWith("--", StringComparison.Ordinal)), StringComparer.Ordinal);
+        var result = new JsonArray();
+        var list = arguments.Select(a => (string)a!).ToList();
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (replaced.Contains(list[i]))
+            {
+                i += i + 1 < list.Count && !list[i + 1].StartsWith("--", StringComparison.Ordinal) ? 1 : 0;
+                continue;
+            }
+            result.Add(list[i]);
+        }
+        foreach (var a in round)
+            result.Add(a);
+        // --eval-every follows --steps, so the eval still runs at the last step.
+        int steps = list.IndexOf("--steps") is var at and >= 0 ? at : -1;
+        int roundSteps = round.IndexOf("--steps");
+        if (roundSteps >= 0 && roundSteps + 1 < round.Count)
+        {
+            var again = new JsonArray();
+            var now = result.Select(a => (string)a!).ToList();
+            for (int i = 0; i < now.Count; i++)
+            {
+                if (now[i] == "--eval-every")
+                {
+                    i++;
+                    continue;
+                }
+                again.Add(now[i]);
+            }
+            again.Add("--eval-every");
+            again.Add(round[roundSteps + 1]);
+            return again;
+        }
+        _ = steps;
+        return result;
+    }
+
     /// <summary>The interface named with --interface for this program, else <c>name.interface.json</c> beside its file.</summary>
     private static SelfTrainInterface? FindInterface(string programPath, string programName, IReadOnlyList<string> interfaces)
     {
@@ -586,6 +740,120 @@ public static class SelfTrainRun
         string eval = Path.Combine(outDir, "eval.jsonl");
         File.WriteAllText(eval, File.ReadAllText(Path.Combine(outDir, "dev.jsonl")) + File.ReadAllText(Path.Combine(outDir, "test.jsonl")));
         return (Path.Combine(outDir, "train.jsonl"), eval);
+    }
+
+    /// <summary>
+    /// The served model's teachable programs: each Entail adapter folder with a <c>program.entail.txt</c> and an interface
+    /// beside it (<c>program.interface.json</c>, or <c>&lt;folder&gt;.interface.json</c>). Folders without an interface
+    /// come back as <paramref name="missing"/>, so a caller can say what is needed.
+    /// </summary>
+    public static (List<string> Programs, List<string> Interfaces) Discover(IEnumerable<string> adapterDirs, out List<string> missing)
+    {
+        var programs = new List<string>();
+        var interfaces = new List<string>();
+        missing = new List<string>();
+        foreach (var dir in adapterDirs)
+        {
+            string program = Path.Combine(dir, "program.entail.txt");
+            if (!File.Exists(program))
+                continue;
+            string? face = new[] { Path.Combine(dir, "program.interface.json"), Path.Combine(dir, Path.GetFileName(dir.TrimEnd('/', '\\')) + ".interface.json") }
+                .FirstOrDefault(File.Exists);
+            if (face is null)
+            {
+                missing.Add(Path.GetFileName(dir.TrimEnd('/', '\\')));
+                continue;
+            }
+            programs.Add(program);
+            interfaces.Add(face);
+        }
+        return (programs, interfaces);
+    }
+
+    /// <summary>A hash of what a routine would teach: the programs and interfaces (by content), so it runs again only when they change.</summary>
+    public static string TeachingHash(IEnumerable<string> programs, IEnumerable<string> interfaces) =>
+        EntailSelfTrain.Hash(string.Join("\n", programs.Concat(interfaces).Select(f => EntailSelfTrain.Hash(File.ReadAllText(f))).Order(StringComparer.Ordinal)));
+
+    /// <summary>One candidate's score on a split: correct, of, per class, incomplete requests sent to a program, ordinary ones sent to a program.</summary>
+    public sealed record Score(int Correct, int Of, IReadOnlyDictionary<string, (int Right, int Of)> Classes, int IncompleteExecuted, int OrdinaryExecuted)
+    {
+        public double Rate => Of == 0 ? 0 : Correct / (double)Of;
+        public JsonObject ToJson() => new()
+        {
+            ["correct"] = Correct, ["of"] = Of, ["incomplete_executed"] = IncompleteExecuted, ["ordinary_executed"] = OrdinaryExecuted,
+            ["classes"] = new JsonObject(Classes.Select(c => KeyValuePair.Create(c.Key, (JsonNode?)new JsonObject { ["right"] = c.Value.Right, ["of"] = c.Value.Of }))),
+        };
+    }
+
+    /// <summary>Scores a training run's report.json on dev or test, "before" (unchanged model) or "after" (candidate).</summary>
+    public static Score ScoreOf(string labelsDir, string trainingReport, string split, string field)
+    {
+        var labels = Program.ReadSelfTrainLabels(labelsDir).ByClass;
+        var byLabel = labels.ToDictionary(kv => kv.Value, kv => kv.Key, StringComparer.Ordinal);
+        var programs = labels.Keys.Where(k => k is not (SelfTrainLabels.Clarify or SelfTrainLabels.Normal)).ToHashSet();
+        string Name(string? reply)
+        {
+            var first = (reply ?? "").Trim().Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            return byLabel.TryGetValue(first, out var n) ? n : "other";
+        }
+        var classes = new Dictionary<string, (int, int)>(StringComparer.Ordinal);
+        int correct = 0, of = 0, incomplete = 0, ordinary = 0;
+        foreach (var c in JsonNode.Parse(File.ReadAllText(trainingReport))!["eval"]!.AsArray())
+        {
+            if (!((string)c!["id"]!).StartsWith(split + "-", StringComparison.Ordinal))
+                continue;
+            string want = Name((string?)c["expected"]), got = Name((string?)c[field]);
+            var (r, n) = classes.GetValueOrDefault(want);
+            classes[want] = (r + (want == got ? 1 : 0), n + 1);
+            of++;
+            correct += want == got ? 1 : 0;
+            incomplete += want == SelfTrainLabels.Clarify && programs.Contains(got) ? 1 : 0;
+            ordinary += want == SelfTrainLabels.Normal && programs.Contains(got) ? 1 : 0;
+        }
+        return new Score(correct, of, classes, incomplete, ordinary);
+    }
+
+    /// <summary>What a candidate must do on the sealed test, against the unchanged model, to pass.</summary>
+    /// <param name="DevClassRate">The floor on dev, above the test's: a candidate that only just clears it on dev often falls
+    /// below on the test (the 0.8B, 7/13 on dev, 2/5 on test), so the next recipe is tried instead.</param>
+    public sealed record Gate(double MinGain = 0.05, int MaxClassDrop = 1, bool NoMoreFalseExecutions = true, double MinClassRate = 0.5,
+        double DevClassRate = 0.7);
+
+    /// <summary>Whether every class with cases reaches <paramref name="rate"/>: the floor a candidate must clear (a program the
+    /// model never picks is broken, however well the rest scores).</summary>
+    public static bool ClearsFloor(Score s, double rate) => s.Classes.Values.All(c => c.Of == 0 || c.Right >= rate * c.Of);
+
+    /// <summary>
+    /// The routine's choice: the candidate with the best dev score (ties: fewer incomplete, then ordinary, requests sent to a
+    /// program, then the first). Only that one is then read on the sealed test (<see cref="Check"/>).
+    /// </summary>
+    public static int PickWinner(IReadOnlyList<Score> dev, double floor = 0) => Enumerable.Range(0, dev.Count)
+        .OrderByDescending(i => ClearsFloor(dev[i], floor)).ThenByDescending(i => dev[i].Correct).ThenBy(i => dev[i].IncompleteExecuted).ThenBy(i => dev[i].OrdinaryExecuted).ThenBy(i => i).First();
+
+    /// <summary>The gate on the sealed test, against the unchanged model; <paramref name="reasons"/> say why it failed.</summary>
+    public static bool Check(Score before, Score after, Gate gate, out List<string> reasons)
+    {
+        reasons = new List<string>();
+        if (after.Of == 0)
+            reasons.Add("the test set is empty");
+        if (after.Rate < before.Rate + gate.MinGain)
+            reasons.Add($"test {after.Correct}/{after.Of} is not {gate.MinGain:P0} above the unchanged model's {before.Correct}/{before.Of}");
+        foreach (var (name, (right, of)) in before.Classes)
+        {
+            int now = after.Classes.TryGetValue(name, out var a) ? a.Right : 0;
+            if (right - now > gate.MaxClassDrop)
+                reasons.Add($"{name} fell from {right}/{of} to {now}/{of}");
+        }
+        foreach (var (name, (right, of)) in after.Classes)
+        {
+            if (of > 0 && right < gate.MinClassRate * of)
+                reasons.Add($"{name} is {right}/{of}, below the floor of {gate.MinClassRate:P0}");
+        }
+        if (gate.NoMoreFalseExecutions && after.IncompleteExecuted > before.IncompleteExecuted)
+            reasons.Add($"more incomplete requests would execute ({before.IncompleteExecuted} -> {after.IncompleteExecuted})");
+        if (gate.NoMoreFalseExecutions && after.OrdinaryExecuted > before.OrdinaryExecuted)
+            reasons.Add($"more ordinary requests would execute ({before.OrdinaryExecuted} -> {after.OrdinaryExecuted})");
+        return reasons.Count == 0;
     }
 
     /// <summary>report.md from the finished training run's report.json; returns its path.</summary>

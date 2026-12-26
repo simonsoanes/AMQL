@@ -60,6 +60,7 @@ internal static partial class Program
             {
                 "entail" => EntailRunOf(dir, spec, Log, Result),
                 "lora" => LoraRunOf(dir, spec, Log, Result, hot),
+                "self-train" => SelfTrainRoutineOf(dir, spec, Log, Result, hot),
                 _ => throw new CliException($"unknown run kind '{kind}'"),
             };
             return code;
