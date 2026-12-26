@@ -175,7 +175,7 @@ internal static class AuthorRunRoutes
             string path = Path.Combine(RunDir(Root(ctx), name, mustExist: true), AuthorRunner.CandidateDir, "program.entail.txt");
             if (!File.Exists(path))
                 throw new ApiException(404, $"run '{name}' has no qualified program", code: "not_found");
-            return Results.Text(File.ReadAllText(path), "text/plain");
+            return Results.Text(AuthorRunner.ReadShared(path), "text/plain");
         }));
 
         app.MapPost("/amql/author-runs/{name}/stop", (Delegate)((HttpContext ctx, string name) =>
@@ -233,9 +233,10 @@ internal static class AuthorRunRoutes
 
     private static JsonObject Info(string name, string dir, bool brief)
     {
-        JsonObject? Read(string file) => File.Exists(Path.Combine(dir, file)) ? JsonNode.Parse(File.ReadAllText(Path.Combine(dir, file))) as JsonObject : null;
-        var state = Read(AuthorRunner.StateFile);
+        JsonObject? Read(string file) => File.Exists(Path.Combine(dir, file)) ? JsonNode.Parse(AuthorRunner.ReadShared(Path.Combine(dir, file))) as JsonObject : null;
+        // Before the state is read: a run that ends in between has then written it, and does not read as cut off.
         bool going = Runs.TryGetValue(name, out var g) && !g.Task.IsCompleted;
+        var state = Read(AuthorRunner.StateFile);
         string status = going ? "running" : (string?)state?["status"] ?? (File.Exists(Path.Combine(dir, "error.txt")) ? "failed" : "new");
         // A run that says running with nothing going was cut off (a restart): it resumes from its record on the next POST.
         if (!going && status == "running")

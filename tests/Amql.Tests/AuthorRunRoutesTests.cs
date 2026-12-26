@@ -100,6 +100,36 @@ public sealed class AuthorRunRoutesTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.NotFound, (await Send(HttpMethod.Get, "/amql/author-runs/ep")).Code);
     }
 
+    /// <summary>However a look at a run falls against its end, it never reads as cut off.</summary>
+    [Fact]
+    public async Task ARunThatFinishesWhileItIsLookedAtIsNotInterrupted()
+    {
+        for (int run = 0; run < 12; run++)
+        {
+            string path = "/amql/author-runs/r" + run;
+            var (code, _) = await Send(HttpMethod.Post, path, new JsonObject
+            {
+                ["contract"] = JsonNode.Parse(File.ReadAllText(Example("entry_permission.json"))),
+                ["responses"] = File.ReadAllText(Example("entry_permission.replies.jsonl")), ["search"] = "off",
+            });
+            Assert.Equal(HttpStatusCode.Created, code);
+            var last = await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ =>
+            {
+                var limit = DateTime.UtcNow.AddSeconds(30);
+                while (DateTime.UtcNow < limit)
+                {
+                    var (_, info) = await Send(HttpMethod.Get, path);   // at once again: the moment is short
+                    if (!(bool)info["going"]!)
+                    {
+                        return (string?)info["status"];
+                    }
+                }
+                throw new TimeoutException(path);
+            }));
+            Assert.All(last, status => Assert.Equal("qualified", status));
+        }
+    }
+
     [Fact]
     public async Task BadRequestsAreRefusedBeforeARunStarts()
     {

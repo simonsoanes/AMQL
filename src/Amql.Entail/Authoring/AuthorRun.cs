@@ -204,7 +204,7 @@ public static class AuthorRunner
         }
         else
         {
-            File.WriteAllText(manifestPath, manifest.ToJsonString(Indented));
+            Replace(manifestPath, manifest.ToJsonString(Indented));
             File.WriteAllText(Path.Combine(dir, ContractFile), JsonNode.Parse(contract.Canonical)!.ToJsonString(Indented));
         }
 
@@ -460,7 +460,7 @@ public static class AuthorRunner
         if (!File.Exists(path))
             return [];
         var list = new List<JsonObject>();
-        foreach (var line in File.ReadAllLines(path))
+        foreach (var line in ReadShared(path).Split('\n'))
         {
             if (line.Trim().Length == 0)
                 continue;
@@ -491,12 +491,41 @@ public static class AuthorRunner
         return new AuthorOutcome(status, fault, message, state);
     }
 
-    private static void SaveState(string dir, JsonObject state)
+    private static void SaveState(string dir, JsonObject state) => Replace(Path.Combine(dir, StateFile), state.ToJsonString(Indented));
+
+    // A run's files are looked at while it goes on (GET /amql/author-runs). Windows can refuse to replace a file that is
+    // open, or to open one that is being replaced, for a moment: that must end neither the run nor the look.
+    private static void Replace(string path, string text)
     {
-        string path = Path.Combine(dir, StateFile);
         string temp = path + ".tmp";
-        File.WriteAllText(temp, state.ToJsonString(Indented));
-        File.Move(temp, path, overwrite: true);
+        File.WriteAllText(temp, text);
+        Patiently(() =>
+        {
+            File.Move(temp, path, overwrite: true);
+            return true;
+        });
+    }
+
+    /// <summary>A file of a run that may be going on, without standing in the run's way.</summary>
+    public static string ReadShared(string path) => Patiently(() =>
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        return reader.ReadToEnd();
+    });
+
+    private static T Patiently<T>(Func<T> act)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return act();
+            }
+            catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && e is not FileNotFoundException && attempt < 20)
+            {
+                Thread.Sleep(Math.Min(5 * attempt, 50));
+            }
+        }
     }
 
     public static string TokenizerIdentity(string tokenizerDir) => "tokenizer.json:" + AuthorDigest.OfFile(Path.Combine(tokenizerDir, "tokenizer.json"));
