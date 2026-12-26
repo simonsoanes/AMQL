@@ -265,3 +265,38 @@ on dev was chosen and fell to 2/5 on the test (refused). With both floors
 the second recipe gives three of five seeds at 85-86/90 dev. The same
 seeds give the same scores: the API run and the automatic run match to the
 request.
+
+## Serving: the router
+
+With `"load": true`, a routine whose candidate passes makes it the
+model's **router**. The router is not merged into the weights; it is
+loaded beside them, as dynamic adapters are. It is kept in the container
+under `adapters/models/<id>/router/` and served again after a restart.
+
+Before each chat reply, the server asks the trained question, through the
+router only: one greedy token, rendered exactly as in training, with no
+Entail adapter running. The answer decides which programs run for that
+reply:
+
+- **A program:** only that Entail adapter runs. The router matches it by
+  the interface's label or program name, or the folder it was found in.
+- **Clarify or normal:** no Entail adapter runs.
+- **Not a label:** every adapter runs, as before routing.
+
+The reply itself runs on the weights alone. The `X-Amql-Entail-Route`
+response header names the choice. `"entail_route": false` in a request
+skips routing. `GET /v1/models/{id}/router` shows the router, and
+`DELETE` turns routing off.
+
+**Live check, 2026-12-26 (0.8B):** with nothing uploaded, one POST
+(`{"kind":"self-train","over":"small","load":true}`) passed at
+9 → 35/36, and the router was serving within 5 minutes. Ten hand-written
+requests, none of them generated, routed 8/10. The misses: a nested
+interruption sent to clarify, and an apples request with no starting
+count sent to ledger. The routing step costs about 40 to 180 ms a reply.
+It skips prefix reuse, because the request runs a LoRA.
+
+These three programs gave **the same replies with routing as without**
+on those requests. Routing chooses correctly, but these programs do not
+change plain chat replies on such requests, so the gain will show only
+with programs that steer the reply.

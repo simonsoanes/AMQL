@@ -58,6 +58,36 @@ internal static class AdapterRoutes
             return Results.Json(host is null ? Listed(model) : Listed(host), Json);
         });
 
+        // The self-train router (EntailRouter): which one a model routes its Entail adapters by, and turning it off.
+        app.MapGet("/v1/models/{id}/router", (HttpContext ctx, string id) =>
+        {
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            ModelHost? host;
+            lock (model.Sync)
+            {
+                host = model.State == ModelState.Loaded ? model.Host : null;
+            }
+            var router = host?.Router;
+            return Results.Json(new JsonObject
+            {
+                ["model"] = id, ["routing"] = router is not null, ["dir"] = router?.Dir,
+                ["classes"] = router is null ? null : new JsonArray(router.Classes.Select(c => (JsonNode?)c).ToArray()),
+            }, Json);
+        });
+
+        app.MapDelete("/v1/models/{id}/router", (HttpContext ctx, string id) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            ModelHost? host;
+            lock (model.Sync)
+            {
+                host = model.State == ModelState.Loaded ? model.Host : null;
+            }
+            bool removed = host?.RemoveRouter() ?? false;
+            return Results.Json(new JsonObject { ["model"] = id, ["routing"] = false, ["removed"] = removed }, Json);
+        });
+
         app.MapPut("/v1/models/{id}/adapters/{name}", async (HttpContext ctx, string id, string name) =>
         {
             ManagementRoutes.Manager(ctx, settings);

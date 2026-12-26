@@ -967,6 +967,10 @@ public static partial class ServerApp
 
         var tools = ChatTools(body, model);
         var turn = Turn(model, body, settings, messages, tools, maxTokens, ChatEffort(body), format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
+        if (turn.Route is { } routed)
+        {
+            ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
+        }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
 
         string id = "chatcmpl-" + Guid.NewGuid().ToString("N");
@@ -1193,6 +1197,10 @@ public static partial class ServerApp
         string? effort = body.TryGetProperty("reasoning", out var reasoningOpt) && reasoningOpt.ValueKind == JsonValueKind.Object
             && reasoningOpt.TryGetProperty("effort", out var eff) && eff.ValueKind == JsonValueKind.String ? eff.GetString() : null;
         var turn = Turn(model, body, settings, conversation, tools, maxTokens, effort, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
+        if (turn.Route is { } routed)
+        {
+            ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
+        }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
         bool keep = !(body.TryGetProperty("store", out var st) && st.ValueKind == JsonValueKind.False);
 
@@ -1586,7 +1594,7 @@ public static partial class ServerApp
     /// read the reply.</summary>
     private sealed record ChatTurn(int[] Prompt, GenerationParams Params, IReadOnlyList<JsonElement>? Tools, bool Parallel,
         LineDecoration? Decoration = null, IReadOnlySet<string>? Stale = null, StallVerdict? Stall = null, CheckRelation? Check = null,
-        DynamicTurn? Dynamic = null);
+        DynamicTurn? Dynamic = null, string? Route = null);
 
     /// <summary>The stall rule's streak (<c>--stall-rule K</c>): once K calls in a row have brought
     /// nothing new, the tools they used are withheld; at 2K, calls close. 0 (the default) is off.</summary>
@@ -1912,8 +1920,19 @@ public static partial class ServerApp
             int lastUser = TurnStart(messages);
             var since = messages.Skip(Math.Max(lastUser, 0)).ToList();
             string recent = string.Join("\n", since.Where(m => m.Role is "user" or "tool").Select(m => m.Content));
+            // Self-train routing: the model says, through its router, which Entail program this request needs; only that one
+            // runs (none for clarify or normal). "entail_route": false in the body turns it off for the request.
+            string? route = null;
+            IReadOnlySet<string>? entailOnly = null;
+            if (lastUser >= 0 && !(body.TryGetProperty("entail_route", out var er) && er.ValueKind == JsonValueKind.False) &&
+                model.Router is { } router && model.AdapterNames.Count > 0)
+            {
+                route = router.Route(generator, messages[lastUser].Content ?? "", CancellationToken.None) ?? "unknown";
+                entailOnly = router.AdaptersFor(route == "unknown" ? null : route, model.AdapterNames);
+            }
             var p = Sampling(body, maxTokens, settings, model.Defaults) with
             {
+                EntailOnly = entailOnly,
                 Forced = forced, Thinking = thinking, ThinkOpened = thinkOpened, Images = images, Audio = clips, Json = format?.Schema, Tools = tools,
                 Recent = string.Join("\n", since.Where(m => m.Role == "user").Select(m => m.Content)),
                 RecentResults = string.Join("\n", since.Where(m => m.Role == "tool").Select(m => m.Content)),
@@ -1931,7 +1950,7 @@ public static partial class ServerApp
             {
                 trace.PreparationMs = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds, 3);
             }
-            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic);
+            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic, route);
         }
         catch
         {

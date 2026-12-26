@@ -1078,6 +1078,10 @@ public sealed record GenerationParams(
     /// <summary>A LoRA held on the device beside the weights that this reply's sequence runs (null: the weights
     /// alone). Only the batch scheduler runs one; its state is never shared with a sequence that runs another.</summary>
     public DeviceLora? Lora { get; init; }
+
+    /// <summary>The Entail adapters, by name, this reply runs (null: every one in the live set). The routing step
+    /// (<see cref="EntailRouter"/>) sets it to the one program a request needs, or to none.</summary>
+    public IReadOnlySet<string>? EntailOnly { get; init; }
 }
 
 /// <summary>An image made ready, and what the tower made of it once it has been read.</summary>
@@ -1977,6 +1981,9 @@ internal sealed partial class GenerationRun
 
     /// <summary>The LoRA beside the weights this reply runs, or null (see <see cref="GenerationParams.Lora"/>).</summary>
     public DeviceLora? Lora => _p.Lora;
+
+    /// <summary>The Entail adapters this reply runs, by name (null: all; see <see cref="GenerationParams.EntailOnly"/>).</summary>
+    public IReadOnlySet<string>? EntailOnly => _p.EntailOnly;
 
     /// <summary>The conversation the request says it belongs to (hashed), if it does.</summary>
     public string? Session => _p.Session;
@@ -4112,6 +4119,13 @@ internal sealed partial class BatchScheduler : IDisposable
                 }
             }
             job.Held = _adapters.Take();
+            if (job.Run.EntailOnly is { } only)
+            {
+                // Routed: only the programs chosen for this request run; the others are given back at once.
+                var keep = job.Held.Where(a => only.Contains(a.Name)).ToArray();
+                LiveAdapters.Release(job.Held.Where(a => !only.Contains(a.Name)).ToArray());
+                job.Held = keep;
+            }
             job.Adapters = job.Held.Select(a => a.Root.Sibling()).ToArray();
             double[]? prior = null;
             if (job.Adapters.Any(a => a.Manifest.NeedsPrior) && _priorPrompt?.Invoke(prompt) is { } blank)

@@ -97,8 +97,9 @@ internal static class AdapterRunRoutes
 
         app.MapPost("/amql/adapter-runs/{name}", async (HttpContext ctx, string name) =>
         {
-            string dir = RunDir(Root(ctx), name, mustExist: true);
             using var doc = await ManagementRoutes.Body(ctx, required: true);
+            // A self-train run can need no inputs (it teaches the model's own adapters), so its POST makes the run.
+            string dir = RunDir(Root(ctx), name, mustExist: Text(doc!.RootElement, "kind") != "self-train");
             StartRun(registry, runs, settings, name, dir, doc!.RootElement);
             return Results.Json(Info(runs, name, dir), Json, statusCode: 201);
         });
@@ -345,8 +346,7 @@ internal static class AdapterRunRoutes
         }
         try
         {
-            routine["loaded"] = await AdapterRoutes.LoadLoraWhenIdle(registry, settings, over, adapterName, Path.Combine(dir, AdapterRun.ZipFile),
-                TimeSpan.FromMinutes(30), CancellationToken.None);
+            routine["loaded"] = await LoadRouter(registry, over, dir, (int)routine["winner_seed"]!);
         }
         catch (Exception e)
         {
@@ -355,6 +355,37 @@ internal static class AdapterRunRoutes
         }
         File.WriteAllText(file, routine.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
+
+    /// <summary>A passing routine's candidate becomes the model's router (beside the weights, never merged): its LoRA and
+    /// router.json in a new folder under the container's router root, served from the next request.</summary>
+    private static Task<string> LoadRouter(ModelRegistry registry, string over, string dir, int seed) => Task.Run(() =>
+    {
+        var model = registry.Find(over) ?? throw ModelRegistry.NotFound(over);
+        ModelHost host;
+        lock (model.Sync)
+        {
+            host = model.State == ModelState.Loaded && model.Host is { } h ? h : throw new InvalidOperationException($"{over} is not loaded");
+        }
+        var spec = ReadObject(Path.Combine(dir, AdapterRun.SpecFile))!;
+        var names = (spec["router_adapters"] as JsonObject)?.ToDictionary(kv => kv.Key,
+            kv => (IReadOnlyList<string>)kv.Value!.AsArray().Select(n => (string)n!).ToList()) ?? new Dictionary<string, IReadOnlyList<string>>();
+        string target = Path.Combine(host.RouterRoot, $"router@{DateTime.UtcNow:yyyyMMddHHmmssfff}");
+        Directory.CreateDirectory(target);
+        try
+        {
+            System.IO.Compression.ZipFile.ExtractToDirectory(Path.Combine(dir, AdapterRun.ZipFile), target);
+            string labels = Path.Combine(dir, SelfTrainRun.Folder, "seed-" + seed.ToString(CultureInfo.InvariantCulture), "labels.json");
+            File.WriteAllText(Path.Combine(target, EntailRouter.File),
+                EntailRouter.Describe(labels, names).ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            host.SetRouter(target);
+            return target;
+        }
+        catch
+        {
+            Directory.Delete(target, recursive: true);
+            throw;
+        }
+    });
 
     private static string RunDir(string root, string name, bool mustExist)
     {
@@ -673,6 +704,19 @@ internal static class AdapterRunRoutes
             File.WriteAllText(Path.Combine(dir, "self-train.log"), log);
             spec["candidates"] = candidates;
             spec["teaching_hash"] = SelfTrainRun.TeachingHash(programs, interfaces);
+            // For routing: each program class and the names its Entail adapter may go by.
+            var routerAdapters = new JsonObject();
+            for (int i = 0; i < programs.Count; i++)
+            {
+                string? face = i < interfaces.Count ? interfaces[i] : null;
+                var faceJson = face is not null && File.Exists(face) ? JsonNode.Parse(File.ReadAllText(face)) as JsonObject : null;
+                string cls = (string?)faceJson?["label"] ?? Path.GetFileName(programs[i]).Replace(".entail.txt", "", StringComparison.Ordinal);
+                var names = new[] { (string?)faceJson?["program"], Path.GetFileName(Path.GetDirectoryName(programs[i])),
+                        Path.GetFileName(programs[i]).Replace(".entail.txt", "", StringComparison.Ordinal) }
+                    .Where(n => !string.IsNullOrEmpty(n) && n != "program").Distinct().Select(n => (JsonNode?)n).ToArray();
+                routerAdapters[cls] = new JsonArray(names);
+            }
+            spec["router_adapters"] = routerAdapters;
             spec["programs"] = new JsonArray(programs.Select(p => (JsonNode?)p).ToArray());
             var gate = new JsonObject();
             if (body.TryGetProperty("gate", out var g) && g.ValueKind == JsonValueKind.Object)
@@ -697,7 +741,7 @@ internal static class AdapterRunRoutes
                         : throw new ApiException(400, "'rounds' lists lists of lora-train options", code: "invalid_argument", param: "rounds"))).ToArray()
                     : throw new ApiException(400, "'rounds' lists lists of lora-train options", code: "invalid_argument", param: "rounds"))).ToArray())
                 : new JsonArray(new JsonArray(), new JsonArray("--lr", "0.0003"), new JsonArray("--lr", "0.0001", "--steps", "720"));
-            // "load": a name, or true for "self-train": a candidate that passes goes into the model, when idle, under that name.
+            // "load": true (or a name, kept for older clients): a candidate that passes becomes the model's router.
             if (body.TryGetProperty("load", out var load))
             {
                 string? adapterName = load.ValueKind switch
