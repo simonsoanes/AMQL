@@ -1,0 +1,21 @@
+{
+  "program": "answer_lock",
+  "label": "answer_lock",
+  "description": "guesses and confirmed results: say which value has actually been confirmed (a later guess does not replace it)",
+  "frame": "@1L",
+  "values": { "n": [0, 9] },
+  "length": [2, 4],
+  "events": [
+    { "role": "draft", "encode": "1a{n}", "phrases": ["{who} guessed {n}.", "Someone suggested {n}.", "A rough estimate said {n}.", "{who} thought it might be {n}."] },
+    { "role": "verified", "encode": "2a{n}", "phrases": ["The {source} confirmed {n}.", "It was officially checked as {n}.", "The {source} certified {n}.", "{n} was verified by the {source}."] }
+  ],
+  "query": { "encode": "9a0", "phrases": ["What is the answer now?", "Which value stands?", "So what's the figure we go with?"] },
+  "invalid": ["X"],
+  "domains": [
+    { "family": "lab", "who": ["a student", "the intern"], "source": ["lab", "test"] },
+    { "family": "sport", "who": ["the crowd", "a fan"], "source": ["referee", "video review"] },
+    { "family": "election", "who": ["a pundit", "an early poll"], "source": ["returning officer", "official count"] },
+    { "family": "shop", "who": ["the cashier", "a customer"], "source": ["till receipt", "audit"] },
+    { "family": "weather", "who": ["the forecast", "my aunt"], "source": ["station", "official record"] }
+  ]
+}

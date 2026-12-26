@@ -3796,6 +3796,10 @@ internal static partial class Program
               amql-cli entail settle <container-dir> [--suite reasoning|hard --per 10 --seed 7 | --cases <jsonl>] [--every 64] [--agree 0] [--least 0] [--budget 0] [--max-tokens 4096] [--batch 8] [--temperature 0 --top-p 0 --top-k 0 --sample-seed 1] [--report <json>] [--compare <json>]
                               the suite in a batch, thinking: probe what the model would answer every N tokens, and close thinking when K probes agree or at a budget
               amql-cli entail bench <container-dir> [--suite reasoning|hard --per 10 --seed 7 --families a,b --answer-line | --cases <jsonl>] [--no-think] [--max-tokens 2048] [--temperature 0 --top-p 0 --top-k 0 --sample-seed 1] [--watch TOKEN] [--score answer|tools] [--simulate N] [--adapter <dir>[,<dir>]] [--patch <patch>] [--report <json>] [--compare <json>] [--write-cases <jsonl>]
+              amql-cli entail self-train <container-dir> --program <a.entail.txt>[,<b>] --out <run-dir> [--interface <x.interface.json>] [--seed 1234] [--train-count 44 --dev-count 12 --test-count 36] [--max-attempts 200] [--split tokenizer|chars] [--data-only] [--no-test] [--steps 80 --rank 8 --alpha 16 --lr 0.001 --batch 4 --layers N --device --weights stored]
+                              teaches the model which of its Entail programs a request needs, when to ask for a missing fact, and when to leave it alone:
+                              examples come from each program's interface file and are executed and checked with the interpreter (no model writes data);
+                              trains a LoRA candidate, then scores a sealed test set before and after. Resumes from --out. Never installs the candidate.
               amql-cli entail oracle <container-dir> --adapter <dir>[,<dir>] --out <traces.jsonl>
                               [--prompts <file> | --suite reasoning|hard --per 10 --seed 7 --families a,b --answer-line | --cases <jsonl>]
                               [--no-think] [--max-tokens 2048] [--limit N] [--patch <patch>] [--append]

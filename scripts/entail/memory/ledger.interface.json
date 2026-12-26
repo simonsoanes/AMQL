@@ -1,0 +1,23 @@
+{
+  "program": "ledger",
+  "label": "ledger",
+  "description": "keep a running count that goes up and down, and say how many there are now",
+  "frame": "@2L",
+  "values": { "n": [1, 5] },
+  "length": [2, 4],
+  "events": [
+    { "role": "open", "encode": "1a{n}", "required": true, "position": "first", "once": true,
+      "phrases": ["I started with {n} {item}.", "There were {n} {item} at first.", "{who} had {n} {item} to begin with.", "We began the day with {n} {item}."] },
+    { "role": "credit", "encode": "2a{n}", "phrases": ["Then {n} more {item} came in.", "{who} added {n}.", "Later we got {n} more.", "{n} extra {item} arrived."] },
+    { "role": "debit", "encode": "3a{n}", "phrases": ["{n} {item} were taken away.", "{who} used up {n}.", "Then {n} went missing.", "We lost {n} of them."] }
+  ],
+  "query": { "encode": "9a0", "phrases": ["How many {item} are there now?", "How many are left?", "What's the count now?", "So how many {item} remain?"] },
+  "invalid": ["X"],
+  "domains": [
+    { "family": "kitchen", "item": ["eggs", "apples", "biscuits"], "who": ["Mum", "the cook"] },
+    { "family": "office", "item": ["pens", "folders", "chairs"], "who": ["the manager", "Priya"] },
+    { "family": "garden", "item": ["plants", "seed packets", "pots"], "who": ["Grandad", "my neighbour"] },
+    { "family": "transport", "item": ["passengers", "crates", "bikes"], "who": ["the driver", "the guard"] },
+    { "family": "games", "item": ["lives", "coins", "cards"], "who": ["my brother", "the dealer"] }
+  ]
+}

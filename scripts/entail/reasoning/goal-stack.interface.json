@@ -1,0 +1,22 @@
+{
+  "program": "goal_stack",
+  "label": "goal_stack",
+  "description": "things put on top of each other or interruptions inside interruptions: say what is on top, or what to go back to",
+  "frame": "@1G",
+  "values": { "n": [1, 9] },
+  "length": [2, 4],
+  "events": [
+    { "role": "push", "encode": "1a{n}", "required": true, "position": "first",
+      "phrases": ["I put down item {n}.", "Next I stacked number {n} on top.", "Then task {n} interrupted what I was doing.", "{who} placed number {n} on the pile."] },
+    { "role": "pop", "encode": "2a0", "phrases": ["Then the top one was taken off.", "I finished the latest one.", "{who} removed the top one.", "The most recent one is done now."] }
+  ],
+  "query": { "encode": "9a0", "phrases": ["Which number is on top now?", "Which number do I go back to?", "What number is showing on top?"] },
+  "invalid": ["X"],
+  "domains": [
+    { "family": "plates", "who": ["the waiter", "Tom"] },
+    { "family": "chores", "who": ["Dad", "my flatmate"] },
+    { "family": "browser", "who": ["the assistant", "my colleague"] },
+    { "family": "boxes", "who": ["the mover", "Aisha"] },
+    { "family": "calls", "who": ["the receptionist", "my boss"] }
+  ]
+}
