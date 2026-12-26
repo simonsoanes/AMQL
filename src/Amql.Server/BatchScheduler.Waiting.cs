@@ -55,6 +55,13 @@ internal sealed partial class BatchScheduler
     /// <summary>Whether the pause after a slice (<see cref="ReadDelay"/>) is on.</summary>
     internal bool Reading { get; private set; }
 
+    /// <summary>For tests: called on the batch thread with the position after each slice read, and once a reply has begun.</summary>
+    internal static Action<int>? OnRead;
+    internal static Action? OnBegun;
+
+    /// <summary>Requests in the queue.</summary>
+    internal int Queue => _waiting.Count;
+
     // Replies taken from the queue whose prompts are still read: each has a row of the batch coming to it.
     private readonly List<Job> _entering = new();
 
@@ -85,6 +92,7 @@ internal sealed partial class BatchScheduler
         {
             return;
         }
+        EndCancelled(active);
         // One let in may let in shorter ones in turn; each has at most half as much to read as the one around it.
         while (_awaitingRoom.Count == 0 && !reading.Run.Cancelled && Beside(reading, left, active) is { } job)
         {
@@ -169,6 +177,24 @@ internal sealed partial class BatchScheduler
         }
         job.Run.Abort("cancelled");
         Complete(job);
+    }
+
+    /// <summary>Ends the running replies whose clients left, before others are let in: the next request of the same
+    /// conversation, often already waiting, takes up the sequence they held, and their rows.</summary>
+    private void EndCancelled(List<Job> active)
+    {
+        var joining = new List<Job>();
+        for (int i = active.Count - 1; i >= 0; i--)
+        {
+            var job = active[i];
+            if (job.Run.Cancelled && job.Run.Next() is null)
+            {
+                job.Pending = null;
+                active.RemoveAt(i);
+                Finished(job, joining, active.Count);
+            }
+        }
+        active.AddRange(joining);
     }
 
     private void GiveUpCancelled(List<Admission> group)

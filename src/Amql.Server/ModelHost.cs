@@ -3400,6 +3400,11 @@ internal sealed partial class BatchScheduler : IDisposable
                 {
                     PaceFromHere();
                 }
+                EndCancelled(active);   // before the next requests: one of them may go on from what it held
+                if (active.Count == 0)
+                {
+                    continue;
+                }
                 // A reply waiting for rows to fork its answers into goes before new requests.
                 var joining = new List<Job>();
                 while (_awaitingRoom.Count == 0 && TakeWaiting(active.Concat(joining).ToList(), out var waiting))
@@ -3899,6 +3904,11 @@ internal sealed partial class BatchScheduler : IDisposable
                         left.Remove(a);
                         try
                         {
+                            if (a.Job.Run.Cancelled)
+                            {
+                                GiveUp(a.Job, a.Prompt);
+                                continue;
+                            }
                             Begin(a, logits[j], active);
                         }
                         catch (Exception e)
@@ -4243,6 +4253,7 @@ internal sealed partial class BatchScheduler : IDisposable
         BeginWithout(job);
         job.FirstAt = System.Diagnostics.Stopwatch.GetTimestamp();
         active.Add(job);
+        OnBegun?.Invoke();
     }
 
     internal static int SliceRows = 4096;   // settable for tests
@@ -4275,6 +4286,7 @@ internal sealed partial class BatchScheduler : IDisposable
         ReadingFrom(job);
         while (true)
         {
+            StopIfCancelled(job);
             int at = seq.Position;
             // Slices end where the chunks of one read of the whole would, and cut no image.
             // While speech or a transcript is being made on the device, in short turns (UrgentSlice): each turn is
@@ -4304,19 +4316,25 @@ internal sealed partial class BatchScheduler : IDisposable
             job.Read += seq.Position - at;
             job.Demand?.Reading(prompt.Length - seq.Position);
             KeepRestart(seq, at, prompt.Length);
+            OnRead?.Invoke(seq.Position);
             if (seq.Position >= to)
             {
+                if (to == prompt.Length)
+                {
+                    StopIfCancelled(job);   // no reply is begun for a client that left during the last slice
+                }
                 return logits;
             }
-            if (job.Run.Cancelled)
-            {
-                throw new OperationCanceledException("the request was cancelled while its prompt was read");
-            }
+            StopIfCancelled(job);
             BetweenSlices(job, prompt.Length - seq.Position, active);
-            if (job.Run.Cancelled)
-            {
-                throw new OperationCanceledException("the request was cancelled while its prompt was read");
-            }
+        }
+    }
+
+    private static void StopIfCancelled(Job job)
+    {
+        if (job.Run.Cancelled)
+        {
+            throw new OperationCanceledException("the request was cancelled while its prompt was read");
         }
     }
 

@@ -229,6 +229,60 @@ public sealed class CancelThenResendTests : IDisposable
         Assert.Equal(expected, again.Tokens.ToArray());
     }
 
+    /// <summary>A client that leaves while the last of its prompt is read, or while its reply runs, with its next request
+    /// already waiting: no reply is begun or gone on with, and the waiting request goes on from what was read.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_Next_Request_Waiting_Already_Goes_On_From_What_Was_Dropped_Late(bool replying)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        await using var node = await Start();
+        var talk = Long(6, 150);
+        var expected = ReadWhole(node, talk);
+        int whole = node.Generator.EncodePrompt(talk, false).Length;
+        using var gone = new CancellationTokenSource();
+        Task<GenerationResult>? next = null;
+        // On the batch thread, so nothing runs between the leaving and the next request's arrival.
+        void Leave()
+        {
+            gone.Cancel();
+            next = Begin(node, talk);
+            SpinWait.SpinUntil(() => node.Batch.Queue > 0, 5000);
+        }
+        BatchScheduler.OnRead = replying ? null : at =>
+        {
+            if (at == whole && next is null)
+            {
+                Leave();
+            }
+        };
+        BatchScheduler.OnBegun = !replying ? null : () =>
+        {
+            if (next is null)
+            {
+                Leave();
+            }
+        };
+        try
+        {
+            var dropped = await Begin(node, talk, gone.Token);
+            Assert.Equal("cancelled", dropped.FinishReason);
+            Assert.Empty(dropped.Tokens);
+            var again = await next!;
+            Assert.True(again.CachedTokens > whole / 2, $"{again.CachedTokens} of {whole} tokens reused");
+            Assert.Equal(expected, again.Tokens.ToArray());
+            Assert.Contains(_log, l => l.Contains(replying ? "while it replied" : "while its prompt was read"));
+        }
+        finally
+        {
+            (BatchScheduler.OnRead, BatchScheduler.OnBegun) = (null, null);
+        }
+    }
+
     /// <summary>Prompts read in shared passes: the short one answers while the long one is read, and one that is dropped
     /// takes nobody with it.</summary>
     [Fact]
