@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "id": "entry_permission",
+  "inputs": [
+    {
+      "name": "badge",
+      "type": "bit"
+    },
+    {
+      "name": "pass",
+      "type": "bit"
+    },
+    {
+      "name": "suspended",
+      "type": "bit"
+    }
+  ],
+  "output": "bool",
+  "goal": "At least one credential must be valid and suspension blocks entry.",
+  "checker": {
+    "kind": "table",
+    "values": [
+      0,
+      0,
+      1,
+      0,
+      1,
+      0,
+      1,
+      0
+    ]
+  },
+  "operations": [
+    {
+      "id": "anyvalid",
+      "inputs": [
+        "bit",
+        "bit"
+      ],
+      "output": "bool",
+      "description": "At least one local input is true.",
+      "checker": {
+        "kind": "table",
+        "values": [
+          0,
+          1,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "id": "unblocked",
+      "inputs": [
+        "bit",
+        "bit"
+      ],
+      "output": "bool",
+      "description": "First local input is true and second is false.",
+      "checker": {
+        "kind": "table",
+        "values": [
+          0,
+          0,
+          1,
+          0
+        ]
+      }
+    }
+  ]
+}

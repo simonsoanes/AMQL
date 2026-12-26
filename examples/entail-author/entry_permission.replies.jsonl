@@ -1,0 +1,3 @@
+{"kind": "rule", "target": "anyvalid", "expression": "a or b"}
+{"kind": "rule", "target": "unblocked", "expression": "a and not b"}
+{"kind": "plan", "target": "entry_permission", "expression": "unblocked(anyvalid(a,b),c)"}

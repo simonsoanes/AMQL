@@ -1,0 +1,7 @@
+{"kind": "rule", "target": "both", "expression": "a and b"}
+{"kind": "rule", "target": "either", "expression": "not (not a and not b)"}
+{"kind": "rule", "target": "unique", "expression": "not (a and b) and (a or b)"}
+{"kind": "rule", "target": "gap", "expression": "max(a,b)-min(a,b)"}
+{"kind": "rule", "target": "capped", "expression": "min(9, a + b)"}
+{"kind": "rule", "target": "large", "expression": "a >= 3"}
+{"kind": "plan", "target": "threshold", "expression": "either(large(a), large(c))"}
