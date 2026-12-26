@@ -43,6 +43,42 @@ public class ReplyPlacesTests
         Assert.Equal(0, peers.Load);
     }
 
+    private sealed class Clock : TimeProvider
+    {
+        public DateTimeOffset Now = DateTimeOffset.UnixEpoch;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    /// <summary>Too slow for a reply: asked for none for a while, longer each time, and for everything else as before.</summary>
+    [Fact]
+    public void A_Slow_Peer_Rests_From_Replies_Alone()
+    {
+        const string Slow = "http://slow", Other = "http://other";
+        var clock = new Clock();
+        using var kv = new KvPeers(() => [Slow, Other], null, time: clock);
+        using var peers = new ReplyPeers(kv, null, time: clock);
+        var log = new List<string>();
+        foreach (int rest in new[] { 30, 60, 120, 240, 480, 600, 600 })
+        {
+            peers.Slow(Slow, "late", log.Add);
+            peers.Slow(Slow, "late", log.Add);   // asked at the same time: counted once
+            Assert.Equal([Other], peers.Ready());
+            Assert.Equal([Slow, Other], kv.Ready());
+            Assert.Equal(rest, (double)peers.Describe()["resting"]![0]!["rests_s"]!);
+            clock.Now += TimeSpan.FromSeconds(rest - 1);
+            Assert.Equal([Other], peers.Ready());
+            clock.Now += TimeSpan.FromSeconds(1);
+            Assert.Equal([Slow, Other], peers.Ready());
+            Assert.Empty(peers.Describe()["resting"]!.AsArray());
+        }
+        Assert.Equal(7, log.Count);
+        peers.InTime(Slow);
+        peers.Slow(Slow, "late", log.Add);
+        Assert.Contains("for 30 s", log[^1]);
+        kv.Failed(Other, "gone", null);   // one that is unwell is asked for nothing
+        Assert.Empty(peers.Ready());
+    }
+
     [Fact]
     public async Task A_Place_That_Cannot_Be_Made_Ready_Is_Given_Back()
     {
@@ -350,11 +386,11 @@ public sealed class ReplyPeersServerTests : IDisposable
     }
 
     /// <summary>A peer of the test's own: it has room, and then answers as it is told to.</summary>
-    private static async Task<WebApplication> FalsePeer(Func<HttpContext, Task> answer)
+    private static async Task<WebApplication> FalsePeer(Func<HttpContext, Task> answer, Func<HttpContext, Task>? asked = null)
     {
         var app = WebApplication.CreateSlimBuilder().Build();
         app.Urls.Add("http://127.0.0.1:0");
-        app.MapPost("/amql/kv/reply", (HttpContext ctx) => ctx.Response.WriteAsync("""{"ticket":"t"}"""));
+        app.MapPost("/amql/kv/reply", asked ?? (ctx => ctx.Response.WriteAsync("""{"ticket":"t"}""")));
         app.MapPost("/v1/chat/completions", answer);
         app.MapPost("/v1/responses", answer);
         await app.StartAsync();
@@ -518,6 +554,41 @@ public sealed class ReplyPeersServerTests : IDisposable
             Assert.Equal(0, a.Count("broken_off"));   // not the peer's doing
             Assert.True(a.Registry.KvPeers!.Any);
         }
+        await Settled(a);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_Peer_That_Does_Not_Answer_In_Time_Is_Still_Asked_For_Conversations(bool gone)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        int asked = 0;
+        await using var peer = await FalsePeer(_ => throw new InvalidOperationException("nothing was handed over"), async ctx =>
+        {
+            Interlocked.Increment(ref asked);
+            if (gone)
+            {
+                ctx.Abort();
+                return;
+            }
+            await Task.Delay(Timeout.Infinite, ctx.RequestAborted);
+        });
+        await using var a = await Start(UrlOf(peer));
+        var alone = Text(await Ask(a, "/v1/chat/completions", Chat([Say("user", "Hello.")])));
+        using (a.Busy())
+        {
+            for (int i = 0; i < 2; i++)   // the second finds the peer resting
+            {
+                Assert.Equal(alone, Text(await Ask(a, "/v1/chat/completions", Chat([Say("user", "Hello.")]))));
+            }
+        }
+        Assert.Equal((1, 0L), (asked, a.Count("handed")));
+        Assert.Equal(!gone, a.Registry.KvPeers!.Any);
+        Assert.Equal(gone ? 0 : 1, a.Replies.Describe()["resting"]!.AsArray().Count);
         await Settled(a);
     }
 

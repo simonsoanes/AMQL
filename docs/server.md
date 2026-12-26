@@ -1291,7 +1291,9 @@ load balancer sends work to, or that it stays with one after the other has been 
   request that was handed over is never handed on, and a reply that has begun stays where it is.
 - **The conversation goes first.** The peer fetches its state as in [conversations on every peer](#conversations-on-every-peer)
   before it says yes, only the new rows where it has an earlier copy. When it cannot have about as much of the prompt as is kept here,
-  within 1 to 4 seconds by the size, the reply is written here: a long conversation is never read again for this.
+  within 1 to 4 seconds by the size, the reply is written here: a long conversation is never read again for this. A peer
+  that has not answered by then is not asked for replies for 30 seconds, longer each time it happens again (10 minutes at
+  most); it is still asked for conversations and to read long prompts together.
 - **When the peer fails** before the reply's first text or call has reached the client, reading the prompt included, the
   request is served here and the client sees nothing of it: a stream the peer had opened goes on under the same id. A
   streamed reply that breaks off after that ends with an error event, as one does when its own server is lost. A client that leaves ends the reply at the peer.
@@ -1299,7 +1301,7 @@ load balancer sends work to, or that it stays with one after the other has been 
   runs a dynamic adapter's version or a [memory](memory-packs.md); one that does not name the model by the id it has here. The peer must run the same weights and
   adapters, under the same id. A response a peer wrote is kept here too, so the next request can go on from it.
 - **Seeing it:** `reply_peers` in `GET /amql/status` has `load` (replies here now), `handed`, `taken` (for peers), `came_back` (written here
-  after all) and `broken_off`. Requests a peer is answering are listed in `handed`, not in `active`, with `handed_to`; their tokens
+  after all), `broken_off`, and `resting` (peers not asked for replies for now, having been too slow). Requests a peer is answering are listed in `handed`, not in `active`, with `handed_to`; their tokens
   count at the peer. The log says `1 other reply here, so http://… writes this one`.
 
 <a id="long-prompts-on-two-servers"></a>

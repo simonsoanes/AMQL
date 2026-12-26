@@ -32,16 +32,23 @@ public sealed class ReplyPeers : IDisposable
 
     internal sealed record Ticket(string Id, Action Drop);
 
+    /// <summary>How long a peer that was too slow to be ready for a reply is not asked for one, and at most after being so
+    /// again and again.</summary>
+    private static readonly TimeSpan FirstRest = TimeSpan.FromSeconds(30), LongestRest = TimeSpan.FromMinutes(10);
+
     private readonly KvPeers _peers;
     private readonly HttpClient _http;
+    private readonly TimeProvider _time;
+    private readonly Dictionary<string, (int Times, DateTimeOffset Until, string Why)> _slow = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
     private readonly Dictionary<string, Ticket> _tickets = new(StringComparer.Ordinal);
     private int _load;
     private long _handed, _taken, _cameBack, _lost;
 
-    public ReplyPeers(KvPeers peers, string? apiKey, Func<HttpMessageHandler>? handler = null)
+    public ReplyPeers(KvPeers peers, string? apiKey, Func<HttpMessageHandler>? handler = null, TimeProvider? time = null)
     {
         _peers = peers;
+        _time = time ?? TimeProvider.System;
         _http = new HttpClient(handler?.Invoke() ?? new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
@@ -202,13 +209,52 @@ public sealed class ReplyPeers : IDisposable
         ticket.Drop();
     }
 
+    /// <summary>The peers to ask for a reply now.</summary>
+    internal List<string> Ready()
+    {
+        var peers = _peers.Ready();
+        var now = _time.GetUtcNow();
+        lock (_slow)
+        {
+            peers.RemoveAll(p => _slow.TryGetValue(p, out var s) && now < s.Until);
+        }
+        return peers;
+    }
+
+    /// <summary>A peer was not ready for a reply in time. That says it is busy or the conversation large, not that it is
+    /// unwell: it is still asked for conversations and to read prompts together, which have their own limits.</summary>
+    internal void Slow(string peer, string why, Action<string> log)
+    {
+        TimeSpan rest;
+        lock (_slow)
+        {
+            var now = _time.GetUtcNow();
+            var s = _slow.GetValueOrDefault(peer);
+            if (now < s.Until)
+            {
+                return;   // several requests asked it at once: one failure
+            }
+            rest = TimeSpan.FromSeconds(Math.Min(LongestRest.TotalSeconds, FirstRest.TotalSeconds * Math.Pow(2, Math.Min(s.Times, 20))));
+            _slow[peer] = (s.Times + 1, now + rest, why);
+        }
+        log($"reply: {peer} is not asked to write replies for {rest.TotalSeconds:F0} s: {why}");
+    }
+
+    internal void InTime(string peer)
+    {
+        lock (_slow)
+        {
+            _slow.Remove(peer);
+        }
+    }
+
     /// <summary>Hands a request to a peer with fewer replies than this server has beside it; the peer and its answer, still
     /// coming, or null when it stays here. An idle peer is asked for first, then the least that is an improvement.</summary>
     internal async Task<(string Peer, HttpResponseMessage Answer)?> HandAsync(Seat seat, BatchScheduler batch, string model, int[] prompt,
         int budget, string path, string body, IHeaderDictionary headers, Action<string> log, CancellationToken cancel)
     {
         int others = seat.Others;
-        if (seat.Handed || others < 1 || SelfUpdate.IsDraining || _peers.Ready() is not { Count: > 0 } peers || batch.PeerKey is not { } key)
+        if (seat.Handed || others < 1 || SelfUpdate.IsDraining || Ready() is not { Count: > 0 } peers || batch.PeerKey is not { } key)
         {
             return null;
         }
@@ -277,12 +323,21 @@ public sealed class ReplyPeers : IDisposable
                 return null;
             }
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(limit.Token).ConfigureAwait(false));
-            return doc.RootElement.GetProperty("ticket").GetString();
+            string? ticket = doc.RootElement.GetProperty("ticket").GetString();
+            InTime(peer);
+            return ticket;
         }
         catch (Exception e) when (KvPeers.Expected(e))
         {
             cancel.ThrowIfCancellationRequested();
-            _peers.Failed(peer, e is OperationCanceledException ? $"not ready for a reply within {within.TotalSeconds:F1} s" : e.Message, log);
+            if (e is OperationCanceledException)
+            {
+                Slow(peer, $"not ready for one within {within.TotalSeconds:F1} s", log);
+            }
+            else
+            {
+                _peers.Failed(peer, e.Message, log);
+            }
             return null;
         }
     }
@@ -333,7 +388,22 @@ public sealed class ReplyPeers : IDisposable
         ["taken"] = Interlocked.Read(ref _taken),
         ["came_back"] = Interlocked.Read(ref _cameBack),
         ["broken_off"] = Interlocked.Read(ref _lost),
+        ["resting"] = Resting(),
     };
+
+    private JsonArray Resting()
+    {
+        var now = _time.GetUtcNow();
+        lock (_slow)
+        {
+            return new JsonArray([.. _slow.Where(s => now < s.Value.Until).Select(s => (JsonNode)new JsonObject
+            {
+                ["url"] = s.Key,
+                ["rests_s"] = Math.Ceiling((s.Value.Until - now).TotalSeconds),
+                ["error"] = s.Value.Why,
+            })]);
+        }
+    }
 
     public void Dispose() => _http.Dispose();
 }
