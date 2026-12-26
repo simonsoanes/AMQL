@@ -296,7 +296,11 @@ reply:
 
 - **A program:** only that Entail adapter runs. The router matches it by
   the interface's label or program name, or the folder it was found in.
-- **Clarify or normal:** no Entail adapter runs.
+- **Clarify:** no Entail adapter runs.
+- **Normal:** every adapter runs, as without routing. On DGX-01 (2026-12-26) a
+  plain `48291 * 9173` and a days-between question were routed normal, since
+  the interfaces never phrase them so; when normal ran none, the calendar
+  adapter's 2921 days was lost. A miss now costs nothing.
 - **Not a label:** every adapter runs, as before routing.
 
 The reply itself runs on the weights alone. The `X-Amql-Entail-Route`

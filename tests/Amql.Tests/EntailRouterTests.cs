@@ -19,14 +19,14 @@ public sealed class EntailRouterTests
     }
 
     [Fact]
-    public void A_program_runs_only_its_adapter_clarify_and_normal_run_none_unknown_runs_all()
+    public void A_program_runs_only_its_adapter_clarify_runs_none_normal_and_unknown_run_all()
     {
         var r = Router();
         string[] live = ["calculator", "Goal_Stack", "ledger"];
         Assert.Equal(["Goal_Stack"], r.AdaptersFor("goal_stack", live));
         Assert.Equal(["ledger"], r.AdaptersFor("ledger", live));
         Assert.Empty(r.AdaptersFor("clarify", live)!);
-        Assert.Empty(r.AdaptersFor("normal", live)!);
+        Assert.Null(r.AdaptersFor("normal", live));
         Assert.Null(r.AdaptersFor(null, live));
         // A program whose adapter is no longer loaded: nothing of its runs, and nothing else either.
         Assert.Empty(r.AdaptersFor("ledger", ["calculator"])!);

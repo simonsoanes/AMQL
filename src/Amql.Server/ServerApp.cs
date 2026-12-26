@@ -1921,7 +1921,7 @@ public static partial class ServerApp
             var since = messages.Skip(Math.Max(lastUser, 0)).ToList();
             string recent = string.Join("\n", since.Where(m => m.Role is "user" or "tool").Select(m => m.Content));
             // Self-train routing: the model says, through its router, which Entail program this request needs; only that one
-            // runs (none for clarify or normal). "entail_route": false in the body turns it off for the request.
+            // runs (none for clarify, all for normal). "entail_route": false in the body turns it off for the request.
             string? route = null;
             IReadOnlySet<string>? entailOnly = null;
             if (lastUser >= 0 && !(body.TryGetProperty("entail_route", out var er) && er.ValueKind == JsonValueKind.False) &&

@@ -9,7 +9,7 @@ namespace Amql.Server;
 /// The serving side of self-train (docs/entail-self-train.md, "Serving"). A routine's winning LoRA is loaded beside the
 /// weights, never merged, so ordinary replies run the weights alone. Before a chat reply the router asks the model, through
 /// that LoRA, the one-token question it was taught: which of its Entail programs the latest request needs, or whether a fact
-/// is missing, or neither. Only the chosen program then runs for that reply; for clarify or normal none does.
+/// is missing, or neither. Only the chosen program then runs for that reply; for clarify none does, and for normal all do, as without routing.
 /// </summary>
 /// <remarks>
 /// The folder holds the LoRA and <c>router.json</c>: the instruction with <c>{request}</c> (rendered with the chat
@@ -96,13 +96,15 @@ public sealed class EntailRouter : IDisposable
 
     /// <summary>
     /// The Entail adapters a class lets run: for a program, the live adapter its names match ('-' and '_' alike, case
-    /// ignored), else none; for clarify and normal, none. Null for an unknown class: everything runs, as without routing.
+    /// ignored), else none; for clarify, none (the reply asks, it computes nothing). Null for normal and for an unknown
+    /// class: everything runs, as without routing, so a request the router misses (a plain `48291 * 9173`, which its
+    /// teaching never phrased) loses nothing. The router narrows only where it names a program.
     /// </summary>
     public IReadOnlySet<string>? AdaptersFor(string? cls, IEnumerable<string> live)
     {
-        if (cls is null)
+        if (cls is null or SelfTrainLabels.Normal)
             return null;
-        if (cls is SelfTrainLabels.Clarify or SelfTrainLabels.Normal)
+        if (cls is SelfTrainLabels.Clarify)
             return new HashSet<string>(StringComparer.Ordinal);
         static string Key(string n) => n.Replace('-', '_').ToLowerInvariant();
         var names = (_adapterNames.TryGetValue(cls, out var n) ? n : []).Append(cls).Select(Key).ToHashSet();
