@@ -90,6 +90,15 @@ internal sealed partial class BatchScheduler
         bool extended = _engine.Extends((long)run.Prompt.Length + Math.Min(run.Budget, 16384));
         var here = Offer(run.Prompt, extended);
         int have = Math.Max(here.Mark, Math.Max(job.Paged?.Mark ?? 0, job.Prefix is { State: not null } p ? p.Boundary : 0));
+        foreach (var (place, a) in _arrived)
+        {
+            if (a.Key == key && a.Mark > have && a.Mark < run.Prompt.Length && a.Tokens.AsSpan(0, a.Mark).SequenceEqual(run.Prompt.AsSpan(0, a.Mark)) &&
+                _arrived.TryRemove(place, out _))
+            {
+                job.Fetched = (a.Mark, a.State, key);
+                return;
+            }
+        }
         try
         {
             if (peers.FetchAsync(key, run.Prompt, have, extended, _readRowsPerSecond, _log, run.Cancel, Part(here)).GetAwaiter().GetResult() is { } f)
@@ -101,6 +110,41 @@ internal sealed partial class BatchScheduler
         {
             _log?.Invoke($"kv: could not ask the peers for a conversation: {e.Message}");   // it is read, as without them
         }
+    }
+
+    // States fetched for replies that peers are about to hand over, until the reply takes them up or its place is given up.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<object, (int[] Tokens, int Mark, ChunkedBuffer State, string Key)> _arrived = new();
+
+    /// <summary>What a peer needs to know to write the reply to this prompt: whether it runs past the trained length, and
+    /// what is kept of it here.</summary>
+    internal (bool Extended, KvOffer Here) ForPeer(int[] prompt, int budget)
+    {
+        bool extended = _engine.Extends((long)prompt.Length + Math.Min(budget, 16384));
+        return (extended, Offer(prompt, extended));
+    }
+
+    /// <summary>Makes ready for a reply a peer would hand over: true when this server has, or has now fetched, about as much
+    /// of the prompt as the <paramref name="mark"/> tokens the peer keeps, so that it reads no more than the peer would. How
+    /// to let go of what was fetched, or null when it is not to come here.</summary>
+    internal async Task<Action?> ReadyForAsync(string key, int[] prompt, int mark, bool extended, CancellationToken cancel)
+    {
+        if (_peers is not { } peers || _engine.IsDistributed || _weightsChanged || !(_g.Settings.Flag("share_replies") ?? true))
+        {
+            return null;
+        }
+        var here = Offer(prompt, extended);
+        if (mark - here.Mark < KvPeers.LeastGain)
+        {
+            return () => { };
+        }
+        if (await peers.FetchAsync(key, prompt, here.Mark, extended, _readRowsPerSecond, _log, cancel, Part(here)).ConfigureAwait(false) is not { } f ||
+            mark - f.Mark >= KvPeers.LeastGain)
+        {
+            return null;
+        }
+        var place = new object();
+        _arrived[place] = (prompt, f.Mark, f.State, key);
+        return () => _arrived.TryRemove(place, out _);
     }
 
     /// <summary>In Prepare, inside the device turn: a sequence from the state a peer sent, when that goes past the

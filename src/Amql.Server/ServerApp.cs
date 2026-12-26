@@ -195,6 +195,8 @@ public static partial class ServerApp
         models.Peers = settings.PeerList;
         var kvPeers = new KvPeers(() => settings.Peers, settings.ApiKey, settings.PeerHandler);
         models.KvPeers = kvPeers;
+        var replyPeers = new ReplyPeers(kvPeers, settings.ApiKey, settings.PeerHandler);
+        models.ReplyPeers = replyPeers;
         var builder = WebApplication.CreateSlimBuilder(args ?? Array.Empty<string>());
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         // Under systemd (Type=notify, scripts/service/install-server-linux.sh): READY=1 once listening,
@@ -208,6 +210,7 @@ public static partial class ServerApp
         builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 256L << 20);
         var app = builder.Build();
         app.Lifetime.ApplicationStopped.Register(kvPeers.Dispose);
+        app.Lifetime.ApplicationStopped.Register(replyPeers.Dispose);
 
         var imageQueue = new ImageQueue();
         var images = settings.Images;
@@ -335,6 +338,7 @@ public static partial class ServerApp
         {
             var status = ServerStats.Snapshot(models.Models, clientId);
             status["kv_peers"] = kvPeers.Describe();
+            status["reply_peers"] = replyPeers.Describe();
             return status;
         }
         StudioRoutes.Map(app, models, settings, () => Status(null));
@@ -360,7 +364,7 @@ public static partial class ServerApp
         SettingsRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
         PeerRoutes.Map(app, models, settings);
-        KvPeerRoutes.Map(app, models, settings, kvPeers);
+        KvPeerRoutes.Map(app, models, settings, kvPeers, replyPeers);
         VersionRoutes.Map(app, settings);
         TrainingRoutes.Map(app, models, settings);
         PipelineRoutes.Map(app, settings);
@@ -936,6 +940,7 @@ public static partial class ServerApp
         using var doc = await ReadBody(ctx);
         var body = doc.RootElement;
         var model = await Route(ctx, models, body, Capability.Chat);
+        using var seat = models.ReplyPeers?.Sit(ctx.Request.Headers);
         RefuseUnsupported(body, "functions", "audio", "prediction");
         if (body.TryGetProperty("n", out var n) && n.ValueKind == JsonValueKind.Number && n.GetInt32() != 1)
         {
@@ -973,6 +978,10 @@ public static partial class ServerApp
             ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
         }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
+        if (await HandedOver(ctx, models, model, body, turn, seat))
+        {
+            return;
+        }
 
         string id = "chatcmpl-" + Guid.NewGuid().ToString("N");
         long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1165,6 +1174,7 @@ public static partial class ServerApp
         using var doc = await ReadBody(ctx);
         var body = doc.RootElement;
         var model = await Route(ctx, models, body, Capability.Chat);
+        using var seat = models.ReplyPeers?.Sit(ctx.Request.Headers);
         RefuseUnsupported(body, "conversation", "prompt");
         var format = OutputFormat(body.TryGetProperty("text", out var textOpt) && textOpt.ValueKind == JsonValueKind.Object &&
             textOpt.TryGetProperty("format", out var fmt) ? fmt : default, chat: false);
@@ -1204,6 +1214,12 @@ public static partial class ServerApp
         }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
         bool keep = !(body.TryGetProperty("store", out var st) && st.ValueKind == JsonValueKind.False);
+        // Not one that goes on from a response kept here, which a peer does not know. What a peer writes is kept here too.
+        if (previous is null && await HandedOver(ctx, models, model, body, turn, seat, !keep ? null : r =>
+                store.Put(r.GetProperty("id").GetString()!, [.. history, .. ResponseInput(r.GetProperty("output"))])))
+        {
+            return;
+        }
 
         string id = "resp_" + Guid.NewGuid().ToString("N");
         long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();

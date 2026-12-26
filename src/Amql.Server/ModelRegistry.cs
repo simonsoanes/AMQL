@@ -412,6 +412,9 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
 
     private KvPeers? _kvPeers;
 
+    /// <summary>What hands replies to the server's peers, and takes theirs. Null: every reply is written here.</summary>
+    internal ReplyPeers? ReplyPeers { get; set; }
+
     private void Share(ModelHost? host)
     {
         if (_kvPeers is { } peers)

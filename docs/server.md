@@ -1280,6 +1280,27 @@ network instead of being read again, so requests can be spread round robin, or o
   conversation in recoverable form, so give peers each other's addresses on a private link, which is also the fast one.
 - `GET /amql/status` has the counts, and each peer's speed, last error and remaining rest, in `kv_peers`.
 
+<a id="replies-on-a-free-server"></a>
+**Replies on a free server** (on by default for a server with [peers](#peers); the model setting `share_replies` turns it
+off). A server that is already writing a reply when another request comes asks its peers whether one has less to do. That
+one writes the reply, and the answer passes through the first server to the client. So it does not matter which server a
+load balancer sends work to, or that it stays with one after the other has been restarted.
+
+- **When:** the peer must have fewer replies than this server has beside the new one. An idle peer is asked first. A place
+  is kept there while the request is on its way, so several requests at once do not all go to the same peer. A
+  request that was handed over is never handed on, and a reply that has begun stays where it is.
+- **The conversation goes first.** The peer fetches its state as in [conversations on every peer](#conversations-on-every-peer)
+  before it says yes, only the new rows where it has an earlier copy. When it cannot have about as much of the prompt as is kept here,
+  within 1 to 4 seconds by the size, the reply is written here: a long conversation is never read again for this.
+- **When the peer fails** before any of the answer has reached the client, the request is served here and the client sees
+  nothing of it. A streamed reply that breaks off half way ends with an error event. A client that leaves ends the reply at the peer.
+- **What stays:** a request with `previous_response_id`, which only the server that kept the response can read; one that
+  runs a dynamic adapter's version or a [memory](memory-packs.md); one that does not name the model by the id it has here. The peer must run the same weights and
+  adapters, under the same id. A response a peer wrote is kept here too, so the next request can go on from it.
+- **Seeing it:** `reply_peers` in `GET /amql/status` has `load` (replies here now), `handed`, `taken` (for peers), `came_back` (written here
+  after all) and `broken_off`. Requests a peer is answering are listed in `handed`, not in `active`, with `handed_to`; their tokens
+  count at the peer. The log says `1 other reply here, so http://… writes this one`.
+
 <a id="long-prompts-on-two-servers"></a>
 **Long prompts on two servers** (the model setting `split_prompts`; off unless set). A prompt with 16,384 tokens or more
 left to read can be read by two servers at once. A peer that serves the same model, has the setting on and has nothing to do reads
@@ -2477,6 +2498,8 @@ only with a block drafter, and both with any other ([why](batched-speculation.md
 model: `standard` (16-bit inputs), `experts` or `all` (inputs rounded to 4 bits too, in the experts or everywhere).
 Faster, and it changes the arithmetic; [measured](nvfp4-moe-perf.md#as-a-model-setting-2026-12-24). Replies are written the same way whatever it says.
 `split_prompts` reads [long prompts on two servers](#long-prompts-on-two-servers).
+
+**Replies.** `share_replies` (on unless set) has a [free peer write a reply](#replies-on-a-free-server) when this server is busy.
 
 A setting is one entry in `ModelSettings.Catalogue` (`src/Amql.Vindex3/ModelSettings.cs`): with it there, the routes, the
 command line and both of Studio's screens show, check and save it; what reads it asks `Settings.Choice("key")`.

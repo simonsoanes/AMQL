@@ -203,6 +203,10 @@ public sealed class ModelSettings
             "fast. The reply is the same. It needs a fast network between them.",
             SettingKind.Toggle, "off"),
 
+        new("share_replies", Replies, "Share replies between servers",
+            "When this server is already writing a reply and another one that serves this model has less to do, a new request is " +
+            "answered there, conversation and all, and comes back through here.",
+            SettingKind.Toggle, "on"),
         new("think", Replies, "Think before answering",
             "Whether the model reasons first when a request does not say.", SettingKind.Toggle, "the server's own"),
         new("thinking_budget", Replies, "Thinking budget",

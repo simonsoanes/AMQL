@@ -79,7 +79,7 @@ public sealed class KvPeers : IDisposable
     /// <summary>Whether there is a peer to ask now.</summary>
     public bool Any => Enabled && Ready().Count > 0;
 
-    private List<string> Ready()
+    internal List<string> Ready()
     {
         var list = _list();
         if (list.Count == 0)
@@ -503,7 +503,7 @@ public sealed class KvPeers : IDisposable
         _ => $"it answered {(int)status}",
     };
 
-    private static bool Expected(Exception e) => e is HttpRequestException or OperationCanceledException or IOException or JsonException
+    internal static bool Expected(Exception e) => e is HttpRequestException or OperationCanceledException or IOException or JsonException
         or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException;
 
     private static byte[] Bytes(ReadOnlySpan<int> tokens) => MemoryMarshal.AsBytes(tokens).ToArray();   // little-endian on every host it runs on

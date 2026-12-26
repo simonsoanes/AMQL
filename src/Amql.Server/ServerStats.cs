@@ -25,7 +25,7 @@ public static class ServerStats
 
     /// <summary>What the machine and the requests in flight are at now, for the hour's history.</summary>
     internal static void Sample(double? gpuPercent, double? cpuPercent) =>
-        History.Sampled(DateTime.UtcNow, Active.Values.Count(t => !IsPoll(t.Path)), gpuPercent, cpuPercent);
+        History.Sampled(DateTime.UtcNow, Active.Values.Count(t => !IsPoll(t.Path) && t.HandedTo is null), gpuPercent, cpuPercent);
 
     /// <summary>The request this async flow serves, if it came through the server's pipeline.</summary>
     public static RequestTrace? Current => CurrentTrace.Value;
@@ -113,8 +113,9 @@ public static class ServerStats
         {
             recent = Recent.ToArray();
         }
-        var active = Active.Values.Where(t => !IsPoll(t.Path))
-            .OrderBy(t => t.StartedUtc).ToArray();
+        // Those a peer writes are its work, and listed apart.
+        var going = Active.Values.Where(t => !IsPoll(t.Path)).OrderBy(t => t.StartedUtc).ToLookup(t => t.HandedTo is null);
+        var active = going[true].ToArray();
 
         // Throughput over the last minute: completion tokens of requests that finished in it.
         var lastMinute = recent.Where(t => (now - t.FinishedUtc!.Value).TotalSeconds <= 60).ToArray();
@@ -195,6 +196,7 @@ public static class ServerStats
             ["history"] = History.ToJson(now),
             ["models"] = modelArray,
             ["active"] = new JsonArray(active.Where(Asked).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
+            ["handed"] = new JsonArray(going[false].Where(Asked).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
             ["recent"] = new JsonArray(recent.Where(Asked).Take(50).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
         };
     }
@@ -251,6 +253,9 @@ public sealed class RequestTrace
 
     /// <summary>The model the request was routed to.</summary>
     public string? Model { get; set; }
+
+    /// <summary>The peer that writes the reply (<see cref="ReplyPeers"/>), which counts its tokens; null when this server does.</summary>
+    public string? HandedTo { get; set; }
     public int PromptTokens { get; set; }
     public int CompletionTokens { get; set; }
 
@@ -416,6 +421,10 @@ public sealed class RequestTrace
             ["cached_tokens"] = CachedTokens,
             ["finish_reason"] = FinishReason,
         };
+        if (HandedTo is not null)
+        {
+            metrics["handed_to"] = HandedTo;
+        }
         if (ClientId is not null)
         {
             metrics["client_request_id"] = ClientId;

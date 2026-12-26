@@ -15,7 +15,7 @@ namespace Amql.Server;
 /// </summary>
 internal static class KvPeerRoutes
 {
-    public static void Map(WebApplication app, ModelRegistry registry, ServerSettings settings, KvPeers peers)
+    public static void Map(WebApplication app, ModelRegistry registry, ServerSettings settings, KvPeers peers, ReplyPeers replies)
     {
         if (!KvPeers.Enabled)
         {
@@ -129,6 +129,22 @@ internal static class KvPeerRoutes
             return helped || began ? Results.Empty : Results.StatusCode(503);
         }));
 
+        // Whether this server would write a peer's reply now: it keeps a place for it and has the conversation when it says yes.
+        app.MapPost("/amql/kv/reply", (Delegate)(async (HttpContext ctx) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var tokens = await TokensAsync(ctx, null);
+            int Whole(string name) => int.TryParse(ctx.Request.Query[name], NumberStyles.None, CultureInfo.InvariantCulture, out int v) ? v
+                : throw new ApiException(400, $"'{name}' is a whole number");
+            int mark = Whole("mark"), below = Whole("below");
+            if (SelfUpdate.IsDraining || Batch(ctx, registry, ctx.Request.Query["model"].ToString()) is not { } batch)
+            {
+                return Results.StatusCode(503);
+            }
+            string? ticket = await replies.KeepPlaceAsync(below, () => batch.ReadyForAsync(Key(ctx), tokens, mark, Extended(ctx), ctx.RequestAborted));
+            return ticket is null ? Results.StatusCode(503) : Results.Json(new JsonObject { ["ticket"] = ticket });
+        }));
+
         app.MapPost("/amql/kv/hold", (Delegate)(async (HttpContext ctx) =>
         {
             ManagementRoutes.Manager(ctx, settings);
@@ -185,10 +201,10 @@ internal static class KvPeerRoutes
     private static bool Extended(HttpContext ctx) => ctx.Request.Query["extended"] == "1";
 
     /// <summary>The model whose states are good for the asking one: the same weights, LoRAs and engine geometry.</summary>
-    private static BatchScheduler? Batch(HttpContext ctx, ModelRegistry registry)
+    private static BatchScheduler? Batch(HttpContext ctx, ModelRegistry registry, string? id = null)
     {
         string key = Key(ctx);
-        foreach (var m in registry.Models)
+        foreach (var m in registry.Models.Where(m => id is null || m.Id == id))
         {
             ModelHost? host;
             lock (m.Sync)

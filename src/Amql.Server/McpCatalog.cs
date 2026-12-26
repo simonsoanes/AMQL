@@ -508,6 +508,7 @@ internal static partial class McpCatalog
         new("internal", "POST", "/amql/kv/state", "kv_state", "A prompt's state, as bytes. The body is token ids, 4 bytes each.") { Raw = "application/octet-stream", ReadOnly = true, Query = [KvKey, KvExtended, KvSession, "from:int From this position", "layout:int The layout the asker holds"] },
         new("internal", "GET", "/amql/kv/split", "kv_split_check", "Whether this server would read part of a prompt for a peer now (204, or 503).") { Query = KvSplit },
         new("internal", "POST", "/amql/kv/split", "kv_split", "Read a prompt's lower layers for a peer. The body is a count, that many token ids, and their state.") { Raw = "application/octet-stream", Query = KvSplit },
+        new("internal", "POST", "/amql/kv/reply", "kv_reply", "Whether this server would write a peer's reply now: it fetches the conversation, keeps a place and answers a ticket, or 503. The body is token ids, 4 bytes each.") { Raw = "application/octet-stream", Query = [KvKey, KvExtended, "model!:string The model's id", "mark!:int Tokens of it the asker keeps", "below!:int Only with fewer replies here than this"] },
         new("internal", "POST", "/amql/kv/hold", "kv_hold", "Give this server a prompt's state to hold. The body is a count, that many token ids, and their state.") { Raw = "application/octet-stream", Query = [KvKey, KvExtended, KvSession, "age:number Seconds since it was used"] },
     ];
 
