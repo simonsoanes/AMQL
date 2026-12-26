@@ -1,0 +1,348 @@
+{
+  "model": "containers/qwen3.5-4b",
+  "parts": {
+    "both": [
+      {
+        "text": "a and b",
+        "total": 4,
+        "errors": 0,
+        "execution": {
+          "valid": 4,
+          "invalid": 8
+        }
+      }
+    ],
+    "either": [
+      {
+        "text": "not (not a and not b)",
+        "total": 4,
+        "errors": 0,
+        "execution": {
+          "valid": 4,
+          "invalid": 8
+        }
+      }
+    ],
+    "unique": [
+      {
+        "text": "not (a and b) and (a or b)",
+        "total": 4,
+        "errors": 0,
+        "execution": {
+          "valid": 4,
+          "invalid": 8
+        }
+      }
+    ],
+    "gap": [
+      {
+        "text": "max(a,b)-min(a,b)",
+        "total": 100,
+        "errors": 0,
+        "execution": {
+          "valid": 100,
+          "invalid": 7
+        }
+      }
+    ],
+    "capped": [
+      {
+        "text": "min(9, a + b)",
+        "total": 100,
+        "errors": 0,
+        "execution": {
+          "valid": 100,
+          "invalid": 7
+        }
+      }
+    ],
+    "large": [
+      {
+        "text": "a >= 3",
+        "total": 10,
+        "errors": 0,
+        "execution": {
+          "valid": 10,
+          "invalid": 6
+        }
+      }
+    ]
+  },
+  "goals": {
+    "routes": {
+      "direct": {
+        "text": "not (a and b and c and d)",
+        "total": 16,
+        "errors": 10,
+        "example": {
+          "input": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "expected": false,
+          "actual": true
+        }
+      },
+      "plan": {
+        "text": "either(large(a), either(large(b), either(large(c), large(d))))",
+        "diagnostic": "Wrong or missing input a"
+      },
+      "repair": {
+        "text": "either(large(a), either(large(b), either(large(c), large(d))))",
+        "diagnostic": "Wrong or missing input a"
+      },
+      "control": {
+        "text": "either(both(a,b),both(c,d))",
+        "total": 16,
+        "errors": 0,
+        "execution": {
+          "valid": 16,
+          "invalid": 8
+        }
+      },
+      "filtered": {
+        "text": "either(unique(a,b),unique(c,d))",
+        "total": 16,
+        "errors": 11,
+        "example": {
+          "input": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "expected": false,
+          "actual": true
+        }
+      },
+      "search": {
+        "text": "either(both(a,b),both(c,d))",
+        "total": 16,
+        "errors": 0,
+        "execution": {
+          "valid": 16,
+          "invalid": 8
+        },
+        "tried": 2
+      }
+    },
+    "exclusive": {
+      "direct": {
+        "text": "not (a and c) and (b and d) or (a and c) and not (b and d)",
+        "total": 16,
+        "errors": 0,
+        "execution": {
+          "valid": 16,
+          "invalid": 8
+        }
+      },
+      "plan": {
+        "text": "unique(large(a), large(c))",
+        "diagnostic": "Wrong or missing input a"
+      },
+      "repair": {
+        "text": "unique(large(a), large(c))",
+        "diagnostic": "Wrong or missing input a"
+      },
+      "control": {
+        "text": "unique(both(a,c),both(b,d))",
+        "total": 16,
+        "errors": 0,
+        "execution": {
+          "valid": 16,
+          "invalid": 8
+        }
+      },
+      "filtered": {
+        "text": "unique(either(a,c),either(b,d))",
+        "total": 16,
+        "errors": 8,
+        "example": {
+          "input": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "expected": false,
+          "actual": true
+        }
+      },
+      "search": {
+        "text": "unique(both(a,c),both(b,d))",
+        "total": 16,
+        "errors": 0,
+        "execution": {
+          "valid": 16,
+          "invalid": 8
+        },
+        "tried": 57
+      }
+    },
+    "distance": {
+      "direct": {
+        "text": "max(0, min(9, abs(a-c) + abs(b-d)))",
+        "diagnostic": "Expected atom at token 8"
+      },
+      "plan": {
+        "text": "capped(gap(a,b)+gap(c,d),9)",
+        "diagnostic": "Expected )"
+      },
+      "repair": {
+        "text": "capped(gap(a,c)+gap(b,d),9)",
+        "diagnostic": "Expected )"
+      },
+      "control": {
+        "text": "capped(gap(a,c),gap(b,d))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        }
+      },
+      "extended": {
+        "text": "max(0, min(9, abs(a-c) + abs(b-d)))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        }
+      },
+      "filtered": {
+        "text": "capped(gap(a,b)+gap(c,d),9)",
+        "diagnostic": "Expected )"
+      },
+      "search": {
+        "text": "capped(gap(a,c),gap(b,d))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        },
+        "tried": 18
+      }
+    },
+    "spread": {
+      "direct": {
+        "text": "abs(max(a,b)-min(a,b)-max(c,d)+min(c,d))",
+        "diagnostic": "Expected atom at token 0"
+      },
+      "plan": {
+        "text": "gap(gap(a,b),gap(c,d))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        }
+      },
+      "control": {
+        "text": "gap(gap(a,b),gap(c,d))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        }
+      },
+      "extended": {
+        "text": "abs(max(a,b)-min(a,b)-max(c,d)+min(c,d))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        }
+      },
+      "filtered": {
+        "text": "gap(a,b)-gap(c,d)",
+        "diagnostic": "Expected one complete function call"
+      },
+      "search": {
+        "text": "gap(gap(a,b),gap(c,d))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        },
+        "tried": 1
+      }
+    },
+    "threshold": {
+      "direct": {
+        "text": "not (a==b and c==d) and not (a==b+3 or a==b-3 or c==d+3 or c==d-3)",
+        "total": 10000,
+        "errors": 3508,
+        "example": {
+          "input": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "expected": false,
+          "actual": true
+        }
+      },
+      "plan": {
+        "text": "either(large(a), large(c))",
+        "total": 10000,
+        "errors": 2044,
+        "example": {
+          "input": [
+            0,
+            0,
+            0,
+            3
+          ],
+          "expected": true,
+          "actual": false
+        }
+      },
+      "repair": {
+        "text": "either(gap(a,c),gap(b,d))",
+        "diagnostic": "Wrong result type for gap"
+      },
+      "control": {
+        "text": "either(large(gap(a,c)),large(gap(b,d)))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        }
+      },
+      "filtered": {
+        "text": "either(large(a), large(c))",
+        "total": 10000,
+        "errors": 2044,
+        "example": {
+          "input": [
+            0,
+            0,
+            0,
+            3
+          ],
+          "expected": true,
+          "actual": false
+        }
+      },
+      "search": {
+        "text": "either(large(gap(a,c)),large(gap(b,d)))",
+        "total": 10000,
+        "errors": 0,
+        "execution": {
+          "valid": 10000,
+          "invalid": 7
+        },
+        "tried": 26
+      }
+    }
+  }
+}
