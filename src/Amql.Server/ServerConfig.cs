@@ -28,6 +28,9 @@ public sealed record ConfiguredModel(string Id, string Path, IReadOnlyList<strin
     /// <summary>LoRA adapters added to its weights (<c>"loras"</c>: paths, or <c>{"path", "weight"}</c>).</summary>
     public IReadOnlyList<LoraSpec>? Loras { get; init; }
 
+    /// <summary>Adapters switched off (<c>"adapters_off"</c>): kept, with the weight a LoRA had, and not run.</summary>
+    public IReadOnlyList<OffAdapter>? Off { get; init; }
+
     /// <summary>Weights trained in the server and not saved, for this load only (never in the model's settings):
     /// added to its weights before its LoRAs when they were trained over the container it loads.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -209,7 +212,7 @@ public static class ServerConfig
     {
         "id", "path", "adapters", "think", "max_tokens", "temperature", "top_p", "top_k", "ngram_packs", "format", "kv_dir",
         "max_context", "rope_extend", "thinking_budget", "cluster", "loras", "adapters_exact", "dynamic_adapters",
-        "dynamic_candidates", "dynamic_collect_after", "idle_minutes",
+        "dynamic_candidates", "dynamic_collect_after", "idle_minutes", "adapters_off",
     };
 
     /// <summary>A model's settings as a <c>--config</c> entry (absolute paths), which <see cref="ParseModel"/> reads
@@ -230,6 +233,11 @@ public static class ServerConfig
             o["loras"] = new JsonArray(loras.Select(l => (JsonNode?)(l.Weight == 1.0
                 ? JsonValue.Create(Path.GetFullPath(l.Path))
                 : new JsonObject { ["path"] = Path.GetFullPath(l.Path), ["weight"] = l.Weight })).ToArray());
+        }
+        if (spec.Off is { Count: > 0 } off)
+        {
+            o["adapters_off"] = new JsonArray(off.Select(a => (JsonNode?)new JsonObject
+                { ["path"] = Path.GetFullPath(a.Path), ["kind"] = a.Kind, ["weight"] = a.Weight }).ToArray());
         }
         var d = spec.Defaults;
         if (d.Think is { } think) o["think"] = think;
@@ -374,6 +382,12 @@ public static class ServerConfig
                 _ => throw new InvalidDataException($"{where}: a LoRA is a path or {{\"path\", \"weight\"}}"),
             }).ToList()
             : null;
+        var off = m.TryGetProperty("adapters_off", out var ov) && ov.ValueKind == JsonValueKind.Array
+            ? ov.EnumerateArray().Select(a => a.ValueKind == JsonValueKind.Object && a.TryGetProperty("path", out var ap) && ap.ValueKind == JsonValueKind.String &&
+                a.TryGetProperty("kind", out var ak) && ak.ValueKind == JsonValueKind.String && ak.GetString() is "entail" or "lora"
+                    ? new OffAdapter(Resolve(ap.GetString()!), ak.GetString()!, a.TryGetProperty("weight", out var aw) && aw.ValueKind == JsonValueKind.Number ? aw.GetDouble() : 1.0)
+                    : throw new InvalidDataException($"{where}: an adapter switched off is {{\"path\", \"kind\": \"entail\" or \"lora\", \"weight\"}}")).ToList()
+            : null;
         bool exact = m.TryGetProperty("adapters_exact", out var ev) && ev.ValueKind == JsonValueKind.True;
         if (exact && adapters is null)
         {
@@ -402,6 +416,7 @@ public static class ServerConfig
             KvDir = m.TryGetProperty("kv_dir", out var kv) && kv.ValueKind == JsonValueKind.String ? Resolve(kv.GetString()!) : null,
             Distribution = distribution,
             Loras = loras,
+            Off = off,
             ExactAdapters = exact,
             IdleMinutes = m.TryGetProperty("idle_minutes", out var idle) && idle.ValueKind == JsonValueKind.Number
                 ? idle.GetDouble() >= 0 ? idle.GetDouble() : throw new InvalidDataException($"{where}: idle_minutes is 0 or more")

@@ -1068,7 +1068,10 @@ internal static partial class Program
         {
             return GenerateDiffusion(containerDir, args, OptionValue(args, "--component") ?? "target");
         }
-        string? prompt = OptionValue(args, "--prompt");
+        // --prompt-stdin: the prompt is the standard input's text (UTF-8), so it is on no command line.
+        string? prompt = HasOption(args, "--prompt-stdin")
+            ? new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false)).ReadToEnd()
+            : OptionValue(args, "--prompt");
         bool useChat = HasOption(args, "--chat");
 
         // Prompt mode: the tokenizer comes from --tokenizer, or from the
@@ -3481,7 +3484,7 @@ internal static partial class Program
                               [--topk 6] [--max-nodes 48] [--max-depth 6]
                               [--patch <patch.safetensors>]
               amql-cli generate <container-dir>
-                              --prompt "text" --tokenizer <checkpoint-dir>
+                              --prompt "text"|--prompt-stdin --tokenizer <checkpoint-dir>
                               [--steps N|-1 (default: until an end token)] [--temperature 0] [--top-k 0] [--top-p 0]
                               [--seed 42] [--logits K] [--logprobs [K]] [--uncertainty] [--component target]
                               [--patch <patch.safetensors>]
@@ -3490,7 +3493,7 @@ internal static partial class Program
                               [--attribute --attribute-corrupt <text>]
                               [--attribute-source <row>] [--attribute-layers <end>]
                               [--logit-lens] [--trace-attention]
-                              [--trace-stream <trace.jsonl>]
+                              [--trace-stream <trace.jsonl>|- (the standard output)]
                               [--chat [--system "text"] [--image <file>;…] [--think]]
                               [--steer <steer.json|vectors.safetensors[:trait]|probe.json> [--steer-scale 1]
                                [--steer-taps 3,5-7] [--steer-rows all|response]] [--cap <cap.json>]

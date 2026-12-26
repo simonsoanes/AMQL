@@ -18,6 +18,9 @@ namespace Amql.Server;
 /// kept in the model's container under <c>adapters/models/{id}/</c>; or JSON <c>{"path"}</c> (a folder on this host) or
 /// <c>{"store"}</c> (a folder of the model store), with <c>"kind"</c> and <c>"weight"</c>.</item>
 /// <item><c>DELETE /v1/models/{id}/adapters/{name}</c>: takes it away (<c>?kind=</c> when both kinds have that name).</item>
+/// <item><c>PUT /v1/models/{id}/adapters/{name}/enabled</c> (<c>{"enabled"}</c>): switches one off, keeping its files and
+/// a LoRA's weight, or on again. Those the model has and does not run are listed as <c>inactive</c>
+/// (<see cref="InactiveAdapters"/>).</item>
 /// </list>
 /// <para><c>kind</c> is <c>entail</c> or <c>lora</c>; left out, a folder with <c>adapter_config.json</c> and
 /// <c>adapter_model.safetensors</c> is a LoRA and any other an Entail adapter. A Hugging Face PEFT LoRA is converted
@@ -55,7 +58,7 @@ internal static class AdapterRoutes
             {
                 host = model.State == ModelState.Loaded ? model.Host : null;
             }
-            return Results.Json(host is null ? Listed(model) : Listed(host), Json);
+            return Results.Json(Listed(model, host), Json);
         });
 
         // The self-train router (EntailRouter): which one a model routes its Entail adapters by, and turning it off.
@@ -99,93 +102,7 @@ internal static class AdapterRoutes
             try
             {
                 var (dir, kind, weight, uploaded) = await Source(ctx, settings, model, name);
-                var (when, within) = When(ctx);
-                kind ??= LoraAdapter.IsLora(dir) ? "lora" : "entail";
-
-                // The change itself, run on the host once it is held: immediately (a lease), or once idle
-                // (when=idle, the registry holds new requests off and waits for those in flight to end).
-                ModelHost? applied = null;
-                async Task<(JsonObject Answer, int Status)> Apply(ModelHost host)
-                {
-                    applied = host;
-                    var before = Folders(host, name);
-                    AdapterChange change;
-                    try
-                    {
-                        if (kind == "lora" && PeftLora.IsPeft(dir))
-                        {
-                            // A Hugging Face PEFT LoRA: written as amql-lora-v1 for this model's weights, in the upload's
-                            // own folder, or in a new one of the container's when it was named by a folder.
-                            string to = uploaded ? dir : UploadDir(host.ContainerFolder, id, name);
-                            var converted = await Task.Run(() => host.ConvertPeft(dir, to));
-                            ServerApp.Log($"adapters: {id}: PEFT LoRA '{name}' converted, {converted.Targets.Count} targets, into {to}");
-                            dir = to;
-                        }
-                        change = await Task.Run(() => kind == "lora" ? host.AddLora(name, dir, weight) : host.AddEntail(name, dir));
-                    }
-                    catch (LoraMergeException e)
-                    {
-                        throw new ApiException(409, $"{id}: {e.Message}", code: "lora_target_format");
-                    }
-                    catch (WeightLayoutException e)
-                    {
-                        throw new ApiException(409, $"{id}: the {kind} adapter '{name}' would change how its weights are laid out on the device, " +
-                            $"so it cannot go in while it serves (load the model with it instead): {e.Message}", code: "adapters_fixed");
-                    }
-                    catch (InvalidOperationException e)
-                    {
-                        throw new ApiException(409, $"{id}: {kind} adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
-                    }
-                    catch (Exception e) when (e is InvalidDataException or IOException or Amql.Vindex3.ContainerException or Amql.Entail.EntailException)
-                    {
-                        throw new ApiException(400, $"{id}: the {kind} adapter '{name}' was not added: {e.Message}", code: "invalid_adapter");
-                    }
-                    // A name in the other kind's list goes, so a name means one adapter.
-                    if (kind == "lora" ? host.AdapterNames.Contains(name) && host.EntailChangeRefusal is null && host.RemoveEntail(name)
-                                       : host.Loras.Any(l => l.Name == name) && host.RemoveLora(name) is not null)
-                    {
-                        ServerApp.Log($"adapters: {id}: '{name}' was the other kind; that one is taken away");
-                    }
-                    registry.Readapt(model, host);
-                    Sweep(settings, id, before, host);
-                    ServerApp.Log($"adapters: {id}: {kind} '{name}' {(change.Replaced ? "replaced" : "added")} from {dir}" + Swapped(change.Swap));
-                    var answer = Listed(host);
-                    answer["changed"] = Changed(change, "added");
-                    return (answer, change.Replaced ? 200 : 201);
-                }
-
-                JsonObject answer;
-                int status;
-                try
-                {
-                    if (when == "idle")
-                    {
-                        (answer, status) = await registry.ChangeWhenIdleAsync(model, within, Apply, ctx.RequestAborted);
-                    }
-                    else
-                    {
-                        using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
-                        (answer, status) = await Apply(lease.Host);
-                    }
-                }
-                catch when (uploaded && applied?.AdapterDirs.Concat(applied.Loras.Select(l => l.Dir)).Contains(dir) != true)
-                {
-                    // A refused upload leaves nothing behind in the store: its folder runs nowhere.
-                    try
-                    {
-                        Directory.Delete(dir, recursive: true);
-                    }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                    {
-                    }
-                    throw;
-                }
-                // The change stands; the peers are told under the same gate, so two changes reach them in order.
-                if (propagate && applied is { } changedHost)
-                {
-                    answer["peers"] = await AdapterPeers.PutAsync(settings, changedHost, name, dir, kind, weight, when, within);
-                }
-                return Results.Json(answer, Json, statusCode: status);
+                return await AddAsync(ctx, registry, settings, model, name, dir, kind, weight, uploaded, propagate);
             }
             finally
             {
@@ -203,59 +120,43 @@ internal static class AdapterRoutes
             await gate.WaitAsync(ctx.RequestAborted);
             try
             {
-                var (when, within) = When(ctx);
+                return await RemoveAsync(ctx, registry, settings, model, name, kind, propagate, keep: false);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
 
-                ModelHost? applied = null;
-                async Task<JsonObject> Apply(ModelHost host)
+        // Switched off, an adapter stops running and is kept (its files, and a LoRA's weight); switched on, it runs again.
+        app.MapPut("/v1/models/{id}/adapters/{name}/enabled", async (HttpContext ctx, string id, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            bool propagate = Propagate(ctx, settings);
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            string? kind = Kind(ctx.Request.Query["kind"].FirstOrDefault());
+            using var doc = await ManagementRoutes.Body(ctx, required: true);
+            if (!doc!.RootElement.TryGetProperty("enabled", out var ev) || ev.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                throw new ApiException(400, "'enabled' is true or false", param: "enabled");
+            }
+            var gate = Locks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                var (listed, inactive) = Both(model);
+                if (listed.Any(a => a.Name == name && (kind is null || a.Kind == kind)) == ev.GetBoolean())
                 {
-                    applied = host;
-                    var before = Folders(host, name);
-                    AdapterChange? change = null;
-                    try
-                    {
-                        if (kind != "lora" && host.AdapterNames.Contains(name))
-                        {
-                            if (host.RemoveEntail(name))
-                            {
-                                change = new AdapterChange("entail", name, false, null);
-                            }
-                        }
-                        else if (kind != "entail")
-                        {
-                            change = await Task.Run(() => host.RemoveLora(name));
-                        }
-                    }
-                    catch (InvalidOperationException e)
-                    {
-                        throw new ApiException(409, $"{id}: adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
-                    }
-                    if (change is null)
-                    {
-                        throw new ApiException(404, $"{id} runs no {(kind is null ? "" : kind + " ")}adapter named '{name}'", code: "adapter_not_found", param: "name");
-                    }
-                    registry.Readapt(model, host);
-                    Sweep(settings, id, before, host);
-                    ServerApp.Log($"adapters: {id}: {change.Kind} '{name}' taken away" + Swapped(change.Swap));
-                    var answer = Listed(host);
-                    answer["changed"] = Changed(change, "removed");
-                    return answer;
+                    // Already as asked, unless it is an adapter the model does not have at all.
+                    return ev.GetBoolean() || inactive.Any(a => a.Name == name && (kind is null || a.Kind == kind))
+                        ? Results.Json(Listed(model, HostOf(model)), Json) : throw NotThere(id, name, kind);
                 }
-
-                JsonObject answer;
-                if (when == "idle")
+                if (!ev.GetBoolean())
                 {
-                    answer = await registry.ChangeWhenIdleAsync(model, within, Apply, ctx.RequestAborted);
+                    return await RemoveAsync(ctx, registry, settings, model, name, kind, propagate, keep: true);
                 }
-                else
-                {
-                    using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
-                    answer = await Apply(lease.Host);
-                }
-                if (propagate && applied is { } changedHost)
-                {
-                    answer["peers"] = await AdapterPeers.DeleteAsync(settings, changedHost, name, kind, when, within);
-                }
-                return Results.Json(answer, Json);
+                var off = inactive.FirstOrDefault(a => a.Name == name && (kind is null || a.Kind == kind)) ?? throw NotThere(id, name, kind);
+                return await AddAsync(ctx, registry, settings, model, name, off.Dir, off.Kind, off.Weight, uploaded: false, propagate);
             }
             finally
             {
@@ -289,6 +190,216 @@ internal static class AdapterRoutes
                 gate.Release();
             }
         });
+    }
+
+    private static ModelHost? HostOf(ServedModel model)
+    {
+        lock (model.Sync)
+        {
+            return model.State == ModelState.Loaded ? model.Host : null;
+        }
+    }
+
+    // The adapters the model runs (or will run when loaded), and those it has and does not.
+    private static (List<(string Name, string Kind)> Runs, List<InactiveAdapter> Inactive) Both(ServedModel model)
+    {
+        var host = HostOf(model);
+        var spec = model.Spec;
+        var entail = host is not null ? host.AdapterNames
+            : (spec.Adapters ?? Amql.Entail.ShippedAdapters.List(spec.Path)).Select(TextGenerator.LiveAdapterName);
+        var loras = host is not null ? host.Loras.Select(l => l.Name) : (spec.Loras ?? []).Select(l => TextGenerator.LiveAdapterName(l.Path));
+        return ([.. entail.Select(n => (n, "entail")), .. loras.Select(n => (n, "lora"))], InactiveAdapters.Of(model, host));
+    }
+
+    private static IReadOnlyList<OffAdapter> Without(IReadOnlyList<OffAdapter> off, string name) =>
+        off.Where(a => TextGenerator.LiveAdapterName(a.Path) != name).ToList();
+
+    private static ApiException NotThere(string id, string name, string? kind) =>
+        new(404, $"{id} has no {(kind is null ? "" : kind + " ")}adapter named '{name}'", code: "adapter_not_found", param: "name");
+
+    /// <summary>What the model runs (or will run when loaded), with those it has and does not run as <c>inactive</c>.</summary>
+    internal static JsonObject Listed(ServedModel model, ModelHost? host)
+    {
+        var listed = host is null ? Listed(model) : Listed(host);
+        listed["inactive"] = InactiveAdapters.ToJson(InactiveAdapters.Of(model, host));
+        return listed;
+    }
+
+    /// <summary>Whether a folder is an upload no longer run, waiting to be deleted.</summary>
+    internal static bool Leaving(string dir) => Superseded.ContainsKey(Path.GetFullPath(dir).TrimEnd('/', '\\'));
+
+    // Runs the adapter in dir beside the model or in its weights (the caller holds the model's gate).
+    private static async Task<IResult> AddAsync(HttpContext ctx, ModelRegistry registry, ServerSettings settings, ServedModel model, string name,
+        string dir, string? kind, double weight, bool uploaded, bool propagate)
+    {
+        string id = model.Id;
+        var (when, within) = When(ctx);
+        kind ??= LoraAdapter.IsLora(dir) ? "lora" : "entail";
+
+        // The change itself, run on the host once it is held: immediately (a lease), or once idle
+        // (when=idle, the registry holds new requests off and waits for those in flight to end).
+        ModelHost? applied = null;
+        async Task<(JsonObject Answer, int Status)> Apply(ModelHost host)
+        {
+            applied = host;
+            // One switched off under this name is replaced too, unless it is the one switched on.
+            var before = Folders(host, name).Concat(InactiveAdapters.Of(model, host).Where(a => a.Name == name).Select(a => a.Dir)).ToList();
+            AdapterChange change;
+            try
+            {
+                if (kind == "lora" && PeftLora.IsPeft(dir))
+                {
+                    // A Hugging Face PEFT LoRA: written as amql-lora-v1 for this model's weights, in the upload's
+                    // own folder, or in a new one of the container's when it was named by a folder.
+                    string to = uploaded ? dir : UploadDir(host.ContainerFolder, id, name);
+                    var converted = await Task.Run(() => host.ConvertPeft(dir, to));
+                    ServerApp.Log($"adapters: {id}: PEFT LoRA '{name}' converted, {converted.Targets.Count} targets, into {to}");
+                    dir = to;
+                }
+                change = await Task.Run(() => kind == "lora" ? host.AddLora(name, dir, weight) : host.AddEntail(name, dir));
+            }
+            catch (LoraMergeException e)
+            {
+                throw new ApiException(409, $"{id}: {e.Message}", code: "lora_target_format");
+            }
+            catch (WeightLayoutException e)
+            {
+                throw new ApiException(409, $"{id}: the {kind} adapter '{name}' would change how its weights are laid out on the device, " +
+                    $"so it cannot go in while it serves (load the model with it instead): {e.Message}", code: "adapters_fixed");
+            }
+            catch (InvalidOperationException e)
+            {
+                throw new ApiException(409, $"{id}: {kind} adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
+            }
+            catch (Exception e) when (e is InvalidDataException or IOException or Amql.Vindex3.ContainerException or Amql.Entail.EntailException)
+            {
+                throw new ApiException(400, $"{id}: the {kind} adapter '{name}' was not added: {e.Message}", code: "invalid_adapter");
+            }
+            // A name in the other kind's list goes, so a name means one adapter.
+            if (kind == "lora" ? host.AdapterNames.Contains(name) && host.EntailChangeRefusal is null && host.RemoveEntail(name)
+                               : host.Loras.Any(l => l.Name == name) && host.RemoveLora(name) is not null)
+            {
+                ServerApp.Log($"adapters: {id}: '{name}' was the other kind; that one is taken away");
+            }
+            registry.Readapt(model, host, off => Without(off, name));
+            Sweep(settings, id, before, host);
+            ServerApp.Log($"adapters: {id}: {kind} '{name}' {(change.Replaced ? "replaced" : "added")} from {dir}" + Swapped(change.Swap));
+            var answer = Listed(model, host);
+            answer["changed"] = Changed(change, "added");
+            return (answer, change.Replaced ? 200 : 201);
+        }
+
+        JsonObject answer;
+        int status;
+        try
+        {
+            if (when == "idle")
+            {
+                (answer, status) = await registry.ChangeWhenIdleAsync(model, within, Apply, ctx.RequestAborted);
+            }
+            else
+            {
+                using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
+                (answer, status) = await Apply(lease.Host);
+            }
+        }
+        catch when (uploaded && applied?.AdapterDirs.Concat(applied.Loras.Select(l => l.Dir)).Contains(dir) != true)
+        {
+            // A refused upload leaves nothing behind in the store: its folder runs nowhere.
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+            }
+            throw;
+        }
+        // The change stands; the peers are told under the same gate, so two changes reach them in order.
+        if (propagate && applied is { } changedHost)
+        {
+            answer["peers"] = await AdapterPeers.PutAsync(settings, changedHost, name, dir, kind, weight, when, within);
+        }
+        return Results.Json(answer, Json, statusCode: status);
+    }
+
+    // Stops running the adapter (the caller holds the model's gate). With keep it is switched off: its files and weight stay.
+    private static async Task<IResult> RemoveAsync(HttpContext ctx, ModelRegistry registry, ServerSettings settings, ServedModel model, string name,
+        string? kind, bool propagate, bool keep)
+    {
+        string id = model.Id;
+        var (when, within) = When(ctx);
+
+        ModelHost? applied = null;
+        async Task<JsonObject> Apply(ModelHost host)
+        {
+            applied = host;
+            var before = Folders(host, name);
+            double weightThen = host.Loras.FirstOrDefault(l => l.Name == name) is { Name: not null } l ? l.Weight : 1.0;
+            AdapterChange? change = null;
+            try
+            {
+                if (kind != "lora" && host.AdapterNames.Contains(name))
+                {
+                    if (host.RemoveEntail(name))
+                    {
+                        change = new AdapterChange("entail", name, false, null);
+                    }
+                }
+                else if (kind != "entail")
+                {
+                    change = await Task.Run(() => host.RemoveLora(name));
+                }
+            }
+            catch (InvalidOperationException e)
+            {
+                throw new ApiException(409, $"{id}: adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
+            }
+            if (change is null && !keep && InactiveAdapters.Of(model, host).FirstOrDefault(a => a.Name == name && (kind is null || a.Kind == kind)) is { } idle)
+            {
+                // Not run, only kept: forgotten, and deleted when it was sent to the server.
+                if (idle.Origin == "built_in")
+                {
+                    throw new ApiException(409, $"{id} does not run '{name}'; it is built into the container, which keeps it", code: "adapter_built_in", param: "name");
+                }
+                registry.Readapt(model, host, off => Without(off, name));
+                Sweep(settings, id, [idle.Dir], host);
+                ServerApp.Log($"adapters: {id}: {idle.Kind} '{name}', which was off, {(idle.Origin == "added" ? "deleted" : "forgotten")}");
+                var left = Listed(model, host);
+                left["changed"] = Changed(new AdapterChange(idle.Kind, name, false, null), "removed");
+                return left;
+            }
+            if (change is null)
+            {
+                throw new ApiException(404, $"{id} runs no {(kind is null ? "" : kind + " ")}adapter named '{name}'", code: "adapter_not_found", param: "name");
+            }
+            registry.Readapt(model, host, off => keep && before.Count > 0
+                ? [.. Without(off, name), new OffAdapter(before[0], change.Kind, change.Kind == "lora" ? weightThen : 1.0)] : Without(off, name));
+            if (!keep)
+            {
+                Sweep(settings, id, before, host);
+            }
+            ServerApp.Log($"adapters: {id}: {change.Kind} '{name}' {(keep ? "switched off" : "taken away")}" + Swapped(change.Swap));
+            var answer = Listed(model, host);
+            answer["changed"] = Changed(change, keep ? "switched_off" : "removed");
+            return answer;
+        }
+
+        JsonObject answer;
+        if (when == "idle")
+        {
+            answer = await registry.ChangeWhenIdleAsync(model, within, Apply, ctx.RequestAborted);
+        }
+        else
+        {
+            using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
+            answer = await Apply(lease.Host);
+        }
+        if (propagate && applied is { } changedHost)
+        {
+            answer["peers"] = await AdapterPeers.DeleteAsync(settings, changedHost, name, kind, when, within);
+        }
+        return Results.Json(answer, Json);
     }
 
     // Whether a successful change is repeated on the peers: the server has some and the request does not
@@ -503,6 +614,7 @@ internal static class AdapterRoutes
         var used = host.AdapterDirs.Concat(host.Loras.Select(l => l.Dir)).ToList();
         foreach (string dir in Superseded.Keys.Where(d => roots.Any(r => ModelAdapters.Same(Path.GetDirectoryName(d)!, r))))
         {
+            // Run again, or switched off since: kept.
             if (used.Any(u => ModelAdapters.Same(u, dir)))
             {
                 Superseded.TryRemove(dir, out _);

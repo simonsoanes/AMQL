@@ -356,6 +356,7 @@ public static partial class ServerApp
         AdapterRoutes.Map(app, models, settings);
         DynamicAdapterRoutes.Map(app, models, settings);
         ExploreRoutes.Map(app, models, settings);
+        TraceRoutes.Map(app, models, settings);
         SettingsRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
         PeerRoutes.Map(app, models, settings);

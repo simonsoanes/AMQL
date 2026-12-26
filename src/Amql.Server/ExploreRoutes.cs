@@ -11,8 +11,8 @@ namespace Amql.Server;
 /// into a model without its files (docs/server.md, "Exploring a model"):
 /// <list type="bullet">
 /// <item><c>GET /amql/models/{id}/explore</c>: the container's index, components and layers, objects, edges and the
-/// adapters it carries (<see cref="ContainerDescription.Describe"/>), with the model's state and the adapters it runs
-/// now, each described from its folder.</item>
+/// adapters it carries (<see cref="ContainerDescription.Describe"/>), with the model's state, the adapters it runs
+/// now and those it has and does not (<c>running.inactive</c>), each described from its folder, and its dynamic adapters.</item>
 /// <item><c>GET /amql/models/{id}/explore/tensors?object=</c>: an object's tensors (name, dtype, shape, bytes).</item>
 /// <item><c>GET /amql/models/{id}/explore/tensor?object=&amp;name=&amp;rows=&amp;cols=</c>: a window of a tensor's values with
 /// statistics over all of it.</item>
@@ -45,7 +45,10 @@ internal static class ExploreRoutes
             var answer = await Task.Run(() => Describe(dir));
             answer["model"] = model.Id;
             answer["state"] = state;
-            answer["running"] = Running(host is null ? AdapterRoutes.Listed(model) : AdapterRoutes.Listed(host), dir);
+            answer["running"] = Running(AdapterRoutes.Listed(model, host), dir);
+            answer["running"]!["router"] = host?.Router?.Dir;
+            answer["dynamic"] = await Task.Run(() => DynamicAdapterRoutes.Described(registry, settings, id));
+            answer.Remove("given");   // the same adapters, as they are now
             return Results.Json(answer, Json);
         });
         app.MapGet("/amql/models/{id}/explore/tensors", async (HttpContext ctx, string id) =>
@@ -106,7 +109,7 @@ internal static class ExploreRoutes
     // The adapters the model runs (or will run when loaded), each with what its folder holds.
     private static JsonObject Running(JsonObject listed, string containerDir)
     {
-        foreach (string kind in new[] { "entail", "lora" })
+        foreach (string kind in new[] { "entail", "lora", "inactive" })
         {
             if (listed[kind] is not JsonArray list)
             {
@@ -116,7 +119,7 @@ internal static class ExploreRoutes
             {
                 if (item["path"]?.GetValue<string>() is { } path && item["name"]?.GetValue<string>() is { } name)
                 {
-                    var described = ContainerDescription.Adapter(path, name, kind == "entail" ? containerDir : null);
+                    var described = ContainerDescription.Adapter(path, name, kind == "entail" || (string?)item["kind"] == "entail" ? containerDir : null);
                     foreach (var (key, value) in described.ToList())
                     {
                         if (!item.ContainsKey(key))

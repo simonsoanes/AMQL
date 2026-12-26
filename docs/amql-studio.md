@@ -861,6 +861,16 @@ The container explorer shows index facts, components, per-layer attention polici
 tensors open in a value grid. **Run and display inference…** runs a prompt and fills in the
 [inference visualiser](inference-visualiser.md) live. **Open a saved trace…** opens a `--trace-json` capture.
 
+A model a server runs (the search icon beside it) shows every adapter it has, with a box to tick for each: those it runs;
+**Not running**, those switched off, those the container carries that it was not given, and those a finished build made for it;
+and **Dynamic, learned while serving**, the versions of its [dynamic adapters](server.md#dynamic-adapters). Ticking one
+runs it and unticking keeps it for later, on [peers](server.md#adapters-on-every-peer) too
+([docs](server.md#switching-an-adapter-off-and-on)). In the text UI, it is an action of the adapter's row. A container on this
+machine lists what servers gave its models, to look at only.
+
+**Run and display inference…** on a server's model or stored container runs there, on its CPU beside the served model, and
+draws here as it arrives. The model's adapters are not applied ([docs](server.md#tracing-a-prompt)).
+
 ## Text UI (Linux, DGX Spark)
 
 `amql-gui` built for Linux has no WPF window, so it always opens the text UI. It has the same pages and options,

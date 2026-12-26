@@ -6,6 +6,10 @@ using Amql.Inference;
 
 namespace Amql.Gui.Explorer;
 
+/// <summary>An adapter the Explorer switches: an Entail adapter or a LoRA by name, one a build run made and the model was not
+/// given (<paramref name="FromRun"/>), or a version of a dynamic adapter (its prefix's hash as the name).</summary>
+public sealed record AdapterSwitch(string Name, string Kind, bool FromRun = false, string? Version = null);
+
 /// <summary>
 /// Where the Explorer reads a container from: a folder on this machine, a model a server runs, or a container in a
 /// server's model store. Each answers the same JSON (<see cref="ContainerDescription"/>), so the tree is drawn alike;
@@ -46,6 +50,21 @@ public abstract class ExplorerSource
 
     public virtual Task<string> RemoveAdapterAsync(string name, string? kind, CancellationToken cancel = default) =>
         throw new InvalidOperationException(AdapterChangeRefusal ?? "adapters cannot be changed here");
+
+    /// <summary>Whether adapters are switched on and off here (a model a server runs).</summary>
+    public virtual bool Switches => false;
+
+    /// <summary>Switches an adapter on or off, keeping it; answers what was done.</summary>
+    public virtual Task<string> SwitchAdapterAsync(AdapterSwitch adapter, bool on, CancellationToken cancel = default) =>
+        throw new InvalidOperationException("adapters are switched on a model a server runs");
+
+    /// <summary>Whether <see cref="TraceAsync"/> runs a prompt where the container is, on a server.</summary>
+    public virtual bool Traces => false;
+
+    /// <summary>Runs a prompt with every operator watched and writes the trace into <paramref name="file"/> as it arrives
+    /// (<see cref="ServerClient.TraceAsync"/>).</summary>
+    public virtual Task<(int Exit, string? Error)> TraceAsync(JsonObject body, string file, Action<string> onLine, CancellationToken cancel) =>
+        throw new InvalidOperationException("this container is on this machine: amql-cli runs it");
 
     /// <summary>The settings the model carries, described (docs/server.md, "Settings a model carries").</summary>
     public abstract Task<JsonObject> SettingsAsync(CancellationToken cancel = default);
@@ -131,8 +150,57 @@ public sealed class ServerModelSource(ServerClient client, string serverLabel, s
 
     public override bool TakesLora => true;
 
-    public override async Task<JsonObject> DescribeAsync(CancellationToken cancel = default) =>
-        Ok(await client.ExploreAsync(model, cancel: cancel), $"{model} could not be described");
+    public override bool Switches => true;
+
+    public override bool Traces => true;
+
+    public override Task<(int Exit, string? Error)> TraceAsync(JsonObject body, string file, Action<string> onLine, CancellationToken cancel) =>
+        client.TraceAsync(model, container: false, body, file, onLine, cancel);
+
+    /// <summary>The server's description, with <c>built</c>: the adapters its finished build runs made over this model that
+    /// it was not given yet.</summary>
+    public override async Task<JsonObject> DescribeAsync(CancellationToken cancel = default)
+    {
+        var d = Ok(await client.ExploreAsync(model, cancel: cancel), $"{model} could not be described");
+        // A server that keeps no runs, or an older one, has none to show.
+        if ((await client.AdapterRunsAsync(cancel)) is { Ok: true, Value: { } runs })
+        {
+            d["built"] = Built(runs, d["running"] as JsonObject, model);
+        }
+        return d;
+    }
+
+    /// <summary>The runs that ended with an adapter for this model which no adapter it has is named after. A self-train
+    /// run's is left out: it is a router, put in by the run itself.</summary>
+    internal static JsonArray Built(JsonArray runs, JsonObject? running, string model)
+    {
+        var has = new[] { "entail", "lora", "inactive" }.SelectMany(k => running?[k] as JsonArray ?? [])
+            .Select(a => a?["name"]?.ToString()).ToHashSet(StringComparer.Ordinal);
+        return new JsonArray(runs.OfType<JsonObject>()
+            .Where(r => r["over"]?.ToString() == model && r["state"]?.ToString() == "finished" && r["kind"]?.ToString() is "entail" or "lora"
+                && !has.Contains(r["name"]?.ToString()))
+            .Select(r => r.DeepClone()).ToArray());
+    }
+
+    public override async Task<string> SwitchAdapterAsync(AdapterSwitch adapter, bool on, CancellationToken cancel = default)
+    {
+        if (adapter.Version is { } version)
+        {
+            var served = Ok(await client.SwitchDynamicAdapterAsync(model, adapter.Name, version, on, cancel), $"the dynamic adapter was not switched {(on ? "on" : "off")}");
+            string? error = (served["changed"] as JsonObject)?["error"]?.ToString();
+            return (on ? $"{version} of prefix {Short(adapter.Name)} is served from the prefix's next request."
+                : $"Prefix {Short(adapter.Name)} is served without an adapter; its versions are kept.") + (error is null ? "" : $" It could not be loaded: {error}") + Peers(served);
+        }
+        if (adapter.FromRun)
+        {
+            var added = Ok(await client.AddBuiltAdapterAsync(model, adapter.Name, adapter.Kind, cancel), $"'{adapter.Name}' was not added");
+            return Said(added, adapter.Name, "added") + Peers(added);
+        }
+        var answer = Ok(await client.SwitchAdapterAsync(model, adapter.Name, adapter.Kind, on, cancel), $"'{adapter.Name}' was not switched {(on ? "on" : "off")}");
+        return (on ? Said(answer, adapter.Name, "switched on") : $"{adapter.Kind} adapter '{adapter.Name}' is off on {model}; it is kept, to switch on again.") + Peers(answer);
+    }
+
+    internal static string Short(string hash) => hash.Length > 12 ? hash[..12] : hash;
 
     public override async Task<JsonArray> TensorsAsync(string objectId, CancellationToken cancel = default) =>
         Ok(await client.ExploreTensorsAsync(model, objectId, cancel: cancel), $"the tensors of {objectId} could not be listed");
@@ -180,6 +248,11 @@ public sealed class ServerModelSource(ServerClient client, string serverLabel, s
 public sealed class ServerContainerSource(ServerClient client, string serverLabel, string container) : ExplorerSource
 {
     public override string Title => $"{container} in {serverLabel}'s model store";
+
+    public override bool Traces => true;
+
+    public override Task<(int Exit, string? Error)> TraceAsync(JsonObject body, string file, Action<string> onLine, CancellationToken cancel) =>
+        client.TraceAsync(container, container: true, body, file, onLine, cancel);
 
     public override string? AdapterChangeRefusal =>
         "a container in a server's store is not changed in place: explore a model that runs it to change the adapters it runs.";

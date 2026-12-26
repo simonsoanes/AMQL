@@ -46,6 +46,13 @@ internal sealed record McpOperation(string Group, string Method, string Route, s
 /// (<see cref="Undescribed"/>); McpServerTests fails until it is described.</summary>
 internal static partial class McpCatalog
 {
+    private static readonly string[] TraceFields =
+    [
+        "prompt!:string The prompt", "steps:int Tokens to generate, 1 to 4096 (8), or -1 to run until an end token", "temperature:number 0 for greedy (0)",
+        "chat:bool Wrap the prompt in the model's chat template", "logit_lens:bool What each layer would have said",
+        "attention:bool Each head's last attention row", "max_ram_gb:number Memory for the weights read (10)",
+    ];
+
     public static readonly IReadOnlyDictionary<string, string> Groups = new Dictionary<string, string>
     {
         ["inference"] = "chat, responses, embeddings, decisions, classification, transcription, speech, images",
@@ -189,8 +196,11 @@ internal static partial class McpCatalog
         new("models", "GET", "/amql/models/{id}/explore/tensor", "explore_model_tensor", "One tensor of a model's container: statistics and a corner of its values.")
             { Query = ["object!:string An object explore_model lists", "tensor@name!:string The tensor's name", "rows:int Rows to show", "cols:int Columns to show"] },
 
+        new("models", "POST", "/amql/models/{id}/trace", "trace_model", "Run a prompt through a model's container on the CPU and record what every operator did at each step (norms, times, top tokens). The served model is not used; its adapters are not applied.")
+            { BodyRequired = true, ReadOnly = true, Streams = true, Body = TraceFields },
+
         // ── adapters ──
-        new("adapters", "GET", "/v1/models/{id}/adapters", "list_adapters", "The Entail and LoRA adapters a model runs."),
+        new("adapters", "GET", "/v1/models/{id}/adapters", "list_adapters", "The Entail and LoRA adapters a model runs, and those it has and does not run (inactive)."),
         new("adapters", "PUT", "/v1/models/{id}/adapters/{name}", "put_adapter", "Add an adapter to a model while it serves, or replace one: name a folder in body, or send a zip of it in content_base64.")
         {
             Raw = "application/zip", Destructive = true,
@@ -199,6 +209,8 @@ internal static partial class McpCatalog
         },
         new("adapters", "DELETE", "/v1/models/{id}/adapters/{name}", "delete_adapter", "Take an adapter off a model while it serves.")
             { Query = ["kind:entail|lora Which, when both kinds have the name", When, Within, PeersNone] },
+        new("adapters", "PUT", "/v1/models/{id}/adapters/{name}/enabled", "switch_adapter", "Switch an adapter of a model off (its files and weight are kept) or on again. list_adapters gives those that are off as inactive.")
+            { BodyRequired = true, Query = ["kind:entail|lora Which, when both kinds have the name", When, Within, PeersNone], Body = ["enabled!:bool On or off"] },
         new("adapters", "POST", "/v1/models/{id}/adapters/sync", "sync_adapters", "Make every peer's model of the same container run exactly this model's adapters.") { Destructive = true },
         new("adapters", "GET", "/v1/models/{id}/dynamic-adapters", "get_dynamic_adapters", "A model's dynamic adapters: mode, prefixes, versions, counts."),
         new("adapters", "POST", "/v1/models/{id}/dynamic-adapters/refresh", "refresh_dynamic_adapters", "Read the registry again and serve what it says."),
@@ -285,6 +297,9 @@ internal static partial class McpCatalog
         new("containers", "GET", "/amql/containers/{name}/explore/tensors", "explore_container_tensors", "The tensors of one object of a container.") { Query = ["object!:string An object explore_container lists"] },
         new("containers", "GET", "/amql/containers/{name}/explore/tensor", "explore_container_tensor", "One tensor of a container: statistics and a corner of its values.")
             { Query = ["object!:string An object explore_container lists", "tensor@name!:string The tensor's name", "rows:int Rows to show", "cols:int Columns to show"] },
+
+        new("containers", "POST", "/amql/containers/{name}/trace", "trace_container", "Run a prompt through a container of the store on the CPU and record what every operator did at each step.")
+            { BodyRequired = true, ReadOnly = true, Streams = true, Body = TraceFields },
 
         // ── training ──
         new("training", "GET", "/amql/training", "list_training_runs", "Whether this server trains, and its runs."),

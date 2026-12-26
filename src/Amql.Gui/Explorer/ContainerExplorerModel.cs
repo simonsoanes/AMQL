@@ -30,6 +30,9 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
     /// <summary>Whether the container's files are on this machine (inference, the tokenizer, layer types).</summary>
     public bool IsLocal => Source?.LocalPath is not null;
 
+    /// <summary>Whether a prompt can be run and its inference displayed: here, or by the server that has the container.</summary>
+    public bool CanRun => IsLocal || Source is { Traces: true };
+
     public ExplorerSource? Source { get; private set; }
 
     /// <summary>The last description, as the source answered it.</summary>
@@ -79,6 +82,7 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         BuildTree(description);
         OnPropertyChanged(nameof(IsLoaded));
         OnPropertyChanged(nameof(IsLocal));
+        OnPropertyChanged(nameof(CanRun));
         OnPropertyChanged(nameof(Source));
     }
 
@@ -92,6 +96,7 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         Roots.Clear();
         OnPropertyChanged(nameof(IsLoaded));
         OnPropertyChanged(nameof(IsLocal));
+        OnPropertyChanged(nameof(CanRun));
         OnPropertyChanged(nameof(Source));
     }
 
@@ -212,7 +217,7 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         int count = running is null ? carried.Count : entail.Count + lora.Count;
         var node = new ExplorerNode($"🧩 Adapters ({count})", NodeKind.Adapters, "adapters")
         {
-            Tooltip = Source?.AdapterChangeRefusal ?? "Select Adapters to add one, or select an adapter to remove it",
+            Tooltip = Source?.AdapterChangeRefusal ?? (running is null ? "Select Adapters to add one, or select an adapter to remove it" : "Tick an adapter to run it, untick it to stop; right-click to add or remove one"),
             IsExpanded = true,
         };
         if (running is not null)
@@ -226,11 +231,15 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
             foreach (var a in entail)
             {
                 // The container's own are taken away from the container, not the model: not removable here.
-                group.Children.Add(AdapterNode(a, "entail", live: !ownEntail));
+                group.Children.Add(AdapterNode(a, "entail", live: !ownEntail, on: true));
             }
             foreach (var a in lora)
             {
-                group.Children.Add(AdapterNode(a, "lora", live: true));
+                group.Children.Add(AdapterNode(a, "lora", live: true, on: true));
+            }
+            if (S(running, "router") is { } router)
+            {
+                group.Children.Add(Prop($"Router: picks the Entail adapter for each request ({router})"));
             }
             if (S(running, "entail_fixed") is { } ef)
             {
@@ -249,6 +258,7 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
                 group.Children.Add(Prop("(none)"));
             }
             node.Children.Add(group);
+            AddOff(node, d, running);
         }
         var shipped = running is null ? node : new ExplorerNode($"Carried by the container ({carried.Count})", NodeKind.AdapterGroup, "carried");
         foreach (var a in carried)
@@ -263,20 +273,136 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         {
             node.Children.Add(shipped);
         }
+        // A container's own files: what servers gave its models. Switched on the model, not in the files.
+        var given = (d["given"] as JsonArray ?? []).OfType<JsonObject>().ToList();
+        foreach (var model in given.GroupBy(a => S(a, "model") ?? "?"))
+        {
+            var group = new ExplorerNode($"Given to {model.Key} by a server ({model.Count()})", NodeKind.AdapterGroup, "given." + model.Key)
+            {
+                Tooltip = "Open the model from its server to switch these on and off",
+                IsExpanded = true,
+            };
+            foreach (var a in model)
+            {
+                string state = a["on"] is JsonValue v && v.TryGetValue<bool>(out bool on) ? on ? " · on" : " · off" : "";
+                group.Children.Add(AdapterNode(a, S(a, "kind") ?? "entail", live: false, note: state));
+            }
+            node.Children.Add(group);
+        }
         return node;
     }
 
-    private static ExplorerNode AdapterNode(JsonObject a, string kind, bool live)
+    /// <summary>What a served model has and does not run: adapters switched off or never switched on, those build runs made
+    /// that it was not given, and its dynamic adapters (on and off).</summary>
+    private static void AddOff(ExplorerNode node, JsonObject d, JsonObject running)
+    {
+        var inactive = (running["inactive"] as JsonArray ?? []).OfType<JsonObject>().ToList();
+        var built = (d["built"] as JsonArray ?? []).OfType<JsonObject>().ToList();
+        var off = new ExplorerNode($"Not running ({inactive.Count + built.Count})", NodeKind.AdapterGroup, "inactive") { IsExpanded = true };
+        foreach (var a in inactive)
+        {
+            string origin = S(a, "origin") switch { "built_in" => " · in the container", "path" => " · a folder of the server's", _ => "" };
+            off.Children.Add(AdapterNode(a, S(a, "kind") ?? "entail", live: S(a, "origin") != "built_in", on: false, note: origin));
+        }
+        foreach (var r in built)
+        {
+            string kind = S(r, "kind") ?? "entail", name = S(r, "name") ?? "?";
+            bool changed = S(r, "over_fingerprint") is { } then && S(running, "fingerprint") is { } now && then != now;
+            var n = new ExplorerNode($"{Kind(kind)}: {name} · built, not added", NodeKind.Adapter, name)
+            {
+                AdapterKind = kind,
+                Switch = new AdapterSwitch(name, kind, FromRun: true),
+                Tooltip = "An adapter build run made it over this model. Switching it on adds it to the model." +
+                          (changed ? " The model runs other adapters or weights now than when it was built." : ""),
+            };
+            if (S(r, "finished") is { } at)
+            {
+                n.Children.Add(Prop($"Built: {at}"));
+            }
+            if (changed)
+            {
+                n.Children.Add(Prop("The model or its adapters have changed since it was built"));
+            }
+            off.Children.Add(n);
+        }
+        if (off.Children.Count == 0)
+        {
+            off.Children.Add(Prop("(none)"));
+        }
+        node.Children.Add(off);
+
+        if (d["dynamic"] is not JsonObject dynamic)
+        {
+            return;   // an older server
+        }
+        var nodes = new List<ExplorerNode>();
+        foreach (var p in (dynamic["prefixes"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            string hash = S(p, "hash") ?? "?";
+            string? active = S(p["active"], "version");
+            foreach (var v in (p["versions"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                string version = S(v, "version") ?? "?", state = S(v, "state") ?? "?";
+                bool on = version == active;
+                // A rejected version is served only when it was baked to be kept all the same.
+                bool can = on || state is "ready" or "previous" || (state == "rejected" && v["forced"] is JsonValue f && f.TryGetValue<bool>(out bool forced) && forced);
+                string? failed = on ? S(p["active"], "error") : null;
+                var n = new ExplorerNode($"Dynamic: {ServerModelSource.Short(hash)} {version} · {(on ? "served" : state)}{(failed is null ? "" : " ⚠")}", NodeKind.Adapter, $"{hash} {version}")
+                {
+                    AdapterKind = "dynamic",
+                    IsOn = on,
+                    Switch = can ? new AdapterSwitch(hash, "dynamic", Version: version) : null,
+                    Tooltip = "Learned by the server for one prompt prefix (a system prompt with its tools, known by its hash)",
+                };
+                n.Children.Add(Prop($"Prefix: {hash}" + (S(p, "seen") is { } seen ? $" (seen {seen} times)" : "")));
+                if (S(v, "at") is { } at)
+                {
+                    n.Children.Add(Prop($"Made: {at}"));
+                }
+                if (S(v, "reason") is { Length: > 0 } reason)
+                {
+                    n.Children.Add(Prop($"Reason: {reason}"));
+                }
+                if (on && S(p["active"], "saved_tokens") is { } saved)
+                {
+                    n.Children.Add(Prop($"Prompt tokens saved a request: {saved}"));
+                }
+                if (failed is not null)
+                {
+                    n.Children.Add(Prop($"Not loaded: {failed}"));
+                }
+                nodes.Add(n);
+            }
+        }
+        var learned = new ExplorerNode($"Dynamic, learned while serving ({nodes.Count})", NodeKind.AdapterGroup, "dynamic") { IsExpanded = true };
+        nodes.ForEach(learned.Children.Add);
+        if (S(dynamic, "serving_refusal") is { } refusal)
+        {
+            learned.Children.Add(Prop($"Not served now: {refusal}"));
+        }
+        else if (nodes.Count == 0)
+        {
+            learned.Children.Add(Prop("(none)"));
+        }
+        node.Children.Add(learned);
+    }
+
+    private static string Kind(string kind) => kind switch { "lora" => "LoRA", "dynamic" => "Dynamic", _ => "Entail" };
+
+    /// <param name="on">Whether the model runs it, where it can be switched; null where it cannot.</param>
+    private static ExplorerNode AdapterNode(JsonObject a, string kind, bool live, bool? on = null, string note = "")
     {
         string name = S(a, "name") ?? "?";
         string size = a["bytes"] is JsonValue bv && bv.TryGetValue<long>(out long bytes) ? " · " + Format.Bytes(bytes) : "";
         string weight = kind == "lora" && S(a, "weight") is { } w ? $" ×{w}" : "";
         bool mismatch = a["tokenizer_matches"] is JsonValue tm && tm.TryGetValue<bool>(out bool matches) && !matches;
         string flag = a["missing"] is not null ? " ⚠ folder missing" : mismatch ? " ⚠ other tokenizer" : a["error"] is not null ? " ⚠" : "";
-        var node = new ExplorerNode($"{(kind == "lora" ? "LoRA" : "Entail")}: {name}{weight}{size}{flag}", NodeKind.Adapter, name)
+        var node = new ExplorerNode($"{Kind(kind)}: {name}{weight}{size}{note}{flag}", NodeKind.Adapter, name)
         {
             AdapterKind = kind,
             CanRemove = live,
+            IsOn = on == true,
+            Switch = on is null ? null : new AdapterSwitch(name, kind),
             Tooltip = S(a, "path"),
         };
         if (S(a, "program") is { } program)
@@ -459,6 +585,14 @@ public sealed class ExplorerNode : INotifyPropertyChanged
     /// <summary>Whether this adapter can be taken away here (one a served model runs, or one a container on this
     /// machine carries; not a served model's container's own).</summary>
     public bool CanRemove { get; init; }
+
+    /// <summary>What switching this adapter on or off changes; null when it is not one that is switched here.</summary>
+    public AdapterSwitch? Switch { get; init; }
+
+    public bool CanSwitch => Switch is not null;
+
+    /// <summary>Whether the model runs it now (or will when it is loaded).</summary>
+    public bool IsOn { get; init; }
 
     public bool IsExpanded
     {

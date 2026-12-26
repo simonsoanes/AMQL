@@ -5,7 +5,7 @@
         WindowStyle="ToolWindow" WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize" Background="#FFFBFCFD">
     <StackPanel Margin="14">
-        <TextBlock Text="Container" FontSize="10" FontWeight="Bold" Foreground="#FF7A8798"/>
+        <TextBlock x:Name="ContainerLabel" Text="Container" FontSize="10" FontWeight="Bold" Foreground="#FF7A8798"/>
         <Grid Margin="0,3,0,10">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
@@ -47,7 +47,7 @@
             <CheckBox x:Name="AutoFitCheck" Content="Refit map as it grows" FontSize="11" IsChecked="True"/>
         </StackPanel>
 
-        <TextBlock FontSize="10.5" Foreground="Gray" TextWrapping="Wrap" Margin="0,0,0,12"
+        <TextBlock x:Name="WhereText" FontSize="10.5" Foreground="Gray" TextWrapping="Wrap" Margin="0,0,0,12"
                    Text="Runs amql-cli as a child process and tails its trace stream, so the model stays out of this process and cancelling kills the run rather than the window."/>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">

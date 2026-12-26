@@ -2,7 +2,7 @@
 // served model (/amql/models/{id}/explore) or a container of the store (/amql/containers/{name}/explore). The index,
 // components and their layers, objects and edges, adapters, an object's tensors, and a window of a tensor's values
 // with statistics over all of them.
-import { h, table, num, bytes, message, problem, tile, qs } from './lib.js';
+import { h, table, num, bytes, message, problem, tile, qs, confirm, peerResults } from './lib.js';
 
 const short = t => typeof t === 'string' ? t.split('.').pop() : t ?? '–';
 const value = v => v == null ? '–' : typeof v === 'object' ? JSON.stringify(v) : String(v);
@@ -11,7 +11,7 @@ const MaxRows = 256, MaxCols = 64;
 export async function explorerView(root, server, base, { signal }) {
   let x;
   try { x = await server.get(base, { signal }); } catch (e) { if (!signal.aborted) root.append(problem(e)); return; }
-  const i = x.index ?? {}, tensors = h('div');
+  const i = x.index ?? {}, tensors = h('div'), runs = h('div');
   root.append(
     h('div', { class: 'card' }, h('h2', null, 'Index'), h('div', { class: 'tiles' },
       tile('Model', h('span', { class: 'wrap' }, i.model ?? '–')), tile('Hidden size', num(i.hidden_size)), tile('Layers', num(i.num_layers)),
@@ -24,7 +24,9 @@ export async function explorerView(root, server, base, { signal }) {
     tensors,
     h('div', { class: 'card' }, h('h2', null, 'Edges'), edges(x.edges ?? [])),
     h('div', { class: 'card' }, h('h2', null, 'Adapters in the container'), adapters(x.adapters ?? [])),
-    x.running ? h('div', { class: 'card' }, h('h2', null, 'Adapters it runs'), running(x.running)) : '');
+    x.given?.length ? h('div', { class: 'card' }, h('h2', null, 'Adapters servers gave its models'), given(x.given)) : '',
+    x.running ? runs : '');
+  if (x.running) await switches(runs, server, base, x, { signal });
 
   async function openObject(id) {
     const said = message(), list = h('div', null, h('p', { class: 'muted small' }, 'Reading…')), values = h('div');
@@ -82,10 +84,67 @@ function adapters(list) {
     a.tokenizer_matches == null ? '–' : a.tokenizer_matches ? 'matches' : h('span', { class: 'bad' }, 'another tokenizer')]), '');
 }
 
-function running(r) {
-  const rows = [...(r.entail ?? []).map(a => ['Entail', a]), ...(r.lora ?? []).map(a => ['LoRA', a])];
-  return h('div', null, r.fingerprint ? h('p', { class: 'muted small wrap' }, `State fingerprint ${r.fingerprint}.`) : '',
-    rows.length ? table(['Adapter', 'Kind', '#Weight', 'Described'], rows.map(([k, a]) => [h('span', { class: 'wrap' }, h('b', null, a.name ?? '–')), k, a.weight == null ? '–' : num(a.weight, 3),
-      h('span', { class: 'wrap small' }, a.config ? Object.entries(a.config).filter(([, v]) => typeof v !== 'object').slice(0, 6).map(([k2, v]) => `${k2} ${v}`).join(', ') : [a.program, a.form].filter(Boolean).join(' · ') || '–')]), '')
-      : h('p', { class: 'muted' }, 'It runs no adapters.'));
+function given(list) {
+  return table(['Adapter', 'Kind', 'Model', 'Runs', '#Size'], list.map(a => [h('span', { class: 'wrap' }, h('b', null, a.name ?? '–')), kinds[a.kind] ?? a.kind ?? '–', a.model ?? '–',
+    a.on == null ? '–' : a.on ? 'yes' : 'no', bytes(a.bytes)]), '');
+}
+
+const kinds = { entail: 'Entail', lora: 'LoRA', dynamic: 'Dynamic' };
+const described = a => a.config ? Object.entries(a.config).filter(([, v]) => typeof v !== 'object').slice(0, 6).map(([k, v]) => `${k} ${v}`).join(', ') : [a.program, a.form].filter(Boolean).join(' · ');
+const origins = { built_in: 'in the container', path: 'a folder of the server\'s', added: 'sent to the server' };
+
+// Every adapter a served model has, running or not, each with its switch: those it runs, those it has and does not
+// (running.inactive), those build runs made over it that it was not given (/amql/adapter-runs), and its dynamic adapters.
+async function switches(root, server, base, first, { signal }) {
+  const id = first.model, at = '/v1/models/' + encodeURIComponent(id), can = server.canManage;
+  const said = message(), list = h('div'), peers = h('div');
+  root.append(h('div', { class: 'card' }, h('div', { class: 'head' }, h('h2', null, 'Its adapters'), h('span', { class: 'grow' }), said),
+    h('p', { class: 'muted small' }, 'Tick one to run it, untick it to stop; it is kept either way. Peers serving the same container follow. A model that is not loaded is loaded for the change.'), list, peers));
+
+  async function draw(x) {
+    const r = x.running ?? {}, d = x.dynamic;
+    const runs = await server.get('/amql/adapter-runs', { signal }).then(a => a.data ?? [], () => []);   // a server that keeps none has none
+    if (signal.aborted) return;
+    const carried = r.entail == null ? (x.adapters ?? []).map(a => ({ ...a, kind: 'entail' })) : r.entail;
+    const on = [...carried.map(a => ({ ...a, kind: 'entail', on: true })), ...(r.lora ?? []).map(a => ({ ...a, kind: 'lora', on: true }))];
+    const off = (r.inactive ?? []).map(a => ({ ...a, on: false }));
+    const has = new Set([...on, ...off].map(a => a.name));
+    const built = runs.filter(b => b.over === id && b.state === 'finished' && ['entail', 'lora'].includes(b.kind) && !has.has(b.name));
+    const rows = [
+      ...[...on, ...off].map(a => ({ name: a.name, kind: a.kind, on: a.on, weight: a.weight, state: a.on ? r.loaded ? 'running' : 'runs when loaded' : 'off',
+        says: [a.missing ? 'its folder is missing' : null, a.tokenizer_matches === false ? 'made for another tokenizer' : null, a.error, a.on ? null : origins[a.origin], described(a)].filter(Boolean).join(' · '),
+        fixed: a.kind === 'lora' ? r.lora_fixed : r.entail_fixed,
+        act: to => server.call('PUT', `${at}/adapters/${encodeURIComponent(a.name)}/enabled${qs({ kind: a.kind })}`, { enabled: to }) })),
+      ...built.map(b => ({ name: b.name, kind: b.kind, on: false, state: 'built, not added', fixed: b.kind === 'lora' ? r.lora_fixed : r.entail_fixed,
+        says: b.over_fingerprint && r.fingerprint && b.over_fingerprint !== r.fingerprint ? 'the model or its adapters have changed since it was built' : '',
+        act: async () => {
+          const zip = await (await server.fetch('GET', `/amql/adapter-runs/${encodeURIComponent(b.name)}/files/adapter.zip`)).blob();
+          return server.call('PUT', `${at}/adapters/${encodeURIComponent(b.name)}${qs({ kind: b.kind })}`, new Blob([zip], { type: 'application/zip' }), { raw: true });
+        } })),
+      ...(d?.prefixes ?? []).flatMap(p => (p.versions ?? []).map(v => {
+        const served = p.active?.version === v.version, ph = encodeURIComponent(p.hash);
+        return { name: `${p.hash.slice(0, 12)} ${v.version}`, title: p.hash, kind: 'dynamic', on: served, state: served ? p.active.loaded ? 'served' : 'served, not loaded' : v.state,
+          says: [served ? p.active.error : null, v.reason, p.seen != null ? `prefix seen ${num(p.seen)} times` : null].filter(Boolean).join(' · '),
+          fixed: served || ['ready', 'previous'].includes(v.state) || (v.state === 'rejected' && v.forced) ? null : 'a version that did not pass is not served',
+          act: to => to ? server.call('POST', `${at}/dynamic-adapters/${ph}/activate`, { version: v.version }) : server.call('DELETE', `${at}/dynamic-adapters/${ph}`) };
+      }))];
+    list.replaceChildren(...[
+      r.fingerprint ? h('p', { class: 'muted small wrap' }, `State fingerprint ${r.fingerprint}.`) : null,
+      r.router ? h('p', { class: 'muted small wrap' }, 'A router picks the Entail adapter for each request.') : null,
+      table(['On', 'Adapter', 'Kind', 'State', '#Weight', 'Described'], rows.map(a => [
+        h('input', { type: 'checkbox', checked: a.on, disabled: !can || !!a.fixed, title: a.fixed ?? '', 'aria-label': `${a.name} (${kinds[a.kind]})`, onchange: e => flip(e.target, a) }),
+        h('span', { class: 'wrap', title: a.title ?? '' }, h('b', null, a.name)), kinds[a.kind], a.state, a.weight == null ? '–' : num(a.weight, 3), h('span', { class: 'wrap small' }, a.says || '–')]), 'It has no adapters.'),
+      d?.serving_refusal ? h('p', { class: 'muted small' }, `Dynamic adapters are not served: ${d.serving_refusal}.`) : null].filter(Boolean));
+  }
+
+  async function flip(box, a) {
+    const to = box.checked;
+    for (const b of list.querySelectorAll('input')) b.disabled = true;   // one change at a time
+    const sure = await confirm(`${to ? 'Run' : 'Stop running'} ${a.name} (${kinds[a.kind]}) on ${id} at ${server.label}? It takes effect on the replies that follow.`, to ? 'Switch on' : 'Switch off', !to);
+    const done = sure ? await said.run(to ? 'Switching on…' : 'Switching off…', () => a.act(to), `${a.name} is ${to ? 'on' : 'off'}.`) : null;
+    if (done) peers.replaceChildren(done.peers?.length ? peerResults(done.peers) : '');
+    // Drawn again from what the server says it runs, whether or not the change was made.
+    try { await draw(await server.get(base, { signal })); } catch (e) { if (!signal.aborted) list.replaceChildren(problem(e)); }
+  }
+  await draw(first);
 }

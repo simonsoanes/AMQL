@@ -34,10 +34,10 @@ public partial class ContainerExplorer : UserControl
 
     public event Action<string, string>? TensorSelected;
 
-    /// <summary>Raised with the loaded container's path when the user asks to
+    /// <summary>Raised with the open source when the user asks to
     /// run and display inference. The explorer only asks: the main window owns
     /// the CLI settings the run needs.</summary>
-    public event Action<string>? RunInferenceRequested;
+    public event Action<ExplorerSource>? RunInferenceRequested;
 
     // ── context menu ────────────────────────────────────────────────────
 
@@ -50,6 +50,7 @@ public partial class ContainerExplorer : UserControl
     private Separator _adapterSep = null!;
     private MenuItem _addEntailItem = null!;
     private MenuItem _addLoraItem = null!;
+    private MenuItem _switchAdapterItem = null!;
     private MenuItem _removeAdapterItem = null!;
     private Separator _sepItem = null!;
     private MenuItem _toLinearItem = null!;
@@ -89,6 +90,10 @@ public partial class ContainerExplorer : UserControl
         _addLoraItem.Click += async (_, _) => await AddAdapterAsync("lora");
         _contextMenu.Items.Add(_addLoraItem);
 
+        _switchAdapterItem = new MenuItem();
+        _switchAdapterItem.Click += async (_, _) => await SwitchAdapterAsync(_rightClickedNode);
+        _contextMenu.Items.Add(_switchAdapterItem);
+
         _removeAdapterItem = new MenuItem();
         _removeAdapterItem.Click += async (_, _) => await RemoveAdapterAsync(_rightClickedNode);
         _contextMenu.Items.Add(_removeAdapterItem);
@@ -122,13 +127,15 @@ public partial class ContainerExplorer : UserControl
 
         _viewTensorsItem.Visibility = Shown(isObject || isTensor);
         _viewLayerTensorsItem.Visibility = Shown(isLayer);
-        _runInferenceItem.Visibility = Shown(_model.IsLocal);
+        _runInferenceItem.Visibility = Shown(_model.CanRun);
         _viewTokenizerItem.Visibility = Shown(_model.IsLocal);
         _viewConnectionsItem.Visibility = Shown(_model.IsLoaded && !isAdapterArea);
         _adapterSep.Visibility = Shown(isAdapterArea);
         _addEntailItem.Visibility = Shown(isAdapterArea && canChange);
         _addLoraItem.Visibility = Shown(isAdapterArea && canChange && _model.Source!.TakesLora);
         _removeAdapterItem.Visibility = Shown(node.Kind == NodeKind.Adapter && node.CanRemove && canChange);
+        _switchAdapterItem.Visibility = Shown(node.CanSwitch && _model.Source is { Switches: true });
+        _switchAdapterItem.Header = node.IsOn ? "Switch it off" : "Switch it on";
         _removeAdapterItem.Header = $"Remove adapter '{node.Id}'…";
         _sepItem.Visibility = Shown(isLayer && _model.IsLocal);
         _toLinearItem.Visibility = Shown(isLayer && _model.IsLocal);
@@ -354,8 +361,10 @@ public partial class ContainerExplorer : UserControl
 
     private void OnRunInference(object sender, RoutedEventArgs e)
     {
-        if (_model.Source?.LocalPath is not { } local) return;
-        RunInferenceRequested?.Invoke(local);
+        if (_model is { CanRun: true, Source: { } source })
+        {
+            RunInferenceRequested?.Invoke(source);
+        }
     }
 
     // ── adapters ────────────────────────────────────────────────────────
@@ -386,12 +395,35 @@ public partial class ContainerExplorer : UserControl
         }
     }
 
+    private async void OnSwitchAdapter(object sender, RoutedEventArgs e)
+    {
+        if (sender is not CheckBox { DataContext: ExplorerNode node } box) return;
+        await SwitchAdapterAsync(node);
+        // The tree is drawn again from what the server now runs; a refused change leaves this node, so its tick goes back.
+        box.SetCurrentValue(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty, node.IsOn);
+    }
+
+    private async Task SwitchAdapterAsync(ExplorerNode? node)
+    {
+        if (node?.Switch is not { } adapter || _model.Source is not { Switches: true } source) return;
+        string done = "";
+        if (await RunAsync($"Switching {node.Label} {(node.IsOn ? "off" : "on")}…", async () =>
+            {
+                done = await source.SwitchAdapterAsync(adapter, !node.IsOn);
+                await _model.RefreshAsync();
+            }))
+        {
+            Say(done);
+        }
+    }
+
     private async Task RemoveAdapterAsync(ExplorerNode? node)
     {
         if (node is not { Kind: NodeKind.Adapter, CanRemove: true } || _model.Source is not { AdapterChangeRefusal: null } source) return;
         string what = source.LocalPath is not null
             ? $"Take the adapter '{node.Id}' out of this container?\n\nIts folder in the container (adapters/{node.Id}) is deleted; this cannot be undone."
-            : $"Take the {node.AdapterKind} adapter '{node.Id}' away from {source.Title}?\n\nThe model stops running it now, and its settings drop it, so a restart does not bring it back.";
+            : $"Take the {node.AdapterKind} adapter '{node.Id}' away from {source.Title}?\n\n" + (node.IsOn ? "The model stops running it now, and its settings drop it, so a restart does not bring it back. " : "") +
+              "The server deletes its copy of one that was sent to it. To stop running it and keep it, switch it off instead.";
         if (MessageBox.Show(Window.GetWindow(this), what, "Remove adapter", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
         {
             return;

@@ -3,6 +3,7 @@
 using System.IO;
 using System.Globalization;
 using System.Text;
+using Amql.Gui.Explorer;
 using Amql.Gui.Model;
 using Amql.Gui.Run;
 using Amql.Inference.Tracing;
@@ -31,6 +32,7 @@ internal sealed class VisualiserPageTui : ITuiPage
     private sealed class RunRequest
     {
         public string ContainerPath = "";
+        public ExplorerSource? Server;   // the server that runs it; null to run amql-cli here
         public string Prompt = "The capital of France is";
         public int Steps = 8;
         public float Temperature;
@@ -72,6 +74,7 @@ internal sealed class VisualiserPageTui : ITuiPage
     private CancellationTokenSource? _liveCts;
     private object? _liveTimer;
     private string? _livePath;
+    private ExplorerSource? _server;   // the server the last run was made on
     private int _liveSteps = -1;
 
     public VisualiserPageTui(Shell shell)
@@ -572,9 +575,9 @@ internal sealed class VisualiserPageTui : ITuiPage
     // ── live run ────────────────────────────────────────────────────────────
 
     /// <summary>From the Explorer: asks for the run with the container filled in, then shows it here as it runs.</summary>
-    public void RunAndDisplay(string containerPath, CliSettings cli)
+    public void RunAndDisplay(ExplorerSource source, CliSettings cli)
     {
-        if (AskRun(containerPath) is not { } request)
+        if (AskRun(source.LocalPath ?? "", source.Traces ? source : null) is not { } request)
         {
             return;
         }
@@ -590,19 +593,19 @@ internal sealed class VisualiserPageTui : ITuiPage
             _liveCts.Cancel();
             return;
         }
-        if (AskRun(_trace?.ContainerPath ?? "") is { } request)
+        if (AskRun(_trace?.ContainerPath ?? "", _server) is { } request)
         {
             _cli = _shell.Tools.Session.Cli;
             await RunLiveAsync(request);
         }
     }
 
-    private static RunRequest? AskRun(string containerPath)
+    private static RunRequest? AskRun(string containerPath, ExplorerSource? server)
     {
-        var r = new RunRequest { ContainerPath = containerPath };
+        var r = new RunRequest { ContainerPath = server?.Title ?? containerPath, Server = server };
         var fields = new Field[]
         {
-            new PathField("Container", directory: true, () => r.ContainerPath, v => r.ContainerPath = v, "The VINDEX3 container to run.") { MustExist = true },
+            server is not null ? new InfoField("Server", () => server.Title, "It runs there on the CPU, beside the served model; adapters are not in it.") : new PathField("Container", directory: true, () => r.ContainerPath, v => r.ContainerPath = v, "The VINDEX3 container to run.") { MustExist = true },
             new TextValueField("Prompt", () => r.Prompt, v => r.Prompt = v, "There is nothing to trace without one.") { Multiline = true },
             new TextValueField("Steps", () => r.Steps.ToString(CultureInfo.InvariantCulture), v => r.Steps = int.Parse(v, CultureInfo.InvariantCulture),
                 "Tokens to generate, or -1 to run until a stop token.")
@@ -624,7 +627,7 @@ internal sealed class VisualiserPageTui : ITuiPage
         dialog.Add(list);
         dialog.Add(new Label
         {
-            Text = "Runs amql-cli generate as a child process and tails its trace stream, so the model stays out of this process.",
+            Text = server is not null ? "The server runs it in a process of its own on its CPU; a large model is slow. Stop ends it there." : "Runs amql-cli generate as a child process and tails its trace stream, so the model stays out of this process.",
             X = 0, Y = Pos.AnchorEnd(1), Width = Dim.Fill(), Height = 1,
         });
         list.Height = Dim.Fill(1);
@@ -677,6 +680,7 @@ internal sealed class VisualiserPageTui : ITuiPage
         if (request.UseChat) args.Add("--chat");
 
         ClearComparison(reload: false);
+        _server = request.Server;
         _liveCts = new CancellationTokenSource();
         _liveTimer = TuiKit.App.AddTimeout(TimeSpan.FromMilliseconds(250), () =>
         {
@@ -689,9 +693,24 @@ internal sealed class VisualiserPageTui : ITuiPage
         int exit = -1;
         try
         {
-            exit = await CliRunner.RunAsync(_cli, "generate", args,
-                line => Services.UiThread.Run(() => _hover.Text = TuiKit.Shorten(line, 190)),
-                onProgress: null, _liveCts.Token, machineProgress: false);
+            void Show(string line) => Services.UiThread.Run(() => _hover.Text = TuiKit.Shorten(line, 190));
+            if (request.Server is { } server)
+            {
+                var body = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["prompt"] = request.Prompt, ["steps"] = request.Steps, ["temperature"] = request.Temperature, ["chat"] = request.UseChat,
+                    ["logit_lens"] = request.LogitLens, ["attention"] = request.TraceAttention,
+                };
+                (exit, string? error) = await server.TraceAsync(body, _livePath, Show, _liveCts.Token);
+                if (error is not null)
+                {
+                    _hover.Text = error;
+                }
+            }
+            else
+            {
+                exit = await CliRunner.RunAsync(_cli, "generate", args, Show, onProgress: null, _liveCts.Token, machineProgress: false);
+            }
         }
         catch (OperationCanceledException)
         {

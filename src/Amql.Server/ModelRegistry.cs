@@ -555,12 +555,14 @@ public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
 
     /// <summary>Records the adapters a loaded model runs now (changed while it serves), so loading it again,
     /// here or after a restart, runs the same ones and no others.</summary>
-    public void Readapt(ServedModel m, ModelHost host)
+    /// <param name="off">Changes the list of its adapters switched off, when given.</param>
+    public void Readapt(ServedModel m, ModelHost host, Func<IReadOnlyList<OffAdapter>, IReadOnlyList<OffAdapter>>? off = null)
     {
         ConfiguredModel spec;
         lock (m.Sync)
         {
-            m.Spec = spec = m.Spec with { Adapters = host.AdapterDirs.ToList(), ExactAdapters = true, Loras = host.LoraSpecs };
+            m.Spec = spec = m.Spec with { Adapters = host.AdapterDirs.ToList(), ExactAdapters = true, Loras = host.LoraSpecs,
+                Off = off is null ? m.Spec.Off : off(m.Spec.Off ?? []) };
         }
         ModelAdapters.Record(spec);
         SaveState();

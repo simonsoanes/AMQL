@@ -193,8 +193,14 @@ public sealed class TraceStream : IDisposable
 {
     private readonly StreamWriter _writer;
 
+    /// <param name="path">The file, or <c>-</c> for the standard output: nothing of the run is then written to disk.</param>
     public TraceStream(string path)
     {
+        if (path == "-")
+        {
+            _writer = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+            return;
+        }
         string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
         {

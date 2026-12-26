@@ -85,7 +85,45 @@ public static class ContainerDescription
         }
         o["adapters"] = new JsonArray(ShippedAdapters.List(containerDir)
             .Select(dir => (JsonNode?)Adapter(dir, Path.GetFileName(dir), containerDir)).ToArray());
+        o["given"] = Given(containerDir);
         return o;
+    }
+
+    /// <summary>The adapters servers were given for this container's models (<c>adapters/models/&lt;id&gt;/</c>), dynamic ones
+    /// among them: each with its model and, for one a server was sent, whether that model runs it (<c>active.json</c>).</summary>
+    private static JsonArray Given(string containerDir)
+    {
+        var list = new JsonArray();
+        string root = ContainerState.ModelAdaptersRoot(containerDir);
+        if (!Directory.Exists(root))
+        {
+            return list;
+        }
+        foreach (string model in Directory.EnumerateDirectories(root).Order(StringComparer.Ordinal))
+        {
+            var active = ReadJson(Path.Combine(model, "active.json")) as JsonObject;
+            var runs = new[] { "entail", "loras" }.SelectMany(k => active?[k] as JsonArray ?? [])
+                .Select(a => (a as JsonObject)?["added"]?.ToString()).OfType<string>().ToHashSet(StringComparer.Ordinal);
+            foreach (string dir in Directory.EnumerateDirectories(model, "*@*").Where(d => !d.EndsWith(".unpacked", StringComparison.Ordinal)).Order(StringComparer.Ordinal))
+            {
+                string folder = Path.GetFileName(dir);
+                var a = Adapter(dir, folder[..folder.IndexOf('@')], containerDir);
+                a["model"] = Path.GetFileName(model);
+                a["on"] = runs.Contains(folder);
+                list.Add(a);
+            }
+            string baked = Path.Combine(model, "dynamic-adapters", "adapters");
+            var versions = Directory.Exists(baked) ? Directory.EnumerateDirectories(baked).SelectMany(Directory.EnumerateDirectories) : [];
+            foreach (string dir in versions.Order(StringComparer.Ordinal))
+            {
+                string prefix = Path.GetFileName(Path.GetDirectoryName(dir)!);
+                var a = Adapter(dir, $"{prefix[..Math.Min(12, prefix.Length)]} {Path.GetFileName(dir)}");
+                a["model"] = Path.GetFileName(model);
+                a["kind"] = "dynamic";
+                list.Add(a);
+            }
+        }
+        return list;
     }
 
     /// <summary>An adapter folder: its kind, files and size, its revision.json, and what its manifest or config says.</summary>

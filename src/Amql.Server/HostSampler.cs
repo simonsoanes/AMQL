@@ -142,7 +142,7 @@ internal static class HostSampler
 
     // ── memory ──────────────────────────────────────────────────────────────
 
-    private static (long? Total, long? Available) Memory()
+    internal static (long? Total, long? Available) Memory()
     {
         try
         {

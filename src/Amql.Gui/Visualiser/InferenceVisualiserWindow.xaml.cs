@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Amql.Gui.Explorer;
 using Amql.Gui.Model;
 using Amql.Gui.Run;
 using Amql.Inference.Tracing;
@@ -40,6 +41,9 @@ public sealed partial class InferenceVisualiserWindow : Window
     private int _liveSteps;
     private bool _liveAutoFit = true;
 
+    // The server the last run was made on, so Run… asks it again; null for a run here.
+    private ExplorerSource? _server;
+
     /// <summary>Supplies the CLI location and device/weights settings, normally
     /// from the open project. Without it the runner falls back to autodetect.</summary>
     public void SetCliSettings(CliSettings settings) => _cli = settings;
@@ -58,6 +62,8 @@ public sealed partial class InferenceVisualiserWindow : Window
         Map.NodeSelected += OnNodeSelected;
         Map.NodeHovered += OnNodeHovered;
         Map.NodeRightClicked += OnNodeRightClicked;
+        // A run belongs to its window; on a server, nobody else would end it.
+        Closed += (_, _) => _liveCts?.Cancel();
         _ready = true;
     }
 
@@ -92,6 +98,7 @@ public sealed partial class InferenceVisualiserWindow : Window
             if (!quiet || _trace is null)
             {
                 _trace = TraceRecorder.ReadJson(path);
+                _server = null;
             }
             _tracePath = path;
             PresentTrace(_trace!, refit: true);
@@ -158,10 +165,9 @@ public sealed partial class InferenceVisualiserWindow : Window
             return;
         }
 
-        var dialog = new RunInferenceDialog(_trace?.ContainerPath ?? string.Empty, "The capital of France is")
-        {
-            Owner = this,
-        };
+        const string prompt = "The capital of France is";
+        var dialog = _server is { } server ? new RunInferenceDialog(server, prompt) : new RunInferenceDialog(_trace?.ContainerPath ?? string.Empty, prompt);
+        dialog.Owner = this;
         if (dialog.ShowDialog() != true)
         {
             return;
@@ -175,9 +181,9 @@ public sealed partial class InferenceVisualiserWindow : Window
     /// visualiser and starts the run in it. Nothing opens if the dialog is
     /// cancelled, so a change of mind leaves no empty window behind.
     /// </summary>
-    public static InferenceVisualiserWindow? RunAndDisplay(Window owner, string containerPath, CliSettings cli)
+    public static InferenceVisualiserWindow? RunAndDisplay(Window owner, ExplorerSource source, CliSettings cli)
     {
-        var dialog = new RunInferenceDialog(containerPath, "The capital of France is") { Owner = owner };
+        var dialog = new RunInferenceDialog(source, "The capital of France is") { Owner = owner };
         if (dialog.ShowDialog() != true)
         {
             return null;
@@ -207,6 +213,7 @@ public sealed partial class InferenceVisualiserWindow : Window
         _liveFitted = false;
         _liveSteps = -1;
         _liveAutoFit = dialog.AutoFit;
+        _server = dialog.Source;
 
         var args = new List<string>
         {
@@ -235,16 +242,26 @@ public sealed partial class InferenceVisualiserWindow : Window
         _liveTimer.Start();
         RunButton.Content = "■ Stop";
         AggregateCheck.IsChecked = true;
-        HoverText.Text = $"running: amql-cli generate … --trace-stream ({dialog.Steps} steps)";
+        HoverText.Text = _server is null ? $"running: amql-cli generate … --trace-stream ({dialog.Steps} steps)" : $"running {_server.Title} ({dialog.Steps} steps)";
 
         // Initialised because a finally block is reachable from anywhere in the
         // try, including before the assignment.
         int exit = -1;
         try
         {
-            exit = await CliRunner.RunAsync(_cli, "generate", args,
-                line => Dispatcher.BeginInvoke(() => HoverText.Text = Truncate(line, 190)),
-                onProgress: null, _liveCts.Token, machineProgress: false);
+            void Show(string line) => Dispatcher.BeginInvoke(() => HoverText.Text = Truncate(line, 190));
+            if (_server is { } server)
+            {
+                (exit, string? error) = await server.TraceAsync(dialog.Request, _livePath, Show, _liveCts.Token);
+                if (error is not null)
+                {
+                    HoverText.Text = error;
+                }
+            }
+            else
+            {
+                exit = await CliRunner.RunAsync(_cli, "generate", args, Show, onProgress: null, _liveCts.Token, machineProgress: false);
+            }
         }
         catch (Exception ex)
         {

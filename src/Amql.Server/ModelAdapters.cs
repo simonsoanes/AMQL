@@ -61,7 +61,10 @@ internal static class ModelAdapters
             var entail = (o["entail"] as JsonArray)?.Select(Folder).OfType<string>().ToList();
             var loras = (o["loras"] as JsonArray ?? []).Select(l => (Dir: Folder(l), Weight: (double?)l?["weight"] ?? 1.0))
                 .Where(l => l.Dir is not null).Select(l => new LoraSpec(l.Dir!, l.Weight)).ToList();
-            return entail is null && loras.Count == 0 ? spec : spec with { Adapters = entail, Loras = loras.Count > 0 ? loras : null };
+            var off = (o["off"] as JsonArray ?? []).Select(a => (Dir: Folder(a), Kind: (string?)a?["kind"], Weight: (double?)a?["weight"] ?? 1.0))
+                .Where(a => a.Dir is not null && a.Kind is "entail" or "lora").Select(a => new OffAdapter(a.Dir!, a.Kind!, a.Weight)).ToList();
+            return entail is null && loras.Count == 0 && off.Count == 0 ? spec
+                : spec with { Adapters = entail, Loras = loras.Count > 0 ? loras : null, Off = off.Count > 0 ? off : null };
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException or ArgumentException)
         {
@@ -106,12 +109,23 @@ internal static class ModelAdapters
                     loras.Add(entry);
                 }
             }
+            var off = new JsonArray();
+            foreach (var kept in spec.Off ?? [])
+            {
+                if (Entry(kept.Path) is { } entry)
+                {
+                    entry["kind"] = kept.Kind;
+                    entry["weight"] = kept.Weight;
+                    off.Add(entry);
+                }
+            }
             var o = new JsonObject
             {
                 ["format"] = Format,
                 ["model"] = ModelOf(spec.Path),
                 ["entail"] = spec.Adapters is { } a ? new JsonArray(a.Select(Entry).OfType<JsonObject>().Select(e => (JsonNode?)e).ToArray()) : null,
                 ["loras"] = loras,
+                ["off"] = off,
             };
             Directory.CreateDirectory(root);
             File.WriteAllText(file + ".tmp", o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));

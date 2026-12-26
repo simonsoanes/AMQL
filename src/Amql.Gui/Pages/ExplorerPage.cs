@@ -26,7 +26,7 @@ public sealed class ExplorerPage : UserControl
         titles.Children.Add(new TextBlock { Text = "Explorer", Style = (Style)FindResource("PageTitle") });
         titles.Children.Add(new TextBlock
         {
-            Text = "Look inside a container, here or on a server: its objects and tensors, the values in any tensor, the adapters it runs (add or remove them from the Adapters branch), and which tensors carry a prompt when you run it.",
+            Text = "Look inside a container, here or on a server: its objects and tensors, the values in any tensor, the adapters it runs and the ones it does not (switch them on and off in the Adapters branch), and which tensors carry a prompt when you run it.",
             Style = (Style)FindResource("PageSubtitle"),
             Margin = new Thickness(0),
         });
@@ -35,8 +35,8 @@ public sealed class ExplorerPage : UserControl
         root.Children.Add(header);
 
         _explorer.TensorSelected += OnTensorSelected;
-        _explorer.RunInferenceRequested += path =>
-            InferenceVisualiserWindow.RunAndDisplay(Window.GetWindow(this), path, _shell.Tools.Cli);
+        _explorer.RunInferenceRequested += source =>
+            InferenceVisualiserWindow.RunAndDisplay(Window.GetWindow(this), source, _shell.Tools.Cli);
         root.Children.Add(new Border { Style = (Style)FindResource("Card"), Padding = new Thickness(0), Child = _explorer });
         Content = root;
     }

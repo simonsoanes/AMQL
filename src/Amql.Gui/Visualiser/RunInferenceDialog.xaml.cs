@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.Text.Json.Nodes;
 using System.Windows;
+using Amql.Gui.Explorer;
 using Microsoft.Win32;
 
 namespace Amql.Gui.Visualiser;
@@ -19,6 +21,30 @@ public sealed partial class RunInferenceDialog : Window
         ContainerBox.Text = containerPath;
         PromptBox.Text = prompt;
     }
+
+    /// <summary>For a container on a server: the run is that server's.</summary>
+    public RunInferenceDialog(ExplorerSource source, string prompt) : this(source.LocalPath ?? source.Title, prompt)
+    {
+        if (!source.Traces)
+        {
+            return;
+        }
+        Source = source;
+        ContainerLabel.Text = "Run on the server";
+        ContainerBox.IsReadOnly = true;
+        BrowseButton.Visibility = Visibility.Collapsed;
+        WhereText.Text = "The server runs it in a process of its own on its CPU, so the model it serves goes on answering and no GPU memory is taken. "
+            + "It runs the container's own weights: adapters are not in it, and a large model is slow. Stop, or closing the window, ends the run on the server.";
+    }
+
+    /// <summary>The server that runs it; null to run amql-cli here.</summary>
+    public ExplorerSource? Source { get; }
+
+    /// <summary>The run as a server's trace route takes it.</summary>
+    public JsonObject Request => new()
+    {
+        ["prompt"] = Prompt, ["steps"] = Steps, ["temperature"] = Temperature, ["chat"] = UseChat, ["logit_lens"] = LogitLens, ["attention"] = TraceAttention,
+    };
 
     public string ContainerPath => ContainerBox.Text.Trim();
     public string Prompt => PromptBox.Text;

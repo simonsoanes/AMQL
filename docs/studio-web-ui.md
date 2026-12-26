@@ -40,7 +40,8 @@ What it has, by group in the navigation:
   devices, dataset token, classifier key and persona; run the rest of a stopped one again; other servers' keys go in the
   request only) and **Builds** (Entail and LoRA adapter builds, optimise, and the persona commands a server runs).
 - **Explorer**, for a served model and for a container in the store: the index, components and their layers, objects,
-  edges, the adapters the container carries and those the model runs, an object's tensors, and a window of a tensor's
+  edges, the adapters the container carries, every adapter the model has with a box to switch it on or off (those it runs, those
+  that are off, those a finished build made for it, and its dynamic ones), an object's tensors, and a window of a tensor's
   values (at most 256 × 64 in the page) with statistics over all of it.
 
 A Hugging Face token is kept as the API key is (for the tab, or on that browser when told to), sent only with a dataset or

@@ -43,8 +43,7 @@ internal static class DynamicAdapterRoutes
     {
         app.MapGet("/v1/models/{id}/dynamic-adapters", (string id) =>
         {
-            var (spec, host, dynamic) = Find(registry, settings, id);
-            return Results.Json(dynamic?.Status() ?? Short(id, spec, host, settings), Json);
+            return Results.Json(Described(registry, settings, id), Json);
         });
 
         app.MapPost("/v1/models/{id}/dynamic-adapters/refresh", async (HttpContext ctx, string id) =>
@@ -299,6 +298,13 @@ internal static class DynamicAdapterRoutes
             }
             return Results.Json(answer, Json);
         });
+    }
+
+    /// <summary>A model's dynamic adapters as GET answers them.</summary>
+    internal static JsonObject Described(ModelRegistry registry, ServerSettings settings, string id)
+    {
+        var (spec, host, dynamic) = Find(registry, settings, id);
+        return dynamic?.Status() ?? Short(id, spec, host, settings);
     }
 
     private static readonly JsonElement EmptyBody = JsonDocument.Parse("{}").RootElement.Clone();

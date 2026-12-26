@@ -1952,9 +1952,10 @@ unloading it, so what it knows can be adjusted as it is learned. The routes are 
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /v1/models/{id}/adapters` | — | `entail` and `lora` (name, path, a LoRA's weight, `sha256`, `revision`), the model's `fingerprint`; `entail_fixed` / `lora_fixed` say why a kind cannot change while it serves (null when it can) |
+| `GET /v1/models/{id}/adapters` | — | `entail` and `lora` (name, path, a LoRA's weight, `sha256`, `revision`), the model's `fingerprint`; `inactive`, those it has and does not run ([below](#switching-an-adapter-off-and-on)); `entail_fixed` / `lora_fixed` say why a kind cannot change while it serves (null when it can) |
 | `PUT /v1/models/{id}/adapters/{name}` | a zip of the adapter's folder (`Content-Type: application/zip`, `?kind=` and `?weight=` in the query), or JSON `{"path"}` (a folder on the server's host) or `{"store"}` (a folder of the model store), with `"kind"` and `"weight"`; `?when=idle&within_s=N` to change between replies | the list, with `changed` (kind, name, `added` or `replaced`, and for a LoRA how the weights were put in place); 201 added, 200 replaced; 409 `model_busy` when `when=idle` could not catch an idle window in time |
 | `DELETE /v1/models/{id}/adapters/{name}` | `?kind=` when both kinds have that name; `?when=idle&within_s=N` to change between replies | the list, with `changed`; 404 when there is none; 409 `model_busy` as for PUT |
+| `PUT /v1/models/{id}/adapters/{name}/enabled` | `{"enabled": false}` or `true`; `?kind=`, `?when=`, `?peers=` as above | the list, with `changed` (`switched_off`, `added`); [switches it off or on](#switching-an-adapter-off-and-on) |
 
 `kind` is `entail` or `lora`; left out, a folder with `adapter_config.json` and `adapter_model.safetensors` is a
 LoRA and any other an Entail adapter. A name means one adapter: putting a LoRA under the name of an Entail adapter
@@ -1962,6 +1963,29 @@ takes that one away, and the other way round. A zip is kept [in the model's cont
 a folder per upload, so the adapter it replaces is never overwritten under a reply still running it; uploads the
 model no longer runs are deleted. A folder named by `path` or `store` must be called
 as the adapter is, since its folder's name is all a later load has to go by.
+
+#### Switching an adapter off and on
+
+`PUT /v1/models/{id}/adapters/{name}/enabled` with `{"enabled": false}` stops the model running an adapter as `DELETE` does,
+and keeps it: its files stay where they are, with a LoRA's weight, and `true` runs it again as it was (an Entail adapter
+goes last in the order). It is remembered with the model's other adapters, so a restart runs what ran before. Asking for
+what is already so changes nothing.
+
+`inactive` in the list is every adapter the model has and does not run: `name`, `kind`, `path`, `weight` (a LoRA's) and
+`origin`:
+
+| `origin` | What | `DELETE` |
+|---|---|---|
+| `added` | sent to the server and switched off, or left in the container's folder for the model with nothing running it | deletes it |
+| `built_in` | one the container carries which the model was not given | 409 `adapter_built_in` |
+| `path` | a folder elsewhere on the host, switched off | forgets it, leaves the folder |
+
+Adding an adapter replaces one of its name that is off. On the [peers](#adapters-on-every-peer), off takes the adapter
+away and on sends it again. A dynamic adapter's versions are switched with [their own routes](#dynamic-adapters).
+
+```bash
+curl -X PUT localhost:8000/v1/models/qwen/adapters/facts/enabled -d '{"enabled": false}'
+```
 
 #### Where added adapters are kept
 
@@ -1971,7 +1995,7 @@ In the container, all under `adapters/`:
 |---|---|
 | `adapters/{name}/` | the built-in adapters: `index.json` lists them and every model of the container runs them |
 | `adapters/models/{id}/{name}@{time}/` | the adapters added to model `{id}` over these routes |
-| `adapters/models/{id}/active.json` | which of them, and of the built-in ones, that model runs, in order, with each LoRA's weight |
+| `adapters/models/{id}/active.json` | which of them, and of the built-in ones, that model runs, in order, with each LoRA's weight, and which are switched off |
 | `adapters/models/{id}/dynamic-adapters/` | its [dynamic adapters](#dynamic-adapters) |
 
 So a model started from the container under the same id runs what it ran before, on this machine or another, with
@@ -2463,7 +2487,9 @@ adapter routes: the API key when one is set, else callers on this machine only.
   carries (`adapters/` and `index.json`'s list), each with its kind, files and bytes, `revision.json`, program,
   form, output kinds and whether it was built for this container's tokenizer (`tokenizer_matches`). Beside them
   `model`, `state`, and `running`: the `GET /v1/models/{id}/adapters` answer with each adapter described from
-  its folder the same way (a LoRA's `adapter_config.json` as `config`). The model need not be loaded.
+  its folder the same way (a LoRA's `adapter_config.json` as `config`), those that are off (`inactive`) included, and
+  `router`, the folder of the one that picks its Entail adapters; and `dynamic`, its [dynamic adapters](#dynamic-adapters)
+  as their list answers them. The model need not be loaded.
 - `GET /amql/models/{id}/explore/tensors?object=`: the object's tensors as its segment lists them
   (`name`, `dtype`, `shape`, `bytes`).
 - `GET /amql/models/{id}/explore/tensor?object=&name=&rows=&cols=`: a window of the tensor's values widened to
@@ -2471,10 +2497,35 @@ adapter routes: the API key when one is set, else callers on this machine only.
   first `rows × cols` values) — with `shape`, `window`, `dtype`, and `stats` (`count`, `min`, `max`, `mean`,
   `std`, `non_finite`) over every value. Non-finite values are `null`.
 - The same three under `/amql/containers/{name}/explore` for a container of the model store (its newest
-  version), with `container` in place of `model`, `state` and `running`.
+  version), with `container` in place of `model`, `state`, `running` and `dynamic`, and `given`: the adapters servers gave
+  models of this container, dynamic ones included (`model`, `on`).
 
 An object or tensor that is not there is 404 (`object_not_found`, `tensor_not_found`); a folder that cannot be
 read as a container is 422 `container_unreadable`. Adapters are changed with the adapter routes above.
+
+### Tracing a prompt
+
+`POST /amql/models/{id}/trace`, or `/amql/containers/{name}/trace` for a container of the model store, runs a prompt with
+every operator watched, and answers what `amql-cli generate --trace-stream` writes, as it is made. The Explorer's **Run
+and display inference** draws it. Managed as the explore routes are.
+
+| Field | |
+|---|---|
+| `prompt` | the text to run |
+| `steps` | tokens to write: 1 to 4096, 8 by default; -1 runs to an end token |
+| `temperature` | 0 (greedy) by default |
+| `chat` | put the prompt in the model's chat template |
+| `logit_lens`, `attention` | record these too |
+| `max_ram_gb` | what the run may hold, 10 by default |
+| `stream` | `false` answers one object, `{"object": "trace", "records": […]}` |
+
+The answer is a JSON object a line (`application/x-ndjson`): the trace's `header`, `node`, `step` and `end`, `output` for
+what else the run printed, and last `exit` with its `code` and `error`.
+
+The run is a child `amql-cli --cpu` of low priority, not the served model: requests go on as they were and no GPU memory is
+taken, but a large model is slow. It reads the stored container, so **the model's adapters are not applied**. The prompt
+and the trace are not written to the server's disk or its log. One runs at a time (409 `trace_busy`); a host without
+`max_ram_gb` and 2 GiB more free refuses (507 `insufficient_memory`); a caller that goes away ends its run.
 
 ### State fingerprint
 

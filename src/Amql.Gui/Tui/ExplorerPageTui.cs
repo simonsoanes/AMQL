@@ -166,6 +166,17 @@ internal sealed class ExplorerPageTui : ITuiPage
             message = await source.AddAdapterAsync(name, folder, kind, weight);
         }
         TuiKit.Say(message);
+        await ReadAgainAsync(source);
+    }
+
+    private async Task SwitchAdapterAsync(ExplorerSource source, ExplorerNode node)
+    {
+        TuiKit.Say(await source.SwitchAdapterAsync(node.Switch!, !node.IsOn));
+        await ReadAgainAsync(source);
+    }
+
+    private async Task ReadAgainAsync(ExplorerSource source)
+    {
         if (_model.Source != source) return;
         var updated = new ContainerExplorerModel();
         await updated.LoadAsync(source);
@@ -240,9 +251,9 @@ internal sealed class ExplorerPageTui : ITuiPage
     private void ShowActions(ExplorerNode? node)
     {
         var actions = new List<NodeAction>();
-        if (_model.IsLocal)
+        if (_model is { CanRun: true, Source: { } run })
         {
-            actions.Add(new("▶ Run and display inference…", () => _shell.Visualiser.RunAndDisplay(_model.ContainerPath, _shell.Tools.Session.Cli)));
+            actions.Add(new("▶ Run and display inference…", () => _shell.Visualiser.RunAndDisplay(run, _shell.Tools.Session.Cli)));
         }
         if (_model.Source is { } opened)
         {
@@ -253,6 +264,8 @@ internal sealed class ExplorerPageTui : ITuiPage
             if (node.Kind is NodeKind.Adapters or NodeKind.AdapterGroup or NodeKind.Adapter &&
                 _model.Source is { AdapterChangeRefusal: null } source)
             {
+                if (node.CanSwitch && source.Switches)
+                    actions.Add(new(node.IsOn ? "Switch it off" : "Switch it on", () => TuiKit.GuardAsync(() => SwitchAdapterAsync(source, node))));
                 actions.Add(new("Add adapter…", () => TuiKit.GuardAsync(() => ChangeAdapterAsync(source, null))));
                 if (node.Kind == NodeKind.Adapter && node.CanRemove)
                     actions.Add(new("Remove adapter…", () => TuiKit.GuardAsync(() => ChangeAdapterAsync(source, node))));
