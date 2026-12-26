@@ -1,0 +1,144 @@
+{
+  "program": "promotion",
+  "label": "promotion",
+  "description": "check a candidate against minimum score and maximum regressions for promotion",
+  "needs": "the release thresholds",
+  "frame": "@3P",
+  "values": {
+    "x": [
+      0,
+      9
+    ],
+    "z": [
+      0,
+      4
+    ],
+    "y": [
+      0,
+      9
+    ],
+    "w": [
+      0,
+      4
+    ]
+  },
+  "length": [
+    2,
+    2
+  ],
+  "events": [
+    {
+      "role": "thresholds",
+      "encode": "1a{x}1c{z}",
+      "phrases": [
+        "For the {item} we require at least {x} points and at most {z} regressions.",
+        "The release floor is {x} and the regression cap is {z}.",
+        "{who} requires a score of {x} or better with no more than {z} losses."
+      ],
+      "once": true,
+      "required": true,
+      "position": "first"
+    },
+    {
+      "role": "results",
+      "encode": "1b{y}1d{w}",
+      "phrases": [
+        "It scored {y} with {w} regressions.",
+        "We got {y} points and {w} losses.",
+        "{who} counted {w} regressions at score {y}."
+      ],
+      "once": true
+    }
+  ],
+  "query": {
+    "encode": "9a0",
+    "phrases": [
+      "Does this qualify for promotion?",
+      "Would it pass the release gate?",
+      "Is the candidate eligible?"
+    ]
+  },
+  "invalid": [
+    "X"
+  ],
+  "domains": [
+    {
+      "family": "programming",
+      "item": [
+        "compiler tests",
+        "debugger checks",
+        "patch suite"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "scientific",
+      "item": [
+        "physics tests",
+        "chemistry suite",
+        "astronomy checks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "writing",
+      "item": [
+        "editing suite",
+        "translation tests",
+        "summary benchmarks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "mathematics",
+      "item": [
+        "algebra tests",
+        "geometry suite",
+        "calculus checks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "planning",
+      "item": [
+        "calendar tests",
+        "scheduling suite",
+        "route planner"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "retrieval",
+      "item": [
+        "citation checks",
+        "search benchmarks",
+        "lookup tests"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    }
+  ]
+}

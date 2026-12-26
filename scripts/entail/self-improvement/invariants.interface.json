@@ -1,0 +1,140 @@
+{
+  "program": "invariants",
+  "label": "invariants",
+  "description": "check whether a measurement lies within an inclusive interval",
+  "needs": "the permitted bounds",
+  "frame": "@3I",
+  "values": {
+    "x": [
+      0,
+      4
+    ],
+    "z": [
+      5,
+      9
+    ],
+    "y": [
+      0,
+      9
+    ]
+  },
+  "length": [
+    2,
+    2
+  ],
+  "events": [
+    {
+      "role": "limits",
+      "encode": "1a{x}1b{z}",
+      "phrases": [
+        "The {item} allow {x} through {z} inclusive.",
+        "The invariant is a range from {x} to {z}.",
+        "{who} set limits of {x} and {z}."
+      ],
+      "once": true,
+      "required": true,
+      "position": "first"
+    },
+    {
+      "role": "sample",
+      "encode": "1c{y}",
+      "phrases": [
+        "We measured {y}.",
+        "The reading was {y}.",
+        "{who} saw a value of {y}."
+      ],
+      "once": true
+    }
+  ],
+  "query": {
+    "encode": "9a0",
+    "phrases": [
+      "Was the invariant broken?",
+      "Does that stay within bounds?",
+      "Is that reading allowed?"
+    ]
+  },
+  "invalid": [
+    "X"
+  ],
+  "domains": [
+    {
+      "family": "programming",
+      "item": [
+        "compiler tests",
+        "debugger checks",
+        "patch suite"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "scientific",
+      "item": [
+        "physics tests",
+        "chemistry suite",
+        "astronomy checks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "writing",
+      "item": [
+        "editing suite",
+        "translation tests",
+        "summary benchmarks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "mathematics",
+      "item": [
+        "algebra tests",
+        "geometry suite",
+        "calculus checks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "planning",
+      "item": [
+        "calendar tests",
+        "scheduling suite",
+        "route planner"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "retrieval",
+      "item": [
+        "citation checks",
+        "search benchmarks",
+        "lookup tests"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    }
+  ]
+}

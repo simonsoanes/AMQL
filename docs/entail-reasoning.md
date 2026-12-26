@@ -1,5 +1,8 @@
 # Reasoning: making a 0.8B model finish what it solves
 
+For the experimental structured helpers and their Qwen4 tokenizer tests, see
+[Reasoning and working memory](entail-cognition.md).
+
 This experiment asks which general traits stop Qwen 3.5 0.8B from solving problems it has
 never seen, and whether any can be supplied generically, as an Entail program beside the
 unchanged model. The answer so far: the model can usually work a problem out, but it can't

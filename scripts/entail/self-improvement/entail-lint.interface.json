@@ -1,0 +1,162 @@
+{
+  "program": "entail_lint",
+  "label": "entail_lint",
+  "description": "lint an Entail symbol and block trace for structural errors",
+  "frame": "@3L",
+  "values": {
+    "y": [
+      1,
+      9
+    ]
+  },
+  "length": [
+    2,
+    2
+  ],
+  "events": [
+    {
+      "role": "trace",
+      "encode": "1a03a02a04a0",
+      "phrases": [
+        "The {item} show a declaration of a, a block opening, a read of a, then end.",
+        "{who} declared a, opened a block, read a and closed it.",
+        "Trace: declare a, begin, read a, end."
+      ],
+      "once": true,
+      "position": "first"
+    },
+    {
+      "role": "context",
+      "encode": "1b{y}",
+      "phrases": [
+        "Then there was a declaration of b on line {y}.",
+        "Line {y} declares b.",
+        "{who} added a declaration of b at line {y}."
+      ],
+      "once": true
+    },
+    {
+      "role": "duplicate",
+      "encode": "1a{y}",
+      "phrases": [
+        "Line {y} redeclares a."
+      ],
+      "once": true
+    },
+    {
+      "role": "unbound",
+      "encode": "2c{y}",
+      "phrases": [
+        "Line {y} reads undeclared c."
+      ],
+      "once": true
+    },
+    {
+      "role": "end",
+      "encode": "4a{y}",
+      "phrases": [
+        "Line {y} closes another block."
+      ],
+      "once": true
+    },
+    {
+      "role": "open",
+      "encode": "3a{y}",
+      "phrases": [
+        "Line {y} starts another block with no end."
+      ],
+      "once": true
+    }
+  ],
+  "query": {
+    "encode": "9a0",
+    "phrases": [
+      "Will this Entail trace pass lint?",
+      "Is the symbol and block structure valid?",
+      "Are there declaration or scope errors?"
+    ]
+  },
+  "invalid": [
+    "X"
+  ],
+  "domains": [
+    {
+      "family": "programming",
+      "item": [
+        "compiler tests",
+        "debugger checks",
+        "patch suite"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "scientific",
+      "item": [
+        "physics tests",
+        "chemistry suite",
+        "astronomy checks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "writing",
+      "item": [
+        "editing suite",
+        "translation tests",
+        "summary benchmarks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "mathematics",
+      "item": [
+        "algebra tests",
+        "geometry suite",
+        "calculus checks"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "planning",
+      "item": [
+        "calendar tests",
+        "scheduling suite",
+        "route planner"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    },
+    {
+      "family": "retrieval",
+      "item": [
+        "citation checks",
+        "search benchmarks",
+        "lookup tests"
+      ],
+      "who": [
+        "Sam",
+        "Rae",
+        "Alex"
+      ]
+    }
+  ]
+}
