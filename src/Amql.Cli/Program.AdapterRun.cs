@@ -307,6 +307,13 @@ internal static partial class Program
             File.Copy(Path.Combine(trained, file), Path.Combine(adapterDir, file));
         }
         File.Copy(Path.Combine(trained, "report.json"), Path.Combine(dir, AdapterRun.ReportFile), overwrite: true);
+        if ((string?)spec["self_train"] is { } selfTrain)
+        {
+            // A self-train run: the sealed test's before and after, from the eval this training scored.
+            string report = SelfTrainRun.WriteReport(selfTrain, Path.Combine(trained, "report.json"),
+                DateTime.UtcNow - DateTime.Parse((string)spec["started"]!, null, System.Globalization.DateTimeStyles.RoundtripKind));
+            File.Copy(report, Path.Combine(dir, "report.md"), overwrite: true);
+        }
         ZipAdapter(dir);
         log(new JsonObject { ["kind"] = "finished" });
         result("finished", null);

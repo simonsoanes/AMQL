@@ -73,7 +73,7 @@ public class EntailSelfTrainTests
         Assert.Equal(Small.TrainCount + Small.DevCount + Small.TestCount, accepted.Count);
 
         // Positives: the recorded answer is the interpreter's, from the facts' own encodings, and valid.
-        foreach (var r in accepted.Where(r => r.Kind == "execute"))
+        foreach (var r in accepted.Where(r => r.Kind.StartsWith("execute")))
         {
             var (program, face) = programs.Single(p => p.Item2.Label == r.Candidate);
             Assert.Equal(face.Frame + string.Concat(r.Facts.Select(f => f.Encoded)) + face.QueryEncode, r.Encoded);
@@ -87,6 +87,15 @@ public class EntailSelfTrainTests
         Assert.NotEmpty(clarify);
         Assert.All(clarify, r => { Assert.NotEmpty(r.Missing); Assert.Null(r.Observed); Assert.NotNull(r.Candidate); });
         Assert.Contains(accepted, r => r.Class == SelfTrainLabels.Normal && r.Kind == "quoted");
+        // Minimal pairs: a clarification's complete twin (same group, its facts plus the missing one) is a positive in the same split.
+        var twins = accepted.Where(r => r.Kind == "execute-twin").ToList();
+        Assert.NotEmpty(twins);
+        foreach (var t in twins)
+        {
+            var c = Assert.Single(clarify, r => r.Group == t.Group && r.Split == t.Split && t.Request.EndsWith(r.Request.Split(". ")[^1]) &&
+                                                r.Facts.All(f => t.Request.Contains(f.Evidence)));
+            Assert.All(c.Missing, m => Assert.Contains(t.Facts, f => f.Role == m));
+        }
 
         // No request twice, anywhere; held-out families never reach train.
         Assert.Equal(accepted.Count, accepted.Select(r => EntailSelfTrain.Normalize(r.Request)).Distinct().Count());

@@ -515,6 +515,13 @@ fired_when_silent_expected (cases with must_fire false that fired), silence: {po
 conflicts (cases with a conflict), ms_per_token}`. `adapter.zip` holds the adapter's files at its root, the folder
 `PUT /v1/models/{id}/adapters/{name}` takes as a zip.
 
+**Self-train** body: `{"kind": "self-train", "over": "<model id>", "programs": ["<input>", …], "interfaces"?: ["<input>", …],
+"seed"?: 1234, "train_count"?: 44, "dev_count"?: 12, "test_count"?: 36, "arguments"?: [...]}` (always hot; `"hot": false` is
+400). The server generates the examples from the programs alone ([entail-self-train.md](entail-self-train.md)) with the
+model's own container, before it answers; a program that cannot be taught is 400 with the inspection output. The run is
+then a hot LoRA run on train, scored on dev and test at the first and last step only. Besides the LoRA files it serves
+`report.md` (the sealed test before and after), `self-train.log` and the generated data under `self-train/`.
+
 **LoRA** body: `{"kind": "lora", "over": "<model id>", "data": "<input>", "eval"?: "<input>", "anchors"?:
 "<input>", "hot"?: false, "arguments"?: [...]}`. `arguments` passes only `--layers --rank --alpha --lr --steps --eval-every --clip
 --weight-decay --target-loss --seed --anchor-tokens --anchor-weight --batch --keep-best --no-decode

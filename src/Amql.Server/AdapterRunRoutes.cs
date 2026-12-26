@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Cli;
+using Amql.Entail;
 using Amql.Inference;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -93,10 +94,15 @@ internal static class AdapterRunRoutes
             string dir = RunDir(Root(ctx), name, mustExist: true);
             using var doc = await ManagementRoutes.Body(ctx, required: true);
             var body = doc!.RootElement;
-            string kind = Text(body, "kind") is "entail" or "lora" ? Text(body, "kind")!
-                : throw new ApiException(400, "'kind' is \"entail\" or \"lora\"", code: "invalid_argument", param: "kind");
-            bool hot = Bool(body, "hot") ?? false;
-            if (hot && kind != "lora")
+            string kind = Text(body, "kind") is "entail" or "lora" or "self-train" ? Text(body, "kind")!
+                : throw new ApiException(400, "'kind' is \"entail\", \"lora\" or \"self-train\"", code: "invalid_argument", param: "kind");
+            // Self-train always trains on the engine the model serves from: nothing is loaded a second time.
+            if (kind == "self-train" && Bool(body, "hot") == false)
+            {
+                throw new ApiException(400, "a self-train run trains on the served engine only (\"hot\" cannot be false)", code: "invalid_argument", param: "hot");
+            }
+            bool hot = kind == "self-train" || (Bool(body, "hot") ?? false);
+            if (hot && kind == "entail")
             {
                 throw new ApiException(400, "only a LoRA is trained hot (an Entail adapter is compiled, not trained)", code: "invalid_argument", param: "hot");
             }
@@ -253,6 +259,26 @@ internal static class AdapterRunRoutes
 
     /// <summary>An input file the client sent, by the name the body gives, or a Hugging Face dataset the body names
     /// (<c>hf://datasets/…</c>), read from the Hub as the run's inputs are rendered (null when the body names none).</summary>
+    /// <summary>A list of the run's input files (plain names, PUT first).</summary>
+    private static List<string> Inputs(string dir, JsonElement body, string field, bool required)
+    {
+        if (!body.TryGetProperty(field, out var list) || list.ValueKind == JsonValueKind.Null)
+        {
+            return required ? throw new ApiException(400, $"'{field}' lists input files of the run", code: "invalid_argument", param: field) : new List<string>();
+        }
+        if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() == 0 && required)
+        {
+            throw new ApiException(400, $"'{field}' lists input files of the run", code: "invalid_argument", param: field);
+        }
+        return list.EnumerateArray().Select(e =>
+        {
+            string file = e.ValueKind == JsonValueKind.String ? e.GetString()! : throw new ApiException(400, $"'{field}' lists file names", code: "invalid_argument", param: field);
+            string path = Path.Combine(dir, InputFolder, file);
+            return TrainingRoutes.ValidName(file) && File.Exists(path) ? path
+                : throw new ApiException(400, $"the run has no input file '{file}' (PUT …/input/{file} first)", code: "invalid_argument", param: field);
+        }).ToList();
+    }
+
     private static string? Input(string dir, JsonElement body, string field, bool required)
     {
         if (Text(body, field) is not { } file)
@@ -312,7 +338,7 @@ internal static class AdapterRunRoutes
         bool chat = Bool(body, "chat") ?? true;
         bool think = Bool(body, "think") ?? host.Defaults.Think ?? false;
         var loras = host.Loras;
-        if (kind == "lora" && loras.FirstOrDefault(l => l.Weight != 1.0) is { Name: not null } weighted)
+        if (kind != "entail" && loras.FirstOrDefault(l => l.Weight != 1.0) is { Name: not null } weighted)
         {
             throw new ApiException(409, $"'{over}' runs the LoRA '{weighted.Name}' at weight {weighted.Weight}: a LoRA is trained over others at weight 1 " +
                 "only (lora-train --over), so this run would not train over what it serves", code: "over_unsupported", param: "over");
@@ -420,6 +446,64 @@ internal static class AdapterRunRoutes
                     spec["silence"] = path;
                 }
             }
+        }
+        else if (kind == "self-train")
+        {
+            // The data come from the programs alone (functional, no model): generated, executed, checked and rendered with
+            // this model's tokenizer and template; then the run is a LoRA run on train, scored on dev and test at the
+            // first and last step only (docs/entail-self-train.md).
+            var programs = Inputs(dir, body, "programs", required: true);
+            var interfaces = Inputs(dir, body, "interfaces", required: false);
+            int Count(string field, int fallback) => body.TryGetProperty(field, out var v) && v.TryGetInt32(out int n) && n is >= 0 and <= 100_000 ? n
+                : body.TryGetProperty(field, out _) ? throw new ApiException(400, $"'{field}' is 0 to 100000", code: "invalid_argument", param: field) : fallback;
+            var settings = new SelfTrainSettings
+            {
+                Seed = Count("seed", 1234), TrainCount = Count("train_count", 44), DevCount = Count("dev_count", 12), TestCount = Count("test_count", 36),
+            };
+            string selfTrain = Path.Combine(dir, SelfTrainRun.Folder);
+            var output = new StringWriter();
+            (string Train, string Eval) data;
+            try
+            {
+                data = SelfTrainRun.Prepare(container, programs, interfaces, selfTrain, settings, output);
+            }
+            catch (Exception e) when (e is InvalidDataException or EntailException or IOException)
+            {
+                File.WriteAllText(Path.Combine(dir, "self-train.log"), output.ToString());
+                throw new ApiException(400, $"self-train cannot start: {e.Message}\n{output}", code: "invalid_argument", param: "programs");
+            }
+            File.WriteAllText(Path.Combine(dir, "self-train.log"), output.ToString());
+            spec["kind"] = "lora";
+            spec["self_train"] = selfTrain;
+            spec["data"] = data.Train;
+            spec["eval"] = data.Eval;
+            // The pilot's settings unless the client passes its own; the test is scored only at the first and last step.
+            var given = LoraArguments(body);
+            var arguments = new JsonArray();
+            var named = given.Select(a => (string?)a).ToHashSet();
+            string steps = "80";
+            for (int i = 0; i < given.Count; i++)
+                if ((string?)given[i] == "--steps" && i + 1 < given.Count)
+                    steps = (string)given[i + 1]!;
+            foreach (var (option, value) in new[] { ("--steps", "80"), ("--rank", "8"), ("--alpha", "16"), ("--lr", "0.001"), ("--batch", "4"),
+                         ("--target-loss", "0"), ("--optimizer", "adam"), ("--seed", settings.Seed.ToString()) })
+                if (!named.Contains(option))
+                {
+                    arguments.Add(option);
+                    arguments.Add(value);
+                }
+            foreach (var a in given)
+                if ((string?)a != "--eval-every")
+                    arguments.Add(a!.DeepClone());
+            for (int i = arguments.Count - 1; i >= 0; i--)
+                if (i > 0 && (string?)arguments[i - 1] == "--eval-every")
+                {
+                    arguments.RemoveAt(i);
+                    arguments.RemoveAt(i - 1);
+                }
+            arguments.Add("--eval-every");
+            arguments.Add(steps);
+            spec["arguments"] = arguments;
         }
         else
         {
@@ -596,7 +680,10 @@ internal static class AdapterRunRoutes
     private static List<TrainingRoutes.ResultFile> ResultFiles(string dir)
     {
         var list = new List<TrainingRoutes.ResultFile>();
-        foreach (var relative in new[] { AdapterRun.ZipFile, AdapterRun.ReportFile, AdapterRun.LogFile, LoraLog })
+        foreach (var relative in new[] { AdapterRun.ZipFile, AdapterRun.ReportFile, AdapterRun.LogFile, LoraLog,
+                     // A self-train run's report and the data it generated (no source or interface: those are the client's own inputs).
+                     "report.md", "self-train.log", "self-train/records.jsonl", "self-train/rejected.jsonl", "self-train/contracts.json",
+                     "self-train/labels.json", "self-train/manifest.json", "self-train/train.jsonl", "self-train/dev.jsonl", "self-train/test.jsonl" })
         {
             var info = new FileInfo(Path.Combine(dir, relative.Replace('/', Path.DirectorySeparatorChar)));
             if (info.Exists)

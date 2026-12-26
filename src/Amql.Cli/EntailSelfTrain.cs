@@ -47,7 +47,8 @@ public sealed record SelfTrainInterface(
     IReadOnlyList<SelfTrainDomain> Domains,
     IReadOnlyList<string> Invalid,
     IReadOnlyList<string> Noise,
-    string SourcePath)
+    string SourcePath,
+    string? Needs = null)
 {
     private static readonly Regex Slot = new(@"\{([A-Za-z_][A-Za-z0-9_]*)\}", RegexOptions.Compiled);
 
@@ -110,7 +111,8 @@ public sealed record SelfTrainInterface(
 
         var face = new SelfTrainInterface(Req(o, "program"), (string?)o["label"] ?? Req(o, "program"), Req(o, "description"),
             (string?)o["frame"] ?? "", Req(query, "encode"), Strings(query["phrases"], "query.phrases"), events, values,
-            minEvents, maxEvents, domains, Strings(o["invalid"], "invalid", required: false), Strings(o["noise"], "noise", required: false), path);
+            minEvents, maxEvents, domains, Strings(o["invalid"], "invalid", required: false), Strings(o["noise"], "noise", required: false), path,
+            (string?)o["needs"]);
         face.CheckPlaceholders();
         return face;
     }
@@ -208,7 +210,7 @@ public sealed class SelfTrainSettings
     public int AttemptsPerRecord { get; init; } = 200;
     public int ExploreDepth { get; init; } = 14;
     public int ExploreStates { get; init; } = 4000;
-    public double ClassWeightClarify { get; init; } = 1;
+    public double ClassWeightClarify { get; init; } = 1.5;
     public double ClassWeightNormal { get; init; } = 1.5;
 }
 
@@ -416,7 +418,8 @@ public static class EntailSelfTrain
     /// <summary>The instruction and request the student reads; description order varies with the seed.</summary>
     public static string StudentPrompt(IReadOnlyList<SelfTrainInterface> faces, SelfTrainLabels labels, string request, Random? order = null)
     {
-        var lines = faces.Select(f => $"{labels.ByClass[f.Label]} = {f.Description}").ToList();
+        // "needs": what a request must state for the program to answer, so a request without it is told apart.
+        var lines = faces.Select(f => $"{labels.ByClass[f.Label]} = {f.Description}{(f.Needs is { Length: > 0 } n ? $" (needs {n})" : "")}").ToList();
         if (order is not null)
             for (int i = lines.Count - 1; i > 0; i--)
             {
@@ -488,9 +491,22 @@ public static class EntailSelfTrain
             foreach (var i in raw.Select((r, i) => (r - Math.Floor(r), i)).OrderByDescending(x => x.Item1).Take(count - quota.Sum()).Select(x => x.i))
                 quota[i]++;
 
-            for (int c = 0; c < classes.Count; c++)
+            // Clarifications first: each leaves its complete twin (the same story with the missing fact) for its
+            // program's quota in this split, so the student sees minimal pairs that differ only in that fact.
+            var twins = new Dictionary<string, Queue<SelfTrainRecord>>(StringComparer.Ordinal);
+            var order = Enumerable.Range(0, classes.Count).OrderBy(c => classes[c].Name == SelfTrainLabels.Clarify ? 0 : 1).ToList();
+            foreach (int c in order)
             {
                 int made = 0, attempts = 0, limit = quota[c] * s.AttemptsPerRecord;
+                var name0 = classes[c].Name;
+                while (made < quota[c] && twins.TryGetValue(name0, out var waiting) && waiting.Count > 0)
+                {
+                    var twin = waiting.Dequeue();
+                    if (!texts.Add(Normalize(twin.Request)))
+                        continue;
+                    accepted.Add(twin with { Id = $"{splitName}-{name0}-{made:D3}" });
+                    made++;
+                }
                 while (made < quota[c] && attempts++ < limit)
                 {
                     cancel.ThrowIfCancellationRequested();
@@ -498,9 +514,10 @@ public static class EntailSelfTrain
                     var source = name == SelfTrainLabels.Clarify ? clarifiable[rng.Next(clarifiable.Count)]
                         : name == SelfTrainLabels.Normal ? programs[rng.Next(programs.Count)]
                         : programs.First(x => x.Face.Label == name);
+                    SelfTrainRecord? twin = null;
                     var record = name switch
                     {
-                        SelfTrainLabels.Clarify => Clarification(source, splitName, s, rng, split, rejected, groupSplit),
+                        SelfTrainLabels.Clarify => Clarification(source, splitName, s, rng, split, rejected, groupSplit, out twin),
                         SelfTrainLabels.Normal => Ordinary(source, splitName, s, rng, split, rejected, groupSplit),
                         _ => Positive(source, splitName, s, rng, split, rejected, groupSplit),
                     };
@@ -513,6 +530,12 @@ public static class EntailSelfTrain
                     }
                     accepted.Add(record with { Id = $"{splitName}-{name}-{made:D3}" });
                     made++;
+                    if (twin is not null)
+                    {
+                        if (!twins.TryGetValue(twin.Class, out var queue))
+                            twins[twin.Class] = queue = new Queue<SelfTrainRecord>();
+                        queue.Enqueue(twin);
+                    }
                 }
                 if (made < quota[c])
                     shortages.Add($"{splitName}/{classes[c].Name}: {made} of {quota[c]} unique requests after {attempts - 1} attempts");
@@ -620,8 +643,9 @@ public static class EntailSelfTrain
     }
 
     private static SelfTrainRecord? Clarification((EntailProgram Program, SelfTrainInterface Face) x, string splitName, SelfTrainSettings s, Random rng,
-        Func<string, IReadOnlyList<string>> split, List<SelfTrainRejection> rejected, Dictionary<string, string> groupSplit)
+        Func<string, IReadOnlyList<string>> split, List<SelfTrainRejection> rejected, Dictionary<string, string> groupSplit, out SelfTrainRecord? twin)
     {
+        twin = null;
         var h = MakeHistory(x.Face, splitName, s, rng, groupSplit, noise: false);
         if (h is null)
             return null;
@@ -642,6 +666,8 @@ public static class EntailSelfTrain
         }
         string request = string.Join(" ", kept.Select(f => f.Evidence).Append(h.Query));
         var missing = h.Facts.Where(f => required.Contains(f.Role)).Select(f => f.Role).Distinct().ToList();
+        twin = new SelfTrainRecord("", splitName, h.Group, h.Domain.Family, x.Face.Label, x.Face.Label, h.Request + " " + h.Query,
+            h.Facts, fullEncoded, full, Array.Empty<string>(), "execute-twin");
         return new SelfTrainRecord("", splitName, h.Group, h.Domain.Family, SelfTrainLabels.Clarify, x.Face.Label, request,
             kept, null, null, missing, "clarify");
     }

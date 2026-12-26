@@ -2,6 +2,7 @@
   "program": "goal_stack",
   "label": "goal_stack",
   "description": "things put on top of each other or interruptions inside interruptions: say what is on top, or what to go back to",
+  "needs": "at least one thing put on",
   "frame": "@1G",
   "values": { "n": [1, 9] },
   "length": [2, 4],

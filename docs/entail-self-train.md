@@ -11,6 +11,36 @@ the student.
 & bin/win-x64/Release/amql-cli.exe --gpu --max-context 512 entail self-train containers/Qwen4-35B-A3B-nvfp4-gptq --program scripts/entail/reasoning/goal-stack.entail.txt,scripts/entail/reasoning/answer-lock.entail.txt,scripts/entail/memory/ledger.entail.txt --out obj/entail-self-train/pilot-01 --device --weights stored
 ```
 
+**Running models are reused.** Before loading anything, self-train asks a
+running amql-server for its models. That is `--server`, else `AMQL_SERVER`,
+else `http://127.0.0.1:8000`, with `--api-key` or `AMQL_API_KEY`. If a
+loaded model has the same container identity as the given container, the
+candidate is trained there as a hot adapter run on the engine it serves
+from, and nothing is loaded a second time. The run scores dev and test at
+its first and last step only (`--eval-every` equals `--steps`), so the
+test chooses nothing. Use `--model` to pick among several copies, and
+`--local` to always load the model here.
+
+**From the server API alone.** Upload the programs and their interfaces as
+run inputs, then start a `self-train` adapter run:
+
+```powershell
+curl.exe -X PUT -H "Authorization: Bearer $key" --data-binary "@scripts/entail/memory/ledger.entail.txt" http://127.0.0.1:8000/amql/adapter-runs/st1/input/ledger.entail.txt
+curl.exe -X PUT -H "Authorization: Bearer $key" --data-binary "@scripts/entail/memory/ledger.interface.json" http://127.0.0.1:8000/amql/adapter-runs/st1/input/ledger.interface.json
+curl.exe -X POST -H "Authorization: Bearer $key" -H "Content-Type: application/json" -d '{"kind":"self-train","over":"chat","programs":["ledger.entail.txt"]}' http://127.0.0.1:8000/amql/adapter-runs/st1
+```
+
+The server generates the data in-process (functional, a few seconds),
+using the served model's own container. A program that cannot be taught is
+refused with 400 and the inspection output. The candidate then trains hot
+beside requests. The body also takes `interfaces` (input names, otherwise
+`<name>.interface.json` beside each program), `seed`, `train_count`,
+`dev_count`, `test_count` and lora-train `arguments`. When the run
+finishes, `GET …/files/report.md` holds the sealed test before and after,
+and `adapter.zip` holds the candidate. It is not loaded: `PUT
+/v1/models/{id}/adapters/{name}` is a separate decision. The generated
+data are under `…/files/self-train/`.
+
 Add `--data-only` to stop after generation. Run the same command again to
 resume. If the programs, interfaces, tokenizer, template or settings have
 changed, the run refuses the old `--out`.
@@ -35,7 +65,10 @@ changed, the run refuses the old `--out`.
    reduced history must then fail to produce a valid answer. If it still
    produces one, "required" was wrong and the case is rejected. Normal-handling
    cases quote the same material for translating, proofreading or copying, or
-   discuss its nouns. Requests are unique across all splits. Whole domain
+   discuss its nouns. Each clarification also leaves its complete twin, the
+   same story with the missing fact, as a positive in the same split. The
+   student therefore sees minimal pairs that differ only in that fact.
+   Clarify has weight 1.5 against 1 for each program. Requests are unique across all splits. Whole domain
    families are held out for dev and test. Labels are single tokens, checked
    after the real rendered prompt so they cannot merge with its end. Prompts
    use the model's own chat template, with descriptions in varied order.
@@ -65,6 +98,7 @@ file is evaluated.
 | `domains[]` | Scenario families (the split unit) and the words their phrases use, e.g. `item`, `who` |
 | `invalid` | Outputs that mean "no valid answer", which never become a positive |
 | `length`, `noise` | Events per history; optional distractor sentences |
+| `needs` | Optional: what a request must state, shown after the description ("needs the starting amount") so a request without it can be told apart |
 
 Interfaces exist for `ledger`, `goal-stack` and `answer-lock`. The tests also
 cover a program with a different grammar (no frame, no digits). It needed no
@@ -80,9 +114,6 @@ code change.
   requests. Here, by choice, that work is functional and comes from
   interface files. Model paraphrasing could be added as an optional pass,
   with each paraphrase re-checked against the typed facts.
-- Training runs only as a separate process that loads its own copy of the
-  model. It cannot yet borrow the engine of a running `amql-server`, the
-  way in-server `lora-train` does.
 
 ## First pilot (2026-12-26, local 5090)
 
@@ -112,3 +143,29 @@ minimal pairs that differ only in the missing fact. The unchanged model
 often answered with something other than one letter ("**G**", or a letter
 followed by an explanation). Those replies count as wrong, as in the
 trainer's exact check.
+
+## Second pilot: minimal pairs, needs, clarify weight 1.5
+
+These are the same three programs and settings as before. The sealed test
+now holds 9 clarify and 9 normal cases (from 6 and 10), so the
+denominators differ from the first pilot.
+
+| Sealed test | Qwen4 unchanged | Qwen4 candidate | 0.8B unchanged | 0.8B candidate |
+|---|---:|---:|---:|---:|
+| All | 20/36 | 27/36 | 13/36 | 16/36 |
+| Goal stack | 3/6 | 4/6 | 1/6 | 6/6 |
+| Answer lock | 3/6 | 5/6 | 6/6 | 0/6 |
+| Ledger | 6/6 | 4/6 | 4/6 | 1/6 |
+| Clarify | 0/9 | 7/9 | 0/9 | 0/9 |
+| Normal | 8/9 | 7/9 | 2/9 | 9/9 |
+| Ordinary requests sent to a program | 0/9 | 0/9 | 5/9 | 0/9 |
+| Incomplete requests sent to a program | 5/9 | 2/9 | 9/9 | 9/9 |
+
+Qwen4 was loaded locally, since no server served it. Clarification is
+now the largest gain, and fewer incomplete requests would execute
+(2/9, against 4/6 in the first pilot). The ledger lost 2 of 6. The 0.8B
+was trained hot on the running local server in under a minute. It
+collapsed: every program request and every clarification became "goal
+stack". With the first pilot's data the same settings gave it 26/36. These
+settings do not suit the 0.8B with this data. Its learning rate and
+layers need their own tuning.

@@ -2,6 +2,7 @@
   "program": "ledger",
   "label": "ledger",
   "description": "keep a running count that goes up and down, and say how many there are now",
+  "needs": "the starting amount",
   "frame": "@2L",
   "values": { "n": [1, 5] },
   "length": [2, 4],
