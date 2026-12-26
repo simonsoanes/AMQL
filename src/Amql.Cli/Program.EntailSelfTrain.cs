@@ -44,10 +44,18 @@ internal static partial class Program
         var settings = new SelfTrainSettings
         {
             Seed = IntOption(args, "--seed", 1234),
-            TrainCount = IntOption(args, "--train-count", 44),
+            TrainCount = IntOption(args, "--train-count", 300),
             DevCount = IntOption(args, "--dev-count", 12),
             TestCount = IntOption(args, "--test-count", 36),
             AttemptsPerRecord = IntOption(args, "--max-attempts", 200),
+            ClassWeightClarify = DoubleOption(args, "--clarify-weight", 1.5),
+            ClassWeightNormal = DoubleOption(args, "--normal-weight", 2.5),
+            Twins = !HasOption(args, "--no-twins"),
+            Needs = !HasOption(args, "--no-needs"),
+            NoiseRate = DoubleOption(args, "--noise", 0.2),
+            FixedOrder = !HasOption(args, "--shuffle-order"),
+            QuotedShare = DoubleOption(args, "--quoted-share", 0.65),
+            EvalRecords = OptionValue(args, "--eval-records") is { } evalRecords ? Path.GetFullPath(evalRecords) : null,
             ExploreDepth = IntOption(args, "--explore-depth", 14),
             ExploreStates = IntOption(args, "--explore-states", 4000),
         };
@@ -93,7 +101,7 @@ internal static partial class Program
             {
                 if (!File.Exists(Path.Combine(candidate, "report.json")))
                 {
-                    var train = TrainArgs(containerDir, args, trainPath, devPath, candidate, steps: IntOption(args, "--steps", 80), extra: null);
+                    var train = TrainArgs(containerDir, args, trainPath, devPath, candidate, steps: IntOption(args, "--steps", 360), extra: null);
                     Console.WriteLine($"train:     lora-train {string.Join(' ', train.Skip(1))}");
                     File.WriteAllText(Path.Combine(outDir!, "train-command.txt"), "amql-cli lora-train " + string.Join(' ', train));
                     LoraTrain(train.ToArray());
@@ -253,10 +261,26 @@ internal static partial class Program
             }
 
             var (accepted, rejected, shortages) = EntailSelfTrain.Generate(usable.Select(u => (u.Program, u.Face!)).ToList(), settings, split, cancel);
-            var order = new Random(settings.Seed ^ 0x5eed);
+            if (settings.EvalRecords is { } reference)
+            {
+                // A fixed yardstick: another run's dev and test requests, rendered in this run's prompt, in place of this run's own
+                // (their families are held out of training by the same interfaces, so none of them can be trained on).
+                var fixedEval = File.ReadAllLines(reference).Where(l => l.Trim().Length > 0).Select(l => JsonNode.Parse(l)!)
+                    .Where(r => (string?)r["split"] is "dev" or "test")
+                    .Select(r => new SelfTrainRecord((string)r["id"]!, (string)r["split"]!, (string)r["group"]!, (string)r["family"]!, (string)r["class"]!,
+                        (string?)r["candidate"], (string)r["request"]!, Array.Empty<SelfTrainFact>(), (string?)r["encoded"], (string?)r["observed"],
+                        r["missing"]!.AsArray().Select(m => (string)m!).ToList(), (string)r["kind"]!)).ToList();
+                var known = faces.Select(f => f.Label).Append(SelfTrainLabels.Clarify).Append(SelfTrainLabels.Normal).ToHashSet();
+                if (fixedEval.Any(r => !known.Contains(r.Class)))
+                    throw new CliException($"{reference} has classes this run does not: it must come from a run over the same programs");
+                var trainTexts = accepted.Where(r => r.Split == "train").Select(r => EntailSelfTrain.Normalize(r.Request)).ToHashSet();
+                accepted = accepted.Where(r => r.Split == "train").Concat(fixedEval.Where(r => !trainTexts.Contains(EntailSelfTrain.Normalize(r.Request)))).ToList();
+                o.WriteLine($"eval:      fixed, {fixedEval.Count(r => r.Split == "dev")} dev and {fixedEval.Count(r => r.Split == "test")} test requests from {reference}");
+            }
+            var order = settings.FixedOrder ? null : new Random(settings.Seed ^ 0x5eed);
             var rendered = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var r in accepted)
-                rendered[r.Id] = template.Apply(EntailSelfTrain.StudentPrompt(faces, labels, r.Request, order));
+                rendered[r.Id] = template.Apply(EntailSelfTrain.StudentPrompt(faces, labels, r.Request, order, settings.Needs));
             int widest = rendered.Values.Max(p => tokenizer.EncodeToIds(p).Count);
 
             File.WriteAllLines(Path.Combine(outDir, "records.jsonl"), accepted.Select(r => r.ToJson().ToJsonString()));
@@ -269,7 +293,7 @@ internal static partial class Program
             {
                 ["labels"] = JsonSerializer.SerializeToNode(labels.ByClass),
                 ["descriptions"] = new JsonObject(faces.Select(f => KeyValuePair.Create(f.Label, (JsonNode?)f.Description))),
-                ["instruction"] = EntailSelfTrain.StudentPrompt(faces, labels, "{request}"),
+                ["instruction"] = EntailSelfTrain.StudentPrompt(faces, labels, "{request}", null, settings.Needs),
                 ["maxTokens"] = 1,
                 ["widestPromptTokens"] = widest,
             }.ToJsonString(SelfTrainJson));
@@ -366,7 +390,7 @@ internal static partial class Program
         }
 
         // Dev and test both go in as eval: ids keep them apart, and they are scored only at the first and last step.
-        int steps = IntOption(args, "--steps", 80);
+        int steps = IntOption(args, "--steps", 360);
         string name = $"self-train-{DateTime.UtcNow:yyyyMMdd-HHmmss}";
         string run = "/amql/adapter-runs/" + name;
         Send(HttpMethod.Put, run + "/input/train.jsonl", new StringContent(File.ReadAllText(trainPath)));

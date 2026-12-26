@@ -458,7 +458,7 @@ internal static class AdapterRunRoutes
                 : body.TryGetProperty(field, out _) ? throw new ApiException(400, $"'{field}' is 0 to 100000", code: "invalid_argument", param: field) : fallback;
             var settings = new SelfTrainSettings
             {
-                Seed = Count("seed", 1234), TrainCount = Count("train_count", 44), DevCount = Count("dev_count", 12), TestCount = Count("test_count", 36),
+                Seed = Count("seed", 1234), TrainCount = Count("train_count", 300), DevCount = Count("dev_count", 12), TestCount = Count("test_count", 36),
             };
             string selfTrain = Path.Combine(dir, SelfTrainRun.Folder);
             var output = new StringWriter();
@@ -481,11 +481,11 @@ internal static class AdapterRunRoutes
             var given = LoraArguments(body);
             var arguments = new JsonArray();
             var named = given.Select(a => (string?)a).ToHashSet();
-            string steps = "80";
+            string steps = "360";
             for (int i = 0; i < given.Count; i++)
                 if ((string?)given[i] == "--steps" && i + 1 < given.Count)
                     steps = (string)given[i + 1]!;
-            foreach (var (option, value) in new[] { ("--steps", "80"), ("--rank", "8"), ("--alpha", "16"), ("--lr", "0.001"), ("--batch", "4"),
+            foreach (var (option, value) in new[] { ("--steps", "360"), ("--rank", "8"), ("--alpha", "16"), ("--lr", "0.001"), ("--batch", "4"),
                          ("--target-loss", "0"), ("--optimizer", "adam"), ("--seed", settings.Seed.ToString()) })
                 if (!named.Contains(option))
                 {

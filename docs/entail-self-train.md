@@ -169,3 +169,40 @@ collapsed: every program request and every clarification became "goal
 stack". With the first pilot's data the same settings gave it 26/36. These
 settings do not suit the 0.8B with this data. Its learning rate and
 layers need their own tuning.
+
+## Sweep (2026-12-26, one hour, 70 trials)
+
+Each trial trained hot on a Qwen4-35B-A3B served locally (`--server`),
+about 35 s per trial. Every trial was judged on the same fixed reference
+requests (`--eval-records`): 90 dev and 36 test, generated once with seed
+999. Each trial rendered them in its own prompt format, and their families
+are held out of training. Choices were made on dev only. The test was read
+once, for the finalists. The driver is
+[self_train_sweep.mjs](../scripts/entail/self_train_sweep.mjs).
+Seed-to-seed noise is about ±3 of 85.
+
+| Pathway | Effect on Qwen4 dev |
+|---|---|
+| No `needs` hint | Much worse: 46 against 62 to 68 (clarify 3/18) |
+| One layer (39) instead of the server's bake layers | Worse: 58 |
+| Fixed description order instead of shuffled | **Best single change: 76 to 79** |
+| Normal weight 2.5 | Fixes ordinary requests (21 to 22 of 22, 0 to 1 sent to a program) |
+| More data with proportionally more steps (200/240, 300/360) | Up again, to 79 to 82 of 84 |
+| More data without more steps | Worse |
+| Clarify weight 1 or 2.5, twins off, noise 0 or 0.5, quoted share 0.9, lr, rank | Within noise |
+
+The new defaults are fixed order, 300 training requests, 360 steps and
+normal weight 2.5. Clarify weight stays 1.5, with twins and `needs`.
+
+| Sealed test (35 to 36) | All | Clarify | Incomplete sent to a program | Ordinary sent to a program |
+|---|---:|---:|---:|---:|
+| Unchanged Qwen4 | 18 to 23 | | | |
+| Old defaults, 3 seeds | 23, 29, 28 | 4/9, 7/9, 7/9 | 3, 2, 1 | 2, 1, 1 |
+| **New defaults, 3 seeds** | **33, 34, 33** | 6/8, 8/8, 8/8 | 2, 0, 0 | 0, 0, 0 |
+
+The 0.8B no longer collapses with the new recipe: sealed test 30/35
+against a base of 9. With lr 1e-4 one seed reached 34/35, but another
+fell to 27/35 with clarify 0/8. Clarify weight 2.5 gave clarify 8/8 but
+broke ledger and answer lock on one seed. The 0.8B is not settled. Its
+clarify result flips between seeds, and it needs its own sweep (lr 1e-4,
+more seeds, perhaps more steps).

@@ -203,7 +203,7 @@ public sealed record SelfTrainLabels(IReadOnlyDictionary<string, string> ByClass
 public sealed class SelfTrainSettings
 {
     public int Seed { get; init; } = 1234;
-    public int TrainCount { get; init; } = 44;
+    public int TrainCount { get; init; } = 300;
     public int DevCount { get; init; } = 12;
     public int TestCount { get; init; } = 36;
     /// <summary>Attempts allowed per wanted record before a shortage is reported.</summary>
@@ -211,7 +211,20 @@ public sealed class SelfTrainSettings
     public int ExploreDepth { get; init; } = 14;
     public int ExploreStates { get; init; } = 4000;
     public double ClassWeightClarify { get; init; } = 1.5;
-    public double ClassWeightNormal { get; init; } = 1.5;
+    public double ClassWeightNormal { get; init; } = 2.5;
+    /// <summary>Each clarification leaves its complete twin for its program's quota (minimal pairs).</summary>
+    public bool Twins { get; init; } = true;
+    /// <summary>Show an interface's "needs" after its description.</summary>
+    public bool Needs { get; init; } = true;
+    /// <summary>Chance of a distractor sentence before each event of a positive.</summary>
+    public double NoiseRate { get; init; } = 0.2;
+    /// <summary>Descriptions in the interfaces' order in every prompt, as inference shows them, rather than shuffled
+    /// (the 2026-12-26 sweep: shuffled order cost 10 to 15 of 85 dev requests on Qwen4).</summary>
+    public bool FixedOrder { get; init; } = true;
+    /// <summary>Of the ordinary requests, the share that quote a real request for another purpose (the rest discuss its words).</summary>
+    public double QuotedShare { get; init; } = 0.65;
+    /// <summary>Another run's records.jsonl whose dev and test requests replace this run's: one yardstick across trials.</summary>
+    public string? EvalRecords { get; init; }
 }
 
 public static class EntailSelfTrain
@@ -416,10 +429,10 @@ public static class EntailSelfTrain
     }
 
     /// <summary>The instruction and request the student reads; description order varies with the seed.</summary>
-    public static string StudentPrompt(IReadOnlyList<SelfTrainInterface> faces, SelfTrainLabels labels, string request, Random? order = null)
+    public static string StudentPrompt(IReadOnlyList<SelfTrainInterface> faces, SelfTrainLabels labels, string request, Random? order = null, bool needs = true)
     {
         // "needs": what a request must state for the program to answer, so a request without it is told apart.
-        var lines = faces.Select(f => $"{labels.ByClass[f.Label]} = {f.Description}{(f.Needs is { Length: > 0 } n ? $" (needs {n})" : "")}").ToList();
+        var lines = faces.Select(f => $"{labels.ByClass[f.Label]} = {f.Description}{(needs && f.Needs is { Length: > 0 } n ? $" (needs {n})" : "")}").ToList();
         if (order is not null)
             for (int i = lines.Count - 1; i > 0; i--)
             {
@@ -530,7 +543,7 @@ public static class EntailSelfTrain
                     }
                     accepted.Add(record with { Id = $"{splitName}-{name}-{made:D3}" });
                     made++;
-                    if (twin is not null)
+                    if (twin is not null && s.Twins)
                     {
                         if (!twins.TryGetValue(twin.Class, out var queue))
                             twins[twin.Class] = queue = new Queue<SelfTrainRecord>();
@@ -580,7 +593,7 @@ public static class EntailSelfTrain
         var sb = new StringBuilder();
         foreach (var e in chosen)
         {
-            if (noise && rng.NextDouble() < 0.2)
+            if (noise && rng.NextDouble() < s.NoiseRate)
             {
                 var pickFrom = face.Noise.Count > 0 ? face.Noise : GenericNoise;
                 sb.Append(SelfTrainInterface.Fill(pickFrom[rng.Next(pickFrom.Count)], words)).Append(' ');
@@ -681,7 +694,7 @@ public static class EntailSelfTrain
         string request;
         string kind;
         var words = h.Domain.Words.Values.SelectMany(v => v).ToList();
-        if (words.Count > 0 && rng.NextDouble() < 0.35)
+        if (words.Count > 0 && rng.NextDouble() >= s.QuotedShare)
         {
             request = Discussion[rng.Next(Discussion.Length)].Replace("{word}", words[rng.Next(words.Count)], StringComparison.Ordinal);
             kind = "discussion";
