@@ -394,7 +394,7 @@ public static class AuthorRunner
             state["qualification"] = q.ToJson();
             state["decisions"] = Decisions(contract, catalogue, prior, planSource);
             return q.Passed
-                ? Finish(dir, state, "qualified", null, $"qualified: {q.Tuples} tuples, {q.Negatives} malformed frames" +
+                ? Finish(dir, state, "qualified", null, $"{q.Tuples} tuples, {q.Negatives} malformed frames" +
                     (options.Tokenizer is null ? " (interpreter only; give a tokenizer to qualify the adapter)" : $", {q.AdapterTuples} through the reopened adapter"))
                 : Finish(dir, state, "failed", nameof(AuthorFault.QualificationFailed), $"qualification found {q.Mismatches.Count} mismatch(es): {q.Mismatches[0]}");
         }

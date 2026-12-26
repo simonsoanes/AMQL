@@ -561,6 +561,12 @@ report, states and routes are those above; the differences:
   `hot_training: {available, reason}`.
 - Only a LoRA is trained hot: `"kind": "entail"` with it is 400.
 
+## Authoring runs
+
+`/amql/author-runs` turns a contract into a qualified Entail program, asking a served model for each rule
+and plan and checking every one; in process, on the CPU, under `<train-runs>/.author-runs/`. Routes,
+bodies and the run folder are in [entail-authoring.md](entail-authoring.md#on-a-server).
+
 ## Models at run time
 
 The models a server lists can change while it runs. `--model` and `--config` fill the list at start and load

@@ -266,6 +266,26 @@ internal static partial class McpCatalog
         new("adapters", "GET", "/amql/adapter-runs/{name}/files/{**path}", "get_adapter_run_file", "Read a result file of an adapter run.") { Ranged = true },
         new("adapters", "DELETE", "/amql/adapter-runs/{name}", "delete_adapter_run", "Delete an adapter run and its files."),
 
+        new("adapters", "GET", "/amql/author-runs", "list_author_runs", "List the authoring runs (a contract made into a qualified Entail program)."),
+        new("adapters", "POST", "/amql/author-runs/{name}", "start_author_run", "Author an Entail program from a contract: a served model proposes each operation's rule and the plan, the server verifies every one on every tuple, searches when the plans fail, and qualifies the program. A POST to an existing run resumes it.")
+        {
+            BodyRequired = true,
+            Body =
+            [
+                "contract:object The contract (docs/entail-authoring.md): id, inputs, output, goal, checker, operations, limits; not given when resuming",
+                "over:string The served model to ask", "responses:any Recorded replies instead of a model: JSONL text or an array of {kind, target, expression}",
+                "search:off|on-failure|only Bounded search over the verified operations (on-failure)", "catalogue:all|typed Which verified operations the planner is shown (all)",
+                "seed:int Recorded and sent with each request", "max_tokens:int A reply's limit (512)",
+                "qualify_adapter:bool Also qualify as a sparse adapter on the model's tokenizer (true when 'over' has one)", "keep_text:bool Keep prompts and replies in the record (true)",
+            ],
+        },
+        new("adapters", "GET", "/amql/author-runs/{name}", "get_author_run", "An authoring run's state, manifest and latest lines."),
+        new("adapters", "GET", "/amql/author-runs/{name}/attempts", "get_author_run_attempts", "An authoring run's attempts: each proposal, where it came from, and what the checks found.") { Query = ["from:int Attempt to read from"] },
+        new("adapters", "GET", "/amql/author-runs/{name}/program", "get_author_run_program", "The qualified Entail program of an authoring run."),
+        new("adapters", "POST", "/amql/author-runs/{name}/stop", "stop_author_run", "Stop an authoring run; a POST to it later resumes from its record.") { Destructive = true },
+        new("adapters", "POST", "/amql/author-runs/{name}/export", "export_author_run", "Re-verify a qualified run and export its program (and adapter) to a new folder of the run's. Loads and registers nothing."),
+        new("adapters", "DELETE", "/amql/author-runs/{name}", "delete_author_run", "Delete an authoring run and its files.") { Destructive = true },
+
         // ── containers ──
         new("containers", "GET", "/amql/containers", "list_containers", "The model store: its containers, their versions, and uploads in progress."),
         new("containers", "POST", "/amql/containers/{name}/upload", "begin_container_upload", "Begin sending a container to the store, or resume the same upload.")

@@ -462,6 +462,7 @@ internal static partial class TrainingRoutes
 
         // Adapter build runs share the run folder, the auth and the one-run-at-a-time supervisor (docs/server.md).
         AdapterRunRoutes.Map(app, registry, settings, trainer);
+        AuthorRunRoutes.Map(app, registry, settings);
         // Persona actions (profile, measure, bake, flag) for a client's Persona page, likewise.
         PersonaRunRoutes.Map(app, settings, trainer);
         // Corpus validations for a client's Validate page, likewise (docs/corpus-validation.md).
