@@ -8,10 +8,28 @@ namespace Amql.Server;
 // answer passes through as it comes.
 public static partial class ServerApp
 {
-    /// <summary>Lets a peer with less to do write the reply. True when the client has its answer (or as much of it as came);
-    /// false when the request is to be served here, nothing having been sent. <paramref name="finished"/> gets the finished
+    /// <summary>A streamed answer a peer opened and then failed to write: what the client has been told of it, which this
+    /// server's own reply goes on from.</summary>
+    private sealed record Opened(string Id, long Created, int Events);
+
+    /// <summary>Whether an event says something of the reply itself, after which another server cannot begin it again. The
+    /// events that open an answer come before its prompt is read.</summary>
+    private static bool Begins(JsonElement data) =>
+        data.TryGetProperty("type", out var type) ? type.GetString() is not ("response.created" or "response.in_progress")
+        : !data.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0 ||
+          (choices[0].TryGetProperty("finish_reason", out var finish) && finish.ValueKind == JsonValueKind.String) ||
+          choices[0].GetProperty("delta").EnumerateObject().Any(p => p.Name != "role" && !(p.Name == "content" && p.Value.ValueKind == JsonValueKind.String && p.Value.GetString()!.Length == 0));
+
+    private static Opened OpenedBy(JsonElement data, int events)
+    {
+        var answer = data.TryGetProperty("response", out var response) ? response : data;
+        return new Opened(answer.GetProperty("id").GetString()!, answer.GetProperty(answer.TryGetProperty("created_at", out _) ? "created_at" : "created").GetInt64(), events);
+    }
+
+    /// <summary>Lets a peer with less to do write the reply. Done when the client has its answer (or as much of it as came);
+    /// else the request is to be served here, going on from what was opened, if anything was. <paramref name="finished"/> gets the finished
     /// response object of the Responses API.</summary>
-    private static async Task<bool> HandedOver(HttpContext ctx, ModelRegistry models, ModelHost model, JsonElement body, ChatTurn turn,
+    private static async Task<(bool Done, Opened? Opened)> HandedOver(HttpContext ctx, ModelRegistry models, ModelHost model, JsonElement body, ChatTurn turn,
         ReplyPeers.Seat? seat, Action<JsonElement>? finished = null)
     {
         if (seat is null || models.ReplyPeers is not { } replies || !(model.Settings.Flag("share_replies") ?? true) ||
@@ -21,7 +39,7 @@ public static partial class ServerApp
             await replies.HandAsync(seat, batch, model.Id, turn.Prompt, turn.Params.MaxTokens, ctx.Request.Path.Value!, body.GetRawText(),
                 ctx.Request.Headers, Log, ctx.RequestAborted) is not { } handed)
         {
-            return false;
+            return default;
         }
         using var answer = handed.Answer;
         var trace = ServerStats.Current;
@@ -29,6 +47,8 @@ public static partial class ServerApp
         {
             trace.HandedTo = handed.Peer;   // the peer counts its tokens
         }
+        bool begun = false;
+        Opened? opened = null;
         try
         {
             void Begin()
@@ -50,18 +70,30 @@ public static partial class ServerApp
                 Begin();
                 ctx.Response.ContentLength = whole.Length;
                 await ctx.Response.Body.WriteAsync(whole, ctx.RequestAborted);
-                return true;
+                return (true, null);
             }
 
             using var lines = new StreamReader(await answer.Content.ReadAsStreamAsync(ctx.RequestAborted), new UTF8Encoding(false));
             var ready = new StringBuilder();
             bool last = false;
+            Opened? opening = null;
+            int events = 0;
             while (await lines.ReadLineAsync(ctx.RequestAborted) is { } line)
             {
                 ready.Append(line).Append('\n');
                 if (line.StartsWith("event: ", StringComparison.Ordinal))
                 {
                     last = line is "event: response.completed" or "event: response.incomplete";
+                }
+                else if (!begun && line.StartsWith("data: {", StringComparison.Ordinal))
+                {
+                    using var doc = JsonDocument.Parse(line.AsMemory(6));
+                    if (doc.RootElement.TryGetProperty("error", out var said) && said.ValueKind == JsonValueKind.Object)
+                    {
+                        throw new IOException(said.TryGetProperty("message", out var m) ? m.ToString() : "it answered an error");
+                    }
+                    begun = Begins(doc.RootElement);
+                    opening = begun ? null : OpenedBy(doc.RootElement, ++events);
                 }
                 else if (last && finished is not null && line.StartsWith("data: ", StringComparison.Ordinal))
                 {
@@ -80,24 +112,25 @@ public static partial class ServerApp
                 await ctx.Response.WriteAsync(ready.ToString(), ctx.RequestAborted);
                 await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
                 ready.Clear();
+                opened = opening ?? opened;
             }
-            return ctx.Response.HasStarted ? true : throw new IOException("it sent nothing");
+            return begun ? (true, null) : throw new IOException("it ended without a reply");
         }
         catch (Exception e) when (KvPeers.Expected(e))
         {
             ctx.RequestAborted.ThrowIfCancellationRequested();
-            replies.Lost(seat, handed.Peer, $"a reply broke off: {e.Message}", restart: !ctx.Response.HasStarted, Log);
-            if (!ctx.Response.HasStarted)
+            replies.Lost(seat, handed.Peer, $"a reply broke off: {e.Message}", restart: !begun, Log);
+            if (!begun)
             {
                 if (trace is not null)
                 {
                     trace.HandedTo = null;
                 }
-                return false;
+                return (false, opened);
             }
             var error = new JsonObject { ["error"] = new JsonObject { ["message"] = "the server writing this reply was lost", ["type"] = "server_error" } };
             await ctx.Response.WriteAsync($"data: {error.ToJsonString(Json)}\n\n", ctx.RequestAborted);
-            return true;
+            return (true, null);
         }
     }
 }

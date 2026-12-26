@@ -356,6 +356,7 @@ public sealed class ReplyPeersServerTests : IDisposable
         app.Urls.Add("http://127.0.0.1:0");
         app.MapPost("/amql/kv/reply", (HttpContext ctx) => ctx.Response.WriteAsync("""{"ticket":"t"}"""));
         app.MapPost("/v1/chat/completions", answer);
+        app.MapPost("/v1/responses", answer);
         await app.StartAsync();
         await Http.GetAsync(UrlOf(app) + "/");
         return app;
@@ -403,6 +404,66 @@ public sealed class ReplyPeersServerTests : IDisposable
         await Settled(a);
     }
 
+    /// <summary>The peer opens the stream, as every server does before it reads the prompt, and then fails: the client gets
+    /// one whole answer under the id it was given.</summary>
+    [Theory]
+    [InlineData("chat", 1, false)]
+    [InlineData("chat", 1, true)]
+    [InlineData("responses", 1, false)]
+    [InlineData("responses", 2, false)]
+    [InlineData("responses", 2, true)]
+    public async Task A_Stream_That_Fails_While_The_Prompt_Is_Read_Is_Written_Here(string api, int opened, bool says)
+    {
+        if (!_run)
+        {
+            return;
+        }
+        await using var peer = await FalsePeer(async ctx =>
+        {
+            ctx.Response.ContentType = "text/event-stream";
+            for (int i = 0; i < opened; i++)
+            {
+                await ctx.Response.WriteAsync(api == "chat"
+                    ? "data: {\"id\":\"theirs\",\"created\":7,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n"
+                    : $"event: response.{(i == 0 ? "created" : "in_progress")}\ndata: {{\"type\":\"response.{(i == 0 ? "created" : "in_progress")}\",\"sequence_number\":{i},\"response\":{{\"id\":\"theirs\",\"created_at\":7,\"error\":null}}}}\n\n");
+            }
+            await ctx.Response.Body.FlushAsync();
+            await Task.Delay(100);
+            if (says)
+            {
+                await ctx.Response.WriteAsync("data: {\"error\":{\"message\":\"out of memory\"}}\n\n");
+                return;
+            }
+            ctx.Abort();
+        });
+        await using var a = await Start(UrlOf(peer));
+        string path = api == "chat" ? "/v1/chat/completions" : "/v1/responses";
+        var body = api == "chat" ? Chat([Say("user", "Hello.")], stream: true)
+            : new JsonObject { ["model"] = "lm", ["input"] = "Hello.", ["temperature"] = 0, ["max_output_tokens"] = 8, ["stream"] = true };
+        using (a.Busy())
+        {
+            var got = await Events(a, path, body);
+            Assert.Equal(1, a.Count("came_back"));
+            Assert.DoesNotContain(got, e => e["error"] is JsonObject);
+            var alone = await Events(a, path, body);   // the peer rests: written here from the start
+            Assert.Equal(alone.Count, got.Count);
+            if (api == "chat")
+            {
+                string Said(List<JsonNode> events) => string.Concat(events.Where(e => e["choices"] is JsonArray { Count: > 0 }).Select(e => (string?)e["choices"]![0]!["delta"]!["content"]));
+                Assert.All(got, e => Assert.Equal(("theirs", 7L), ((string)e["id"]!, (long)e["created"]!)));
+                Assert.Equal(Said(alone), Said(got));
+            }
+            else
+            {
+                Assert.Equal(Enumerable.Range(0, got.Count), got.Select(e => (int)e["sequence_number"]!));
+                Assert.Equal(alone.Select(e => (string?)e["type"]), got.Select(e => (string?)e["type"]));
+                Assert.Equal("theirs", (string)got[^1]["response"]!["id"]!);
+                Assert.Equal(alone[^1]["response"]!["usage"]!["output_tokens"]!.ToJsonString(), got[^1]["response"]!["usage"]!["output_tokens"]!.ToJsonString());
+            }
+        }
+        await Settled(a);
+    }
+
     [Fact]
     public async Task A_Stream_That_Breaks_Half_Way_Ends_With_An_Error()
     {
@@ -413,7 +474,7 @@ public sealed class ReplyPeersServerTests : IDisposable
         await using var peer = await FalsePeer(async ctx =>
         {
             ctx.Response.ContentType = "text/event-stream";
-            await ctx.Response.WriteAsync("data: {\"choices\":[]}\n\n");
+            await ctx.Response.WriteAsync("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"It\"},\"finish_reason\":null}]}\n\n");
             await ctx.Response.Body.FlushAsync();
             await Task.Delay(200);
             ctx.Abort();

@@ -978,13 +978,14 @@ public static partial class ServerApp
             ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
         }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
-        if (await HandedOver(ctx, models, model, body, turn, seat))
+        var (done, opened) = await HandedOver(ctx, models, model, body, turn, seat);
+        if (done)
         {
             return;
         }
 
-        string id = "chatcmpl-" + Guid.NewGuid().ToString("N");
-        long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string id = opened?.Id ?? "chatcmpl-" + Guid.NewGuid().ToString("N");
+        long created = opened?.Created ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         bool stream = body.TryGetProperty("stream", out var s) && s.ValueKind == JsonValueKind.True;
         var callIds = new List<string>();
         string CallId(int index)
@@ -1055,7 +1056,10 @@ public static partial class ServerApp
         };
         await StreamSse(ctx, model, write =>
         {
-            write(null, Chunk(new JsonObject { ["role"] = "assistant", ["content"] = "" }, null));
+            if (opened is null)
+            {
+                write(null, Chunk(new JsonObject { ["role"] = "assistant", ["content"] = "" }, null));
+            }
             var (result, reply) = Run(model, turn, e =>
             {
                 switch (e)
@@ -1215,14 +1219,15 @@ public static partial class ServerApp
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
         bool keep = !(body.TryGetProperty("store", out var st) && st.ValueKind == JsonValueKind.False);
         // Not one that goes on from a response kept here, which a peer does not know. What a peer writes is kept here too.
-        if (previous is null && await HandedOver(ctx, models, model, body, turn, seat, !keep ? null : r =>
-                store.Put(r.GetProperty("id").GetString()!, [.. history, .. ResponseInput(r.GetProperty("output"))])))
+        var (done, opened) = previous is not null ? default : await HandedOver(ctx, models, model, body, turn, seat, !keep ? null : r =>
+                store.Put(r.GetProperty("id").GetString()!, [.. history, .. ResponseInput(r.GetProperty("output"))]));
+        if (done)
         {
             return;
         }
 
-        string id = "resp_" + Guid.NewGuid().ToString("N");
-        long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string id = opened?.Id ?? "resp_" + Guid.NewGuid().ToString("N");
+        long created = opened?.Created ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         bool stream = body.TryGetProperty("stream", out var s) && s.ValueKind == JsonValueKind.True;
         var output = new ResponseOutput();
 
@@ -1279,7 +1284,7 @@ public static partial class ServerApp
             return;
         }
 
-        int sequence = 0;
+        int sequence = opened?.Events ?? 0;
         await StreamSse(ctx, model, write =>
         {
             void Event(string type, JsonObject fields)
@@ -1289,8 +1294,14 @@ public static partial class ServerApp
                 fields["system_fingerprint"] = model.Fingerprint;   // every chunk, read fresh: a mid-reply change shows here
                 write(type, fields);
             }
-            Event("response.created", new JsonObject { ["response"] = Response("in_progress", null) });
-            Event("response.in_progress", new JsonObject { ["response"] = Response("in_progress", null) });
+            if (sequence < 1)
+            {
+                Event("response.created", new JsonObject { ["response"] = Response("in_progress", null) });
+            }
+            if (sequence < 2)
+            {
+                Event("response.in_progress", new JsonObject { ["response"] = Response("in_progress", null) });
+            }
             var (result, reply) = Run(model, turn, e => output.Stream(e, Event), ctx.RequestAborted, null);
             string status = StatusOf(result, reply);
             output.Finish(reply, status, Event);
@@ -2311,8 +2322,11 @@ public static partial class ServerApp
             }
         });
 
-        ctx.Response.ContentType = "text/event-stream";
-        ctx.Response.Headers.CacheControl = "no-cache";
+        if (!ctx.Response.HasStarted)   // a peer that opened the stream may have failed to write it
+        {
+            ctx.Response.ContentType = "text/event-stream";
+            ctx.Response.Headers.CacheControl = "no-cache";
+        }
         try
         {
             await foreach (var chunk in channel.Reader.ReadAllAsync(ctx.RequestAborted))
