@@ -80,6 +80,35 @@ code change.
   requests. Here, by choice, that work is functional and comes from
   interface files. Model paraphrasing could be added as an optional pass,
   with each paraphrase re-checked against the typed facts.
-- Training and the sealed test have not been run end to end on the GPU yet.
-  Generation has been run against the real Qwen4 tokenizer and template:
-  92 accepted, 53 rejected (52 invalid states, 1 duplicate), 2.8 s.
+- Training runs only as a separate process that loads its own copy of the
+  model. It cannot yet borrow the engine of a running `amql-server`, the
+  way in-server `lora-train` does.
+
+## First pilot (2026-12-26, local 5090)
+
+`obj/entail-self-train/pilot-01` used Qwen4-35B-A3B-nvfp4-gptq with the
+three programs above and the default settings: 44 train, 12 dev, 36 sealed
+test, 80 steps, layer 39. The whole run, including three model loads, took
+about 2 minutes. Dev went from 9/12 to 10/12.
+
+| Sealed test | Unchanged | Candidate |
+|---|---:|---:|
+| All | 18/36 | 21/36 |
+| Goal stack | 3/7 | 7/7 |
+| Answer lock | 3/7 | 5/7 |
+| Ledger | 4/6 | 2/6 |
+| Clarify | 0/6 | 1/6 |
+| Normal | 8/10 | 6/10 |
+| Ordinary requests sent to a program | 2/10 | 1/10 |
+| Incomplete requests sent to a program | 3/6 | 5/6 |
+
+7 answers were fixed and 4 broken. The overall gain comes from the goal
+stack and the answer lock. Ledger got worse, and more incomplete requests
+would now execute: 5/6, up from 3/6. Treat this as a mixed result, not a
+gain. Clarification is the weak point, as in the hand-written pilot.
+Removing the opening count still leaves a request that reads like a
+complete ledger task. Next steps are more clarification examples and
+minimal pairs that differ only in the missing fact. The unchanged model
+often answered with something other than one letter ("**G**", or a letter
+followed by an explanation). Those replies count as wrong, as in the
+trainer's exact check.

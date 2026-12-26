@@ -684,7 +684,17 @@ public static class EntailSelfTrain
     public static string Confusion(IReadOnlyList<(string Expected, string Predicted)> pairs, SelfTrainLabels labels, string title)
     {
         var names = labels.ByClass.ToDictionary(kv => kv.Value, kv => kv.Key, StringComparer.Ordinal);
-        string Name(string label) => names.TryGetValue(label.Trim(), out var n) ? n : $"other({label.Trim()})";
+        // A reply may run on past its label ("G\n\nThe request is…"): the label is its first word, and anything
+        // else ("**G**", "Q:") is not a label, as the trainer's own exact check sees it.
+        string Name(string reply)
+        {
+            string text = reply.Trim();
+            int end = 0;
+            while (end < text.Length && !char.IsWhiteSpace(text[end]))
+                end++;
+            string first = text[..end];
+            return names.TryGetValue(first, out var n) ? n : "other";
+        }
         var classes = labels.ByClass.Keys.ToList();
         var predicted = pairs.Select(p => Name(p.Predicted)).Distinct().Where(n => !classes.Contains(n)).ToList();
         var columns = classes.Concat(predicted).ToList();
@@ -698,7 +708,7 @@ public static class EntailSelfTrain
             sb.Append($"| {c} | ").Append(string.Join(" | ", columns.Select(col => rows.Count(r => Name(r.Predicted) == col))))
               .Append($" | {rows.Count(r => Name(r.Predicted) == c)}/{rows.Count} |\n");
         }
-        int correct = pairs.Count(p => p.Expected.Trim() == p.Predicted.Trim());
+        int correct = pairs.Count(p => Name(p.Expected) == Name(p.Predicted));
         var programLabels = classes.Where(c => c is not (SelfTrainLabels.Clarify or SelfTrainLabels.Normal)).ToHashSet();
         var normal = pairs.Where(p => Name(p.Expected) == SelfTrainLabels.Normal).ToList();
         var clarify = pairs.Where(p => Name(p.Expected) == SelfTrainLabels.Clarify).ToList();

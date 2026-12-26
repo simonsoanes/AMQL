@@ -304,6 +304,15 @@ internal static partial class Program
         return list;
     }
 
+    private static string FirstWord(string reply)
+    {
+        var text = reply.Trim();
+        int end = 0;
+        while (end < text.Length && !char.IsWhiteSpace(text[end]))
+            end++;
+        return text[..end].Replace("|", "\\|");
+    }
+
     private static string SelfTrainReport(string outDir, SelfTrainLabels labels, string testBase, string testCandidate, TimeSpan elapsed)
     {
         // With zero steps a run's "before" is the model it scored: unchanged, or with the candidate over it.
@@ -325,16 +334,18 @@ internal static partial class Program
         var changes = new StringBuilder("\n### Changed answers\n\n| id | kind | expected | before | after | request |\n|---|---|---|---|---|---|\n");
         for (int i = 0; i < base_.Count && i < trained.Count; i++)
         {
-            bool before = base_[i].Expected.Trim() == base_[i].Predicted.Trim(), after = trained[i].Expected.Trim() == trained[i].Predicted.Trim();
-            if (before == after && base_[i].Predicted == trained[i].Predicted)
+            string beforeLabel = FirstWord(base_[i].Predicted), afterLabel = FirstWord(trained[i].Predicted), expected = base_[i].Expected.Trim();
+            bool before = beforeLabel == expected, after = afterLabel == expected;
+            if (beforeLabel == afterLabel)
                 continue;
             fixedCount += !before && after ? 1 : 0;
             broken += before && !after ? 1 : 0;
             var r = records.GetValueOrDefault(base_[i].Id);
-            changes.Append($"| {base_[i].Id} | {r?["kind"]} | {base_[i].Expected.Trim()} | {base_[i].Predicted.Trim()} | {trained[i].Predicted.Trim()} | " +
+            changes.Append($"| {base_[i].Id} | {r?["kind"]} | {expected} | {beforeLabel} | {afterLabel} | " +
                            $"{((string?)r?["request"] ?? "").Replace("|", "\\|")} |\n");
         }
         sb.Append($"\nFixed {fixedCount}, broken {broken}.\n").Append(changes);
+        sb.Append("\nA reply counts as a label only when its first word is the label alone (\"**G**\" is not G), as in the trainer's exact check.\n");
         sb.Append($"\nElapsed {elapsed.TotalMinutes:F1} min for this invocation, including model loads.\n");
         return sb.ToString();
     }
