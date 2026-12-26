@@ -1,0 +1,186 @@
+{
+  "program": "reverse",
+  "label": "reverse",
+  "description": "a word or string written backwards, letter by letter",
+  "needs": "the string",
+  "frame": "Write the string ",
+  "const": "SAY=1",
+  "length": [
+    1,
+    1
+  ],
+  "events": [
+    {
+      "role": "w0",
+      "encode": "\"strawberry\"",
+      "phrases": [
+        "Take the word \"strawberry\".",
+        "Here is a string: \"strawberry\".",
+        "The code is \"strawberry\"."
+      ]
+    },
+    {
+      "role": "w1",
+      "encode": "\"silhouette\"",
+      "phrases": [
+        "Take the word \"silhouette\".",
+        "Here is a string: \"silhouette\".",
+        "The code is \"silhouette\"."
+      ]
+    },
+    {
+      "role": "w2",
+      "encode": "\"igjqhyskirne\"",
+      "phrases": [
+        "Take the word \"igjqhyskirne\".",
+        "Here is a string: \"igjqhyskirne\".",
+        "The code is \"igjqhyskirne\"."
+      ]
+    },
+    {
+      "role": "w3",
+      "encode": "\"w5DQL05HA064G\"",
+      "phrases": [
+        "Take the word \"w5DQL05HA064G\".",
+        "Here is a string: \"w5DQL05HA064G\".",
+        "The code is \"w5DQL05HA064G\"."
+      ]
+    },
+    {
+      "role": "w4",
+      "encode": "\"parallelogram\"",
+      "phrases": [
+        "Take the word \"parallelogram\".",
+        "Here is a string: \"parallelogram\".",
+        "The code is \"parallelogram\"."
+      ]
+    },
+    {
+      "role": "w5",
+      "encode": "\"quizzical\"",
+      "phrases": [
+        "Take the word \"quizzical\".",
+        "Here is a string: \"quizzical\".",
+        "The code is \"quizzical\"."
+      ]
+    },
+    {
+      "role": "w6",
+      "encode": "\"xylophone\"",
+      "phrases": [
+        "Take the word \"xylophone\".",
+        "Here is a string: \"xylophone\".",
+        "The code is \"xylophone\"."
+      ]
+    },
+    {
+      "role": "w7",
+      "encode": "\"kaleidoscope\"",
+      "phrases": [
+        "Take the word \"kaleidoscope\".",
+        "Here is a string: \"kaleidoscope\".",
+        "The code is \"kaleidoscope\"."
+      ]
+    },
+    {
+      "role": "w8",
+      "encode": "\"b7Rt9pQ\"",
+      "phrases": [
+        "Take the word \"b7Rt9pQ\".",
+        "Here is a string: \"b7Rt9pQ\".",
+        "The code is \"b7Rt9pQ\"."
+      ]
+    },
+    {
+      "role": "w9",
+      "encode": "\"zephyrine\"",
+      "phrases": [
+        "Take the word \"zephyrine\".",
+        "Here is a string: \"zephyrine\".",
+        "The code is \"zephyrine\"."
+      ]
+    },
+    {
+      "role": "w10",
+      "encode": "\"onomatopoeia\"",
+      "phrases": [
+        "Take the word \"onomatopoeia\".",
+        "Here is a string: \"onomatopoeia\".",
+        "The code is \"onomatopoeia\"."
+      ]
+    },
+    {
+      "role": "w11",
+      "encode": "\"mnbvcxz\"",
+      "phrases": [
+        "Take the word \"mnbvcxz\".",
+        "Here is a string: \"mnbvcxz\".",
+        "The code is \"mnbvcxz\"."
+      ]
+    },
+    {
+      "role": "w12",
+      "encode": "\"dKw3Lp0\"",
+      "phrases": [
+        "Take the word \"dKw3Lp0\".",
+        "Here is a string: \"dKw3Lp0\".",
+        "The code is \"dKw3Lp0\"."
+      ]
+    },
+    {
+      "role": "w13",
+      "encode": "\"labyrinthine\"",
+      "phrases": [
+        "Take the word \"labyrinthine\".",
+        "Here is a string: \"labyrinthine\".",
+        "The code is \"labyrinthine\"."
+      ]
+    },
+    {
+      "role": "w14",
+      "encode": "\"rhythmical\"",
+      "phrases": [
+        "Take the word \"rhythmical\".",
+        "Here is a string: \"rhythmical\".",
+        "The code is \"rhythmical\"."
+      ]
+    },
+    {
+      "role": "w15",
+      "encode": "\"jukebox\"",
+      "phrases": [
+        "Take the word \"jukebox\".",
+        "Here is a string: \"jukebox\".",
+        "The code is \"jukebox\"."
+      ]
+    }
+  ],
+  "query": {
+    "encode": " backwards.",
+    "phrases": [
+      "How is it spelled backwards?",
+      "Write it backwards.",
+      "What is it reversed, letter by letter?"
+    ]
+  },
+  "noise": [
+    " "
+  ],
+  "domains": [
+    {
+      "family": "spelling"
+    },
+    {
+      "family": "passwords"
+    },
+    {
+      "family": "games"
+    },
+    {
+      "family": "puzzles"
+    },
+    {
+      "family": "typing"
+    }
+  ]
+}

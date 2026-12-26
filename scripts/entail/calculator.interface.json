@@ -1,0 +1,96 @@
+{
+  "program": "calculator",
+  "label": "calculator",
+  "description": "a sum worked from a starting number: add, take away and multiply, and say the result",
+  "needs": "the number to start from",
+  "frame": " ",
+  "const": "SAY=1",
+  "values": {
+    "a": [
+      13,
+      9999
+    ],
+    "b": [
+      2,
+      999
+    ],
+    "m": [
+      2,
+      12
+    ]
+  },
+  "length": [
+    2,
+    4
+  ],
+  "events": [
+    {
+      "role": "start",
+      "encode": "{a}",
+      "required": true,
+      "position": "first",
+      "once": true,
+      "phrases": [
+        "Start with {a}.",
+        "Take the number {a}.",
+        "The total so far is {a}.",
+        "Begin at {a}."
+      ]
+    },
+    {
+      "role": "add",
+      "encode": " + {b}",
+      "phrases": [
+        "Add {b}.",
+        "Then add {b} to it.",
+        "Plus {b}.",
+        "Put another {b} on."
+      ]
+    },
+    {
+      "role": "subtract",
+      "encode": " - {b}",
+      "phrases": [
+        "Subtract {b}.",
+        "Take away {b}.",
+        "Then minus {b}.",
+        "Knock {b} off it."
+      ]
+    },
+    {
+      "role": "multiply",
+      "encode": " * {m}",
+      "phrases": [
+        "Multiply by {m}.",
+        "Times it by {m}.",
+        "Then multiply the lot by {m}."
+      ]
+    }
+  ],
+  "query": {
+    "encode": " =",
+    "phrases": [
+      "What is the result?",
+      "What number do I end up with?",
+      "What does that come to?",
+      "So what's the answer?"
+    ]
+  },
+  "domains": [
+    {
+      "family": "plain"
+    },
+    {
+      "family": "puzzle"
+    },
+    {
+      "family": "homework"
+    },
+    {
+      "family": "mental"
+    },
+    {
+      "family": "check"
+    }
+  ]
+}

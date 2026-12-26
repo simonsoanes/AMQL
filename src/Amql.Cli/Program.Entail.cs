@@ -52,7 +52,8 @@ internal static partial class Program
         try
         {
             // With a partner, the chat marks a program names are spelt in its tokens.
-            source ??= OptionValue(args, "--tokenizer") is { } partner ? EntailMarks.Fill(File.ReadAllText(path), partner) : File.ReadAllText(path);
+            source ??= WithConstants(OptionValue(args, "--tokenizer") is { } partner ? EntailMarks.Fill(File.ReadAllText(path), partner) : File.ReadAllText(path),
+                OptionValue(args, "--const"));
             // With a partner (or a host to graft into), its token loops find their tokens in its vocabulary.
             var vocabulary = (OptionValue(args, "--tokenizer") ?? OptionValue(args, "--host")) is { } dir
                 ? EntailVocabulary.FromTokenizer(dir) : null;

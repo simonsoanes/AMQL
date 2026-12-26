@@ -147,6 +147,47 @@ public class EntailSelfTrainTests
     }
 
     [Fact]
+    public void AProgramThatAnswersByPreferringIsCallable()
+    {
+        // Beside an emit, preferences are proposed answers (read as said) and a mask only keeps the model to them.
+        var program = EntailCompiler.Compile("""
+            program offer
+            state ask
+            token "?" means ask = 1
+            state say
+            token "!" means say = 1
+            emit "7" when say
+            prefer "7" at 0.1 when ask
+            forbid "8" when ask
+            """);
+        Assert.Equal(EntailCallKind.Callable, EntailSelfTrain.Classify(program).Kind);
+        Assert.Equal("7", EntailInterpreter.Answer(program, ["?"], 1, proposals: true));
+        Assert.Equal("", EntailInterpreter.Answer(program, ["?"], 1));
+    }
+
+    [Fact]
+    public void DuplicatesKeepSymbols()
+    {
+        Assert.NotEqual(EntailSelfTrain.Normalize("( [ ) ] Is it balanced?"), EntailSelfTrain.Normalize("{ [ ( ] } Is it balanced?"));
+        Assert.Equal(EntailSelfTrain.Normalize("Add 5. What now?"), EntailSelfTrain.Normalize("add 5   what now"));
+    }
+
+    [Theory]
+    [InlineData("calculator")]
+    [InlineData("calendar")]
+    [InlineData("programmer")]
+    [InlineData("boolean")]
+    [InlineData("brackets")]
+    [InlineData("reverse")]
+    public void TheQwen4AdaptersHaveInterfacesThatParse(string name)
+    {
+        var path = EntailTests.RepoFile("scripts", "entail", name + ".interface.json");
+        var face = SelfTrainInterface.Parse(File.ReadAllText(path), path);
+        Assert.Equal(name, face.Program);
+        Assert.Equal("SAY=1", face.Constants);
+    }
+
+    [Fact]
     public void AnEncodingTheProgramCannotReadIsAProblem()
     {
         var program = EntailCompiler.Compile(Tally);

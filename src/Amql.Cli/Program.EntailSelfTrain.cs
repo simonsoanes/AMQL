@@ -173,6 +173,20 @@ internal static partial class Program
                 throw new CliException($"{path}: {e.Message}");
             }
             var face = FindInterface(path, program.Name, interfaces);
+            if (face?.Constants is { Length: > 0 } constants)
+            {
+                // Checked as the interface says: a program that asks a model before it answers is run with the
+                // constants that make it say its answers outright (as `entail run` and its tests do).
+                try
+                {
+                    program = EntailCompiler.Compile(EntailConstants.Set(EntailMarks.Fill(source, tokenizerDir), constants), 3584,
+                        EntailProgram.HeadsPerLayer, vocabulary);
+                }
+                catch (EntailException e)
+                {
+                    throw new CliException($"{path} with the interface's constants {constants}: {e.Message}");
+                }
+            }
             var contract = EntailSelfTrain.Contract(program, face, settings, split);
             compiled.Add((path, source, program, face, contract));
             o.WriteLine($"{program.Name,-16} {contract.Kind.ToString().ToLowerInvariant(),-10} " +

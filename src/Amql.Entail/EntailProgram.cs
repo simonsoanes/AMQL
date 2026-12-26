@@ -1141,14 +1141,26 @@ public static class EntailInterpreter
     }
 
     /// <summary>The output at one position: the token text, "" for end of
-    /// answer, or null when the program says nothing.</summary>
-    public static string? Output(EntailProgram p, double[] lanes)
+    /// answer, or null when the program says nothing. With
+    /// <paramref name="proposals"/>, a preference whose lane is on counts as
+    /// said: what the program proposes, as if the model agreed to it.</summary>
+    public static string? Output(EntailProgram p, double[] lanes, bool proposals = false)
     {
         foreach (var (text, lane) in p.Emits)
         {
             if (lanes[lane] > 0.5)
             {
                 return text ?? string.Empty;
+            }
+        }
+        if (proposals)
+        {
+            foreach (var (text, _, _, _, lane) in p.Prefers)
+            {
+                if (lanes[lane] > 0.5)
+                {
+                    return text;
+                }
             }
         }
         string? best = null;
@@ -1167,13 +1179,14 @@ public static class EntailInterpreter
 
     /// <summary>Writes out the answer to an expression by feeding each output
     /// back as the next token, the way a decoder would.</summary>
-    public static string Answer(EntailProgram p, IEnumerable<string> tokens, int limit = 20)
+    /// <remarks>With <paramref name="proposals"/>, preferences count as said (see <see cref="Output"/>).</remarks>
+    public static string Answer(EntailProgram p, IEnumerable<string> tokens, int limit = 20, bool proposals = false)
     {
         var sequence = tokens.ToList();
         var answer = new StringBuilder();
         for (int i = 0; i < limit; i++)
         {
-            var output = Output(p, Run(p, sequence)[^1]);
+            var output = Output(p, Run(p, sequence)[^1], proposals);
             if (string.IsNullOrEmpty(output))
             {
                 break;

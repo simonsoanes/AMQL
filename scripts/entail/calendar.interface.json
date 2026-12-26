@@ -1,0 +1,86 @@
+{
+  "program": "calendar",
+  "label": "calendar",
+  "description": "a date in the calendar, and the day of the week it falls on",
+  "needs": "the date",
+  "frame": " ",
+  "const": "SAY=1",
+  "values": {
+    "y": [
+      1990,
+      2030
+    ],
+    "d": [
+      13,
+      28
+    ]
+  },
+  "length": [
+    1,
+    1
+  ],
+  "events": [
+    {
+      "role": "date",
+      "encode": "{y}-03-{d}",
+      "required": true,
+      "position": "first",
+      "once": true,
+      "phrases": [
+        "The {event} is on {y}-03-{d}.",
+        "My {event} was on {y}-03-{d}.",
+        "We booked the {event} for {y}-03-{d}."
+      ]
+    }
+  ],
+  "query": {
+    "encode": " was a",
+    "phrases": [
+      "What day of the week is that?",
+      "Which weekday does it fall on?",
+      "What day of the week was it?"
+    ]
+  },
+  "domains": [
+    {
+      "family": "work",
+      "event": [
+        "meeting",
+        "review",
+        "deadline"
+      ]
+    },
+    {
+      "family": "family",
+      "event": [
+        "birthday",
+        "wedding",
+        "reunion"
+      ]
+    },
+    {
+      "family": "travel",
+      "event": [
+        "flight",
+        "ferry crossing",
+        "check-in"
+      ]
+    },
+    {
+      "family": "health",
+      "event": [
+        "appointment",
+        "check-up",
+        "operation"
+      ]
+    },
+    {
+      "family": "school",
+      "event": [
+        "exam",
+        "parents' evening",
+        "sports day"
+      ]
+    }
+  ]
+}

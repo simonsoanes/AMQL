@@ -1,0 +1,84 @@
+{
+  "program": "brackets",
+  "label": "brackets",
+  "description": "a string of brackets, and whether it is balanced and properly nested",
+  "needs": "the bracket string",
+  "frame": "Is this bracket string correctly balanced and nested? ",
+  "const": "SAY=1",
+  "length": [
+    4,
+    8
+  ],
+  "events": [
+    {
+      "role": "round-open",
+      "encode": "(",
+      "phrases": [
+        "("
+      ]
+    },
+    {
+      "role": "round-close",
+      "encode": ")",
+      "phrases": [
+        ")"
+      ]
+    },
+    {
+      "role": "square-open",
+      "encode": "[",
+      "phrases": [
+        "["
+      ]
+    },
+    {
+      "role": "square-close",
+      "encode": "]",
+      "phrases": [
+        "]"
+      ]
+    },
+    {
+      "role": "curly-open",
+      "encode": "{",
+      "phrases": [
+        "{"
+      ]
+    },
+    {
+      "role": "curly-close",
+      "encode": "}",
+      "phrases": [
+        "}"
+      ]
+    }
+  ],
+  "query": {
+    "encode": "\n",
+    "phrases": [
+      "Is that bracket string balanced and nested?",
+      "Are those brackets correctly balanced?",
+      "Is this string of brackets properly nested?"
+    ]
+  },
+  "noise": [
+    " "
+  ],
+  "domains": [
+    {
+      "family": "code"
+    },
+    {
+      "family": "maths"
+    },
+    {
+      "family": "lisp"
+    },
+    {
+      "family": "json"
+    },
+    {
+      "family": "regex"
+    }
+  ]
+}

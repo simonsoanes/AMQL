@@ -99,10 +99,26 @@ file is evaluated.
 | `invalid` | Outputs that mean "no valid answer", which never become a positive |
 | `length`, `noise` | Events per history; optional distractor sentences |
 | `needs` | Optional: what a request must state, shown after the description ("needs the starting amount") so a request without it can be told apart |
+| `const` | Optional: constants the program is checked with, as `--const` takes them. The Qwen4 adapters ask the model before they answer; `"SAY=1"` makes them say the answer outright, as `entail run` and their tests do |
 
-Interfaces exist for `ledger`, `goal-stack` and `answer-lock`. The tests also
-cover a program with a different grammar (no frame, no digits). It needed no
-code change.
+Interfaces exist for `ledger`, `goal-stack` and `answer-lock`, and for the six
+Qwen4 adapters: `calculator`, `calendar`, `programmer`, `boolean`, `brackets`
+and `reverse` (all in `scripts/entail/`). To be found by `--self-train` or a
+self-train call with no programs, an interface is copied into the adapter's
+folder as `program.interface.json`.
+
+Programs that read free text, like the Qwen4 ones, needed the checks loosened
+(2026-12-26):
+
+- A program that emits or votes is callable even when it also prefers or masks.
+  Its preferences count as said. A program that only prefers or masks is still
+  a controller and is refused.
+- Words a program passes over are allowed. An event or query whose tokens the
+  program reads none of is still a problem.
+- The check repeats an event up to the shortest history the interface allows,
+  and tries several value fillings (middle, highest, lowest, alternating).
+- Duplicate detection keeps symbols, so bracket strings are told apart.
+- Numbers are spelled as words only where they stand alone (never `0xthree`).
 
 ## Not done yet
 

@@ -1,0 +1,113 @@
+{
+  "program": "programmer",
+  "label": "programmer",
+  "description": "hexadecimal numbers combined with XOR, AND, OR or addition, and the result in hex",
+  "needs": "the first hex value",
+  "frame": " ",
+  "const": "SAY=1",
+  "values": {
+    "a": [
+      1000,
+      9999
+    ],
+    "b": [
+      100,
+      9999
+    ]
+  },
+  "length": [
+    2,
+    2
+  ],
+  "events": [
+    {
+      "role": "start",
+      "encode": "0x{a}",
+      "required": true,
+      "position": "first",
+      "once": true,
+      "phrases": [
+        "The {reg} holds 0x{a}.",
+        "Take 0x{a}.",
+        "Start from the value 0x{a} in the {reg}."
+      ]
+    },
+    {
+      "role": "xor",
+      "encode": " ^ 0x{b}",
+      "phrases": [
+        "XOR it with 0x{b}.",
+        "Then XOR in 0x{b}."
+      ]
+    },
+    {
+      "role": "and",
+      "encode": " & 0x{b}",
+      "phrases": [
+        "AND it with the mask 0x{b}.",
+        "Mask it with 0x{b} using AND."
+      ]
+    },
+    {
+      "role": "or",
+      "encode": " | 0x{b}",
+      "phrases": [
+        "OR in 0x{b}.",
+        "Set the bits of 0x{b} with OR."
+      ]
+    },
+    {
+      "role": "add",
+      "encode": " + 0x{b}",
+      "phrases": [
+        "Add 0x{b} to it.",
+        "Then add 0x{b}."
+      ]
+    }
+  ],
+  "query": {
+    "encode": " =",
+    "phrases": [
+      "What is the result in hex?",
+      "What value comes out?",
+      "What do I get, in hexadecimal?"
+    ]
+  },
+  "domains": [
+    {
+      "family": "registers",
+      "reg": [
+        "register",
+        "accumulator"
+      ]
+    },
+    {
+      "family": "network",
+      "reg": [
+        "header field",
+        "checksum word"
+      ]
+    },
+    {
+      "family": "graphics",
+      "reg": [
+        "colour value",
+        "pixel word"
+      ]
+    },
+    {
+      "family": "firmware",
+      "reg": [
+        "status byte pair",
+        "control word"
+      ]
+    },
+    {
+      "family": "crypto",
+      "reg": [
+        "key word",
+        "state word"
+      ]
+    }
+  ]
+}

@@ -48,7 +48,8 @@ public sealed record SelfTrainInterface(
     IReadOnlyList<string> Invalid,
     IReadOnlyList<string> Noise,
     string SourcePath,
-    string? Needs = null)
+    string? Needs = null,
+    string? Constants = null)
 {
     private static readonly Regex Slot = new(@"\{([A-Za-z_][A-Za-z0-9_]*)\}", RegexOptions.Compiled);
 
@@ -112,7 +113,7 @@ public sealed record SelfTrainInterface(
         var face = new SelfTrainInterface(Req(o, "program"), (string?)o["label"] ?? Req(o, "program"), Req(o, "description"),
             (string?)o["frame"] ?? "", Req(query, "encode"), Strings(query["phrases"], "query.phrases"), events, values,
             minEvents, maxEvents, domains, Strings(o["invalid"], "invalid", required: false), Strings(o["noise"], "noise", required: false), path,
-            (string?)o["needs"]);
+            (string?)o["needs"], (string?)o["const"]);
         face.CheckPlaceholders();
         return face;
     }
@@ -260,11 +261,14 @@ public static class EntailSelfTrain
     /// <summary>Kind of a compiled program for calling purposes, and why it cannot be called when it cannot.</summary>
     public static (EntailCallKind Kind, string? Why) Classify(EntailProgram p)
     {
+        // A program that emits or votes answers. Beside that, its preferences are proposed answers (self-train
+        // reads them as said) and its masks keep the model to them. One that only prefers, masks, repeats or bans
+        // steers the model's own reply and has no answer to call it for.
         bool answers = p.Emits.Count > 0 || p.Votes.Count > 0;
         bool shapes = p.Masks.Count > 0 || p.Prefers.Count > 0 || p.Repeats.Count > 0 || p.RepeatBans.Count > 0;
-        if (shapes)
+        if (shapes && !answers)
             return (EntailCallKind.Controller,
-                "it masks, prefers, repeats or bans tokens: it shapes the model's own reply in place and writes no answer of its own, so " +
+                "it prefers, masks, repeats or bans tokens and never emits: it shapes the model's own reply in place, so " +
                 "there is nothing to call it for; a controller needs a different teaching method than self-train's");
         return answers ? (EntailCallKind.Callable, null)
             : (EntailCallKind.Silent, "it emits nothing and votes for nothing: no answer can come from it");
@@ -294,13 +298,13 @@ public static class EntailSelfTrain
                     string key = string.Join(",", rows[^1].Select(v => Math.Round(v, 3).ToString(System.Globalization.CultureInfo.InvariantCulture)));
                     if (!seen.Add(key))
                         continue;
-                    var output = EntailInterpreter.Output(p, rows[^1]);
+                    var output = EntailInterpreter.Output(p, rows[^1], proposals: true);
                     if (!string.IsNullOrEmpty(output))
                     {
                         // Keep the first probe for each output, then anything up to the limit.
                         if (outputsSeen.Add(output) || probes.Count < maxProbes / 2)
                             if (probes.Count < maxProbes)
-                                probes.Add((string.Concat(sequence), EntailInterpreter.Answer(p, sequence, 8)));
+                                probes.Add((string.Concat(sequence), EntailInterpreter.Answer(p, sequence, 8, proposals: true)));
                     }
                     next.Add(sequence);
                     if (seen.Count >= maxStates)
@@ -322,8 +326,11 @@ public static class EntailSelfTrain
         if (kind != EntailCallKind.Callable)
             return new SelfTrainContract(p.Name, kind, why, alphabet, outputs, 0, Array.Empty<(string, string)>(), problems);
 
-        var (states, probes) = Explore(p, settings.ExploreDepth, settings.ExploreStates);
-        if (probes.Count == 0)
+        // With an interface the checks below decide, and exploration only fills contracts.json: keep it short.
+        var (states, probes) = Explore(p, settings.ExploreDepth, face is null ? settings.ExploreStates : Math.Min(settings.ExploreStates, 200));
+        // Blind exploration rarely finds the inputs of a large program that reads text; with an interface,
+        // the checks below (each event, then the query) are what decide.
+        if (probes.Count == 0 && face is null)
             problems.Add($"exploration ({states} states, depth {settings.ExploreDepth}) found no input that makes it answer");
         if (face is null)
         {
@@ -332,7 +339,19 @@ public static class EntailSelfTrain
             return new SelfTrainContract(p.Name, kind, null, alphabet, outputs, states, probes, problems);
         }
 
+        // Tokens the encodings give that the program has no row for. A program that reads free text passes over
+        // most words, so these explain a failed check below rather than being problems by themselves.
         var known = new HashSet<string>(p.Tokens.Keys, StringComparer.Ordinal);
+        // An event or the query that gives no token the program reads says nothing to it: the answer that follows
+        // would come from the rest of the history, and the encoding is wrong even if something is answered.
+        foreach (var (what, text) in face.Events.Select(e => ($"event '{e.Role}'", e.Encode)).Append(("the query", face.QueryEncode)))
+        {
+            var mid = face.Values.ToDictionary(v => v.Key, v => v.Value.Min.ToString(), StringComparer.Ordinal);
+            var tokens = split(SelfTrainInterface.Fill(text, mid));
+            if (tokens.Count > 0 && !tokens.Any(known.Contains))
+                problems.Add($"{what} is encoded as '{text}', and the program reads none of its tokens ({string.Join(" ", tokens.Select(t => $"'{t}'"))})");
+        }
+        var unread = new List<string>();
         foreach (var text in face.Events.Select(e => e.Encode).Append(face.QueryEncode).Append(face.Frame))
         {
             var lowest = face.Values.ToDictionary(v => v.Key, v => v.Value.Min.ToString(), StringComparer.Ordinal);
@@ -340,22 +359,46 @@ public static class EntailSelfTrain
             foreach (var filled in new[] { SelfTrainInterface.Fill(text, lowest), SelfTrainInterface.Fill(text, highest) })
                 foreach (var token in split(filled))
                     if (!known.Contains(token))
-                        problems.Add($"encoding '{text}' gives token '{token}', which the program does not read");
+                        unread.Add($"encoding '{text}' gives token '{token}', which the program does not read");
         }
         if (face.Invalid.Count > 0 && face.Invalid.Any(i => !outputs.Contains(i)))
             problems.Add($"invalid outputs {string.Join(", ", face.Invalid.Where(i => !outputs.Contains(i)))} are never emitted by the program");
 
-        // Each event, alone after its required opening, then the query: the program must answer something.
+        // Each event after its required opening, then the query: the program must answer something. An event is
+        // repeated up to the shortest history the interface allows (one bracket is not a string of them).
         var first = face.Events.FirstOrDefault(e => e.First);
+        bool failed = false;
         foreach (var e in face.Events)
         {
-            var values = face.Values.ToDictionary(v => v.Key, v => ((v.Value.Min + v.Value.Max) / 2).ToString(), StringComparer.Ordinal);
-            string history = (first is not null && e != first ? SelfTrainInterface.Fill(first.Encode, values) : "") + SelfTrainInterface.Fill(e.Encode, values);
-            string input = face.Frame + history + face.QueryEncode;
-            string answer = EntailInterpreter.Answer(p, split(input), 8);
+            // The opening alone is never a history when every history has two events or more (`12 =` is no sum).
+            if (e == first && face.MinEvents > 1)
+                continue;
+            bool opened = first is not null && e != first;
+            int times = e.Once ? 1 : Math.Max(1, face.MinEvents - (opened ? 1 : 0));
+            // The middle values, the highest, the lowest, then lowest and highest by turns: one answering is enough
+            // (a truth table of all midpoints is all zeros, which has no degree).
+            string input = "", answer = "";
+            var fillings = new Func<int, (int Min, int Max), int>[]
+                { (_, r) => (r.Min + r.Max) / 2, (_, r) => r.Max, (_, r) => r.Min, (i, r) => i % 2 == 0 ? r.Min : r.Max };
+            foreach (var pick in fillings)
+            {
+                var values = face.Values.Select((v, i) => (v.Key, Value: pick(i, v.Value).ToString()))
+                    .ToDictionary(v => v.Key, v => v.Value, StringComparer.Ordinal);
+                string history = (opened ? SelfTrainInterface.Fill(first!.Encode, values) : "") +
+                                 string.Concat(Enumerable.Repeat(SelfTrainInterface.Fill(e.Encode, values), times));
+                input = face.Frame + history + face.QueryEncode;
+                answer = EntailInterpreter.Answer(p, split(input), 8, proposals: true);
+                if (answer.Length > 0)
+                    break;
+            }
             if (answer.Length == 0)
+            {
+                failed = true;
                 problems.Add($"event '{e.Role}' then the query ({input}) gets no answer: the encoding is not what the program reads");
+            }
         }
+        if (failed)
+            problems.AddRange(unread.Distinct());
         return new SelfTrainContract(p.Name, kind, null, alphabet, outputs, states, probes, problems);
     }
 
@@ -471,7 +514,8 @@ public static class EntailSelfTrain
     }
 
     public static string Normalize(string text) =>
-        Regex.Replace(text.ToLowerInvariant(), @"[^a-z0-9]+", " ").Trim();
+        // Case, spacing and sentence punctuation go; symbols stay, since `( [ ) ]` and `{ [ ( ] }` differ.
+        Regex.Replace(text.ToLowerInvariant(), @"[\s.,!?;:'""]+", " ").Trim();
 
     /// <summary>
     /// Generates the curriculum: executed positives per program, clarifications made by removing a
@@ -600,14 +644,16 @@ public static class EntailSelfTrain
             }
             var values = new Dictionary<string, int>(StringComparer.Ordinal);
             var said = new Dictionary<string, string>(words, StringComparer.Ordinal);
+            string template = e.Phrases[rng.Next(e.Phrases.Count)];
             foreach (var slot in SelfTrainInterface.Placeholders(e.Encode).Distinct())
             {
                 var (min, max) = face.Values[slot];
                 int v = rng.Next(min, max + 1);
                 values[slot] = v;
-                said[slot] = v < NumberWords.Length && rng.NextDouble() < 0.5 ? NumberWords[v] : v.ToString();
+                // A number may be said as a word only where it stands alone: not inside 0x{n}, 2024-03-{d} or {a}{b}.
+                said[slot] = v < NumberWords.Length && StandsAlone(template, slot) && rng.NextDouble() < 0.5 ? NumberWords[v] : v.ToString();
             }
-            string phrase = Capitalize(SelfTrainInterface.Fill(e.Phrases[rng.Next(e.Phrases.Count)], said));
+            string phrase = Capitalize(SelfTrainInterface.Fill(template, said));
             int start = sb.Length;
             sb.Append(phrase).Append(' ');
             facts.Add(new SelfTrainFact(e.Role, values, SelfTrainInterface.Fill(e.Encode, values.ToDictionary(v => v.Key, v => v.Value.ToString())), phrase, start));
@@ -625,12 +671,27 @@ public static class EntailSelfTrain
         return new History(domain, group, facts, sb.ToString().TrimEnd(), query);
     }
 
+    /// <summary>Every {slot} in the phrase has neither a letter, a digit nor another placeholder right beside it.</summary>
+    private static bool StandsAlone(string phrase, string slot)
+    {
+        string mark = "{" + slot + "}";
+        for (int at = phrase.IndexOf(mark, StringComparison.Ordinal); at >= 0; at = phrase.IndexOf(mark, at + 1, StringComparison.Ordinal))
+        {
+            int end = at + mark.Length;
+            if (at > 0 && (char.IsLetterOrDigit(phrase[at - 1]) || phrase[at - 1] is '}' or '-' or '/' or ':'))
+                return false;
+            if (end < phrase.Length && (char.IsLetterOrDigit(phrase[end]) || phrase[end] is '{' or '-' or '/' or ':'))
+                return false;
+        }
+        return true;
+    }
+
     private static string Capitalize(string text) => text.Length == 0 ? text : char.ToUpperInvariant(text[0]) + text[1..];
 
     private static string Execute(EntailProgram p, SelfTrainInterface face, IEnumerable<SelfTrainFact> facts, Func<string, IReadOnlyList<string>> split, out string encoded)
     {
         encoded = face.Frame + string.Concat(facts.Select(f => f.Encoded)) + face.QueryEncode;
-        return EntailInterpreter.Answer(p, split(encoded), 8);
+        return EntailInterpreter.Answer(p, split(encoded), 8, proposals: true);
     }
 
     private static SelfTrainRecord? Positive((EntailProgram Program, SelfTrainInterface Face) x, string splitName, SelfTrainSettings s, Random rng,
