@@ -318,6 +318,7 @@ internal static partial class Program
                 "distil" or "distill" => Distil(args[1..]),
                 "block-data" => BlockData(args[1..]),
                 "train-block" => TrainBlock(args[1..]),
+                "drafter" => Drafter(args[1..]),
                 "bake-patch" => BakePatch(args[1..]),
                 "lora-train" => LoraTrain(args[1..]),
                 "dynamic-adapters" => DynamicAdaptersCommand(args[1..]),
@@ -405,7 +406,7 @@ internal static partial class Program
     {
         "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
         "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "dynamic-adapters", "convert-to-classifier",
-        "convert-to-embedding", "export-onnx", "create-model", "strip", "optimise", "optimize", "convert-mixer", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block",
+        "convert-to-embedding", "export-onnx", "create-model", "strip", "optimise", "optimize", "convert-mixer", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block", "drafter",
         "tokenizer", "unpack-weights",
     };
     private static System.Threading.Timer? _watchdog;

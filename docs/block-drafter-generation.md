@@ -329,7 +329,9 @@ POST   /amql/models/{id}/drafter/rollback
 Each needs its line in the MCP catalogue. CLI: `amql-cli drafter derive | train | bench`
 over the same library, for a container that is not being served. The existing
 `block-data` and `train-block` stay until the new path has matched them, then go.
-A Studio page is not part of this.
+Studio: Simon asked (2026-12-27) for drafter generation to be a stage of the AMQL Studio
+pipeline and to be reachable from Studio's Tools menu as well. Both are built on the server's `/amql/drafter-runs` routes once they exist (step 5),
+so the Studio, the CLI and the server drive the same library.
 
 ## 8. Order of work and what decides each step
 

@@ -500,6 +500,71 @@ public sealed class BlockDrafterTrainer : IDisposable
         }
     }
 
+    /// <summary>The block's rows (the policy's block).</summary>
+    public int Block => _p.Block;
+
+    /// <summary>Updates taken so far.</summary>
+    public int Steps => _step;
+
+    /// <summary>
+    /// Writes every tensor's value and AdamW moments and the step count to <paramref name="folder"/>
+    /// (one file, replaced whole), so a run can resume at a step boundary (<see cref="LoadState"/>).
+    /// </summary>
+    public void SaveState(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        string path = Path.Combine(folder, "drafter-state.bin");
+        using (var w = new BinaryWriter(File.Create(path + ".new")))
+        {
+            w.Write("amql-block-drafter-state-1");
+            w.Write(_step);
+            w.Write(_params.Count);
+            foreach (var p in _params)
+            {
+                w.Write(p.Name);
+                foreach (var t in new[] { p.Var.Value, p.M, p.V })
+                {
+                    var values = t.ToArray();
+                    w.Write(values.LongLength);
+                    w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()));
+                }
+            }
+        }
+        File.Move(path + ".new", path, overwrite: true);
+    }
+
+    /// <summary>Reads what <see cref="SaveState"/> wrote; the drafter's shape must be the same.</summary>
+    public void LoadState(string folder)
+    {
+        using var r = new BinaryReader(File.OpenRead(Path.Combine(folder, "drafter-state.bin")));
+        if (r.ReadString() != "amql-block-drafter-state-1")
+        {
+            throw new InvalidDataException("not a block drafter state");
+        }
+        int step = r.ReadInt32(), count = r.ReadInt32();
+        if (count != _params.Count)
+        {
+            throw new InvalidDataException($"the state holds {count} tensors, the drafter {_params.Count}");
+        }
+        for (int i = 0; i < count; i++)
+        {
+            string name = r.ReadString();
+            var p = _byName.TryGetValue(name, out var found) ? found : throw new InvalidDataException($"the drafter has no tensor '{name}'");
+            foreach (var t in new[] { p.Var.Value, p.M, p.V })
+            {
+                long n = r.ReadInt64();
+                if (n != t.Length)
+                {
+                    throw new InvalidDataException($"'{name}' holds {n} values in the state, {t.Length} in the drafter");
+                }
+                var values = new float[n];
+                r.BaseStream.ReadExactly(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()));
+                _b.Upload(t, values);
+            }
+        }
+        _step = step;
+    }
+
     /// <summary>The drafter's tensors as trained, by name.</summary>
     public Dictionary<string, float[]> Weights() => _params.ToDictionary(p => p.Name, p => p.Var.Value.ToArray(), StringComparer.Ordinal);
 

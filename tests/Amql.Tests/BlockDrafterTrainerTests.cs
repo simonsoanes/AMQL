@@ -54,7 +54,7 @@ public class BlockDrafterTrainerTests
         return w;
     }
 
-    private sealed record Setup(BlockDraftPolicy Policy, Dictionary<string, float[]> W, float[] Embed, float[] Head, BlockExample Ex);
+    internal sealed record Setup(BlockDraftPolicy Policy, Dictionary<string, float[]> W, float[] Embed, float[] Head, BlockExample Ex);
 
     private static Setup Make(bool gated, int seed, int headDim = 8, bool predicted = false)
     {
@@ -76,6 +76,9 @@ public class BlockDrafterTrainerTests
         var head = Enumerable.Range(0, Vocab * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
         return new Setup(p, Weights(p, r), embed, head, ex);
     }
+
+    internal static Setup Setup_(bool gated, int seed) => Make(gated, seed);
+    internal static BlockDrafterTrainer Trainer_(IBackend b, Setup s) => Trainer(b, s);
 
     private static BlockDrafterTrainer Trainer(IBackend b, Setup s, Dictionary<string, float[]>? w = null, KvRounding kv = KvRounding.F32) =>
         new(b, s.Policy, Hidden, Taps, w ?? s.W, s.Head, Vocab, 1.5, null,
