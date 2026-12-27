@@ -272,6 +272,7 @@ internal static partial class Program
             {
                 "encode" => Encode(args[1..]),
                 "bootstrap" => Bootstrap(args[1..]),
+                "unpack-weights" => UnpackWeights(args[1..]),
                 "download" => Download(args[1..]),
                 "upload" => Upload(args[1..]),
                 "verify" => Verify(args[1..]),
@@ -405,7 +406,7 @@ internal static partial class Program
         "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
         "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "dynamic-adapters", "convert-to-classifier",
         "convert-to-embedding", "export-onnx", "create-model", "strip", "optimise", "optimize", "convert-mixer", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block",
-        "tokenizer",
+        "tokenizer", "unpack-weights",
     };
     private static System.Threading.Timer? _watchdog;
 
@@ -3374,6 +3375,11 @@ internal static partial class Program
                               --mtp replaces the weights of the drafter the model ships with by a later revision's
                               (the checkpoint, or only its shards that hold mtp.*), rounded as the container's were;
                               no other segment is touched
+              amql-cli unpack-weights <neutrino-2-server.weights> --rotations <neutrino-2-mac.weights> --out <checkpoint-dir>
+                              [--dtype bf16|f16|f32] [--threads N] [--no-verify] [--transpose-q]
+                              [--compare <base-checkpoint-dir> [--compare-layers 0,6]]
+                              a model published in Fermion's compressed weight files becomes an ordinary checkpoint
+                              directory for 'encode' (docs/neutrino-2.md)
               amql-cli bootstrap <model-dir> --source <transformers-src-dir> [--endpoint http://127.0.0.1:8080/v1]
                               [--model <id>] [--out <definition.json>] [--encode <container-dir>] [--no-verify]
                               [--max-source-chars 120000] [--max-tokens 2048] [--retries 2] [--effort <level>]
