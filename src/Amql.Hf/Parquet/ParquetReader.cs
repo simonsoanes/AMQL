@@ -95,6 +95,9 @@ public sealed class ParquetReader : IDisposable
 
     public int RowGroups => _rowGroups.Count;
 
+    /// <summary>Rows in row group <paramref name="group"/>.</summary>
+    public long RowGroupRows(int group) => _rowGroups[group].Rows;
+
     /// <summary>The top-level columns, in order.</summary>
     public IReadOnlyList<string> Columns { get; }
 

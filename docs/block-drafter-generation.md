@@ -330,8 +330,21 @@ Each needs its line in the MCP catalogue. CLI: `amql-cli drafter derive | train 
 over the same library, for a container that is not being served. The existing
 `block-data` and `train-block` stay until the new path has matched them, then go.
 Studio: Simon asked (2026-12-27) for drafter generation to be a stage of the AMQL Studio
-pipeline and to be reachable from Studio's Tools menu as well. Both are built on the server's `/amql/drafter-runs` routes once they exist (step 5),
-so the Studio, the CLI and the server drive the same library.
+pipeline and to be reachable from Studio's Tools menu as well. The page takes a Hugging Face
+dataset as the conversations source (the same `hf://datasets/...` picker as the training pages),
+so nothing has to be downloaded first, and starts filled with the default below. Both are
+built on the server's `/amql/drafter-runs` routes once they exist (step 5), so the Studio,
+the CLI and the server drive the same library.
+
+Conversations source (built, 2026-12-27): `drafter train --data` takes local JSONL or
+Parquet files or a Hub dataset (`hf://datasets/owner/name`), any number of times. Records
+are `messages` (role, content) or `conversations` (from, value); the first user turn is the
+prompt and the reply after it the text. A Hub dataset is not downloaded: Parquet is read one
+row group at a time, a random group weighed by rows, into a pool of 8,192 records drawn at
+random (`RecordSampler`), because datasets are often stored sorted by origin. With no
+`--data`, the default is `hf://datasets/allenai/tulu-3-sft-mixture` (ODC-BY: chat, code and
+maths replies), leaving out records whose `source` names wildjailbreak, wildguard, coconot or
+aya (refusals and other languages); `--skip-source` replaces that list.
 
 ## 8. Order of work and what decides each step
 

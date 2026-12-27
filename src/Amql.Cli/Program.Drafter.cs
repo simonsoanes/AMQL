@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Amql.Hf.Datasets;
 using Amql.Inference;
 using Amql.Merge;
 using Amql.Safetensors;
@@ -28,7 +29,12 @@ internal static partial class Program
         };
     }
 
-    // drafter train <container> --data <conversations.jsonl> --held-out <prompts.txt> --out <dir>
+    /// <summary>The conversations drafter train reads when given no --data: a public instruction set of chat,
+    /// code and maths replies (ODC-BY), streamed from the Hub, with its refusal and multilingual parts left out.</summary>
+    internal const string DefaultDrafterData = "hf://datasets/allenai/tulu-3-sft-mixture";
+    internal static readonly string[] DefaultDrafterSkips = ["wildjailbreak", "wildguard", "coconot", "aya"];
+
+    // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
     //   [--anchors N] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--eval-every 250000] [--save-every 1000]
     //   [--buffer-gb 4] [--train-memory-gb 5] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
@@ -36,7 +42,16 @@ internal static partial class Program
     private static int DrafterTrain(string[] args)
     {
         string dir = Arg(args, 0) ?? throw new CliException("drafter train requires a container directory");
-        string data = OptionValue(args, "--data") ?? throw new CliException("drafter train requires --data <conversations.jsonl> ({\"messages\": [...]} a line)");
+        var dataInputs = RepeatedValues(args, "--data");
+        var skips = RepeatedValues(args, "--skip-source");
+        if (dataInputs.Count == 0)
+        {
+            dataInputs = [DefaultDrafterData];
+            if (skips.Count == 0)
+            {
+                skips = [.. DefaultDrafterSkips];
+            }
+        }
         string heldPath = OptionValue(args, "--held-out") ?? throw new CliException("drafter train requires --held-out <prompts.txt>");
         string outDir = OptionValue(args, "--out") ?? throw new CliException("drafter train requires --out <dir>");
         long tokens = (long)DoubleOption(args, "--tokens", 5e6);
@@ -145,22 +160,33 @@ internal static partial class Program
         }
         Log($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
 
-        // The stream: conversations from the data, in a shuffled order; a share of them answered by the model.
-        var lines = File.ReadLines(data).ToList();
-        var order = Enumerable.Range(0, lines.Count).OrderBy(_ => rng.Next()).ToArray();
-        int next = 0;
+        // The stream: conversations from the data (local files or a Hub dataset, read a row group at a time, in a
+        // random order); a share of them answered by the model.
+        List<string> files;
+        try
+        {
+            files = DataFiles.Expand(dataInputs, n => Log($"dataset:    {n}"));
+        }
+        catch (HfDatasetException e)
+        {
+            throw new CliException(e.Message);
+        }
+        if (files.FirstOrDefault(f => !DataFiles.Exists(f)) is { } missing)
+        {
+            throw new CliException($"no data file at {missing}");
+        }
+        var sampler = new RecordSampler(files, new Random(rng.Next()));
         var held = new HashSet<string>(heldPrompts, StringComparer.Ordinal);
-        long greedyTokens = 0, textTokens = 0;
+        long greedyTokens = 0, textTokens = 0, skipped = 0;
         BlockSequence? Produce(Random r)
         {
-            while (next < order.Length)
+            while (sampler.Next() is { } record)
             {
-                using var doc = JsonDocument.Parse(lines[order[next++]]);
-                var messages = doc.RootElement.GetProperty("messages").EnumerateArray()
-                    .Select(m => (Role: m.GetProperty("role").GetString() ?? "", Content: m.GetProperty("content").GetString() ?? "")).ToList();
-                int u = messages.FindIndex(m => m.Role == "user");
-                if (u < 0 || held.Contains(messages[u].Content))
+                var messages = Conversation(record, skips);
+                int u = messages?.FindIndex(m => m.Role == "user") ?? -1;
+                if (messages is null || u < 0 || held.Contains(messages[u].Content))
                 {
+                    skipped++;
                     continue;
                 }
                 var prompt = Prompt(messages[u].Content);
@@ -205,9 +231,11 @@ internal static partial class Program
             LearningRate = DoubleOption(args, "--lr", 3e-4), Warmup = IntOption(args, "--warmup", 200),
             EvalEvery = (long)DoubleOption(args, "--eval-every", 250_000), SaveEvery = IntOption(args, "--save-every", 1000),
         };
-        Log($"training:   {tokens:N0} tokens, {100 * greedyShare:F0}% greedy replies, the rest the data's replies; {lines.Count:N0} conversations in {data}");
+        Log($"training:   {tokens:N0} tokens, {100 * greedyShare:F0}% greedy replies, the rest the data's replies; {files.Count} files, " +
+            $"{sampler.RowsKnown:N0} rows{(skips.Count > 0 ? $", sources holding {string.Join(", ", skips)} left out" : "")}");
         var run = new BlockDrafterRun(trainer, stream, Produce, heldOut, options, outDir, Log);
         run.Run(rng);
+        Log($"data:       {sampler.GroupsRead} row groups read, {skipped:N0} records left out");
         Log($"done:       {stream.Tokens:N0} tokens made, {stream.Drawn:N0} anchors trained in {run.Step} steps, {stream.Dropped:N0} anchors dropped undrawn");
         if (HasOption(args, "--write"))
         {
@@ -215,5 +243,33 @@ internal static partial class Program
             Log($"written:    {string.Join("; ", report.Notes)}");
         }
         return 0;
+    }
+
+    /// <summary>A record's turns: <c>messages</c> of role and content, or <c>conversations</c> of from and value
+    /// (human, gpt). Null when it has neither, or its <c>source</c> holds one of <paramref name="skips"/>.</summary>
+    private static List<(string Role, string Content)>? Conversation(string record, IReadOnlyList<string> skips)
+    {
+        using var doc = JsonDocument.Parse(record);
+        var root = doc.RootElement;
+        if (skips.Count > 0 && root.TryGetProperty("source", out var src) && src.ValueKind == JsonValueKind.String
+            && skips.Any(k => src.GetString()!.Contains(k, StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+        static string Text(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+        if (root.TryGetProperty("messages", out var m) && m.ValueKind == JsonValueKind.Array)
+        {
+            return m.EnumerateArray().Select(x => (Text(x, "role"), Text(x, "content"))).ToList();
+        }
+        if (root.TryGetProperty("conversations", out var c) && c.ValueKind == JsonValueKind.Array)
+        {
+            return c.EnumerateArray().Select(x => Text(x, "from") switch
+            {
+                "human" or "user" => ("user", Text(x, "value")),
+                "gpt" or "assistant" => ("assistant", Text(x, "value")),
+                var other => (other, Text(x, "value")),
+            }).ToList();
+        }
+        return null;
     }
 }

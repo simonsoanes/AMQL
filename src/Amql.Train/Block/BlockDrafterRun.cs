@@ -38,7 +38,7 @@ public sealed record BlockEval(long Tokens, long Anchors, int Step, double Loss,
 /// Trains a block drafter from sequences made as it goes (docs/block-drafter-generation.md 4.1): the
 /// producer fills a <see cref="BlockStream"/> while fewer than a few steps' anchors wait, and each step
 /// draws its anchors, each once. The learning rate warms up, then follows a cosine to a tenth over the
-/// steps the token budget is expected to take. The held-out set (greedy replies never in the stream) is
+/// token budget. The held-out set (greedy replies never in the stream) is
 /// scored at the start, every <see cref="BlockRunOptions.EvalEvery"/> tokens and at the end, against the
 /// tokens made so far: the curve the design's step 3 asks for.
 /// </summary>
@@ -81,7 +81,6 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
     {
         Directory.CreateDirectory(folder);
         var watch = Stopwatch.StartNew();
-        long expectedSteps = Math.Max(1, o.Tokens / Math.Max(1, o.Anchors));
         long nextEval = o.EvalEvery;
         double running = double.NaN;
         bool producing = true;
@@ -114,8 +113,11 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                 loss += share * trainer.Run(ex, backward: true, scale: share);
             }
             Step++;
+            // The cosine follows the share of the token budget made (prompt tokens make no anchors, so steps
+            // cannot be counted ahead); the last few steps, after making stops, run at the tenth.
+            double progress = Math.Min(1.0, (double)stream.Tokens / Math.Max(1, o.Tokens));
             double rate = Step <= o.Warmup ? o.LearningRate * Step / o.Warmup
-                : o.LearningRate * (0.1 + 0.9 * 0.5 * (1 + Math.Cos(Math.PI * Math.Min(1.0, (double)(Step - o.Warmup) / Math.Max(1, expectedSteps - o.Warmup)))));
+                : o.LearningRate * (0.1 + 0.9 * 0.5 * (1 + Math.Cos(Math.PI * progress)));
             trainer.Update((float)rate, o.Clip);
             running = double.IsNaN(running) ? loss : 0.98 * running + 0.02 * loss;
             if (Step % 50 == 0)
