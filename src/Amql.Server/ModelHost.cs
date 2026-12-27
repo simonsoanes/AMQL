@@ -3201,14 +3201,16 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             return null;
         }
+        // The limit first: under --gpu-memory the free memory below is what the limit leaves (DeviceBudget.cs), so
+        // when the weights alone pass the limit, the limit is the reason to name.
+        if (ComputeBudget.GpuMemoryBytes is { } cap && _engine.WeightBytes + extra > cap)
+        {
+            return $"they need about {extra >> 20} MiB more device memory than it holds now ({_engine.WeightBytes >> 20} MiB), past the server's limit of {cap >> 20} MiB";
+        }
         long free = GpuEngine.DeviceMemoryAvailable(), reserve = Math.Max(512L << 20, OwnBounds.Floor);
         if (extra > free - reserve)
         {
             return $"they need about {extra >> 20} MiB more device memory than it holds now, and {Math.Max(0, free - reserve) >> 20} MiB is free beside the {reserve >> 20} MiB kept for requests";
-        }
-        if (ComputeBudget.GpuMemoryBytes is { } cap && _engine.WeightBytes + extra > cap)
-        {
-            return $"they need about {extra >> 20} MiB more device memory than it holds now ({_engine.WeightBytes >> 20} MiB), past the server's limit of {cap >> 20} MiB";
         }
         return null;
     }
@@ -3895,10 +3897,16 @@ internal sealed partial class BatchScheduler : IDisposable
             while (left.Count > 1)
             {
                 var members = left.ToList();
-                int slice = ReadSlice;
+                int slice = SliceBeside(active), beside = active.Count;
                 var seqs = members.Select(a => a.Job.Seq!).ToList();
                 var prompts = members.Select(a => a.Prompt[a.Job.Seq!.Position..Math.Min(Stop(a), a.Job.Seq!.Position + slice)]).ToList();
-                var logits = Device(() => _engine.PrefillMany(seqs, prompts, (j, n) => members[j].Job.Run.Trace?.Read(n)));
+                long began = 0;
+                var logits = Device(() =>
+                {
+                    began = System.Diagnostics.Stopwatch.GetTimestamp();
+                    return _engine.PrefillMany(seqs, prompts, (j, n) => members[j].Job.Run.Trace?.Read(n));
+                });
+                _replyShare.Read(System.Diagnostics.Stopwatch.GetElapsedTime(began), beside);
                 for (int j = 0; j < members.Count; j++)
                 {
                     var a = members[j];
@@ -3937,7 +3945,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 if (left.Count > 0)
                 {
                     var longest = left.MaxBy(a => a.Prompt.Length - a.Job.Seq!.Position)!;
-                    BetweenSlices(longest.Job, longest.Prompt.Length - longest.Job.Seq!.Position, active);
+                    BetweenSlices(longest.Job, longest.Prompt.Length - longest.Job.Seq!.Position, active, left);
                     GiveUpCancelled(left);
                 }
             }
@@ -4288,8 +4296,23 @@ internal sealed partial class BatchScheduler : IDisposable
 
     private double _readRowsPerSecond;   // the last prompt slice's rate
 
-    /// <summary>How long the running replies generate between two slices of a long prompt.</summary>
-    private const double TurnMilliseconds = 250;
+    /// <summary>The share of the time the running replies keep while a long prompt is read, when the model's
+    /// <c>reply_share</c> setting does not say (settable for tests; 0: turns of 250 ms after whole slices).</summary>
+    internal static double ReplyShareUsual = ReplyShare.Usual;
+
+    // What the running replies are owed for the slices read beside them (ReplyShare.cs).
+    private readonly ReplyShare _replyShare = new();
+
+    /// <summary>For tests: the time prompts were read beside running replies, and the time of those replies' turns.</summary>
+    internal (TimeSpan Read, TimeSpan Turns) BesideReplies => (_replyShare.ReadBeside, _replyShare.Turns);
+
+    /// <summary>The rows of the next slice of a long prompt: a whole one, or with replies running about half a second's
+    /// (<see cref="ReplyShare.Slice"/>), so that they go on often.</summary>
+    private int SliceBeside(List<Job> active)
+    {
+        _replyShare.Share = _g.Settings.Whole("reply_share") is { } percent ? percent / 100.0 : ReplyShareUsual;
+        return _replyShare.Slice(ReadSlice, _engine.PromptChunkRows, _readRowsPerSecond, active.Count);
+    }
 
     /// <summary>Reads the prompt up to <paramref name="to"/>, in slices while
     /// other replies are running so that they go on between them, and gives up
@@ -4305,7 +4328,7 @@ internal sealed partial class BatchScheduler : IDisposable
             // Slices end where the chunks of one read of the whole would, and cut no image.
             // While speech or a transcript is being made on the device, in short turns (UrgentSlice): each turn is
             // as long as that work may wait for the device.
-            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? UrgentSlice() : ReadSlice;
+            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? UrgentSlice() : SliceBeside(active);
             if (ReadSplit(job, seq, prompt, to, active))   // BatchScheduler.Split.cs
             {
                 continue;
@@ -4317,14 +4340,17 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             n = ToRestart(seq, at, n, prompt.Length);   // BatchScheduler.Restarts.cs
             long began = 0;
+            int beside = active.Count;
             var logits = Device(() =>
             {
                 began = System.Diagnostics.Stopwatch.GetTimestamp();
                 return _engine.PrefillSlice(seq, prompt.AsSpan(at, n), produceLogits: at + n == prompt.Length);
             });
+            var took = System.Diagnostics.Stopwatch.GetElapsedTime(began);
+            _replyShare.Read(took, beside);
             if (n >= 256)
             {
-                _readRowsPerSecond = n / Math.Max(1e-3, System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
+                _readRowsPerSecond = n / Math.Max(1e-3, took.TotalSeconds);
             }
             job.Run.Trace?.Read(seq.Position - at);
             job.Read += seq.Position - at;
@@ -4357,19 +4383,29 @@ internal sealed partial class BatchScheduler : IDisposable
 
     /// <summary>Between two slices of a long prompt: work on what is kept, requests with far less to read, and a turn of
     /// the running replies.</summary>
-    private void BetweenSlices(Job job, int left, List<Job> active)
+    private void BetweenSlices(Job job, int left, List<Job> active, List<Admission>? together = null)
     {
         if (ReadDelay > TimeSpan.Zero)
         {
             Reading = true;
             Thread.Sleep(ReadDelay);
             Reading = false;
+            _replyShare.Read(ReadDelay, active.Count);   // it stands for a slow slice
         }
         ServeKeptWork();   // a peer waiting for a kept state does not wait for the whole prompt
         LetOthersIn(job, left, active);   // BatchScheduler.Waiting.cs
+        if (active.Count == 0)
+        {
+            _replyShare.Read(TimeSpan.Zero, 0);   // nobody is owed anything
+        }
+        // The running replies' turn: at least 250 ms, and as long as the slices read beside them have earned them. A
+        // request that came in above and now replies shares it. The client of a prompt being read leaving ends it: the
+        // caller gives that prompt up at once.
+        bool Gone() => job.Run.Cancelled || together?.Exists(a => a.Job.Run.Cancelled) == true;
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        var turn = _replyShare.Turn;
         PaceFromHere();
-        while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
+        while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start) < turn && !Gone())
         {
             try
             {
@@ -4381,6 +4417,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 FailAll(active, e);
             }
         }
+        _replyShare.Replied(System.Diagnostics.Stopwatch.GetElapsedTime(start));
         TakeRows(active);   // BatchScheduler.Guest.cs
     }
 

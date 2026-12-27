@@ -127,7 +127,8 @@ claude mcp add --transport http amql http://127.0.0.1:8000/mcp --header "Authori
   chooses: `/mcp?groups=inference,models` offers those groups, `/mcp?read_only=true` only tools that change nothing on the server.
   What is not offered cannot be called either. This narrows one connection; it is not a permission, since whoever holds
   the key can leave it out. The groups are `inference`, `models`, `adapters`, `containers`, `training`, `micromodels`,
-  `voices`, `cluster`, `system` and `internal` (what servers ask of each other).
+  `voices`, `cluster`, `compute`, `system` and `internal` (what servers ask of each other). `/mcp?groups=compute` gives a
+  model's agent host just the two [checked expression](#checked-expressions) tools.
 - **Who may.** `--api-key` applies as on `/v1`. A call carries its caller's address, so with no key only this machine
   may change the server, and cluster keys are set only from it. With no key, a browser's request is refused (403
   `origin_not_allowed`) unless its page is from this machine or a plain IP address, so that a web site cannot reach the
@@ -181,8 +182,12 @@ a second as Server-Sent Events, until the reader leaves or the server stops.
 - `--max-ram GB` is the RAM the process aims to stay under. It selects the lean working set, as
   `amql-cli --max-ram` does, unless `AMQL_WEIGHTS` chose a mode: weights stream through a cache sized to fit.
   That is slower, but it serves models larger than memory.
-- `--gpu-memory GB` caps the GPU memory the weights may take. The rest stay on the host, and 0 keeps every
-  weight there. Without it the loader takes the device's free memory, less a margin.
+- `--gpu-memory GB` caps the GPU memory the process may hold: every model's weights, dense cache, KV caches and
+  scratch, and the runtime's own. What can be sized (KV budgets, expert stacks, the n-gram table, the dense cache,
+  conversations kept on the device) is sized under it; weights that cannot fit stop the load with the cap and the
+  need named; after a load the server logs what it holds beside the cap. 0 keeps every weight on the host. Without
+  it the loader takes the device's free memory, less a margin. See "Device memory under --gpu-memory" in
+  [gpu-performance.md](gpu-performance.md).
 - `--cpu` serves on the CPU even when a GPU is available.
 - Without `--kv-format`, a model's KV cache is stored in the format its container records it was tuned with
   (`kv_format` in the index's `quantisation` record, written by `amql-cli quantise --kv-format nvfp4`), so a
@@ -577,6 +582,88 @@ report, states and routes are those above; the differences:
 `/amql/author-runs` turns a contract into a qualified Entail program, asking a served model for each rule
 and plan and checking every one; in process, on the CPU, under `<train-runs>/.author-runs/`. Routes,
 bodies and the run folder are in [entail-authoring.md](entail-authoring.md#on-a-server).
+
+## Checked expressions
+
+Exact computation for a model that calls the server as a tool: arithmetic, counting, comparing and true/false
+logic it would otherwise do in its head. The model writes one expression in Python-style notation; the server
+reads it with its own small parser (nothing is ever run as code), checks its types, and evaluates it exactly.
+No model is asked, none need be loaded, and nothing is kept between calls. The code is in
+`src/Amql.Entail/Expressions/`.
+
+```
+POST /amql/expressions/evaluate      MCP tool evaluate_expression
+{"expression": "(price * qty) // 100 if qty >= 10 else price * qty", "inputs": {"price": 1250, "qty": 12}}
+
+{"object": "expression_value", "ok": true, "type": "int", "value": 150,
+ "expression": "((price * qty) // 100) if (qty >= 10) else (price * qty)"}
+```
+
+`expression` in the answer is the expression written back with every operand in brackets: how it was read.
+
+- **The language.** Whole numbers (64-bit; `1_000` is allowed) and `True`/`False`; an input's name; `+ - * // %`;
+  `== != < <= > >=`, which chain as in Python (`0 <= x < 10`); `and or not`; `min(…)`, `max(…)`, `abs(x)`;
+  `x if cond else y`; brackets. `//` and `%` round down as Python's do (`-7 // 2` is `-4`, `-7 % 2` is `1`).
+  `and`, `or` and the conditional evaluate only the side they need, so `y != 0 and x // y > 1` is safe.
+- **Two types and no conversion between them.** `int(flag)` gives 1 or 0 and `bool(n)` is `n != 0`; `a + flag`
+  is a type error. An input's type is that of its JSON value: a whole number, or `true`/`false`.
+- **Errors are answers.** An expression that cannot be read, typed or evaluated is a 200 with `"ok": false` and
+  `"error": {"kind", "message", "position", "in"}`: `kind` is `syntax`, `type`, `unknown_name`, `limit`, `overflow`,
+  `divide_by_zero` or `out_of_range`, `position` the 0-based character, and the message says what to write
+  instead (for `total + late`: ``position 6: '+' needs ints, but its right operand `late` is a bool; write int(late)
+  to count True as 1 and False as 0``). A result outside 64 bits is `overflow`, never a wrapped number. A request that is misshapen
+  (an unknown field, a value that is neither a whole number nor a Boolean) is a 400 like any other route's.
+- **Limits.** 8,192 characters, 1,000 nodes (a sum of 500 numbers), brackets nested 100 deep, 16 inputs, 32 definitions, and 50 million steps for one
+  call, which bounds its time (a second or two at the very most).
+
+```
+POST /amql/expressions/check         MCP tool check_expression
+{"expression": "min(a, b, c)",
+ "inputs": [{"name": "a", "type": "int", "min": 0, "max": 9}, {"name": "b", "type": "int", "min": 0, "max": 9},
+            {"name": "c", "type": "int", "min": 0, "max": 9}],
+ "cases": [{"inputs": {"a": 1, "b": 2, "c": 3}, "expected": 2}],
+ "equals": "a + b + c - min(a, b, c) - max(a, b, c)"}
+
+{"object": "expression_check", "ok": true, "passed": false, "type": "int", "expression": "min(a, b, c)",
+ "cases": {"total": 1, "failed": 1},
+ "exhaustive": {"tuples": 1000, "failed": 855, "errors": 0, "min": 0, "max": 9},
+ "counterexamples": [{"from": "case", "index": 0, "inputs": {"a": 1, "b": 2, "c": 3}, "expected": 2, "got": 1},
+                     {"from": "exhaustive", "index": 11, "inputs": {"a": 0, "b": 1, "c": 1}, "expected": 1, "got": 0}, …]}
+```
+
+- `inputs` declares each input: `type` is `int` or `bool` (`bit` and `digit`, an int from 0 to 9, are accepted as
+  in an authoring contract), and `min`/`max` bound an int. `output` may say the type the result must have.
+- `cases` are examples. `equals` (a second expression over the same inputs) and `table` (one expected value per
+  tuple, the last input changing fastest) are tested on **every** tuple of the declared ranges, up to 100,000
+  tuples; `"equals": "True"` asks that a condition always holds. `"exhaustive": true` alone walks every tuple
+  to see that each evaluates (no overflow, no division by zero) and to report what the expression gives: `min`
+  and `max`, or how often it is `true`. An expression that is never true shows there even when most tuples agree.
+- The answer has `passed`, the counts, and the first five counterexamples in order: cases first, then tuples.
+  A tuple that cannot be evaluated carries an `error` in place of `got`. The pass over tuples stops at 1,000
+  such errors (`"complete": false`).
+- `definitions` (both routes) are named expressions that the main one, and later definitions, may call:
+  `[{"name": "clamp", "inputs": [{"name": "x", "type": "int", "min": -9, "max": 18}], "expression": "max(0, min(9, x))",
+  "cases": […]}]`. One can call only those before it, so none calls itself and every call ends. `check` runs a
+  definition's own `cases` first, and a definition that fails them is the answer (`failed_definition`); a call
+  with an argument outside the range a definition declares is `out_of_range`. `evaluate` reads `cases` and does
+  not run them.
+
+From the command line, on the same JSON: `amql-cli entail expr evaluate "<expression>" --set price=1250 --set qty=12`
+(or `--request <file.json>`) and `amql-cli entail expr check <request.json>`; exit 0 for a value or a pass, 2 for a
+request that is not valid, 3 for a wrong expression or a failed check.
+
+What it does not do:
+
+- No fractions, decimals, dates, strings, lists, loops or recursion, and no powers: scale amounts to whole units
+  and write products out.
+- `check` tests an expression against what the caller says is expected. It cannot tell whether the cases, the
+  table or the reference expression are right, and a domain above 100,000 tuples is not walked: only its cases.
+- Nothing is stored: a definition lives for one request. Nothing here becomes an Entail program or an adapter;
+  that is [authoring](entail-authoring.md), whose own expression grammar (bits and digits, lowered to Entail
+  rules) is separate from this one.
+- A model has to choose to call the tool. Whether a given model does, and writes expressions that parse, has not
+  been measured here.
+- JSON numbers above 2^53 are exact on this server; a client that reads them as doubles loses digits.
 
 ## Models at run time
 
@@ -1000,8 +1087,16 @@ takes its place at once. Up to 64 requests per model are accepted; past 8 they w
 
 - **A long prompt does not hold the others up.** A prompt is read in slices of about 4,096 tokens. Between slices the
   server takes in waiting requests that have at most half as much left to read, when there is memory for them, and the
-  running replies get a turn of 250 ms. The long prompt keeps at least half the time, so it ends a little later.
-  Replies beside a long prompt start soon but are written slowly until it is read.
+  running replies get a turn. The long prompt keeps at least half the time, so it ends later.
+- **Replies beside a long prompt keep a share of the time** (the model setting `reply_share`, in percent; 50 unless set).
+  Each slice read while replies run earns them a turn in that proportion, of 250 ms at least and 5 s at most: at 50 a turn
+  lasts as long as the slice before it, so a reply is written about half as fast as alone. While replies run the slices
+  are also cut to what the last one's rate reads in half a second (whole chunks, or steps of 1,024 rows where a chunk is
+  longer; longer slices for a share under a third, each of which must earn the 250 ms), so that a reply never stands still for the seconds a whole slice takes on a slow device. With no reply
+  running the prompt is read in whole slices as before. The prompt loses only the time the replies use: replies that
+  end before it is read cost it what they did before, sooner, and with replies running throughout it takes at most
+  twice as long at 50 (1 / (1 - share)). `0` is the old division: 250 ms after each whole slice, which on a device that
+  takes 1.6 s a slice left a reply an eighth of its speed. Estimated from the code, not yet measured on a device.
 - **A client that leaves** frees its place at once when its request was waiting, after the current step when it was
   replying, and at the end of the current slice when its prompt was being read. What was read of the prompt is kept and
   marked, so the same conversation sent again goes on from there. Measured on Qwen 3.5 4B at 4 bits (RTX 5090,
@@ -2511,7 +2606,8 @@ only with a block drafter, and both with any other ([why](batched-speculation.md
 **Reading prompts.** `prompt_precision` says how a prompt's chunks of 1,024 rows or more go through the weights of an NVFP4
 model: `standard` (16-bit inputs), `experts` or `all` (inputs rounded to 4 bits too, in the experts or everywhere).
 Faster, and it changes the arithmetic; [measured](nvfp4-moe-perf.md#as-a-model-setting-2026-12-24). Replies are written the same way whatever it says.
-`split_prompts` reads [long prompts on two servers](#long-prompts-on-two-servers).
+`split_prompts` reads [long prompts on two servers](#long-prompts-on-two-servers). `reply_share` (percent, 50 unless set)
+is the share of the time [running replies keep](#concurrency) while a long prompt is read; 0 gives them 250 ms after each slice.
 
 **Replies.** `share_replies` (on unless set) has a [free peer write a reply](#replies-on-a-free-server) when this server is busy.
 

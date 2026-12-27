@@ -166,7 +166,9 @@ internal sealed partial class BatchScheduler
                     job.Run.Trace?.Read(n);
                     job.Read += n;
                 }
-                pace.Read(Stopwatch.GetElapsedTime(began));
+                var upper = Stopwatch.GetElapsedTime(began);
+                pace.Read(upper);
+                _replyShare.Read(upper, active.Count);   // ReplyShare.cs: what the running replies are owed for it
                 spare.Writer.TryWrite(frame.Data!);
                 Between(job, prompt.Length - seq.Position, active);
             }
@@ -180,11 +182,13 @@ internal sealed partial class BatchScheduler
                 for (int at = from, last = from + read; at < last;)
                 {
                     int n = Math.Min(chunk, last - at), here = at;
+                    long again = Stopwatch.GetTimestamp();
                     Device(() =>
                     {
                         _engine.ReadLowerAgain(seq, prompt.AsSpan(here, n), layer, here);
                         return 0;
                     });
+                    _replyShare.Read(Stopwatch.GetElapsedTime(again), active.Count);
                     at += n;
                     Between(job, prompt.Length - at, active);
                 }
@@ -314,7 +318,9 @@ internal sealed partial class BatchScheduler
             }
             if (active.Count > 0)
             {
+                long step = Stopwatch.GetTimestamp();
                 StepOnce(active);
+                _replyShare.Replied(Stopwatch.GetElapsedTime(step));   // a turn they had while the peer was at its chunk
                 TakeRows(active);
                 continue;
             }

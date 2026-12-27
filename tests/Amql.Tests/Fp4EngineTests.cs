@@ -531,7 +531,17 @@ public class Fp4EngineTests : IDisposable
             GpuEngine.StageExperts = stage;
             GpuEngine.GatherExperts = gather;
             long? wasCap = ComputeBudget.GpuMemoryBytes;
+            string? wasReserve = Environment.GetEnvironmentVariable("AMQL_GPU_RESERVE_GB");
             GpuEngine.ExpertPlacement = placement;
+            // --gpu-memory caps everything the process holds (DeviceBudget.cs), as the OS counts it: in 2 MiB steps,
+            // with the CUDA context and the engine's workspaces (well over 100 MiB) beside these models' few hundred
+            // kilobytes of weights. A budget that divides their stacks is too fine for that count, so here the cap counts
+            // only the engine's weights, as it did before, with no reserve for scratch.
+            if (cap is not null)
+            {
+                Environment.SetEnvironmentVariable("AMQL_GPU_RESERVE_GB", "0");
+                DeviceBudget.CountWeightsOnly = true;
+            }
             ComputeBudget.GpuMemoryBytes = cap;
             try
             {
@@ -571,6 +581,8 @@ public class Fp4EngineTests : IDisposable
                 GpuEngine.StageExperts = wasStage;
                 GpuEngine.GatherExperts = wasGather;
                 ComputeBudget.GpuMemoryBytes = wasCap;
+                Environment.SetEnvironmentVariable("AMQL_GPU_RESERVE_GB", wasReserve);
+                DeviceBudget.CountWeightsOnly = false;
             }
         }
 

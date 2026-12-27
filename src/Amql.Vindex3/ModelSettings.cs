@@ -202,6 +202,11 @@ public sealed class ModelSettings
             "Half the layers of a long prompt are read by another server that serves this model and has nothing to do, up to twice as " +
             "fast. The reply is the same. It needs a fast network between them.",
             SettingKind.Toggle, "off"),
+        new("reply_share", Prompts, "Replies' share beside a long prompt",
+            "While a long prompt is read, the replies already being written keep at least this share of the time, and the prompt " +
+            "is read in shorter pieces so that they go on often. More writes them faster and reads the prompt more slowly " +
+            "while they run; 0 gives them a quarter of a second after each piece, as it was.",
+            SettingKind.Integer, "50") { Min = 0, Max = 90, Unit = "%" },
 
         new("share_replies", Replies, "Share replies between servers",
             "When this server is already writing a reply and another one that serves this model has less to do, a new request is " +

@@ -723,11 +723,12 @@ for (int i = 0; i < args.Length; i++)
                                 as it is (also AMQL_GPU_FORMAT, or "format" per model in --config)
                   --max-ram     GiB the process aims to stay under: weights stream through a cache sized to fit
                                 (the lean working set, as amql-cli --max-ram)
-                  --gpu-memory  GiB of GPU memory the weights may take (0 keeps every weight on the host). On the
-                                GPU engine, a mixture of experts' expert stacks that do not fit under it, or under
-                                the device's free memory less a reserve (AMQL_GPU_RESERVE_GB), stay in pinned host
-                                memory, read over the bus as the router picks them; AMQL_EXPERTS=device|host forces
-                                where they go. Micromodels' GPU pool takes at most 1 GiB and at most this (0: they
+                  --gpu-memory  GiB of GPU memory the process may hold: weights, caches, KV and scratch of every
+                                model (0 keeps every weight on the host). What can be sized (KV budgets, expert
+                                stacks, the n-gram table, the dense cache) is sized under it, and weights that
+                                cannot fit stop the load. A mixture of experts' expert stacks that do not fit beside
+                                a reserve (AMQL_GPU_RESERVE_GB) stay in pinned host memory, read over the bus as the
+                                router picks them; AMQL_EXPERTS=device|host forces where they go. Micromodels' GPU pool takes at most 1 GiB and at most this (0: they
                                 run on the CPU)
                   --micro-checkpoint S  seconds between checkpoints of a loaded micromodel that learnt since its
                                 last one (default 60; 0: only at snapshots, unloads, backups and the end)

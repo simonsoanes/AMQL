@@ -52,7 +52,7 @@ struct Engine
     float* massScratch = nullptr;   // [heads x (2 x massSplits + 2)]
     int massSplits = 0;
     MoePrompt* moe = nullptr;       // routed prompts' scratch (amql_moe.cu)
-    size_t denseCap = (size_t)-1;   // bytes its dense cache may hold: what --gpu-memory leaves after the weights (amqe_dense_cache_cap)
+    size_t denseCap = (size_t)-1;   // bytes its dense cache may hold: what --gpu-memory leaves beside the process's holding and a working reserve (amqe_dense_cache_cap)
     const int* reach = nullptr;     // how far ahead a prompt's rows see (amqe_set_reach)
     const int* blockSel = nullptr;  // each prompt row's block list [rows x selTopK] (amqe_set_block_list)
     int selTopK = 0, selRatio = 0;

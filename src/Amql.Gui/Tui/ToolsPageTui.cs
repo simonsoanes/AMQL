@@ -351,7 +351,7 @@ internal sealed class ToolsPageTui : ITuiPage
             Validate = s => double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var g) && g >= 2 && g <= MaxRam() ? null : $"Enter 2 to {MaxRam():0} GB.",
         };
         yield return new BoolField("Limit GPU memory", () => C().GpuMemoryGb is not null, v => C().GpuMemoryGb = v ? _gpuValue : null,
-            "--gpu-memory: how much of the GPU the weights may take.");
+            "--gpu-memory: the most GPU memory the run may hold (weights, caches, scratch).");
         yield return new TextValueField("  GPU memory limit (GB)", () => Num(C().GpuMemoryGb ?? _gpuValue), v =>
         {
             _gpuValue = Math.Round(double.Parse(v, CultureInfo.InvariantCulture) * 2) / 2;

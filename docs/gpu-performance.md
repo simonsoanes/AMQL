@@ -122,7 +122,42 @@ f32: FP32 SGEMM over widened weights and FP32 attention GEMMs. The largest logit
 difference is then about 2e-5 (logits up to ~20). `GpuEngineTests` checks every dense
 arch-zoo family against the managed path in both modes.
 
-## Measuring
+## Device memory under --gpu-memory
+
+`--gpu-memory GB` (env `AMQL_GPU_MEMORY_GB`, a global option of `amql-cli` and of `amql-server`) is the most device
+memory the process may hold: weights, the dense BF16 cache, every sequence's KV cache, prompt scratch, cuBLAS
+workspaces and the CUDA runtime's own. Until 2026-12-27 it capped the weights alone (expert placement, the n-gram
+table) and gave the dense cache "cap less the weights", so a 35B NVFP4 model under `--gpu-memory 26` filled the cap
+with weights and cache and put scratch, KV and the runtime on top: about 31 of the 5090's 32 GB with the desktop's
+5, and WDDM spill.
+
+How it holds now (`src/Amql.Inference/DeviceBudget.cs`):
+
+- **One measure of room.** `GpuEngine.DeviceMemory()` reports, under a cap, the smaller of the device's free memory
+  and what the cap leaves beside what the process holds now, and a total no more than the cap. Everything sized from
+  free memory goes through it: expert stacks (device or pinned host), the n-gram table, a prompt's borrowed chunks,
+  the server's KV budgets and kept conversations, staging beside the weights, draft branches.
+- **What the process holds** is the OS's own count under Windows' WDDM (DXGI `QueryVideoMemoryInfo`, the figure Task
+  Manager shows as dedicated GPU memory), through the native export `amqe_process_memory`. Elsewhere, or with a
+  native library built before that export, it is estimated as device memory in use now less what was in use when the
+  first engine was made; the log marks it "estimated".
+- **Weights that cannot fit are refused** as they are placed, before the device overfills, naming the cap, what is
+  held and what the next buffer needs (`GpuMemoryCapException`). A refusal does not fall back to the CPU: a model too
+  big for the cap would otherwise load whole into host memory.
+- **The dense cache** gets what the cap leaves past what is held and a working reserve (a sixteenth of the cap,
+  512 MiB to 2 GiB; `AMQL_GPU_RESERVE_GB` overrides it), set once the weights are placed and again once the scratch
+  is. With the native library built from this change, the cache also keeps that reserve under the cap as it fills,
+  and gives copies back when anything else needs the room.
+- **A hard guard in the allocator** (native, from this change): an `amqe_alloc` that would take the process past the
+  cap first empties the dense cache and then fails as it would on a smaller device, where WDDM counts the process.
+  Allocations the managed side borrows for speed (a longer prompt chunk) already fall back to the engine's own size
+  on such a failure.
+- **After a load** the process logs `gpu: holding X GiB of the Y GiB --gpu-memory cap, Z GiB of it weights; the OS
+  lets this process have B GiB before it pages video memory to RAM`, warns when it holds more than the cap, and warns
+  when the cap is past the OS's budget for the process (on a GPU that drives a display, the desktop's share comes off
+  that budget: a 26 GiB cap beside 5 GiB of desktop on a 32 GiB card leaves next to nothing).
+- `--gpu-memory 0` is not a budget: it keeps every weight on the host, as before.
+
 
 ```bash
 amql-cli bench <container> --prompt-tokens 32 --steps 256 --repeat 3

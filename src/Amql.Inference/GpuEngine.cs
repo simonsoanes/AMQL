@@ -210,6 +210,8 @@ public sealed partial class GpuEngine : IDisposable
         _plan = plan;
         _shard = shard;
         _hidden = plan.HiddenSize;
+        DeviceBudget.NoteStart();   // before this engine allocates: the base an estimate of what the process holds counts from
+        DeviceBudget.ShareCap();
         Check(Native.amqe_create(out _engine), "create");
         WeightsVersion = weights.Version;
         _adopt = adopt is null ? null : new Queue<(IntPtr, long)>(adopt);
@@ -243,6 +245,8 @@ public sealed partial class GpuEngine : IDisposable
                 }
                 Check(Native.amqe_host_alloc(out _hostLogits, (nuint)((long)_vocab * 4)), "host alloc");
                 _main = NewSequence();
+                CapDenseCache();
+                ReportDeviceMemory();
                 return;
             }
             bool worker = shard is { IsCoordinator: false };
@@ -439,6 +443,8 @@ public sealed partial class GpuEngine : IDisposable
             }
             ChooseKvFormat();
             _main = NewSequence();
+            CapDenseCache();   // again, now the scratch and the first sequence are on the device
+            ReportDeviceMemory();
         }
         catch
         {
@@ -5470,6 +5476,17 @@ public sealed partial class GpuEngine : IDisposable
             // weight buffers and of the leaf's, so a weight swap or patch never copies device bytes onto it.
             return AllocHostWeight(bytes);
         }
+        if (_recordingWeights && DeviceBudget.Cap is { } cap)
+        {
+            // The weights the plan keeps on the device do not shrink with the context or the batch: stopped here,
+            // before the device overfills, rather than spilling into system memory. Counted against what the process
+            // holds where the OS measures it (other models' weights and scratch included), else this engine's weights.
+            var (held, measured, _) = DeviceBudget.ProcessHeld();
+            if (DeviceBudget.WeightsRefusal(cap, measured ? Math.Max(held, _capWeightBytes) : _capWeightBytes, _capWeightBytes, bytes) is { } refusal)
+            {
+                throw new GpuMemoryCapException(refusal);
+            }
+        }
         IntPtr ptr = _mapExperts && _inExpertStack && _recordingWeights && bytes >= 2 * ExpertPages.Block
             ? ExpertPages.Map(bytes, IntPtr.Zero, null) : IntPtr.Zero;
         if (ptr == IntPtr.Zero)
@@ -5485,9 +5502,13 @@ public sealed partial class GpuEngine : IDisposable
         {
             _weightAllocations.Add((ptr, bytes));
             _openScope?.Allocs.Add((ptr, bytes));
+            _capWeightBytes += bytes;
         }
         return ptr;
     }
+
+    // The device bytes this engine's own weight buffers took while it built them, against --gpu-memory (DeviceBudget).
+    private long _capWeightBytes;
 
     private (IntPtr K, IntPtr V) AllocPair(long bytes)
     {
@@ -5510,6 +5531,10 @@ public sealed partial class GpuEngine : IDisposable
             int at = _weightAllocations.FindIndex(a => a.Ptr == ptr);
             if (at >= 0)
             {
+                if (_allocations.Contains(ptr))
+                {
+                    _capWeightBytes -= _weightAllocations[at].Bytes;
+                }
                 _weightAllocations.RemoveAt(at);
             }
             _openScope?.Allocs.RemoveAll(a => a.Ptr == ptr);
@@ -5706,16 +5731,44 @@ public sealed partial class GpuEngine : IDisposable
         }
     }
 
-    /// <summary>--gpu-memory caps the weights on the device, and the BF16 copies the
-    /// engine keeps of dense 4-bit matrices for prompt GEMMs are weights too: the
-    /// copies get what the cap leaves after the weights themselves.</summary>
+    /// <summary>--gpu-memory caps all the device memory the process holds, and the BF16
+    /// copies the engine keeps of dense 4-bit matrices for prompt GEMMs are a cache: the
+    /// copies get what the cap leaves beside what the process holds now and a working
+    /// reserve for what grows while the model runs (KV caches, scratch, workspaces).
+    /// Called once the weights are placed and again once the scratch is.</summary>
     private void CapDenseCache()
     {
-        if (ComputeBudget.GpuMemoryBytes is not { } cap)
+        if (DeviceBudget.Cap is not { } cap)
         {
+            if (ComputeBudget.GpuMemoryBytes is 0)
+            {
+                Check(Native.amqe_dense_cache_cap(_engine, 0), "dense cache cap");   // weights on the host: no copies either
+            }
             return;
         }
-        Check(Native.amqe_dense_cache_cap(_engine, Math.Max(0, cap - WeightBytes)), "dense cache cap");
+        long held = DeviceBudget.ProcessHeld().Bytes;
+        Check(Native.amqe_dense_cache_cap(_engine, DeviceBudget.DenseCacheCap(cap, held, DeviceBudget.WorkingReserve(cap))), "dense cache cap");
+    }
+
+    /// <summary>After a serving engine is built: logs the device memory the process holds beside the cap, and warns
+    /// when it is past the cap or the cap is past what the OS lets the process keep in video memory. Quiet on a load
+    /// without a cap, unless the process already holds more than the OS's budget for it.</summary>
+    private void ReportDeviceMemory()
+    {
+        var (held, measured, osBudget) = DeviceBudget.ProcessHeld();
+        long? cap = DeviceBudget.Cap;
+        if (cap is not null || (osBudget is { } b && held > b))
+        {
+            Console.Error.WriteLine(DeviceBudget.Report(held, measured, cap, WeightBytes, osBudget));
+        }
+        if (cap is { } c && DeviceBudget.OverCapWarning(c, held, measured, WeightBytes) is { } over)
+        {
+            Console.Error.WriteLine(over);
+        }
+        if (DeviceBudget.OsBudgetWarning(cap, osBudget) is { } warning)
+        {
+            Console.Error.WriteLine(warning);
+        }
     }
 
     /// <summary>The priority a new engine's stream gets (one below the device's highest, which is the micromodels'); null without a device.</summary>

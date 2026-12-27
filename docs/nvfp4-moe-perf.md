@@ -698,6 +698,12 @@ rest decodes into scratch. Same conditions as the spill, A16: cache on 9,165
 tok/s prefill and 165-181 decode, with `--gpu-memory 26` 9,189, cache off
 8,464; the checksum is unchanged.
 
+Changed since (2026-12-27): `--gpu-memory` caps everything the process holds,
+not the weights alone, and the cache gets what the cap leaves beside what the
+process holds and a working reserve, not "cap less the weights" (which let the
+cache fill to the cap and put scratch, KV and the runtime on top of it). See
+"Device memory under --gpu-memory" in [gpu-performance.md](gpu-performance.md).
+
 **Tests.** `DenseW4a4Tests` holds the dense mode to the host emulation at
 weight rows that are not a multiple of 128 and token counts that do not fill a
 block, with GLU, bias and residual: relative RMS under 4e-8. `Int8LinearTests`

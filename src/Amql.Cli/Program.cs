@@ -358,6 +358,11 @@ internal static partial class Program
             Console.Error.WriteLine($"error: {e.Message}");
             result = ExitUsage;
         }
+        catch (GpuMemoryCapException e)
+        {
+            Console.Error.WriteLine($"error: {e.Message}");
+            result = ExitUsage;
+        }
         catch (Exception e)
         {
             // A clean single-line error by default; the stack trace is a
@@ -3639,7 +3644,7 @@ internal static partial class Program
                               other weight fixed; new = tokenizer-change.json's new ids; one node only]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
                               [--device auto|cuda|cpu] [--threads N] [--precision f32|bf16] [--tf32] [--no-recompute] [--profile]
-                              [--gpu-memory <GB>: the most device memory training may hold]
+                              [--gpu-memory <GB>: the most device memory the process may hold, training's tensors included]
                               [--nvfp4 aware|native|off: NVFP4 weights trained against their codes through an f32 master
                               (aware, the default), held and trained as their codes alone with no f32 copy (native, AdamW
                               only), or as plain f32 (off; also --no-nvfp4-aware)]
@@ -3816,6 +3821,9 @@ internal static partial class Program
               amql-cli entail optimise <dir> [--confidence 0.5]
               amql-cli entail review <dir> [--endpoint <url> --model <name> --rounds 3]
               amql-cli entail accept <dir> --candidate <file> --rule <rule> --why "<reason>"
+              amql-cli entail expr evaluate "<expression>" [--set name=value]… | --request <file.json>
+              amql-cli entail expr check <request.json>
+                              exact integer and Boolean expressions, parsed and typed here (no model): a value, or a test on cases and whole small domains
               amql-cli bake-predicate <container-dir> --predicate "<rule>"
                               --out <patch.safetensors>
                               [--prompts <file>] [--self-probes 8] [--layers 6,9,12]
@@ -4266,18 +4274,27 @@ internal static partial class Program
             weights then the hottest experts are cached in what the
             target leaves. A head too large to cache is used a block of
             rows at a time. Logits are bit-identical to --weights f32 on
-            the CPU. --gpu-memory GB (AMQL_GPU_MEMORY_GB) caps how much
-            of the GPU the lean set fills with FP16 copies of the large
-            dense matrices; by default it takes the free memory less
-            1 GiB, and 0 keeps every weight on the host. With the GPU in
-            use, 2 GiB of the RAM target is set aside for the CUDA
-            runtime's own host memory. On the GPU engine --gpu-memory
-            caps the weights on the device: a mixture of experts' expert
-            stacks past it, or past the device's free memory less
-            AMQL_GPU_RESERVE_GB (default the larger of 2.5 GiB and an
-            eighth of the device), stay in pinned host memory and are
-            read over the bus as the router picks them (AMQL_EXPERTS=
-            device|host forces where they go).
+            the CPU. With the GPU in use, 2 GiB of the RAM target is set
+            aside for the CUDA runtime's own host memory.
+            --gpu-memory GB (AMQL_GPU_MEMORY_GB) caps all the device memory
+            the process holds, for every command (generate, bench, entail,
+            swe-bench, train, amql-server): weights, the dense BF16 cache,
+            KV caches, prompt scratch and the runtime's own. What can be
+            sized is sized to fit under it (expert stacks, the n-gram
+            table, the dense cache, a prompt's chunks, the server's KV);
+            weights that cannot fit stop the load with the cap and the
+            need named. A mixture of experts' expert stacks that do not fit
+            beside a reserve (AMQL_GPU_RESERVE_GB; default the larger of
+            2.5 GiB and an eighth of the cap or device) stay in pinned host
+            memory and are read over the bus as the router picks them
+            (AMQL_EXPERTS=device|host forces where they go). After a load
+            the process logs what it holds beside the cap. The lean set
+            fills at most the cap with FP16 copies of the large dense
+            matrices (by default the free memory less 1 GiB), and 0 keeps
+            every weight on the host. On a GPU that also drives a display,
+            leave room for the desktop: a cap past what Windows lets the
+            process keep in video memory is warned of, as past it Windows
+            pages video memory to system RAM.
             Quantised checkpoints (NVIDIA ModelOpt NVFP4 / MXFP8 / FP8,
             FP8 block scales, MXFP4) encode as stored, each weight with
             its scale tensors, and run decoded through them; the lean set

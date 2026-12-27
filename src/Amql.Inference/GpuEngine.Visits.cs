@@ -1637,8 +1637,18 @@ public sealed partial class GpuEngine
         return total;
     }
 
-    /// <summary>The device's free and total memory, in bytes.</summary>
+    /// <summary>The device's free and total memory, in bytes, as this process may use them: under a
+    /// <c>--gpu-memory</c> cap, free is what the cap leaves beside what the process holds now (no more
+    /// than the device has free) and total is no more than the cap (DeviceBudget.cs). Whatever is sized
+    /// from free memory is sized to the cap through here.</summary>
     public static (long Free, long Total) DeviceMemory()
+    {
+        var (free, total) = RawDeviceMemory();
+        return DeviceBudget.Cap is { } cap ? DeviceBudget.Apply(cap, DeviceBudget.ProcessHeld().Bytes, free, total) : (free, total);
+    }
+
+    /// <summary>The device's free and total memory as the driver reports them, whatever the cap.</summary>
+    public static (long Free, long Total) RawDeviceMemory()
     {
         Check(DepthNative.amqe_mem_info(out var free, out var total), "cudaMemGetInfo");
         return ((long)free, (long)total);

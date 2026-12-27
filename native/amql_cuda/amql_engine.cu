@@ -86,6 +86,7 @@ AMQE_EXPORT long long amqe_captures_begun(void) { return gCapturesBegun.load(); 
 
 static void dense_cache_free(Engine* e);
 static void dense_cache_yield(size_t need);
+static bool process_cap_room(size_t need, bool keepReserve);
 static void stream_marks_free(Engine* e);
 
 int gPdlWanted = 1;
@@ -137,6 +138,14 @@ AMQE_EXPORT int amqe_alloc(void** ptr, size_t bytes)
     *ptr = nullptr;
     // Decoded dense weights are a cache: they give way to anything the engine must hold.
     dense_cache_yield(bytes);
+    if (!process_cap_room(bytes, false))
+    {
+        // Past --gpu-memory (amqe_process_cap): the whole cache gives way, and if that is not
+        // enough the allocation fails as it would on a smaller device, rather than taking the
+        // process past its cap (where, under WDDM, the OS pages video memory to system RAM).
+        dense_cache_yield((size_t)-1);
+        if (!process_cap_room(bytes, false)) return ok(cudaErrorMemoryAllocation);
+    }
     if (cudaMalloc(ptr, bytes == 0 ? 16 : bytes) == cudaSuccess) return 0;
     cudaGetLastError();
     dense_cache_yield((size_t)-1);
@@ -1427,7 +1436,7 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
 // The copy is exact and the weights never change, so it is kept: a long prompt
 // decodes each dense matrix once, not once a chunk. The cache has a byte budget
 // (AMQE_DENSE_CACHE_MB, default 4096; 0 disables), no more than --gpu-memory leaves
-// after the weights (amqe_dense_cache_cap), and keeps a reserve (an eighth of the
+// beside what the process holds (amqe_dense_cache_cap, amqe_process_cap), and keeps a reserve (an eighth of the
 // device up to 2560 MB) both of the device's free memory and, under WDDM, of the
 // OS's budget for the process (amql_wddm_memory). It fills once and then holds:
 // a copy that does not fit decodes into scratch, and none is evicted to admit
@@ -1508,7 +1517,40 @@ static bool dense_device_room(size_t need)
     if (freeB < dense_reserve() + need) return false;
     size_t usage = 0, budget = 0;
     if (amql_wddm_memory(&usage, &budget) && usage + dense_reserve() + need > budget) return false;
-    return true;
+    return process_cap_room(need, true);
+}
+
+// --gpu-memory as the most device memory the process may hold (DeviceBudget.cs), and the working
+// reserve the dense cache leaves beside it for what grows while the model runs. 0: no cap.
+static std::atomic<long long> gProcessCap{0}, gProcessReserve{0};
+
+AMQE_EXPORT int amqe_process_cap(long long cap, long long reserve)
+{
+    gProcessCap = cap > 0 ? cap : 0;
+    gProcessReserve = reserve > 0 ? reserve : 0;
+    return 0;
+}
+
+// What the process holds on the current device and the OS's budget for it, as the OS counts them
+// (amql_wddm_memory). 1 where the OS does not count per process (off Windows, under TCC): the
+// managed side then estimates from the device's free memory.
+AMQE_EXPORT int amqe_process_memory(size_t* usage, size_t* budget)
+{ AMQL_BIND_DEVICE();
+    *usage = 0; *budget = 0;
+    return amql_wddm_memory(usage, budget) ? 0 : 1;
+}
+
+// Whether the process can take `need` more bytes and stay under its cap (keeping the working
+// reserve too, for the dense cache). True without a cap, and where the OS does not count the
+// process's memory: there the managed checks alone hold the cap.
+static bool process_cap_room(size_t need, bool keepReserve)
+{
+    long long cap = gProcessCap.load();
+    if (cap <= 0) return true;
+    size_t usage = 0, budget = 0;
+    if (!amql_wddm_memory(&usage, &budget)) return true;
+    size_t keep = keepReserve ? (size_t)gProcessReserve.load() : 0;
+    return usage + keep + need <= (size_t)cap;
 }
 
 // Whether the entry fits the budget with the device keeping its reserve. Nothing is evicted

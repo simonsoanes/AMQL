@@ -182,7 +182,7 @@ public sealed partial class GpuEngine
         var (free, total) = DeviceMemory();
         if (unified)
         {
-            free = Math.Max(free, HostMemory().Available);
+            free = DeviceMemoryAvailable();   // the host's available memory, still under a --gpu-memory cap
         }
         // --gpu-memory caps every weight on the device, the expert stacks placed before it included.
         bool underCap = ComputeBudget.GpuMemoryBytes is not { } cap || WeightBytes + bytes <= cap;
@@ -384,8 +384,12 @@ public sealed partial class GpuEngine
     /// measure there, as it is for placing the n-gram table.</summary>
     public static long DeviceMemoryAvailable()
     {
-        long free = DeviceMemory().Free;
-        return NgramNative.amqe_device_integrated() != 0 ? Math.Max(free, HostMemory().Available) : free;
+        long free = RawDeviceMemory().Free;
+        if (NgramNative.amqe_device_integrated() != 0)
+        {
+            free = Math.Max(free, HostMemory().Available);
+        }
+        return DeviceBudget.Cap is { } cap ? DeviceBudget.Headroom(cap, DeviceBudget.ProcessHeld().Bytes, free) : free;
     }
 
     /// <summary>Whether device memory is the host's (unified memory).</summary>
