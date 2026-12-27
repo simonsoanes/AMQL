@@ -37,7 +37,7 @@ internal static partial class Program
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
     //   [--anchors N] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--eval-every 250000] [--save-every 1000]
-    //   [--buffer-gb 4] [--train-memory-gb 5] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
+    //   [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
     //   (the global --gpu-memory caps the process: the model, the trainer and the steps together)
     private static int DrafterTrain(string[] args)
     {
@@ -57,7 +57,7 @@ internal static partial class Program
         long tokens = (long)DoubleOption(args, "--tokens", 5e6);
         double greedyShare = DoubleOption(args, "--greedy-share", 0.25);
         int maxTokens = IntOption(args, "--max-tokens", 768), maxPositions = IntOption(args, "--max-positions", 4096), heldCount = IntOption(args, "--held", 32);
-        double trainGb = DoubleOption(args, "--train-memory-gb", 5), headroomGb = DoubleOption(args, "--headroom-gb", 1.5);
+        double trainGb = DoubleOption(args, "--train-memory-gb", 8), headroomGb = DoubleOption(args, "--headroom-gb", 1.5);
         var rng = new Random(IntOption(args, "--seed", 1));
         Directory.CreateDirectory(outDir);
         void Log(string line)
@@ -107,6 +107,7 @@ internal static partial class Program
         var kvFormat = KvRound.Parse(GpuEngine.BlockKvFormatFor(plan, policy.HeadDim));
         var gpu = CudaBackend.TryCreate(out string? why) ?? throw new CliException($"drafter train runs on the GPU ({why})");
         using var _g = gpu;
+        gpu.CapBytes = ComputeBudget.GpuMemoryBytes is > 0 and var cap ? cap : null;
         BlockDrafterTrainer trainer;
         {
             var head = store.ResolveWidened(output.Projection).Values.AsSpan(0, checked(vocab * hidden)).ToArray();
@@ -122,20 +123,25 @@ internal static partial class Program
         }
         long trainerBytes = gpu.AllocatedBytes;
 
-        // The engine, keeping room for the steps beside it (its working reserve plus the training's).
-        double reserveGb = DeviceBudget.Cap is { } capNow ? DeviceBudget.WorkingReserve(capNow) / (double)(1L << 30) : 2;
-        Environment.SetEnvironmentVariable("AMQL_GPU_RESERVE_GB", (reserveGb + trainGb).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        // The engine, keeping room for the steps beside it: the reserve it is told of keeps expert stacks and the dense
+        // BF16 cache from filling what the cap leaves, and its own working reserve (long prefills' scratch) is kept
+        // apart from what the steps may use.
+        long reserve = DeviceBudget.Cap is { } capNow ? DeviceBudget.WorkingReserve(capNow) : 2L << 30;
+        Environment.SetEnvironmentVariable("AMQL_GPU_RESERVE_GB", ((reserve + trainGb * (1L << 30)) / (double)(1L << 30)).ToString(System.Globalization.CultureInfo.InvariantCulture));
         var (session, engine, _) = DistilEngine(store, container, args);
         using var _s = session;
         var memory = BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, maxPositions + policy.Block,
             output.LogitSoftcapping is not null, bf16Head: true);
-        long free = GpuEngine.DeviceMemory().Free - (long)(headroomGb * (1L << 30));
+        long free = GpuEngine.DeviceMemory().Free - reserve - (long)(headroomGb * (1L << 30));
         // The plan's fixed part is held already (the trainer); what is free pays for the step.
         long stepBudget = free + memory.FixedBytes;
         int fit = memory.AnchorsWithin(stepBudget, maxPositions);
         int anchors = OptionValue(args, "--anchors") is not null ? Math.Min(IntOption(args, "--anchors", 128), fit) : Math.Min(fit, 512);
-        Log($"memory:     trainer holds {trainerBytes / 1e9:F2} GB (plan {memory.FixedBytes / 1e9:F2}), engine loaded; {free / 1e9:F2} GB free past {headroomGb} GB headroom: " +
+        Log($"memory:     trainer holds {trainerBytes / 1e9:F2} GB (plan {memory.FixedBytes / 1e9:F2}), engine loaded; {free / 1e9:F2} GB free past its {reserve / 1e9:F2} GB working reserve and {headroomGb} GB headroom: " +
             $"{fit} anchors a step fit in sequences of {maxPositions}, {anchors} taken ({memory.PerAnchorBytes / 1e6:F0} MB an anchor)");
+        // The trainer's backend keeps freed blocks cached and knows nothing of the engine beside it: its share is what
+        // it holds and the steps' budget, and it hands its cache back before the engine makes a sequence.
+        gpu.CapBytes = gpu.AllocatedBytes + Math.Max(0, free);
         if (anchors < 8)
         {
             throw new CliException($"only {fit} anchors a step fit beside the model; free device memory, lower --max-positions or raise --gpu-memory");
@@ -180,6 +186,7 @@ internal static partial class Program
         long greedyTokens = 0, textTokens = 0, skipped = 0;
         BlockSequence? Produce(Random r)
         {
+            gpu.Trim();
             while (sampler.Next() is { } record)
             {
                 var messages = Conversation(record, skips);
