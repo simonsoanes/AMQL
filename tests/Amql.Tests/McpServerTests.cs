@@ -211,6 +211,23 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.Host>
     }
 
     [Fact]
+    public async Task An_expression_is_computed_by_the_server_and_a_wrong_one_says_how()
+    {
+        var value = await Json("evaluate_expression", new { body = new { expression = "(price * qty) // 100 if qty >= 10 else price * qty", inputs = new { price = 1250, qty = 12 } } });
+        Assert.Equal(150, (long)value["value"]!);
+        // An expression that is wrong is an answer the model reads, not a failed call.
+        var wrong = await Json("evaluate_expression", new { body = new { expression = "late + 1", inputs = new { late = true } } });
+        Assert.False((bool)wrong["ok"]!);
+        Assert.Contains("write int(late)", (string?)wrong["error"]!["message"]);
+
+        var input = new[] { new { name = "a", type = "int", min = 0, max = 9 }, new { name = "b", type = "int", min = 0, max = 9 } };
+        var check = await Json("check_expression", new { body = new { expression = "max(a, b)", inputs = input, equals = "a if a > b else b" } });
+        Assert.True((bool)check["passed"]!);
+        Assert.Equal(100, (int)check["exhaustive"]!["tuples"]!);
+        await Refused("nothing to check", "check_expression", new { body = new { expression = "1 + 1" } });
+    }
+
+    [Fact]
     public async Task A_refusal_is_the_routes_own()
     {
         await Refused("HTTP 404", "get_model", new { id = "nobody" });

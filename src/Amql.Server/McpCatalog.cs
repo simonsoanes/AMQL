@@ -63,6 +63,7 @@ internal static partial class McpCatalog
         ["micromodels"] = "micromodels: create, train, predict, observe, versions",
         ["voices"] = "the voices speech uses",
         ["cluster"] = "distributed models, cluster keys and memberships",
+        ["compute"] = "exact arithmetic and logic: an expression evaluated or tested by the server, with no model",
         ["system"] = "health, status, host, version, update, peers, backup",
         ["internal"] = "what one server asks of another (prompt state and versions sent by a peer)",
         ["other"] = "routes with no description yet",
@@ -285,6 +286,43 @@ internal static partial class McpCatalog
         new("adapters", "POST", "/amql/author-runs/{name}/stop", "stop_author_run", "Stop an authoring run; a POST to it later resumes from its record.") { Destructive = true },
         new("adapters", "POST", "/amql/author-runs/{name}/export", "export_author_run", "Re-verify a qualified run and export its program (and adapter) to a new folder of the run's. Loads and registers nothing."),
         new("adapters", "DELETE", "/amql/author-runs/{name}", "delete_author_run", "Delete an authoring run and its files.") { Destructive = true },
+
+        // ── compute ──
+        new("compute", "POST", "/amql/expressions/evaluate", "evaluate_expression",
+            "Compute an exact result instead of working it out in your head: arithmetic, counting, comparing, any whole-number or true/false logic (no dates, no fractions). " +
+            "Write one Python-style expression; the server parses and evaluates it exactly (64-bit integers; an overflow or a division by zero is reported, never wrapped). " +
+            "Operators: + - * // % (// rounds down), == != < <= > >=, and or not, min(…) max(…) abs(x), int(flag) bool(n), `x if cond else y`. Ints and bools do not mix: use int(flag) to count. " +
+            "Example: {\"expression\": \"(price * qty) // 100 if qty >= 10 else price * qty\", \"inputs\": {\"price\": 1250, \"qty\": 12}} answers {\"ok\": true, \"type\": \"int\", \"value\": 150, …}. " +
+            "\"ok\": false carries an error with a message and a position: correct the expression and call again.")
+        {
+            BodyRequired = true, ReadOnly = true,
+            Body =
+            [
+                "expression!:string One expression, alone: no assignment, no code fence",
+                "inputs:object The names the expression uses and their values: whole numbers, true or false, e.g. {\"a\": 7, \"late\": false}",
+                "definitions:array Named expressions this one may call, each able to call those before it: [{\"name\": \"clamp\", \"inputs\": [{\"name\": \"x\", \"type\": \"int\"}], \"expression\": \"max(0, min(9, x))\"}]",
+            ],
+        },
+        new("compute", "POST", "/amql/expressions/check", "check_expression",
+            "Test a rule you wrote before relying on it: the server evaluates your expression on the cases you give, and on EVERY combination of the inputs when their ranges are small (up to 100,000 combinations), " +
+            "and answers passed, or the first inputs on which it is wrong with what it gave and what was expected. Same expression language as evaluate_expression. " +
+            "Example: {\"expression\": \"max(0, min(9, a + b - c))\", \"inputs\": [{\"name\": \"a\", \"type\": \"int\", \"min\": 0, \"max\": 9}, {\"name\": \"b\", \"type\": \"int\", \"min\": 0, \"max\": 9}, {\"name\": \"c\", \"type\": \"int\", \"min\": 0, \"max\": 9}], " +
+            "\"cases\": [{\"inputs\": {\"a\": 2, \"b\": 3, \"c\": 9}, \"expected\": 0}], \"exhaustive\": true} answers {\"passed\": true, \"exhaustive\": {\"tuples\": 1000, \"min\": 0, \"max\": 9, …}}. " +
+            "It tests the expression against what you say is expected: it cannot tell whether your cases are right.")
+        {
+            BodyRequired = true, ReadOnly = true,
+            Body =
+            [
+                "expression!:string One expression, alone: no assignment, no code fence",
+                "inputs:array Each input: {\"name\", \"type\": \"int\" or \"bool\", \"min\", \"max\"}; min and max are needed on every int for all combinations to be tried",
+                "output:int|bool The type the result must have",
+                "cases:array Examples: [{\"inputs\": {\"a\": 1, \"b\": 2}, \"expected\": 3}]",
+                "exhaustive:bool Try every combination of the inputs: reports any that cannot be evaluated, and the range of results (min and max, or how often true)",
+                "equals:string A second, plainer expression over the same inputs that the first must equal on every combination; \"True\" asks that a condition always holds",
+                "table:array Instead of equals: the expected value for every combination in order, the last input changing fastest",
+                "definitions:array Named expressions this one may call, each with its own inputs and, if wanted, cases that are checked first: [{\"name\", \"inputs\", \"expression\", \"cases\"}]",
+            ],
+        },
 
         // ── containers ──
         new("containers", "GET", "/amql/containers", "list_containers", "The model store: its containers, their versions, and uploads in progress."),

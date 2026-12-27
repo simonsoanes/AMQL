@@ -127,4 +127,7 @@ that interface; nothing is invented.
 
 - Natural language: the program reads only its frame. Whether a model ever calls it is self-train's job.
 - Contracts beyond small finite domains (4 inputs, 100,000 tuples), recursion, state across turns.
+- Computing a value for a model that asks: that is [checked expressions](server.md#checked-expressions)
+  (`/amql/expressions`), a wider expression language (64-bit integers, `* // %`, named inputs) that is evaluated
+  and tested by the server and never becomes a program.
 - Search can be slow at the top of its budget: the threshold goal needs about 70,000 candidates (13 s).

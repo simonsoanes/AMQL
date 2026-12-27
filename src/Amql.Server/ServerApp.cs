@@ -368,6 +368,7 @@ public static partial class ServerApp
         VersionRoutes.Map(app, settings);
         TrainingRoutes.Map(app, models, settings);
         PipelineRoutes.Map(app, settings);
+        ExpressionRoutes.Map(app);
         MapMicroModels(app, models, settings);
 
         // The machine itself, for a monitor on another one: CPU, memory, GPUs, the store's disk.
