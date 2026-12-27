@@ -115,7 +115,13 @@ internal sealed class BatchPace
         }
         if (c.DraftedSeen < Learn)
         {
-            Array.Fill(ask, true);
+            // A rejected proposal can fall back to a plain step without ever
+            // timing a verify. Do not keep paying for it throughout warm-up.
+            for (int i = 0; i < n; i++)
+            {
+                var reply = replies[i];
+                ask[i] = reply.Asked < Trial || reply.Kept > 0 || reply.Again();
+            }
             return ask;
         }
         if (c.PlainSeen < Learn || c.Line(n) is not { } line)

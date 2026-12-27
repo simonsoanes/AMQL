@@ -446,6 +446,33 @@ public sealed class BatchedDraftingTests(ServerClusterTests.ChatModel chat, ITes
     }
 
     [Fact]
+    public void Empty_trials_back_off_even_without_a_timed_verify()
+    {
+        var pace = new BatchPace();
+        var replies = new[] { new BatchPace.Reply(), new BatchPace.Reply() };
+        for (int i = 0; i < BatchPace.Trial; i++)
+        {
+            Assert.All(pace.Ask(replies), a => Assert.True(a));
+            replies[0].Drafted(0, 0, 0);
+            replies[1].Drafted(2, 2, 2);
+        }
+        Assert.Equal(new[] { false, true }, pace.Ask(replies));
+        Assert.Contains(true, Enumerable.Range(0, 150).Select(_ => pace.Ask(replies)[0]));
+    }
+
+    [Fact]
+    public void Block_trials_fit_remaining_rows_and_rotate()
+    {
+        var replies = Enumerable.Range(0, 6).Select(_ => new BatchPace.Reply()).ToList();
+        IReadOnlyList<int[]>[] copies = [[[1, 2]], [], [], [], [], []];
+        var wanted = new BatchPace().Ask(replies);
+        Assert.Equal(1, Assert.Single(BatchScheduler.BlockCandidates(replies, wanted, copies, 2)));
+        replies[1].Drafted(1, 1, 1);
+        Assert.Equal(2, Assert.Single(BatchScheduler.BlockCandidates(replies, wanted, copies, 2)));
+        Assert.Empty(BatchScheduler.BlockCandidates(replies, wanted, copies, 1));
+    }
+
+    [Fact]
     public void A_reply_whose_drafts_hold_drafts_beside_one_whose_do_not()
     {
         var mixed = Paced(20, 12, 2.0, 4, [0.95, 0.3]);
@@ -520,7 +547,6 @@ public sealed class BatchedDraftingTests(ServerClusterTests.ChatModel chat, ITes
         string path = Path.Combine(dir.Path, "lm");
         GenerateMtp.Transform(chat.Lm, path, Array.Empty<int>());
         Attach.BlockDrafterFromMtp(path, new BlockFromMtpOptions { Layers = 1, TargetLayers = [0], Block = 4, Window = 32, TopK = 4, MaskToken = 0 });
-        ModelSettings.Change(path, [KeyValuePair.Create("draft_together", (JsonNode?)"all")]);   // on automatic a block drafter leaves them to copying
         BatchScheduler.CopyDraftKey = 2;
 
         BatchScheduler.DraftsSet = 0;

@@ -2600,8 +2600,9 @@ then the makers' `generation_config.json`; then the server's flags. For what is 
 
 **Drafting.** One drafter is loaded at a time (`drafter`: `auto`, `block`, `mtp`, `none`). `draft_alone` and
 `draft_together` say what helps a reply running alone and replies running together: `auto`, `all` (drafter and copying),
-`drafter`, `copy`, `off`. No choice changes what a reply says. On `auto` a reply alone has both; replies together have copying
-only with a block drafter, and both with any other ([why](batched-speculation.md#drafting-together-with-a-block-drafter-2026-12-23)).
+`drafter`, `copy`, `off`. On `auto`, both copying and the available drafter are eligible for single and concurrent replies.
+For concurrent block drafting the scheduler times verification and backs off when drafts do not pay.
+Use `draft_together: "copy"` to keep concurrent replies on the previous block-drafter policy.
 `AMQL_BATCH_SPEC=0` turns drafting together off where the model is on `auto`.
 
 **Reading prompts.** `prompt_precision` says how a prompt's chunks of 1,024 rows or more go through the weights of an NVFP4

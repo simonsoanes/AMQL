@@ -343,7 +343,7 @@ internal sealed partial class BatchScheduler
         int n = active.Count;
         var together = active.Select(j => j.Together ??= new BatchPace.Reply()).ToList();
         var wanted = _batchPace.Ask(together);
-        var ask = Enumerable.Range(0, n).Where(i => wanted[i] && copies[i].Count == 0).ToList();
+        var ask = BlockCandidates(together, wanted, copies, room);
         var chances = new float[n][];
         for (int i = 0; i < n; i++)
         {
@@ -388,6 +388,18 @@ internal sealed partial class BatchScheduler
             together[i].Drafted(0, 0, 0);   // the drafter's time brought nothing
         }
         return false;
+    }
+
+    // A verify needs at least one free row per draft source. Reserve one for
+    // each available copy, then rotate trials among the least tried replies.
+    internal static List<int> BlockCandidates(IReadOnlyList<BatchPace.Reply> replies, bool[] wanted,
+        IReadOnlyList<int[]>[] copies, int room)
+    {
+        int slots = room - copies.Count(c => c.Count > 0 && c[0].Length > 0);
+        return Enumerable.Range(0, wanted.Length)
+            .Where(i => wanted[i] && copies[i].Count == 0)
+            .OrderBy(i => replies[i].Asked)
+            .Take(slots).ToList();
     }
 
     // What a copy draft's token is taken to be worth beside a drafter's: about seven in ten were kept on live servers,

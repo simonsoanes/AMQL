@@ -219,6 +219,51 @@ is what the server runs, gains 4-5% at both lengths. A reply too short to repay 
 is the case `AMQL_DRAFT_GRAPHS=0` is for; why the two-draft run pays more than the one- and
 three-draft runs was not found.
 
+## Mixed workloads after scheduler deployment (2026-12-27)
+
+Both builds used `draft_together=all` for Qwen4-35B-A3B NVFP4 GPTQ on each Spark.
+The [48 batch measurements](../benchmarks/qwen4-spark-mixed-4663157b.csv) include one warm-up
+per concurrency level, node and build. The table excludes those warm-ups. Values are median
+aggregate completion tokens per second over the whole batch, including prompt processing.
+
+| Node | Concurrent requests | f75634b0 | 4663157b | Change |
+|---|---:|---:|---:|---:|
+| DGX-01 | 2 | 92.3 | 91.1 | −1.3% |
+| DGX-02 | 2 | 88.3 | 90.2 | +2.2% |
+| DGX-01 | 4 | 132.9 | 134.4 | +1.1% |
+| DGX-02 | 4 | 133.1 | 134.5 | +1.1% |
+
+Each digit in the case identifies a concurrent chat prompt, temperature 0, seed 42, 192 tokens each.
+Peer reply sharing was temporarily disabled. Run order was 02, 0123, 02, 0123, 03, 12, 02, 0123, 03, 12, 0123, 02.
+
+0. Write a Python date parser with unit tests.
+1. Write a Python CSV parser with tests.
+2. Tell a story about a lighthouse keeper.
+3. Explain the physics of clouds.
+
+The non-copy counters are server deltas across each batch, including any single-reply tail.
+Hashes cover JSON-encoded message content in prompt order. Text varied within and across
+builds. Rate ranges overlap, so these measurements do not establish a consistent speedup.
+
+## Concurrent Qwen4 checks on the Sparks (2026-12-27)
+
+Live build `f75634b0`, Qwen4-35B-A3B NVFP4 GPTQ, normal adapters, peer reply sharing
+temporarily disabled to keep each batch on one node. Rates are aggregate completion tokens
+divided by wall time, including prompt handling. These numbers compare the live settings,
+before the scheduler changes in this tree.
+
+| Two simultaneous JSON replies, median of three | Previous auto | draft_together=all |
+|---|---:|---:|
+| DGX-01 | 92.5 tok/s | 169.0 tok/s |
+| DGX-02 | 94.1 tok/s | 163.2 tok/s |
+
+Each request used temperature 0, seed 42 and a 256-token limit. One requested consecutive
+item IDs and double prices, the other sequential product SKUs and matching prices. Content
+hashes matched across modes and nodes. Each drafted pair kept 378 of 384 non-copy drafts.
+Two 192-token code replies gave smaller gains. Mixed code and prose sometimes slowed down,
+and four concurrent mixed replies were close to baseline. Those replies varied even across
+baseline repeats, so use the controlled GPU tests for exact parity.
+
 ## Drafting together with a block drafter (2026-12-23)
 
 What kept replies that ran together from drafting with a [block drafter](block-drafter.md), and what made it slow:
@@ -237,9 +282,12 @@ What kept replies that ran together from drafting with a [block drafter](block-d
 
 The verify's rows (8 at most, for the reason above) go to the likeliest drafts of any reply.
 
-**On automatic, replies together use copies only** where the drafter is a block drafter: the measurements below found no
-gain worth having. The model's `draft_together` setting ([server.md](server.md#settings-a-model-carries)) asks for the
-drafter (`all`, `drafter`), and then **whether to draft is measured** (`BatchPace`). For each number of replies the server
+**Automatic now tries block drafting alongside copies.** The earlier measurements below used copies alone by default.
+The model's `draft_together` setting ([server.md](server.md#settings-a-model-carries)) also allows explicit
+`all`, `drafter`, `copy` and `off` modes. In modes using a block drafter, **whether to draft is measured** (`BatchPace`).
+During warm-up, four attempts without an accepted draft trigger backoff even when no verify was timed.
+Each copy gets priority for one available draft slot. Only as many other replies as can fit are asked,
+starting with those tried least often. A full eight-reply batch still steps normally. For each number of replies the server
 times plain steps, verifies by their rows and what a drafted step takes besides; for each reply, what its own drafts bring.
 A step asks only for the replies whose drafts make it 8% faster than a plain one, tries the others again now and then
 (after 128 steps, then twice as long each time), and scales the drafter's chances by how that reply's drafts have held.

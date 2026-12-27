@@ -3012,9 +3012,8 @@ internal sealed partial class BatchScheduler : IDisposable
     private int Drafts => _g.Settings.Whole("max_drafts") ?? DraftsSet ?? _engine.DraftsThatPay;
 
     /// <summary>What may draft for a reply running alone, or for replies running together, as the model's settings say
-    /// (<c>draft_alone</c>, <c>draft_together</c>): the engine's drafter, and copies from the conversation. On automatic a
-    /// block drafter leaves replies together to copying: on an RTX 5090 and a DGX Spark plain steps were as fast or
-    /// faster (docs/batched-speculation.md).</summary>
+    /// (<c>draft_alone</c>, <c>draft_together</c>): the engine's drafter, and copies from the conversation.
+    /// BatchPace decides which concurrent replies are worth block drafting.</summary>
     private (bool Drafter, bool Copies) MayDraft(bool together)
     {
         string mode = _g.Settings.Choice(together ? "draft_together" : "draft_alone") ?? "auto";
@@ -3022,7 +3021,7 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             return (false, false);
         }
-        bool drafter = mode is "all" or "drafter" || mode == "auto" && !(together && _engine.DraftsInBlocks);
+        bool drafter = mode is "all" or "drafter" or "auto";
         return (drafter && Drafts > 0 && _engine.HasDrafter, mode is not ("drafter" or "off") && CopyKey > 0 && _engine.CanVerify && !_engine.IsDistributed);
     }
 

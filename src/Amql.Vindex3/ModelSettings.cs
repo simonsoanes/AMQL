@@ -185,8 +185,8 @@ public sealed class ModelSettings
             "the conversation, which suits code edits and quotes.",
             SettingKind.Choice, "drafter and copying") { Choices = Modes },
         new("draft_together", Drafting, "Several replies at once",
-            "How replies are sped up while they run together. Automatic uses copying with a block drafter, and the drafter too with any " +
-            "other. With a block drafter, asking for the drafter times it against plain steps and uses it where it is the faster.",
+            "Automatic uses copying and the available drafter. The server times block drafting against plain steps and " +
+            "backs off for replies where it does not help.",
             SettingKind.Choice, "automatic") { Choices = Modes },
         new("max_drafts", Drafting, "Most drafts a step",
             "The most tokens the drafter guesses at once. More is faster on predictable text and slower on the rest.",
