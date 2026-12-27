@@ -690,6 +690,20 @@ public sealed class SegmentFile : IDisposable
         }
     }
 
+    /// <summary>As <see cref="ReadInto"/>, into native memory.</summary>
+    public unsafe void ReadMapped(string name, long offset, IntPtr destination, int count)
+    {
+        var tensor = GetTensor(name);
+        if (offset < 0 || count < 0 || offset + count > tensor.Len)
+        {
+            throw new ContainerException(
+                $"segment '{Path}': range [{offset}, {offset + count}) is outside '{name}' ({tensor.Len} bytes)");
+        }
+        var accessor = Accessor;
+        accessor.SafeMemoryMappedViewHandle.ReadSpan(
+            checked((ulong)(accessor.PointerOffset + PayloadStart + tensor.Offset + offset)), new Span<byte>((void*)destination, count));
+    }
+
     public byte[] ReadBytes(string name, long offset, int count, SegmentRead read = SegmentRead.Repeated)
     {
         var tensor = GetTensor(name);

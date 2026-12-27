@@ -38,9 +38,11 @@ docs before clearing `obj/`).
   engine (`GpuEngine.StreamResidual.cs`, `amql_streams.cu`; 11 GPU tests: prompts,
   steps, batches, marks, reset). The real checkpoint has never been run. To do:
   tokenizer (tekken), chat template, thinking and tool calls, vision tower, MTP; a
-  first real run on a 128 GB machine (expert rows about 45 GB, no host offload on
-  this path, so not on the 5090); device tests for softmax layers without an indexer
-  and for BF16 / f32 latent experts. The reference is a NumPy reading of the vendor
+  first real run (experts past the device now go to host memory, then stay in the
+  container, 2026-12-27, tiny model only, so the 5090 should load it; speed and the
+  estimate in the doc unmeasured); a device cache of often-picked experts, since every
+  token copies its experts again; the unified-memory placement on a DGX; device tests
+  for softmax layers without an indexer and for BF16 / f32 latent experts. The reference is a NumPy reading of the vendor
   source, not vendor code.
 - [ ] **Nvidia Dory 2: serving features.** The model runs (2026-12-27): tiny model
   and the real 4B checkpoint, CPU and GPU, 23 tests; on the 5090 under a 14 GiB cap

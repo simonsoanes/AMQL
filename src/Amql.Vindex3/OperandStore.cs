@@ -442,6 +442,16 @@ public sealed class OperandStore : IDisposable
         return segment.ReadBytes(tensorName, offset, count, read);
     }
 
+    /// <summary>A reader of a tensor's stored payload that will be asked again and again while the
+    /// store is open: <c>(offset, destination, count)</c> copies those bytes out of the memory map, so
+    /// the page cache serves what was read before. Safe from several threads at once. The map is made
+    /// by the first read.</summary>
+    public Action<long, IntPtr, int> MappedReader(string objectId, string tensorName)
+    {
+        var (_, segment, _) = Locate(objectId, tensorName);
+        return (offset, destination, count) => segment.ReadMapped(tensorName, offset, destination, count);
+    }
+
     /// <summary>Whether large reads of the operand's segment go through the
     /// storage engine (<see cref="SegmentIo"/>), so a GPU destination can be
     /// filled from the drive without a managed copy.</summary>

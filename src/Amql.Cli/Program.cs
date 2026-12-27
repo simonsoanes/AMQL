@@ -4287,7 +4287,10 @@ internal static partial class Program
             beside a reserve (AMQL_GPU_RESERVE_GB; default the larger of
             2.5 GiB and an eighth of the cap or device) stay in pinned host
             memory and are read over the bus as the router picks them
-            (AMQL_EXPERTS=device|host forces where they go). After a load
+            (AMQL_EXPERTS=device|host forces where they go); experts stored
+            as one tensor in the device's own form are read from the
+            container when the host is short too (=disk forces it).
+            After a load
             the process logs what it holds beside the cap. The lean set
             fills at most the cap with FP16 copies of the large dense
             matrices (by default the free memory less 1 GiB), and 0 keeps

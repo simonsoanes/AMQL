@@ -647,6 +647,7 @@ public sealed partial class GpuEngine
         vd.Logits = Alloc((long)vd.Vocab * 4);
         Check(Native.amqe_host_alloc(out vd.HostLogits, (nuint)((long)vd.Vocab * 4)), "host alloc");
         _visits = vd;
+        PlaceExpertStacks();   // the experts that need not be on the device, now everything else is (GpuEngine.HostExperts.cs)
     }
 
     /// <summary>A chunk's scratch for <paramref name="rows"/> rows, with its own
@@ -1526,7 +1527,7 @@ public sealed partial class GpuEngine
         DepthRoom(seq, seq.Position + 1L);
         DepthTokens([token], seq.Position);
         PrepareDepthSteer(seq);   // before a capture or a replay: the graph reads the response table as it stands
-        if (!UseGraphs || AttentionTap is not null || ResidualTap is not null || MixerInputTap is not null || _gramLayer >= 0)
+        if (!UseGraphs || AttentionTap is not null || ResidualTap is not null || MixerInputTap is not null || _gramLayer >= 0 || ReadsExpertsFromDisk)
         {
             DepthRecord(s, 1, every: false, seq.Position);
         }

@@ -158,6 +158,28 @@ How it holds now (`src/Amql.Inference/DeviceBudget.cs`):
   that budget: a 26 GiB cap beside 5 GiB of desktop on a 32 GiB card leaves next to nothing).
 - `--gpu-memory 0` is not a budget: it keeps every weight on the host, as before.
 
+### Expert stacks that do not fit
+
+A layer's routed experts are the one large weight a pass reads only in part, so they are placed last, stack by
+stack (`GpuEngine.HostExperts.cs`):
+
+1. **On the device** while the stack fits beside `AMQL_GPU_RESERVE_GB` (default the larger of 2.5 GiB and an eighth
+   of the device or cap) and the staging below.
+2. **In pinned host memory** while the host keeps the larger of 8 GiB and an eighth of its memory free. A short pass
+   (a decode step) gathers its picked experts into a staging buffer on the device, inside the captured step; a pass
+   that picks at least as many experts as the layer has copies the stack there whole.
+3. **In the container** (`GpuEngine.DiskExperts.cs`), for experts stored as one tensor in the form the device takes:
+   the latent experts of a multi-stream residual, as MXFP4, BF16 or f32. Each pass reads back which experts were
+   picked and copies them out of the container's memory map, through a pinned buffer of up to 64 MB, to the staging.
+   The page cache keeps what was read lately. The read-back means no captured step, and a batch steps its sequences
+   in turn. Experts stored one tensor each have no such form: past the host's room they go on the device, as before.
+
+On a unified-memory device host memory is the device's, so such a stack goes on the device or stays in the container.
+`AMQL_EXPERTS=device|host|disk` forces a place; the load prints what went where, and `expert_memory` in
+`GET /v1/models/{id}` reports it. No place changes a bit of the logits (`LatentExpertPlacementGpuTests`,
+`Fp4EngineTests.Expert_Stacks_In_Host_Memory_Change_No_Bit`). Weights cannot be swapped in place while a stack is off
+the device.
+
 
 ```bash
 amql-cli bench <container> --prompt-tokens 32 --steps 256 --repeat 3

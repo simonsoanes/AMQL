@@ -1138,7 +1138,8 @@ takes its place at once. Up to 64 requests per model are accepted; past 8 they w
   `GET /v1/models/{id}` reports the counts under `speculative_steps`. See [GPU inference performance](gpu-performance.md#speculative-decoding).
   A [distributed model](#clusters) speculates the same way, its drafter on the coordinator.
 - **Expert memory.** For a mixture of experts on a GPU, `GET /v1/models/{id}` reports `expert_memory`:
-  `device_stacks` and `host_stacks` with their bytes, `mapping` (whether the engine asks for mapped blocks;
+  `device_stacks`, `host_stacks` (pinned host memory) and `disk_stacks` (read from the container each pass)
+  with their bytes, `mapping` (whether the engine asks for mapped blocks;
   `AMQL_EXPERT_VMM=0` turns it off), and `mapped_allocations` and `mapped_bytes`, what is in mapped 16 MiB
   blocks that a new generation of the weights shares. `mapping` true with nothing mapped means the driver
   refused and the stacks are ordinary buffers.

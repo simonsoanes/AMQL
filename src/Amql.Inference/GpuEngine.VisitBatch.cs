@@ -101,9 +101,9 @@ public sealed partial class GpuEngine
     }
 
     /// <summary>Whether a step's launches run without the host waiting inside it: nothing read back
-    /// or uploaded between them (no exit test, tap, calibration or response table).</summary>
+    /// or uploaded between them (no exit test, tap, calibration, response table or experts read from the container).</summary>
     private bool VisitStepsPlain => !LoopExits && AttentionTap is null && ResidualTap is null && MixerInputTap is null &&
-        _gramLayer < 0 && !(_steering is not null && _steerTable != IntPtr.Zero);
+        _gramLayer < 0 && !ReadsExpertsFromDisk && !(_steering is not null && _steerTable != IntPtr.Zero);
 
     /// <summary>Whether a step's launches can be queued behind another sequence's without the host
     /// waiting in between: one captured graph a sequence, nothing read back or uploaded inside it.</summary>

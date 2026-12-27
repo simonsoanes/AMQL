@@ -234,6 +234,7 @@ public sealed partial class GpuEngine : IDisposable
                 _resWidth = plan.ResidualWidth;   // what a residual tap copies
                 _layers = [];
                 _embed = _head = null!;   // the visit path's own (VisitDevice)
+                _pendingStacks = shard is null ? new() : null;   // latent experts are placed last
                 BuildVisitDevice(plan, weights);
                 FinishDeferredReads();
                 _recordingWeights = false;

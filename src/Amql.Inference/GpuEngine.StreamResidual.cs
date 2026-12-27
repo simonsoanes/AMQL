@@ -72,7 +72,7 @@ public sealed partial class GpuEngine
         public DepthMat Router, LatentDown, LatentUp;
         public IntPtr SelectionBias;
         public StreamNorm LatentNorm;
-        public DepthExperts ExpertUp, ExpertDown;
+        public ExpertBank? ExpertUp, ExpertDown;   // on the device, in host memory or on disk
     }
 
     private sealed class StreamScratch
@@ -263,18 +263,21 @@ public sealed partial class GpuEngine
             S.LatentDown = DepthMatrix(weights, ex.LatentDown, ex.LatentSize, d);
             S.LatentUp = DepthMatrix(weights, ex.LatentUp, d, ex.LatentSize);
             S.LatentNorm = StreamNormOf(weights, ex.LatentNorm);
-            S.ExpertUp = LatentExpertStack(weights, ex.Up, ex.NumExperts, ex.IntermediateSize, ex.LatentSize);
-            S.ExpertDown = LatentExpertStack(weights, ex.Down, ex.NumExperts, ex.LatentSize, ex.IntermediateSize);
+            S.ExpertUp = LatentExpertStack(weights, ex.Up, true, ex.NumExperts, ex.IntermediateSize, ex.LatentSize);
+            S.ExpertDown = LatentExpertStack(weights, ex.Down, false, ex.NumExperts, ex.LatentSize, ex.IntermediateSize);
         }
         return L;
     }
 
-    /// <summary>A stack of ungated experts as stored: MXFP4 (FP4 elements, an E8M0 exponent per 32) or plain.</summary>
-    private DepthExperts LatentExpertStack(WeightLoader weights, PackedOperand operand, int experts, int rows, int cols)
+    /// <summary>A stack of ungated experts as stored: MXFP4 (FP4 elements, an E8M0 exponent per 32) or plain;
+    /// placed once every other weight is (GpuEngine.HostExperts.cs).</summary>
+    private ExpertBank LatentExpertStack(WeightLoader weights, PackedOperand operand, bool up, int experts, int rows, int cols)
     {
         var store = weights.Store;
         var e = operand.Elements;
         var dtype = store.DtypeOf(e.ObjectId, e.TensorName);
+        long elements = (long)experts * rows * cols;
+        Action<long, IntPtr, int> Reader(OperandRef r) => store.MappedReader(r.ObjectId, r.TensorName);
         if (dtype == Dtype.FP4 && operand.Amax is null && operand.Denominator is null && operand.Scale is { } scale)
         {
             if (cols % 32 != 0 || store.DtypeOf(scale.ObjectId, scale.TensorName) is not (Dtype.U8 or Dtype.F8_E8M0) ||
@@ -283,13 +286,32 @@ public sealed partial class GpuEngine
             {
                 throw new ContainerException($"{e.TensorName}: MXFP4 needs rows of whole blocks of 32 and an E8M0 exponent for each");
             }
-            return new DepthExperts { W = UploadStored(store, e), Scales = UploadStored(store, scale), Type = MXFP4, Rows = rows, Cols = cols };
+            return PendExperts(new ExpertBank
+            {
+                Experts = experts, Bytes = elements / 2 + elements / 32,
+                Build = () => new DeviceMatrix { Ptr = UploadStored(store, e), Scales = UploadStored(store, scale), Type = MXFP4, Rows = experts * rows, Cols = cols },
+                Stored = new StoredExperts(new DeviceMatrix { Ptr = IntPtr.Zero, Type = MXFP4, Rows = experts * rows, Cols = cols, Scales = IntPtr.Zero },
+                    Reader(e), elements / 2 / experts, Reader(scale), elements / 32 / experts),
+            }, up, weights, e, rows, cols);
         }
         if (dtype is Dtype.FP4 or Dtype.F8_E4M3)
         {
             throw new InvalidOperationException($"{e.TensorName}: ungated latent experts stored {dtype.Label()} other than MXFP4 have no device kernel");
         }
-        return DepthExpertStack(weights, operand, experts, rows, cols);
+        int type = dtype == Dtype.BF16 ? BF16 : F32;   // anything else is widened to f32 as it loads
+        long bytes = elements * (type == BF16 ? 2 : 4);
+        return PendExperts(new ExpertBank
+        {
+            Experts = experts, Bytes = bytes,
+            Build = () =>
+            {
+                var plain = DepthExpertStack(weights, operand, experts, rows, cols);
+                return new DeviceMatrix { Ptr = plain.W, Type = plain.Type, Rows = experts * rows, Cols = cols };
+            },
+            Stored = dtype is Dtype.BF16 or Dtype.F32
+                ? new StoredExperts(new DeviceMatrix { Ptr = IntPtr.Zero, Type = type, Rows = experts * rows, Cols = cols }, Reader(e), bytes / experts, null, 0)
+                : null,
+        }, up, weights, e, rows, cols);
     }
 
     private StreamScratch? NewStreamScratch(long rows, Func<long, IntPtr> alloc)
@@ -508,11 +530,13 @@ public sealed partial class GpuEngine
         int latent = op.LatentSize, k = op.TopK;
         Proj(T, (S.Router, x, sc.Logits), (S.LatentDown, x, sc.Latent));
         Check(StreamNative.amqe_route_sigmoid_selected(_engine, sc.Logits, S.SelectionBias, op.NumExperts, k, (float)op.RouteScale, sc.Idx, sc.Wt, T), "routing");
+        // Experts off the device are brought there first (GpuEngine.HostExperts.cs): idx then names their places.
+        var (up, down, idx) = ExpertOperands(S.ExpertUp!, S.ExpertDown!, sc.Idx, k, T);
         for (int r0 = 0; r0 < T; r0 += ExpertRows)
         {
             int n = Math.Min(ExpertRows, T - r0);
-            Check(StreamNative.amqe_latent_experts(_engine, At(sc.Latent, (long)r0 * latent), latent, n, At(sc.Idx, (long)r0 * k), At(sc.Wt, (long)r0 * k), k,
-                S.ExpertUp.W, S.ExpertUp.Scales, S.ExpertUp.Type, S.ExpertDown.W, S.ExpertDown.Scales, S.ExpertDown.Type,
+            Check(StreamNative.amqe_latent_experts(_engine, At(sc.Latent, (long)r0 * latent), latent, n, At(idx, (long)r0 * k), At(sc.Wt, (long)r0 * k), k,
+                up.Ptr, up.Scales, up.Type, down.Ptr, down.Scales, down.Type,
                 op.IntermediateSize, latent, (float)op.ActivationClamp!.Value, sc.Hidden, At(sc.Mixed, (long)r0 * latent), latent), "latent experts");
         }
         StreamNormInPlace(sc.Mixed, S.LatentNorm, T, latent);

@@ -19,18 +19,24 @@ namespace Amql.Inference;
 // memory fallback then let the allocations succeed in host memory it pages over the bus, and both
 // prompt and decode ran at a few tokens a second.
 //
+// Experts stored as one tensor in their device form (ExpertBank, GpuEngine.DiskExperts.cs) have a third
+// place: when the host is short too, their chosen rows are read from the container each pass.
+//
 // The budget is --gpu-memory (ComputeBudget.GpuMemoryBytes: the weights the device may hold) when
 // given, and in any case the device's free memory less ExpertReserveBytes for scratch and caches.
 public sealed partial class GpuEngine
 {
     /// <summary>Where expert stacks go: <c>"auto"</c> (the default: on the device while they fit,
-    /// in host memory past that), <c>"device"</c> (always on the device, the old behaviour) or
-    /// <c>"host"</c> (every routed expert stack in host memory). Also <c>AMQL_EXPERTS</c>.</summary>
+    /// in host memory past that, and read from the container past that where the stack allows it),
+    /// <c>"device"</c> (always on the device, the old behaviour), <c>"host"</c> (every routed expert
+    /// stack in host memory) or <c>"disk"</c> (read from the container each pass; a stack that cannot
+    /// be goes to host memory). Also <c>AMQL_EXPERTS</c>.</summary>
     public static string ExpertPlacement { get; set; } =
         Environment.GetEnvironmentVariable("AMQL_EXPERTS")?.Trim().ToLowerInvariant() switch
         {
             "device" or "gpu" => "device",
             "host" or "cpu" => "host",
+            "disk" => "disk",
             _ => "auto",
         };
 
@@ -44,8 +50,25 @@ public sealed partial class GpuEngine
             : Math.Max(5L << 29, total / 8);
 
     /// <summary>A layer's expert stack waiting for its place: built once every other weight is.</summary>
-    private sealed record PendingStack(Func<MoeDevice> Moe, bool GateUp, WeightLoader Weights, int Cols,
-        IReadOnlyList<(OperandRef Operand, int Rows)> Parts, bool Drafter);
+    private sealed record PendingStack(Func<MoeDevice>? Moe, bool GateUp, WeightLoader Weights, int Cols,
+        IReadOnlyList<(OperandRef Operand, int Rows)> Parts, bool Drafter)
+    {
+        /// <summary>Set for experts stored as one tensor (GpuEngine.DiskExperts.cs), which have no <see cref="Moe"/>.</summary>
+        public ExpertBank? Bank { get; init; }
+
+        public int Experts => Bank?.Experts ?? Moe!().Op.NumExperts;
+
+        public DeviceMatrix Placed
+        {
+            get => Bank is not null ? Bank.Matrix : GateUp ? Moe!().GateUp : Moe!().Down;
+            set
+            {
+                if (Bank is not null) Bank.Matrix = value;
+                else if (GateUp) Moe!().GateUp = value;
+                else Moe!().Down = value;
+            }
+        }
+    }
 
     // Set while the model's own drafter layer uploads: its stacks are marked as the drafter's.
     private bool _uploadingDrafter;
@@ -82,14 +105,17 @@ public sealed partial class GpuEngine
     /// <summary>Expert stacks on the device and in host memory, and their bytes.</summary>
     public (int DeviceStacks, long DeviceBytes, int HostStacks, long HostBytes) ExpertPlacementCounts { get; private set; }
 
-    /// <summary>What the load placed where, for the load report; null when every expert stack is on the device.</summary>
+    /// <summary>What the load placed where, for the load report; null when every expert stack is on the device.
+    /// Stacks read from the container are <see cref="ExpertDiskCounts"/>'s.</summary>
     public string? ExpertPlacementReport
     {
         get
         {
             var c = ExpertPlacementCounts;
-            return c.HostStacks == 0 ? null
-                : $"{c.HostStacks} of {c.HostStacks + c.DeviceStacks} expert stacks in pinned host memory ({Gib(c.HostBytes)}), " +
+            var disk = ExpertDiskCounts;
+            return c.HostStacks + disk.Stacks == 0 ? null
+                : $"{c.HostStacks} of {c.HostStacks + c.DeviceStacks + disk.Stacks} expert stacks in pinned host memory ({Gib(c.HostBytes)}), " +
+                  (disk.Stacks > 0 ? $"{disk.Stacks} read from the container each pass ({Gib(disk.Bytes)}), " : "") +
                   $"{c.DeviceStacks} on the device ({Gib(c.DeviceBytes)})" +
                   (StagingBytes > 0 ? $", {Gib(StagingBytes)} of staging for prompt chunks" : "");
         }
@@ -132,9 +158,11 @@ public sealed partial class GpuEngine
         var (_, total) = DeviceMemory();
         long reserve = ExpertReserveBytes(total);
         bool unified = NgramNative.amqe_device_integrated() != 0;
-        int devStacks = 0, hostStacks = 0;
-        long devBytes = 0, hostBytes = 0;
+        int devStacks = 0, hostStacks = 0, diskStacks = 0;
+        long devBytes = 0, hostBytes = 0, diskBytes = 0;
         bool hostFull = false;
+        bool banks = pending.Any(p => p.Bank is not null);
+        long Free() => unified ? DeviceMemoryAvailable() : DeviceMemory().Free;
         // The drafter's stacks first: every draft step reads them, where a verify reads each trunk layer once.
         pending = pending.Where(p => p.Drafter).Concat(pending.Where(p => !p.Drafter)).ToList();
         // When some stacks will be on the host, room for one layer's pair of them on the device too:
@@ -156,8 +184,9 @@ public sealed partial class GpuEngine
             }
         }
         long sum = needs.Sum();
-        bool allFit = ExpertPlacement == "device" || unified || shared.All(x => x) ||
-                      (ExpertPlacement != "host" && sum <= DeviceMemory().Free - reserve && (cap is not { } c0 || WeightBytes + sum <= c0));
+        bool forced = ExpertPlacement is "host" or "disk";
+        bool allFit = ExpertPlacement == "device" || (unified && !banks) || shared.All(x => x) ||
+                      (!forced && sum <= Free() - reserve && (cap is not { } c0 || WeightBytes + sum <= c0));
         // Short of room, a drafter's stacks stored at 16 bits beside a trunk stored at 4 bits are
         // quantised to NVFP4 as they load (to nearest): a quarter of the memory and of the bus, and
         // what the drafter proposes is still checked by the trunk, so no output changes.
@@ -173,29 +202,39 @@ public sealed partial class GpuEngine
                 }
             }
         }
-        long staging = allFit || !StageExperts ? 0
+        long staging = allFit || !(StageExperts || banks) ? 0
             : StagingCap(needs, pending, true) + StagingCap(needs, pending, false) +
-              2 * Math.Max(16, pending.Max(p => p.Moe().Op.NumExperts) * 4L);   // and the gather's slot maps
+              2 * Math.Max(16, pending.Max(p => p.Experts) * 4L);   // and the gather's slot maps
         for (int i = 0; i < pending.Count; i++)
         {
             var p = pending[i];
             long need = needs[i];
-            bool onDevice = unified || ExpertPlacement == "device" || hostFull || shared[i];
-            if (!onDevice && ExpertPlacement != "host")
+            // A bank stored in its device form can be read from the container; any other stack must be in memory.
+            var stored = p.Bank?.Stored;
+            bool onDisk = stored is not null && ExpertPlacement == "disk";
+            bool onDevice = !onDisk && ((unified && stored is null) || ExpertPlacement == "device" || (hostFull && stored is null) || shared[i]);
+            if (!onDevice && !onDisk && (!forced || unified))
             {
-                long free = DeviceMemory().Free;
+                long free = Free();
                 onDevice = need + staging <= free - reserve && (cap is not { } c || WeightBytes + need + staging <= c);
             }
-            if (!onDevice && ExpertPlacement != "host")
+            if (!onDevice && stored is not null)
+            {
+                onDisk |= hostFull || unified ||   // unified: host memory is the device's, which was just found short
+                          (ExpertHostLimit is { } limit && hostBytes + need > limit);
+            }
+            if (!onDevice && !onDisk && !forced)
             {
                 // Pinned memory is taken from the system for good: leave the host what the n-gram
                 // placement leaves it, and past that put the rest on the device as before.
                 var (hostFree, hostTotal) = HostMemory();
                 if (need > hostFree - NgramHostReserve(hostTotal))
                 {
-                    Console.Error.WriteLine($"gpu: the host has {Gib(hostFree)} free; the remaining expert stacks go on the device and may not fit");
+                    Console.Error.WriteLine($"gpu: the host has {Gib(hostFree)} free; the remaining expert stacks " +
+                        (stored is null ? "go on the device and may not fit" : "are read from the container each pass unless they fit on the device"));
                     hostFull = true;
-                    onDevice = true;
+                    onDevice = stored is null;
+                    onDisk = !onDevice;
                 }
             }
             DeviceMatrix built;
@@ -205,16 +244,32 @@ public sealed partial class GpuEngine
             {
                 _stackFormat = held.StackFormat;   // the form it is shared in
             }
+            DeviceMatrix Build() => p.Bank is { } bank ? bank.Build() : Stack(p.Weights, p.Cols, p.Parts);
             if (onDevice)
             {
-                built = Stack(p.Weights, p.Cols, p.Parts);
+                built = Build();
+            }
+            else if (onDisk)
+            {
+                built = stored!.Shape;
             }
             else
             {
+                var already = _hostWeights.Keys.ToHashSet();
                 try
                 {
                     _allocHost = true;
-                    built = Stack(p.Weights, p.Cols, p.Parts);
+                    built = Build();
+                }
+                catch (CudaException ex) when (stored is not null)
+                {
+                    // The host would not pin more: this bank and the rest are read from the container.
+                    Console.Error.WriteLine($"gpu: could not pin an expert stack in host memory ({ex.Message}); the rest are read from the container each pass unless they fit on the device");
+                    hostFull = true;
+                    onDisk = true;
+                    FreeHostWeightsPast(already);
+                    _builtBytes = before;
+                    built = stored.Shape;
                 }
                 catch (CudaException ex)
                 {
@@ -222,7 +277,7 @@ public sealed partial class GpuEngine
                     Console.Error.WriteLine($"gpu: could not pin an expert stack in host memory ({ex.Message}); the rest go on the device");
                     hostFull = true;
                     _allocHost = false;
-                    built = Stack(p.Weights, p.Cols, p.Parts);
+                    built = Build();
                     onDevice = true;
                 }
                 finally
@@ -231,16 +286,15 @@ public sealed partial class GpuEngine
                 }
             }
             _stackFormat = null;
-            if (p.GateUp)
-            {
-                p.Moe().GateUp = built;
-            }
-            else
-            {
-                p.Moe().Down = built;
-            }
+            p.Placed = built;
             long took = _builtBytes - before;
-            if (onDevice)
+            if (onDisk)
+            {
+                p.Bank!.OnDisk = true;
+                diskStacks++;
+                diskBytes += need;
+            }
+            else if (onDevice)
             {
                 devStacks++;
                 devBytes += took;
@@ -252,9 +306,14 @@ public sealed partial class GpuEngine
             }
         }
         ExpertPlacementCounts = (devStacks, devBytes, hostStacks, hostBytes);
-        if (hostStacks > 0 && StageExperts)
+        ExpertDiskCounts = (diskStacks, diskBytes);
+        if ((hostStacks > 0 && StageExperts) || diskStacks > 0)
         {
             AllocStaging(pending, needs);
+        }
+        if (diskStacks > 0)
+        {
+            AllocDiskBounce(_stageGateUp.PtrBytes + _stageGateUp.ScaleBytes + _stageDown.PtrBytes + _stageDown.ScaleBytes);
         }
         if (ExpertPlacementReport is { } report)
         {
@@ -267,7 +326,8 @@ public sealed partial class GpuEngine
     /// through the loader would count as a read outside the stack's own build): four bits and a
     /// scale per 16 for weights stored packed or converted to four bits at load, else two bytes.</summary>
     private long EstimateStackBytes(PendingStack p) =>
-        ComputeBudget.GpuWeightFormat is GpuWeightFormat.Nvfp4 or GpuWeightFormat.Mxfp4 || FourBitStored(p)
+        p.Bank is { } bank ? bank.Bytes
+        : ComputeBudget.GpuWeightFormat is GpuWeightFormat.Nvfp4 or GpuWeightFormat.Mxfp4 || FourBitStored(p)
             ? FourBitBytes(p)
             : p.Parts.Sum(x => (long)x.Rows) * p.Cols * 2;
 
@@ -319,7 +379,8 @@ public sealed partial class GpuEngine
     /// <summary>The staging one kind of stack gets: room for the largest stack of that kind no more
     /// than twice the median. A stack far larger (a drafter's layer kept at 16 bits beside 4-bit
     /// layers, say) would make the staging take the room of several stacks; it is never staged, its
-    /// experts read through the mapped address.</summary>
+    /// experts read through the mapped address. Banks that may be read from the container have no such
+    /// address: with any, the largest stack sets the room.</summary>
     private static long StagingCap(long[] needs, List<PendingStack> pending, bool gateUp)
     {
         var sizes = needs.Where((_, i) => pending[i].GateUp == gateUp).Order().ToArray();
@@ -328,7 +389,7 @@ public sealed partial class GpuEngine
             return 0;
         }
         long median = sizes[sizes.Length / 2];
-        return sizes.Where(x => x <= 2 * median).Max();
+        return pending.Any(p => p.Bank?.Stored is not null) ? sizes[^1] : sizes.Where(x => x <= 2 * median).Max();
     }
 
     private void AllocStaging(List<PendingStack> pending, long[] needs)
@@ -336,13 +397,16 @@ public sealed partial class GpuEngine
         Stage For(bool gateUp)
         {
             long limit = StagingCap(needs, pending, gateUp);
-            var host = pending.Where((p, i) => p.GateUp == gateUp && needs[i] <= limit).Select(p => gateUp ? p.Moe().GateUp : p.Moe().Down)
-                .Where(m => HostWeightAddress(m.Ptr) != IntPtr.Zero).ToList();
-            if (host.Count == 0)
+            var off = pending.Where((p, i) => p.GateUp == gateUp && needs[i] <= limit)
+                .Select(p => p.Bank is { OnDisk: true } bank
+                    ? (Ptr: bank.Stored!.ElementBytes * bank.Experts, Scales: bank.Stored.ScaleBytes * bank.Experts, RowScale: 0L)
+                    : (Ptr: HostPartBytes(p.Placed.Ptr), Scales: HostPartBytes(p.Placed.Scales), RowScale: HostPartBytes(p.Placed.RowScale)))
+                .Where(x => x.Ptr > 0).ToList();
+            if (off.Count == 0)
             {
                 return default;
             }
-            long a = host.Max(m => HostPartBytes(m.Ptr)), b = host.Max(m => HostPartBytes(m.Scales)), c = host.Max(m => HostPartBytes(m.RowScale));
+            long a = off.Max(x => x.Ptr), b = off.Max(x => x.Scales), c = off.Max(x => x.RowScale);
             StagingBytes += a + b + c;
             return new Stage(Alloc(a), b > 0 ? Alloc(b) : IntPtr.Zero, c > 0 ? Alloc(c) : IntPtr.Zero, a, b, c);
         }
@@ -350,7 +414,7 @@ public sealed partial class GpuEngine
         _stageDown = For(false);
         if (_stageGateUp.Ptr != IntPtr.Zero || _stageDown.Ptr != IntPtr.Zero)
         {
-            int most = pending.Max(p => p.Moe().Op.NumExperts);
+            int most = pending.Max(p => p.Experts);
             _gatherLocal = Alloc(most * 4L);
             _gatherSlots = Alloc(most * 4L);
             StagingBytes += 2 * Math.Max(16, most * 4L);
@@ -374,22 +438,27 @@ public sealed partial class GpuEngine
     /// copied whole to the staging when the pass picks at least as many pairs as there are experts;
     /// otherwise, with gathering on, both stacks' picked experts copied into the staging as a stack of
     /// one slot per pair, run with the pairs' slots in place of their experts.</summary>
-    private (DeviceMatrix GateUp, DeviceMatrix Down, IntPtr Idx, int Experts) ExpertOperands(MoeDevice moe, RoutedFfnOp op, int rows, bool gram)
+    private (DeviceMatrix GateUp, DeviceMatrix Down, IntPtr Idx, int Experts) ExpertOperands(MoeDevice moe, RoutedFfnOp op, int rows, bool gram) =>
+        ExpertOperands(moe.GateUp, moe.Down, _routeIdx, op.NumExperts, op.TopK, rows, gram);
+
+    /// <summary>The same for two stacks of <paramref name="experts"/> and the pairs' experts at <paramref name="idx"/> [rows x topK].</summary>
+    private (DeviceMatrix GateUp, DeviceMatrix Down, IntPtr Idx, int Experts) ExpertOperands(DeviceMatrix gateUp, DeviceMatrix down,
+        IntPtr idx, int experts, int topK, int rows, bool gram)
     {
-        bool hostGu = HostWeightAddress(moe.GateUp.Ptr) != IntPtr.Zero, hostDn = HostWeightAddress(moe.Down.Ptr) != IntPtr.Zero;
+        bool hostGu = HostWeightAddress(gateUp.Ptr) != IntPtr.Zero, hostDn = HostWeightAddress(down.Ptr) != IntPtr.Zero;
         if (!hostGu && !hostDn)
         {
-            return (moe.GateUp, moe.Down, _routeIdx, op.NumExperts);
+            return (gateUp, down, idx, experts);
         }
-        int pairs = rows * op.TopK;
-        if (pairs >= op.NumExperts || gram || !GatherExperts || _gatherLocal == IntPtr.Zero ||
-            !FitsStage(moe.GateUp, _stageGateUp, op, pairs) || !FitsStage(moe.Down, _stageDown, op, pairs))
+        int pairs = rows * topK;
+        if (pairs >= experts || gram || !GatherExperts || _gatherLocal == IntPtr.Zero ||
+            !FitsStage(gateUp, _stageGateUp, experts, pairs) || !FitsStage(down, _stageDown, experts, pairs))
         {
-            return (StagedStack(moe.GateUp, true, op, rows), StagedStack(moe.Down, false, op, rows), _routeIdx, op.NumExperts);
+            return (StagedStack(gateUp, true, experts, pairs), StagedStack(down, false, experts, pairs), idx, experts);
         }
-        Check(Native.amqe_moe_slots(_engine, _routeIdx, pairs, _gatherLocal, _gatherSlots), "expert slots");
+        Check(Native.amqe_moe_slots(_engine, idx, pairs, _gatherLocal, _gatherSlots), "expert slots");
         GatheredPasses++;
-        return (Gather(moe.GateUp, _stageGateUp, op, pairs), Gather(moe.Down, _stageDown, op, pairs), _gatherLocal, pairs);
+        return (Gather(gateUp, _stageGateUp, experts, pairs), Gather(down, _stageDown, experts, pairs), _gatherLocal, pairs);
     }
 
     /// <summary>The bytes one expert takes in each of a stack's parts: packed elements, block scales, row scales.</summary>
@@ -401,33 +470,33 @@ public sealed partial class GpuEngine
         return (packed, scales, m.RowScale == IntPtr.Zero ? 0 : rows * 4);
     }
 
-    private static bool FitsStage(DeviceMatrix m, Stage stage, RoutedFfnOp op, int pairs)
+    private static bool FitsStage(DeviceMatrix m, Stage stage, int experts, int pairs)
     {
-        var (a, b, c) = PerExpert(m, op.NumExperts);
+        var (a, b, c) = PerExpert(m, experts);
         return stage.Ptr != IntPtr.Zero && a * pairs <= stage.PtrBytes && b * pairs <= stage.ScaleBytes && c * pairs <= stage.RowScaleBytes &&
                (b == 0 || stage.Scales != IntPtr.Zero) && (c == 0 || stage.RowScale != IntPtr.Zero);
     }
 
-    private DeviceMatrix Gather(DeviceMatrix m, Stage stage, RoutedFfnOp op, int pairs)
+    private DeviceMatrix Gather(DeviceMatrix m, Stage stage, int experts, int pairs)
     {
-        var (a, b, c) = PerExpert(m, op.NumExperts);
+        var (a, b, c) = PerExpert(m, experts);
         Check(Native.amqe_moe_gather(_engine, _gatherSlots, pairs, m.Ptr, stage.Ptr, a, m.Scales, stage.Scales, b,
             m.RowScale, stage.RowScale, c), "gather experts");
         return new DeviceMatrix
         {
-            Ptr = stage.Ptr, Type = m.Type, Rows = (int)(m.Rows / op.NumExperts * pairs), Cols = m.Cols,
+            Ptr = stage.Ptr, Type = m.Type, Rows = m.Rows / experts * pairs, Cols = m.Cols,
             Scales = b == 0 ? IntPtr.Zero : stage.Scales, RowScale = c == 0 ? IntPtr.Zero : stage.RowScale,
         };
     }
 
-    /// <summary>The stack the experts read for a pass of <paramref name="rows"/> rows: a host stack
+    /// <summary>The stack the experts read for a pass of <paramref name="pairs"/> picked experts: a host stack
     /// copied to the staging when the pass picks enough pairs to touch most of the layer's experts,
     /// else the stack as placed (a device stack, or a host one the kernels read through its mapped
     /// address, the few picked rows alone).</summary>
-    private DeviceMatrix StagedStack(DeviceMatrix m, bool gateUp, RoutedFfnOp op, int rows)
+    private DeviceMatrix StagedStack(DeviceMatrix m, bool gateUp, int experts, int pairs)
     {
         var stage = gateUp ? _stageGateUp : _stageDown;
-        if (stage.Ptr == IntPtr.Zero || HostWeightAddress(m.Ptr) == IntPtr.Zero || (long)rows * op.TopK < op.NumExperts ||
+        if (stage.Ptr == IntPtr.Zero || HostWeightAddress(m.Ptr) == IntPtr.Zero || pairs < experts ||
             HostPartBytes(m.Ptr) > stage.PtrBytes || HostPartBytes(m.Scales) > stage.ScaleBytes || HostPartBytes(m.RowScale) > stage.RowScaleBytes)
         {
             return m;   // a decode step's few experts, or a stack larger than the staging: read through the mapped address
@@ -451,8 +520,28 @@ public sealed partial class GpuEngine
 
     private const int CopyDefault = 4;   // cudaMemcpyDefault: the addresses say which way
 
+    /// <summary>Lets go of the host blocks taken since <paramref name="held"/>, once no read is still filling one.</summary>
+    private void FreeHostWeightsPast(HashSet<IntPtr> held)
+    {
+        if (_pendingReads is not null)
+        {
+            FinishDeferredReads();
+            BeginDeferredReads();
+        }
+        foreach (var ptr in _hostWeights.Keys.Where(k => !held.Contains(k)).ToList())
+        {
+            Native.amqe_host_free(_hostWeights[ptr].Host);
+            _hostWeights.Remove(ptr);
+        }
+    }
+
     private void FreeHostWeights()
     {
+        if (_diskBounce != IntPtr.Zero)
+        {
+            Native.amqe_host_free(_diskBounce);
+            _diskBounce = IntPtr.Zero;
+        }
         foreach (var (_, h) in _hostWeights)
         {
             Native.amqe_host_free(h.Host);

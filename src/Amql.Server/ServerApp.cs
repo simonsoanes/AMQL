@@ -477,7 +477,7 @@ public static partial class ServerApp
                     ["branched_steps"] = branched, ["branch_rows"] = rows, ["branch_gained"] = gained,
                 };
             }
-            if (g.Batch is { Engine: { } engine } && engine.ExpertPlacementCounts is var placed && placed.DeviceStacks + placed.HostStacks > 0)
+            if (g.Batch is { Engine: { } engine } && engine.ExpertPlacementCounts is var placed && placed.DeviceStacks + placed.HostStacks + engine.ExpertDiskCounts.Stacks > 0)
             {
                 // Where the expert stacks are, and how much of them is in mapped blocks, which a new generation
                 // of the weights shares. "mapping" on with nothing mapped means the driver refused it.
@@ -486,6 +486,7 @@ public static partial class ServerApp
                 {
                     ["device_stacks"] = placed.DeviceStacks, ["device_bytes"] = placed.DeviceBytes,
                     ["host_stacks"] = placed.HostStacks, ["host_bytes"] = placed.HostBytes,
+                    ["disk_stacks"] = engine.ExpertDiskCounts.Stacks, ["disk_bytes"] = engine.ExpertDiskCounts.Bytes,
                     ["mapping"] = engine.MapsExperts,
                     ["mapped_allocations"] = mappedAllocations, ["mapped_bytes"] = mappedBytes,
                 };

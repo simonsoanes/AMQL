@@ -728,7 +728,8 @@ for (int i = 0; i < args.Length; i++)
                                 stacks, the n-gram table, the dense cache) is sized under it, and weights that
                                 cannot fit stop the load. A mixture of experts' expert stacks that do not fit beside
                                 a reserve (AMQL_GPU_RESERVE_GB) stay in pinned host memory, read over the bus as the
-                                router picks them; AMQL_EXPERTS=device|host forces where they go. Micromodels' GPU pool takes at most 1 GiB and at most this (0: they
+                                router picks them, or, for experts stored as one tensor, are read from the container when
+                                the host is short too; AMQL_EXPERTS=device|host|disk forces where they go. Micromodels' GPU pool takes at most 1 GiB and at most this (0: they
                                 run on the CPU)
                   --micro-checkpoint S  seconds between checkpoints of a loaded micromodel that learnt since its
                                 last one (default 60; 0: only at snapshots, unloads, backups and the end)
