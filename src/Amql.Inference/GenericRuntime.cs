@@ -111,6 +111,11 @@ public sealed partial class GenericRuntime
             return RunStreamLayer(x, layer, layerPlan, queryPositions, kvPositions, appendKv, positionStreams);
         }
 
+        if (layerPlan.StreamMix is { } streamMix)
+        {
+            return RunStreamMixLayer(x, layer, streamMix, queryPositions, appendKv);
+        }
+
         // An n-gram embedding added to a plain residual joins it before the layer reads it.
         if (layerPlan.Ngram is { } ngram)
         {
@@ -659,6 +664,7 @@ public sealed partial class GenericRuntime
         ResetHyperConnectionState();
         ResetSparseAttentionState();
         ResetTokenIndexerState();
+        ResetWindowMemoryState();
         ResetVisitState();
         SessionPosition = 0;
         if (_patches.Count > 0)
@@ -1275,7 +1281,8 @@ public sealed partial class GenericRuntime
     internal bool HasObservers =>
         OpTrace is not null || AttentionTrace is not null || FfnInputCapture is not null || FfnWriteGateCapture is not null || FfnAdapter is not null ||
         AttentionContextCapture is not null || LayerNormTrace is not null || LogitLensTrace is not null ||
-        ExpertRoutingTrace is not null || SparseSelectionTrace is not null || _patches.Count > 0;
+        ExpertRoutingTrace is not null || SparseSelectionTrace is not null ||
+        MemorySelectionTrace is not null || ClampedExpertTrace is not null || _patches.Count > 0;
 
     public void ClearPatches() => _patches.Clear();
 
@@ -1335,6 +1342,10 @@ public sealed partial class GenericRuntime
         {
             // A stream residual: the streams are read into one hidden state under the final norm.
             return StreamRead(hidden, finalRead);
+        }
+        if (_plan.StreamMix is not null)
+        {
+            return StreamMixFinal(hidden);
         }
         if (_plan.RunsByVisit)
         {

@@ -77,6 +77,7 @@ public sealed partial class GpuEngine
     {
         public (IntPtr Ptr, long Bytes)[] Carried = [];
         public (IntPtr K, IntPtr V, int Room, int Rows)[] Rings = [];
+        public WindowMemorySequence.Mark? Walk;   // a stream-mixed stack's (GpuEngine.WindowMemory.cs), in place of both
     }
 
     /// <summary>Fixed-size state a sequence carries from token to token (a convolution's history,
@@ -138,6 +139,14 @@ public sealed partial class GpuEngine
             {
                 throw new ArgumentOutOfRangeException(nameof(tokens), $"token {tokens[i]} is outside the vocabulary of {_plan.Embedding.VocabSize}");
             }
+        }
+        if (vd.Walk is not null)
+        {
+            WalkStep(seqs, tokens);   // GpuEngine.WindowMemory.cs: always rows of one pass
+            LastBatchLoopPasses = null;
+            VisitBatchesTogether++;
+            VisitBatchesShared++;
+            return;
         }
         EnsureVisitBatchHost();
         if (VisitStepsShare)
@@ -260,6 +269,12 @@ public sealed partial class GpuEngine
             seq.Earlier!.Forget();
         }
         var m = s.Mark ??= new DepthMark();
+        if (s.Walk is not null)
+        {
+            MarkWalk(s, m);
+            seq.MarkedAt = seq.Position;
+            return;
+        }
         // The carried state: buffers of the mark's own, made again when the sequence's list has changed.
         if (m.Carried.Length != s.Carried.Count || !m.Carried.Select(c => c.Bytes).SequenceEqual(s.Carried.Select(c => c.Bytes)))
         {
@@ -351,6 +366,10 @@ public sealed partial class GpuEngine
         if (m.Carried.Length != s.Carried.Count)
         {
             throw new InvalidOperationException("the sequence's carried state changed since its mark");
+        }
+        if (s.Walk is not null)
+        {
+            RewindWalk(s, m);
         }
         for (int i = 0; i < m.Carried.Length; i++)
         {

@@ -30,7 +30,7 @@ public sealed partial class GpuEngine
 {
     /// <summary>Whether the device engine runs this plan on its visit path: one that runs by visit
     /// everywhere, or a multi-stream residual with static gates, which only that path has.</summary>
-    internal static bool TakesVisitPath(ComponentOpPlan plan) => plan.RunsByVisit || HasStaticStreams(plan);
+    internal static bool TakesVisitPath(ComponentOpPlan plan) => plan.RunsByVisit || HasStaticStreams(plan) || plan.StreamMix is not null;
 
     private static bool HasStaticStreams(ComponentOpPlan plan) =>
         plan.FinalRead is not null || plan.Layers.Any(l => l.StreamResidual is not null);
@@ -269,7 +269,7 @@ public sealed partial class GpuEngine
         return L;
     }
 
-    /// <summary>A stack of ungated experts as stored: MXFP4 (FP4 elements, an E8M0 exponent per 32) or plain;
+    /// <summary>A stack of experts in one tensor as stored: MXFP4 (FP4 elements, an E8M0 exponent per 32) or plain;
     /// placed once every other weight is (GpuEngine.HostExperts.cs).</summary>
     private ExpertBank LatentExpertStack(WeightLoader weights, PackedOperand operand, bool up, int experts, int rows, int cols)
     {
@@ -296,7 +296,7 @@ public sealed partial class GpuEngine
         }
         if (dtype is Dtype.FP4 or Dtype.F8_E4M3)
         {
-            throw new InvalidOperationException($"{e.TensorName}: ungated latent experts stored {dtype.Label()} other than MXFP4 have no device kernel");
+            throw new InvalidOperationException($"{e.TensorName}: experts in one tensor stored {dtype.Label()} other than MXFP4 have no device kernel");
         }
         int type = dtype == Dtype.BF16 ? BF16 : F32;   // anything else is widened to f32 as it loads
         long bytes = elements * (type == BF16 ? 2 : 4);

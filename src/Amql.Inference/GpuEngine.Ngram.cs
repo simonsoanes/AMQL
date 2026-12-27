@@ -84,6 +84,11 @@ public sealed partial class GpuEngine
         {
             throw new UnsupportedOperatorException($"n-gram size {n} outside the device hash (2 to 16)");
         }
+        if (op.TokenClass is not null || surface.Unbounded || op.InputQuant is not null || surface.ConvKernel < 1)
+        {
+            throw new UnsupportedOperatorException(
+                "an n-gram table hashed over token classes or across document ends, with rounded rows or without its convolution, outside mixed residual streams");
+        }
         var layout = NgramHashing.For(surface, op.PleIndex);
         // The table itself is placed after every other weight (PlaceNgramTables), when the
         // device's free memory says what is left for it.

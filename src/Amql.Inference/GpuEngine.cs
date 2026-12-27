@@ -1085,6 +1085,7 @@ public sealed partial class GpuEngine : IDisposable
             seq.Position = 0;
             DepthForgetMarks(seq);
             ZeroBranchState(seq.Depth!);
+            ResetWalk(seq.Depth!);   // GpuEngine.WindowMemory.cs
             return;
         }
         Live(seq);
@@ -5749,6 +5750,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             Native.amqe_host_free(visits.Base.HostTokens);
             Native.amqe_host_free(visits.HostLogits);
+            visits.Walk?.Ops.FreeStaging();
             _visits = null;
         }
         foreach (var ptr in _allocations)

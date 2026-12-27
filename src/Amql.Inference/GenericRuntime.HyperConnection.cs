@@ -204,6 +204,15 @@ public sealed partial class GenericRuntime
         var history = new int[previous.Length + rows];
         previous.CopyTo(history, 0);
         tokens.CopyTo(history, previous.Length);
+        if (op.TokenClass is { } classTable)
+        {
+            // The hash is of each token's class, not its id.
+            var classes = NgramClasses(classTable);
+            for (int r = 0; r < rows; r++)
+            {
+                history[previous.Length + r] = classes[tokens[r]];
+            }
+        }
         var embedding = new float[rows * embedDim];
         Span<long> ids = stackalloc long[heads];
         Span<long> local = stackalloc long[1];
@@ -219,6 +228,10 @@ public sealed partial class GenericRuntime
             }
         }
         _ngramHistory[layer] = history[^(n - 1)..];
+        if (op.InputQuant is { } rowGrid)
+        {
+            ActivationQuant.Round(embedding, embedDim, rowGrid);
+        }
         var embeddings = new Tensor2D(embedding, rows, embedDim);
 
         // key per stream, one shared value; the normalised streams gate it.
@@ -249,6 +262,10 @@ public sealed partial class GenericRuntime
             }
         }
         var gatedValue = new Tensor2D(gated, rows, width);
+        if (surface.ConvKernel <= 0)
+        {
+            return gatedValue;   // no conv after the gate
+        }
         var convInput = gatedValue.Clone();
         ApplyGroupedNorm(convInput, _weights.Vector(op.NormConv, width), hidden, op.Eps, op.NormWeightOffset);
 
@@ -292,6 +309,19 @@ public sealed partial class GenericRuntime
         }
         _ngramConvState[layer] = next;
         return gatedValue;
+    }
+
+    private readonly Dictionary<OperandRef, int[]> _ngramClasses = new();
+
+    /// <summary>Every token's class, read once.</summary>
+    internal int[] NgramClasses(OperandRef table)
+    {
+        if (!_ngramClasses.TryGetValue(table, out var classes))
+        {
+            int vocab = _plan.Embedding?.VocabSize ?? throw new InvalidOperationException("token classes need the embedding's vocabulary");
+            _ngramClasses[table] = classes = Array.ConvertAll(_weights.Vector(table, vocab), v => (int)v);
+        }
+        return classes;
     }
 
     private static int ShardOf(IReadOnlyList<long> starts, long row)

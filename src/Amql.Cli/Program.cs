@@ -463,6 +463,7 @@ internal static partial class Program
             new ArchMapper.EncodeOptions
             {
                 IncludeVision = !HasOption(args, "--no-vision"),
+                IncludeMtp = !HasOption(args, "--no-mtp"),
                 Architecture = OptionValue(args, "--architecture") is { } definition
                     ? Amql.Hf.Bootstrap.ArchitectureDefinition.Load(definition)
                     : null,
@@ -3360,7 +3361,7 @@ internal static partial class Program
               amql-cli image --prompt <text> [--container DIR | --server http://127.0.0.1:8000] [--api-key KEY]
                              [--model ID] [--size 1024x1024] [--seed N] [--out image.png]
                              Generate one PNG locally or on the server. The output file must be new.
-              amql-cli encode <model-dir | hf-url | owner/name> --out <container-dir> [--no-vision] [--architecture <definition.json>]   map + materialise
+              amql-cli encode <model-dir | hf-url | owner/name> --out <container-dir> [--no-vision] [--no-mtp] [--architecture <definition.json>]   map + materialise
                               [--dtype Q4_0|Q8_0|FP4|BF16|FP32]   single-encoding slim import
                               [--revision main] [--download-dir <dir>] [--all-files]
                               a Hugging Face URL or owner/name is downloaded first (HF_TOKEN for gated models)

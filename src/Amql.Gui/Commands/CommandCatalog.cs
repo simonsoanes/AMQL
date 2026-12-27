@@ -275,6 +275,8 @@ public static class CommandCatalog
                 Help: "Download every file in the repository, including weights in formats the encoder does not read."),
             new("noVision", "--no-vision", ParamKind.Switch, EditorKind.Text, Flag: "--no-vision",
                 Help: "Leave a multimodal checkpoint's vision tower out: a smaller container, for text alone."),
+            new("noMtp", "--no-mtp", ParamKind.Switch, EditorKind.Text, Flag: "--no-mtp",
+                Help: "Leave a checkpoint's own drafter (its multi-token-prediction layers) out."),
             new("architecture", "--architecture", ParamKind.Option, EditorKind.File, Flag: "--architecture",
                 Help: "An architecture definition from 'bootstrap' (amql-architecture.json beside the config is picked up without this)."),
         }),

@@ -12,25 +12,21 @@ each model needs, with owners and state, were logged on 2026-12-27 in
 `obj/model-support/stack-changes.md` (not in git: copy what matters here or into
 docs before clearing `obj/`).
 
-- [ ] **DeepSeek 4.1 Flash: support, including the GPU.** Closed on 2026-12-27 to
-  save usage, far from done: there is no import, nothing runs end to end on the CPU
-  or the GPU, and no test was run. Model: `deepseek-ai/DeepSeek-V4.1-Flash-1214`
-  (MIT, not gated, about 510 GB, FP8 weights with MXFP4 experts, 40 layers of 5120,
-  4 residual streams with Sinkhorn mixing, window-128 attention plus selected
-  compressed memory, 384 experts top 6, two hashed n-gram tables of about 98 GB
-  each). In the tree, generic and unverified: `WindowMemorySurface.cs`,
-  `StreamMixKernel.cs`, `IndexScoreKernel.cs`, `ActivationQuant.cs`,
-  `Plan.WindowMemory.cs`, `WindowMemoryForward.cs`, options on the existing n-gram
-  embedding, and a tiny fixture whose reference is a NumPy transcription never
-  checked against the vendor code. To do, in order: the import; planner binding;
-  the CPU path with the tiny-model test; then the device path for all five
-  capabilities (stream mixing, window-and-memory attention, block quantisation of
-  activations and cached states, square-root-softplus expert scores with a one-sided
-  clamped SwiGLU, the n-gram options), with a new native file. Done: the tiny model
-  runs through the GPU engine (prefill, one-token and batched decode) and matches
-  the CPU path in a test. Before committing what exists: check that the n-gram
-  edits are inert for Qwen4 (its n-gram tests), and leave out the files nothing
-  references. A real run needs a plan for the two 98 GB tables.
+- [ ] **DeepSeek 4.1 Flash: a real run, and what chat needs.** Model:
+  `deepseek-ai/DeepSeek-V4.1-Flash-1214` (MIT, not gated, 510 GB); docs/deepseek-4.1-flash.md.
+  Done and tested on a tiny model only (2026-12-27): the import, the CPU path against the
+  vendor's own code, and the device engine (`GpuEngine.WindowMemory.cs`,
+  `amql_window_memory.cu`): prompts, steps, batches, marks, experts in host memory or
+  the container, n-gram rows read by the host. The real checkpoint has never been
+  encoded or run. To do: a first real run on a rented machine (the doc has the steps, an
+  estimate of the memory and what to look at); the tokenizer and chat format against the
+  vendor's `encoding.py`; thinking; tool calls; the 3 draft layers; the vision tower.
+  For speed, once it is measured: a device cache of often-picked experts, expert
+  products on the tensor cores, and step graphs.
+- [ ] **E4M3 encoder at the smallest normal.** `BitPattern.EncodeF8E4M3` gives 7/512 for
+  values from 7.5/512 up to 8/512, where the nearest is 8/512 (it clamps the
+  subnormal to 7). Found 2026-12-27; not changed, because containers and block scales are
+  encoded with it. Decide whether to fix it and what that would alter.
 - [ ] **Mistral 5 Nano: the rest of the model.** Model:
   `mistralai/NemoChonk-Nano-95B-A7B-Preview` (not gated, 63.3 GB, Mistral-native
   `params.json`, 95B total / about 7B active); docs/mistral-5-nano.md. Done and

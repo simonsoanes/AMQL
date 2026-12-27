@@ -40,7 +40,7 @@ public sealed partial class GpuEngine
         {
             return "a model spread over nodes is not steered (its residual rows live on the coordinator between layers)";
         }
-        if (_streams > 1)
+        if (_streams > 1 || _visits?.Walk is not null)
         {
             return "a multi-stream gated residual has no single residual row to steer";
         }

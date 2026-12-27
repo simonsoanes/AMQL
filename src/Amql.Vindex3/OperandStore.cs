@@ -712,6 +712,12 @@ public sealed class OperandStore : IDisposable
         {
             throw new ContainerException($"operand '{operand.ObjectId}/{operand.TensorName}' is not a 2-D table");
         }
+        if (RowScalesApart(segment, tensor))
+        {
+            ReadMxfp8Rows(segment, tensor, rows, target);
+            _touched.Add(operand.ObjectId);
+            return;
+        }
         if (ScaleGridOf(entry.Segment, segment, tensor, SegmentRead.Repeated) is { } scaled)
         {
             if (target.Length < rows.Length * tensor.Shape[1])
@@ -778,6 +784,71 @@ public sealed class OperandStore : IDisposable
             }
         }
         _touched.Add(operand.ObjectId);
+    }
+
+    /// <summary>Stored bytes of block scales past which a table read by rows does not hold its whole
+    /// scale grid (as f32, four times this) but reads each row's scales with the row.</summary>
+    public static long ScaleGridLimit { get; set; } = 256L << 20;
+
+    /// <summary>An MXFP8 table (E4M3 elements, an E8M0 exponent per 32 along each row) whose scales are past <see cref="ScaleGridLimit"/>.</summary>
+    private static bool RowScalesApart(SegmentFile segment, SegmentTensor tensor)
+    {
+        string name = tensor.Name + "_scale";
+        if (DtypeExtensions.FromLabel(tensor.Dtype) != Dtype.F8_E4M3 || !segment.Contains(name) || segment.Contains(tensor.Name + "_scale_2"))
+        {
+            return false;
+        }
+        var scale = segment.GetTensor(name);
+        return scale.Len > ScaleGridLimit && DtypeExtensions.FromLabel(scale.Dtype) is Dtype.U8 or Dtype.F8_E8M0 &&
+               tensor.Shape[1] % 32 == 0 && scale.Shape.Length == 2 && scale.Shape[0] == tensor.Shape[0] && scale.Shape[1] * 32 == tensor.Shape[1];
+    }
+
+    /// <summary>Rows of an MXFP8 table, each with its own scales, <see cref="RowReadsInFlight"/> at once.</summary>
+    private static unsafe void ReadMxfp8Rows(SegmentFile segment, SegmentTensor tensor, ReadOnlySpan<long> rows, Span<float> target)
+    {
+        long height = tensor.Shape[0];
+        int cols = checked((int)tensor.Shape[1]), blocks = cols / 32;
+        if (target.Length < (long)rows.Length * cols)
+        {
+            throw new ArgumentException($"{rows.Length} rows of {cols} need a larger target");
+        }
+        foreach (long row in rows)
+        {
+            if (row < 0 || row >= height)
+            {
+                throw new ContainerException($"row {row} is outside '{tensor.Name}' ({height} rows)");
+            }
+        }
+        string name = tensor.Name, scaleName = tensor.Name + "_scale";
+        int count = rows.Length, pieces = Math.Clamp(count / 4, 1, RowReadsInFlight);
+        fixed (long* rowsAt = rows)
+        fixed (float* targetAt = target)
+        {
+            nint rowsPtr = (nint)rowsAt, targetPtr = (nint)targetAt;
+            void Piece(int p)
+            {
+                int from = (int)((long)count * p / pieces), to = (int)((long)count * (p + 1) / pieces);
+                var elements = new byte[cols];
+                var exponents = new byte[blocks];
+                var scales = new float[blocks];
+                for (int i = from; i < to; i++)
+                {
+                    long row = ((long*)rowsPtr)[i];
+                    segment.ReadInto(name, row * cols, elements, cols);
+                    segment.ReadInto(scaleName, row * blocks, exponents, blocks);
+                    BitPattern.WidenInto(Dtype.F8_E8M0, exponents, scales);
+                    ScaledMatrix.DequantRowOf(Dtype.F8_E4M3, elements, cols, scales, 32, 1f, new Span<float>((float*)targetPtr + (long)i * cols, cols));
+                }
+            }
+            if (pieces == 1)
+            {
+                Piece(0);
+            }
+            else
+            {
+                Parallel.For(0, pieces, new ParallelOptions { MaxDegreeOfParallelism = pieces }, Piece);
+            }
+        }
     }
 
     /// <summary>

@@ -52,6 +52,15 @@ public static class NgramHashing
     /// signed 64-bit integer.</summary>
     public static long[] Multipliers(NgramEmbeddingSurface surface, int pleIndex)
     {
+        if (surface.Multipliers is { } given)
+        {
+            // The checkpoint's own multipliers, as numbers.
+            if (pleIndex >= given.Count || given[pleIndex].Count != surface.NgramSize)
+            {
+                throw new ContainerException($"the n-gram embedding gives no {surface.NgramSize} multipliers for its layer {pleIndex}");
+            }
+            return given[pleIndex].ToArray();
+        }
         const long maxLong = long.MaxValue;
         long multiplierMax = maxLong / Math.Max(surface.VocabSize, 1);
         long halfBound = Math.Max(1, multiplierMax / 2);
@@ -97,7 +106,7 @@ public static class NgramHashing
         for (int s = 1; s < n; s++)
         {
             int previous = history[history.Length - s];
-            crossed |= previous == eos;
+            crossed |= previous == eos && !surface.Unbounded;
             shifted[s] = crossed ? eos : previous;
         }
         var m = layout.Multipliers;

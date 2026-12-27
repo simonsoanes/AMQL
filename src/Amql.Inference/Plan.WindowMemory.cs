@@ -71,9 +71,16 @@ public sealed class ClampedExpertsOp
 {
     public required ProductOp Router { get; init; }
     public OperandRef? SelectionBias { get; init; }
-    public required IReadOnlyList<ProductOp> Gate { get; init; }
-    public required IReadOnlyList<ProductOp> Up { get; init; }
-    public required IReadOnlyList<ProductOp> Down { get; init; }
+
+    /// <summary>[experts, 2 · intermediate, hidden]: each expert's gate rows, then its up rows.</summary>
+    public required PackedOperand GateUp { get; init; }
+
+    /// <summary>[experts, hidden, intermediate].</summary>
+    public required PackedOperand Down { get; init; }
+
+    /// <summary>The experts' products read rounded inputs (<see cref="ProductOp.RoundInput"/>).</summary>
+    public bool RoundInput { get; init; }
+
     public ProductOp? SharedGate { get; init; }
     public ProductOp? SharedUp { get; init; }
     public ProductOp? SharedDown { get; init; }

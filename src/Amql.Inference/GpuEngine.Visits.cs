@@ -188,6 +188,8 @@ public sealed partial class GpuEngine
         // (SeqCarried). A mark copies them whole (GpuEngine.VisitBatch.cs).
         public readonly List<(IntPtr Ptr, long Bytes)> Carried = new();
         public DepthMark? Mark, Earlier;
+        public WindowMemorySequence? Walk;   // a stream-mixed stack's rows (GpuEngine.WindowMemory.cs), in place of slots
+        public bool WalkBroken;              // a pass over it failed part of the way
     }
 
     /// <summary>What the visit path holds beside the layers: the model-wide
@@ -209,6 +211,7 @@ public sealed partial class GpuEngine
         // or a long prompt's borrowed one.
         public DepthScratch Base = null!, W = null!;
         public StateLoopDevice? StateLoop;
+        public WalkDevice? Walk;               // a stream-mixed stack, run by its own walk (GpuEngine.WindowMemory.cs)
         public StreamSiteDevice? StreamRead;   // the final read of a multi-stream residual; null on a single-stream one
         public int ScratchQ, ScratchC, ScratchRel, ScratchTaps, ScratchExperts, ScratchTopK, ScratchWidth, ScratchGates, ScratchRank;
         public IntPtr Logits;
@@ -243,6 +246,10 @@ public sealed partial class GpuEngine
     /// <summary>Why the visit path cannot run this plan, or null when it can.</summary>
     private static string? VisitUnsupported(ComponentOpPlan plan)
     {
+        if (plan.StreamMix is not null)
+        {
+            return WindowMemoryUnsupported(plan);   // GpuEngine.WindowMemory.cs
+        }
         if (HasStaticStreams(plan))
         {
             return StreamUnsupported(plan);
@@ -571,6 +578,11 @@ public sealed partial class GpuEngine
 
     private void BuildVisitDevice(ComponentOpPlan plan, WeightLoader weights)
     {
+        if (plan.StreamMix is { } mixed)
+        {
+            BuildWindowMemory(plan, weights, mixed);
+            return;
+        }
         int d = _hidden;
         var layers = plan.Layers.Select(lp => UploadDepthLayer(weights, lp)).ToArray();
         var schedule = plan.Schedule;
@@ -907,6 +919,10 @@ public sealed partial class GpuEngine
     private DepthSequence NewDepthSequence(int capacity)
     {
         var vd = _visits!;
+        if (vd.Walk is { } walk)
+        {
+            return NewWalkSequence(walk);
+        }
         string asked = ResolveKvFormat(null, _askedKvFormat, _plan.KvFormat);
         int format = KvFormatCode(asked);
         if (format != KvF32 && vd.Layers.Any(l => l.HeadDim % 16 != 0))
@@ -959,6 +975,7 @@ public sealed partial class GpuEngine
     private void ReleaseDepth(DepthSequence s)
     {
         Native.amqe_sync(_engine);
+        ReleaseWalk(s);
         DropLoopSegments(s);
         DropRowsGraphs(s);   // the batch steps captured over its buffers (GpuEngine.VisitRows.cs)
         if (s.Graph != IntPtr.Zero)
@@ -1517,6 +1534,11 @@ public sealed partial class GpuEngine
     /// host buffer (<see cref="HostLogits"/> row 0).</summary>
     private void DepthStep(GpuSequence seq, int token, bool logits = true)
     {
+        if (_visits!.Walk is not null)
+        {
+            WalkStep([seq], [token], logits);
+            return;
+        }
         if (LoopExits)
         {
             DepthStepExiting(seq, token, logits);
@@ -1568,6 +1590,10 @@ public sealed partial class GpuEngine
     {
         var s = seq.Depth!;
         var vd = _visits!;
+        if (vd.Walk is not null)
+        {
+            return WalkPrefill(seq, tokens, every, produceLogits);
+        }
         int vocab = vd.Vocab;
         DepthRoom(seq, seq.Position + (long)tokens.Length);
         if (every && vd.W.Every == IntPtr.Zero)
@@ -1682,7 +1708,7 @@ public sealed partial class GpuEngine
         {
             throw new ArgumentOutOfRangeException(nameof(visit));
         }
-        if (vd.StreamRead is not null)
+        if (vd.StreamRead is not null || vd.Walk is not null)
         {
             throw new NotSupportedException("a multi-stream residual is written in place: no visit's output is kept");
         }
@@ -1712,6 +1738,10 @@ public sealed partial class GpuEngine
     public long DepthSequenceBytes(int positions, string format)
     {
         var vd = _visits ?? throw new NotSupportedException("sequence sizes here are the visit path's");
+        if (vd.Walk is { } walk)
+        {
+            return WalkSequenceBytes(walk, positions);
+        }
         long total = 0;
         foreach (int layer in vd.SlotLayer)
         {

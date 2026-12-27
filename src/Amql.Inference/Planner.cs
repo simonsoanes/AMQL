@@ -172,8 +172,16 @@ public static partial class Planner
         string ngramOwner = ngramObj?.Id ?? stack.Id;
 
         var layers = new List<LayerPlan>(component.NumLayers);
+        var streamMix = surface.StreamMix is null && surface.WindowMemory is null
+            ? null : DescribeStreamMix(surface, attnSurface, normSurface, component.HiddenSize, component.NumLayers);
         for (int l = 0; l < component.NumLayers; l++)
         {
+            if (streamMix is not null)
+            {
+                // Doubly-stochastic streams round window-and-memory attention (Planner.WindowMemory.cs).
+                layers.Add(BuildStreamMixLayer(store, stack.Id, ngramOwner, l, policies[l], surface, ffnSurface, normSurface, streamMix));
+                continue;
+            }
             if (surface.StreamResidual is { } streamResidual)
             {
                 // Static-gated streams: the layer is bound whole by its sites (Planner.StreamResidual.cs).

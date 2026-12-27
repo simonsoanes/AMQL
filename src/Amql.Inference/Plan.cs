@@ -484,6 +484,10 @@ public sealed class LayerPlan
     /// its own outside the sites).</summary>
     public StreamResidualLayerOp? StreamResidual { get; init; }
 
+    /// <summary>The layer of a stream-mixed stack (<see cref="StreamMixStack"/>):
+    /// all of it, so nothing else here is set.</summary>
+    public StreamMixLayerOp? StreamMix { get; init; }
+
     /// <summary>The hashed n-gram embedding, added to the residual streams before
     /// the mixer reads them.</summary>
     public NgramEmbeddingOp? Ngram { get; init; }
@@ -497,7 +501,7 @@ public sealed class LayerPlan
 
     /// <summary>Whether this layer carries a stateful operator (its states
     /// must advance position by position — prefill cannot batch rows).</summary>
-    public bool IsStateful => LinearAttention is not null || Conv is not null || Ngram is not null ||
+    public bool IsStateful => LinearAttention is not null || StreamMix is not null || Conv is not null || Ngram is not null ||
                               MixerOutputConv is not null || FfnOutputConv is not null;
 
     // ── separate attention inputs, the depth bank, messages, residual convs ──
@@ -664,7 +668,10 @@ public sealed class ComponentOpPlan
     public int HiddenSize => FinalMixer?.HiddenSize ?? FinalNorm!.Width;
 
     /// <summary>Parallel residual streams: 1, or the gated residual's count.</summary>
-    public int ResidualStreams => FinalMixer?.Streams ?? FinalRead?.Streams ?? 1;
+    public int ResidualStreams => FinalMixer?.Streams ?? FinalRead?.Streams ?? StreamMix?.Streams ?? 1;
+
+    /// <summary>What the layers of a stack of doubly-stochastic stream sites share, when this is one.</summary>
+    public StreamMixStack? StreamMix => Layers.Count > 0 ? Layers[0].StreamMix?.Stack : null;
 
     /// <summary>Width of the residual the layers pass along.</summary>
     public int ResidualWidth => ResidualStreams * HiddenSize;
@@ -769,6 +776,14 @@ public sealed class NgramEmbeddingOp
     public int RowWidth => Surface.EmbedDim / Surface.NgramHeads;
 
     public int Width => Streams * HiddenSize;
+
+    /// <summary>The same embedding with its looked-up rows rounded (<see cref="InputQuant"/>).</summary>
+    internal NgramEmbeddingOp Rounding(BlockQuantSpec grid) => new()
+    {
+        Surface = Surface, PleIndex = PleIndex, Shards = Shards, ShardStarts = ShardStarts, KeyProj = KeyProj, ValueProj = ValueProj,
+        NormKey = NormKey, NormQuery = NormQuery, NormConv = NormConv, Conv = Conv, TokenClass = TokenClass, InputQuant = grid,
+        Streams = Streams, HiddenSize = HiddenSize, Eps = Eps, NormWeightOffset = NormWeightOffset,
+    };
 }
 
 public sealed class MaskedDiffusionOp
