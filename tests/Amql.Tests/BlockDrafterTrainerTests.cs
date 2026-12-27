@@ -56,17 +56,21 @@ public class BlockDrafterTrainerTests
 
     private sealed record Setup(BlockDraftPolicy Policy, Dictionary<string, float[]> W, float[] Embed, float[] Head, BlockExample Ex);
 
-    private static Setup Make(bool gated, int seed, int headDim = 8)
+    private static Setup Make(bool gated, int seed, int headDim = 8, bool predicted = false)
     {
         var r = new Random(seed);
         var p = Policy(gated, headDim);
         int n = 13;
+        var tokens = Enumerable.Range(0, n).Select(_ => r.Next(Vocab - 1)).ToArray();
         var ex = new BlockExample
         {
-            Tokens = Enumerable.Range(0, n).Select(_ => r.Next(Vocab - 1)).ToArray(),
+            Tokens = tokens,
             Taps = Enumerable.Range(0, n * Taps * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray(),
             // Context lengths 2, 5 and 5 (the window): two batches, one anchor short of the window.
             Anchors = [2, 6, 9],
+            // Text the model does not always agree with: its own choice differs at positions 4, 8 and 11,
+            // so anchor 2 keeps rows 1-2, anchor 6 rows 1-2 and anchor 9 rows 1-2 (each to the first disagreement).
+            Predicted = predicted ? tokens.Select((t, i) => i is 4 or 8 or 11 ? (t + 1) % (Vocab - 1) : t).ToArray() : null,
         };
         var embed = Enumerable.Range(0, Vocab * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
         var head = Enumerable.Range(0, Vocab * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
@@ -171,6 +175,13 @@ public class BlockDrafterTrainerTests
         double total = 0, weightSum = 0;
         foreach (int s0 in s.Ex.Anchors)
         {
+            // Row j is scored against the model's own choice, and only while it agreed with the text before.
+            int Target(int at) => s.Ex.Predicted?[at] ?? s.Ex.Tokens[at];
+            int validRows = 1;
+            while (validRows < block - 1 && Target(s0 + validRows) == s.Ex.Tokens[s0 + validRows])
+            {
+                validRows++;
+            }
             var x = new double[block][];
             for (int j = 0; j < block; j++)
             {
@@ -253,13 +264,13 @@ public class BlockDrafterTrainerTests
                 var addM = Conv(down, w[pre + "mlp_conv.base_kernel"], dm, 1, groups);
                 for (int j = 0; j < block; j++) for (int c = 0; c < Hidden; c++) x[j][c] += addM[j][c];
             }
-            for (int j = 1; j < block; j++)
+            for (int j = 1; j <= validRows; j++)
             {
                 var y = RmsNorm(x[j], w["norm.weight"], eps);
                 var logits = MatVec(s.Head, Vocab, Hidden, y).Select(v => v * 1.5).ToArray();
                 double max = logits.Max(), lse = max + Math.Log(logits.Sum(v => Math.Exp(v - max)));
                 double weight = Math.Exp(-(j - 1) / decay);
-                total += weight * (lse - logits[s.Ex.Tokens[s0 + j]]);
+                total += weight * (lse - logits[Target(s0 + j)]);
                 weightSum += weight;
             }
         }
@@ -267,15 +278,17 @@ public class BlockDrafterTrainerTests
     }
 
     [Theory]
-    [InlineData(true, KvRounding.F32)]
-    [InlineData(false, KvRounding.F32)]
-    [InlineData(true, KvRounding.Fp16)]
-    [InlineData(true, KvRounding.Nvfp4)]
-    [InlineData(false, KvRounding.Nvfp4)]
-    public void Loss_Matches_The_Engines_Kernels(bool gated, KvRounding kv)
+    [InlineData(true, KvRounding.F32, false)]
+    [InlineData(false, KvRounding.F32, false)]
+    [InlineData(true, KvRounding.Fp16, false)]
+    [InlineData(true, KvRounding.Nvfp4, false)]
+    [InlineData(false, KvRounding.Nvfp4, false)]
+    [InlineData(true, KvRounding.F32, true)]
+    [InlineData(false, KvRounding.Nvfp4, true)]
+    public void Loss_Matches_The_Engines_Kernels(bool gated, KvRounding kv, bool predicted)
     {
         // NVFP4 rounds blocks of 16, so its heads are 16 wide.
-        var s = Make(gated, 7, kv == KvRounding.Nvfp4 ? 16 : 8);
+        var s = Make(gated, 7, kv == KvRounding.Nvfp4 ? 16 : 8, predicted);
         using var b = new CpuBackend(threads: 2);
         using var trainer = Trainer(b, s, kv: kv);
         double loss = trainer.Run(s.Ex, backward: false);
@@ -286,6 +299,22 @@ public class BlockDrafterTrainerTests
             Assert.True(Math.Abs(unrounded - reference) > 1e-5, $"{kv} keys and values left the loss at {reference}: the rounding is not being tested");
         }
         Assert.True(Math.Abs(loss - reference) < 1e-4 * Math.Max(1, Math.Abs(reference)), $"trainer {loss}, reference {reference}");
+    }
+
+    [Fact]
+    public void Rows_Past_A_Disagreement_Are_Not_Scored()
+    {
+        // The same text, once as a greedy reply and once with the model disagreeing: the loss must differ,
+        // and with the model agreeing everywhere it must be the greedy reply's loss exactly.
+        var greedy = Make(gated: true, seed: 7);
+        var disagreeing = Make(gated: true, seed: 7, predicted: true);
+        using var b = new CpuBackend(threads: 2);
+        using var t = Trainer(b, greedy);
+        double plain = t.Run(greedy.Ex, backward: false);
+        double agreed = t.Run(new BlockExample { Tokens = greedy.Ex.Tokens, Taps = greedy.Ex.Taps, Anchors = greedy.Ex.Anchors, Predicted = greedy.Ex.Tokens }, backward: false);
+        double masked = t.Run(disagreeing.Ex, backward: false);
+        Assert.Equal(plain, agreed, 10);
+        Assert.True(Math.Abs(plain - masked) > 1e-4, $"greedy {plain}, with disagreements {masked}");
     }
 
     [Theory]
@@ -317,10 +346,12 @@ public class BlockDrafterTrainerTests
         }
     }
 
-    [Fact]
-    public void Gradient_Matches_Central_Differences()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Gradient_Matches_Central_Differences(bool predicted)
     {
-        var s = Make(gated: true, seed: 11);
+        var s = Make(gated: true, seed: 11, predicted: predicted);
         using var b = new CpuBackend(threads: 2);
         using var trainer = Trainer(b, s);
         trainer.Run(s.Ex, backward: true);

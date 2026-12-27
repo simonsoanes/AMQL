@@ -14,6 +14,15 @@ public sealed class BlockExample
     /// <summary>Positions whose token is a block's first row: the block drafts the tokens after
     /// it, so each needs <c>block − 1</c> tokens after it in the sequence.</summary>
     public required int[] Anchors { get; init; }
+
+    /// <summary>
+    /// The model's own top token at each position given the tokens before it (entry i is its choice
+    /// for position i; entry 0 is unused), or null when <see cref="Tokens"/> are the model's greedy
+    /// choices already (a greedy reply). Row j of an anchor at s is scored against Predicted[s + j],
+    /// and counts only if the model agreed with the text at s + 1 … s + j − 1: only then is the text
+    /// before it the model's own greedy path, which is what a verify would have kept.
+    /// </summary>
+    public int[]? Predicted { get; init; }
 }
 
 /// <summary>
@@ -24,12 +33,14 @@ public sealed class BlockExample
 /// model's embedding) goes through the layers, each attention and MLP between the two halves of
 /// its two-tap convolution, and attends causally to the last window of context and to itself; the
 /// rows after the first go through the final norm and the model's head. The loss is each row's
-/// cross-entropy against the model's own choice there, row j weighted by exp(−(j − 1)/γ).
+/// cross-entropy against the model's own choice there, row j weighted by exp(−(j − 1)/γ) and by
+/// whether it is valid (<see cref="BlockExample.Predicted"/>), normalised by the weight left.
 ///
-/// It is made of the training library's operations only. One anchor's attention is a sequence of
-/// its context rows then its block rows, the context rows' queries zero (their outputs unread),
-/// so a causal window over it is exactly what a draft attends to. Anchors with the same context
-/// length run as one batch.
+/// It is made of the training library's operations only. One anchor's attention is its block's
+/// queries against the keys of its last window of context then of its block, causal and
+/// windowed with the queries at the end (<see cref="AttentionShape.Queries"/>): exactly what a
+/// draft attends to, with scores of block × (context + block) a head. Anchors with the same
+/// context length run as one batch.
 /// </summary>
 public sealed class BlockDrafterTrainer : IDisposable
 {
@@ -182,6 +193,10 @@ public sealed class BlockDrafterTrainer : IDisposable
         {
             throw new ArgumentException($"the example's taps are {ex.Taps.LongLength} values, not {n} x {_tapWidth}");
         }
+        if (ex.Predicted is { } predicted && predicted.Length != n)
+        {
+            throw new ArgumentException($"the example's model choices are {predicted.Length}, not one for each of its {n} tokens");
+        }
         foreach (int s in ex.Anchors)
         {
             if (s < 1 || s + block - 1 >= n)
@@ -224,17 +239,14 @@ public sealed class BlockDrafterTrainer : IDisposable
             var x = tape.Leaf(embedded, false);
             var posB = Idx(blockPos);
 
-            // Each anchor's attention sequence: its last window of context, then its block. Keys and
-            // values come from a table of the context's rows then the block's; queries from a table
-            // whose row 0 is zero (the context's) and then the block's.
+            // Each anchor's attention: its block's queries against the keys and values of its last
+            // window of context, then of its block, from a table of the context's rows then the block's.
             var byContext = Enumerable.Range(0, a).GroupBy(i => Math.Min(ex.Anchors[i], window)).OrderBy(g => g.Key).ToList();
             var plans = byContext.Select(g =>
             {
                 int c = g.Key, len = c + block;
                 var members = g.ToArray();
                 var kIds = new int[members.Length * len];
-                var qIds = new int[members.Length * len];
-                var outIds = new int[members.Length * block];
                 var blockRows = new int[members.Length * block];
                 for (int m = 0; m < members.Length; m++)
                 {
@@ -242,19 +254,16 @@ public sealed class BlockDrafterTrainer : IDisposable
                     for (int r = 0; r < len; r++)
                     {
                         kIds[m * len + r] = r < c ? s - c + r : n + i * block + (r - c);
-                        qIds[m * len + r] = r < c ? 0 : 1 + i * block + (r - c);
                     }
                     for (int j = 0; j < block; j++)
                     {
-                        outIds[m * block + j] = m * len + c + j;
                         blockRows[m * block + j] = i * block + j;
                     }
                 }
-                return (Count: members.Length, Len: len, K: Idx(kIds), Q: Idx(qIds), Out: Idx(outIds), Rows: Idx(blockRows));
+                return (Count: members.Length, Len: len, K: Idx(kIds), Rows: Idx(blockRows));
             }).ToList();
             var ctxRows = Idx(Enumerable.Range(0, n).ToArray());
             var blockInTable = Idx(Enumerable.Range(n, rows).ToArray());
-            var blockInQueries = Idx(Enumerable.Range(1, rows).ToArray());
 
             Var Kv(Var keys) => Ops.KvRound(tape, keys, KvFormat, _p.KvHeads, _hd);
 
@@ -279,14 +288,13 @@ public sealed class BlockDrafterTrainer : IDisposable
                 var vb = Kv(Ops.Linear(tape, hc, W(p + "self_attn.v_proj.weight")));
                 var kTable = Ops.ScatterRows(tape, [(kc, ctxRows), (kb, blockInTable)], n + rows, _kvDim);
                 var vTable = Ops.ScatterRows(tape, [(vc, ctxRows), (vb, blockInTable)], n + rows, _kvDim);
-                var qTable = Ops.ScatterRows(tape, [(q, blockInQueries)], 1 + rows, _qDim);
                 var parts = new List<(Var, IndexTensor)>();
                 foreach (var plan in plans)
                 {
                     var shape = new AttentionShape(plan.Count, plan.Len, _p.Heads, _p.KvHeads, _hd,
-                        (float)(_p.ScoreScale ?? 1.0 / Math.Sqrt(_hd)), 0f, true, window);
-                    var o = Ops.Attention(tape, Ops.Rows(tape, qTable, plan.Q), Ops.Rows(tape, kTable, plan.K), Ops.Rows(tape, vTable, plan.K), shape);
-                    parts.Add((Ops.Rows(tape, o, plan.Out), plan.Rows));
+                        (float)(_p.ScoreScale ?? 1.0 / Math.Sqrt(_hd)), 0f, true, window) { Queries = block };
+                    var o = Ops.Attention(tape, Ops.Rows(tape, q, plan.Rows), Ops.Rows(tape, kTable, plan.K), Ops.Rows(tape, vTable, plan.K), shape);
+                    parts.Add((o, plan.Rows));
                 }
                 var ctx = Ops.ScatterRows(tape, parts, rows, _qDim);
                 if (_p.OutputGate)
@@ -309,16 +317,21 @@ public sealed class BlockDrafterTrainer : IDisposable
             var pick = new int[drafted];
             var targets = new int[drafted];
             var weights = new float[drafted];
+            var valid = new bool[drafted];
             double total = 0;
             for (int i = 0; i < a; i++)
             {
+                // Row j counts only while the model agreed with the text at every row before it.
+                bool agreed = true;
                 for (int j = 1; j < block; j++)
                 {
-                    int r = i * (block - 1) + (j - 1);
+                    int r = i * (block - 1) + (j - 1), at = ex.Anchors[i] + j;
                     pick[r] = i * block + j;
-                    targets[r] = ex.Tokens[ex.Anchors[i] + j];
-                    weights[r] = (float)Math.Exp(-(j - 1) / Decay);
+                    targets[r] = ex.Predicted is { } choice ? choice[at] : ex.Tokens[at];
+                    valid[r] = agreed;
+                    weights[r] = agreed ? (float)Math.Exp(-(j - 1) / Decay) : 0f;
                     total += weights[r];
+                    agreed &= targets[r] == ex.Tokens[at];
                 }
             }
             for (int r = 0; r < drafted; r++)
@@ -337,7 +350,7 @@ public sealed class BlockDrafterTrainer : IDisposable
                 for (int i = 0; i < a; i++)
                 {
                     int k = 0;
-                    while (k < block - 1 && best[i * (block - 1) + k] == targets[i * (block - 1) + k])
+                    while (k < block - 1 && valid[i * (block - 1) + k] && best[i * (block - 1) + k] == targets[i * (block - 1) + k])
                     {
                         k++;
                     }
