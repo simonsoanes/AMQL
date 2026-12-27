@@ -3,6 +3,21 @@
 A drafter that drafts a whole block of tokens in one pass (DFlash 2's design). It has no
 embedding or head of its own: it reads the model's.
 
+## CLI generation
+
+`amql-cli generate` automatically uses an attached block drafter for greedy
+single-GPU replies with row-invariant verification. Each draft must match
+the target model's top token. A mismatch leaves the target logits ready
+for the next step. Sampling, tracing, steering, `--logits` and `--logprobs`
+keep the single-token loop. Set `AMQL_MTP_DRAFTS=0` to compare that loop
+on the same prompt without unloading the drafter.
+
+Use `bench --draft 7 --steps 512 --chat "your prompt"` to compare plain
+decode with fixed draft counts and automatic selection. The last column
+shows how many tokens match plain decode before the first difference.
+Measure several kinds of replies. Regular JSON usually accepts longer
+blocks than free-form writing.
+
 ## What it reads and keeps
 
 - **Taps.** At every position the model keeps, the mixer input of a few of the model's

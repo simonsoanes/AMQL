@@ -221,6 +221,34 @@ public sealed class DecodeSession : IDisposable
         return LastLogits;
     }
 
+    /// <summary>Feed a chosen token and any matching greedy drafts, leaving the
+    /// next logits ready for Step. Stop tokens following the first token stay
+    /// unconsumed so the caller handles them exactly as in single-token decode.</summary>
+    public int[] StepGreedyBlock(int token, int remaining, IReadOnlySet<int>? stopTokens = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(remaining, 1);
+        if (remaining == 1 || !_onGpu || _gpu?.DraftableMain is not { } seq)
+        {
+            Step(token);
+            return [token];
+        }
+        var pace = _gpu.NewPace(Math.Min(remaining - 1, _gpu.DraftsThatPay));
+        var proposal = _gpu.Draft(seq, token, pace.Next);
+        int n = Math.Min(proposal.Length, pace.Worth(_gpu.LastDraftShares));
+        int[] rows = [token, .. proposal.AsSpan(0, n)];
+        _gpu.Verify(seq, rows);
+        int kept = 1;
+        while (kept < rows.Length && stopTokens?.Contains(rows[kept]) != true &&
+               rows[kept] == Sampler.ArgMax(_gpu.HostLogits(kept - 1)))
+        {
+            kept++;
+        }
+        _gpu.Accept(seq, kept);
+        LastLogits = new Tensor2D(_gpu.HostLogits(kept - 1).ToArray(), 1, _runtime.Plan.Output!.VocabSize);
+        _runtime.SessionPosition += kept;
+        return rows[..kept];
+    }
+
     /// <summary>Resets the KV cache and the recurrent state, starting a
     /// fresh session.</summary>
     public void Reset()

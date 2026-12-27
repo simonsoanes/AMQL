@@ -47,6 +47,9 @@ public sealed class BatchedDraftingTests(ServerClusterTests.ChatModel chat, ITes
 
     /// <summary>Runs <paramref name="test"/> on the gated-residual fixture with a block drafter (blocks of four, window 32).</summary>
     private static void WithBlockDrafter(Action<GpuEngine, int[]> test)
+        => WithBlockSession((session, ids) => test(session.DeviceEngine()!, ids));
+
+    private static void WithBlockSession(Action<DecodeSession, int[]> test)
     {
         CudaShim.Reset();
         if (!CudaShim.Enabled)
@@ -66,8 +69,43 @@ public sealed class BatchedDraftingTests(ServerClusterTests.ChatModel chat, ITes
         session.Prefill(new[] { ids[0] });
         var engine = session.DeviceEngine()!;
         Assert.True(engine.DraftsInBlocks, "the fixture's block drafter did not load");
-        test(engine, ids);
+        test(session, ids);
     }
+
+    [Fact]
+    public void Greedy_blocks_respect_budget_and_resume_with_plain_logits() => WithBlockSession((session, ids) =>
+    {
+        var engine = session.DeviceEngine()!;
+        var plain = engine.NewSequence();
+        try
+        {
+            var logits = engine.Prefill(plain, [ids[0]]);
+            for (int left = 17; left > 0;)
+            {
+                int first = Sampler.ArgMax(logits);
+                var fed = session.StepGreedyBlock(first, left);
+                Assert.InRange(fed.Length, 1, left);
+                foreach (int token in fed)
+                {
+                    Assert.Equal(Sampler.ArgMax(logits), token);
+                    engine.StepInPlace([plain], [token]);
+                    logits = engine.HostLogits(0).ToArray();
+                }
+                left -= fed.Length;
+                Assert.Equal(18 - left, session.Position);
+                Assert.Equal(logits, session.LastLogits.FirstRow().ToArray());
+            }
+            int next = Sampler.ArgMax(logits);
+            engine.StepInPlace([plain], [next]);
+            int stop = Sampler.ArgMax(engine.HostLogits(0));
+            Assert.Single(session.StepGreedyBlock(next, 4, new HashSet<int> { stop }));
+            Assert.Equal(stop, Sampler.ArgMax(session.LastLogits));
+        }
+        finally
+        {
+            engine.Release(plain);
+        }
+    });
 
     private static int[] Text(int[] ids, int seed, int length) =>
         Enumerable.Range(0, length).Select(i => ids[(i * (seed + 1) + seed * 3) % ids.Length]).ToArray();

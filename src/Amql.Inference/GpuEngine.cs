@@ -128,6 +128,9 @@ public sealed partial class GpuEngine : IDisposable
     /// layer, or one that reads its caches (<c>AMQL_MTP=0</c> turns it off).</summary>
     public bool HasDrafter => _mtp is not null || _drafter is not null || _block is not null;
 
+    internal GpuSequence? DraftableMain => _block is not null && _shard is null && RowInvariant && _main.MtpValid
+        ? _main : null;
+
     /// <summary>True makes every decode projection sum each row in the order
     /// one-row decode does, so a <see cref="Verify"/> row's logits equal a
     /// <see cref="Step(int)"/>'s exactly. On by default with a drafter.</summary>

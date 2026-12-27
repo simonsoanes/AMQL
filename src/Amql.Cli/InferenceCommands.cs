@@ -200,6 +200,10 @@ public static class InferenceRunner
         var outcomes = new List<StepOutcome>(Math.Max(effectiveSteps, 0));
         clock.Restart();
         int forwards = 0;
+        bool greedyBlocks = config.Temperature <= 0 && !tracing && recorder is null &&
+            showTopK is null && logprobsTopK is null && session.Backend == "gpu" &&
+            plan.BlockDrafter is not null && options?.Steering is null &&
+            Environment.GetEnvironmentVariable("AMQL_MTP_DRAFTS") != "0";
         for (int step = 0; step < effectiveSteps; step++)
         {
             var logits = session.LastLogits;
@@ -230,6 +234,19 @@ public static class InferenceRunner
                     Logprobs = stepLogprobs,
                 });
                 break;
+            }
+
+            if (greedyBlocks)
+            {
+                int position = session.Position;
+                var fed = session.StepGreedyBlock(token, effectiveSteps - step, steps < 0 ? stopTokens : null);
+                foreach (int id in fed)
+                {
+                    outcomes.Add(new StepOutcome(id, ++position, null, null));
+                }
+                forwards += fed.Length;
+                step += fed.Length - 1;
+                continue;
             }
 
             recorder?.BeginStep(session.Position);
