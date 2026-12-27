@@ -188,4 +188,6 @@ amql-cli train-block <container> --data <dir> --check 6
   within one pass. Many millions of tokens of taps means hundreds of GB on disk, or taps made
   on the fly beside training.
 - **Memory.** Sixty-four anchors a step filled the 5090's memory, so the default is 32. The
-  attention keeps each anchor's [heads, window + block]² scores for its backward.
+  attention kept each anchor's [heads, window + block]² scores for its backward. Since
+  2026-12-27 it keeps [heads, block, window + block] (the block's queries only), 45 MB an
+  anchor instead of 1.12 GB at window 2048 ([block-drafter-generation.md](block-drafter-generation.md#43-the-trainers-memory)).

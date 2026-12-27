@@ -215,6 +215,44 @@ already holds.
 - **The head.** The trainer needs a dense head for the gradient. Use the engine's if it is
   dense on the device; otherwise one BF16 copy, counted in the plan.
 
+**Built (2026-12-27).**
+
+- `AttentionShape.Queries`: when set, only the last `Queries` rows of each sequence are
+  queries, and the causal mask and window place query i at row `Seq − Queries + i`. The CPU
+  backend and the CUDA kernels (`amqt_attn_rect_fwd/bwd`, the same GEMMs and softmax as the
+  square attention with the query count apart) take it; the square attention is the case
+  `Queries = Seq`. Tests: a double-precision reference in plain loops on both backends, the
+  square attention's last rows, and the autograd cases `attn-rect*` (central differences for
+  q, k and v; CUDA against the CPU) with a window that cuts into the context and a softcap
+  (`BlockAttentionTests`, `TrainAutogradTests`). `BlockDrafterTrainer` now runs each anchor's
+  block queries against its context and block keys; its tests against the engine's kernels
+  are unchanged and pass.
+- Validity weights (4.2): `BlockExample.Predicted`, the model's own top token at every
+  position. Row j is scored against it and counts only if the model agreed with the text at
+  every row before; with it absent the tokens are the targets (a greedy reply), which is the
+  loss as before exactly. The reference loss in `BlockDrafterTrainerTests` applies the same
+  rule, and the gradient is checked by central differences with disagreements present.
+- `BlockDrafterMemory`: a step's device bytes from the trainer's shapes (fixed: parameters
+  with gradients and moments, the f32 head, the rotary table; per anchor; per position of
+  the sequence; the head's logit chunk). `BlockDrafterMemoryTests` holds it against the
+  CUDA backend's measured peak: never under, at most twice what an anchor really adds.
+  `AnchorsWithin(budget, positions)` picks a step's anchors.
+
+**Measured** (RTX 5090 alone, nothing else loaded; the MTP start's shape: 3 layers, 16
+gated heads of 256, 2 KV heads, MLP 4,608, window 2048, block 8, f32 head of 248,320 rows,
+a sequence of 2,600 with every anchor past the window; peak device bytes of one step with
+its update):
+
+| Trainer | 1 anchor | 2 | 4 | 8 | 32 | 64 | Per anchor | Anchors in 28 GB |
+|---|---|---|---|---|---|---|---|---|
+| Square attention (before) | 6.85 GB | 7.97 | 10.21 | | | | 1.12 GB | ~19 |
+| Rectangular (now) | | | | 5.82 | 6.86 | 8.29 | 0.045 GB | ~500 |
+
+The plan counts 75 MB an anchor where 45 MB were measured, so it errs towards fewer
+anchors. The fixed part, about 5.5 GB, is mostly the parameters with AdamW state (3.1 GB)
+and the f32 head (2.0 GB); with the model loaded beside it, the head and the budget are
+what limit, not the attention.
+
 ### 4.4 Loss and schedule
 
 As now: cross-entropy against the model's choices, row j weighted exp(−(j−1)/γ), times the
