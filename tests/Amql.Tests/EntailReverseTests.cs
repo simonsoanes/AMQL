@@ -15,13 +15,22 @@ public partial class EntailReverseTests
             File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "reverse.entail.txt")), "SAY=1")));
 
     /// <summary>Outside quotation marks the words the program names are tokens, with the blank
-    /// before them; everything else, and all that is quoted, is cut into characters.</summary>
+    /// before them; everything else, and all that is quoted, is cut into characters. A chat
+    /// template's marks, and the role after the one that opens a turn, are tokens wherever they stand.</summary>
     private static List<string> Cut(string text)
     {
         var tokens = new List<string>();
         char quoted = '\0';
         for (int i = 0; i < text.Length;)
         {
+            var mark = Mark().Match(text, i);
+            if (mark.Success && mark.Index == i)
+            {
+                tokens.Add(mark.Value);
+                i += mark.Length;
+                quoted = '\0';
+                continue;
+            }
             var m = quoted == '\0' ? Word().Match(text, i) : Match.Empty;
             if (m.Success && m.Index == i)
             {
@@ -42,7 +51,39 @@ public partial class EntailReverseTests
     [GeneratedRegex(@"\G ?(?:backwards|backward|reversed|reverse|Reverse|Spell|spell|words|word|string|the|this|it|following|of|in|is|order|What|Write|written|spelled|characters|function|Python|list)(?![A-Za-z])")]
     private static partial Regex Word();
 
+    [GeneratedRegex(@"\G(?:<\|im_start\|>|<\|im_end\|>|<think>|</think>|(?<=<\|im_start\|>)(?:assistant|user|system))")]
+    private static partial Regex Mark();
+
     private static string Answer(string text) => new EntailStream(Reverse.Value).Answer(Cut(text), limit: 80);
+
+    private static readonly Lazy<EntailProgram> Beside = new(() =>
+        EntailCompiler.Compile(File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "reverse.entail.txt"))));
+
+    /// <summary>As written (SAY = 0), beside a model that takes whatever the program prefers: what it would
+    /// have the reply go on with after this text, token by token, until it prefers nothing.</summary>
+    private static string Offered(string text)
+    {
+        var p = Beside.Value;
+        var stream = new EntailStream(p);
+        double[]? row = null;
+        foreach (string token in Cut(text))
+        {
+            row = stream.Step(token);
+        }
+        var offered = new System.Text.StringBuilder();
+        for (int i = 0; i < 80 && row is not null; i++)
+        {
+            if (EntailInterpreter.Output(p, row, proposals: true) is not { Length: > 0 } next)
+            {
+                break;
+            }
+            offered.Append(next);
+            row = stream.Step(next);
+        }
+        return offered.ToString();
+    }
+
+    private const string User = "<|im_start|>user\n", Reply = "<|im_end|>\n<|im_start|>assistant\n<think></think>", End = "<|im_end|>\n";
 
     [Theory]
     [InlineData("Write the string \"igjqhyskirne\" backwards.", "enriksyhqjgi")]
@@ -68,6 +109,41 @@ public partial class EntailReverseTests
     [InlineData("What does the word \"reverse\" mean?")]                         // the word is quoted, not asked for
     [InlineData("Write the string \"a\" backwards.")]                            // one character
     public void SaysNothingWhenUnsure(string text) => Assert.Equal("", Answer(text));
+
+    /// <summary>A conversation of several turns, beside a model: a string and its request last for the turn
+    /// they are asked in and the reply to it, and no longer.</summary>
+    [Theory]
+    [InlineData(User + "Spell strawberry backwards." + Reply, "yrrebwarts")]
+    // a later reply is not reversed
+    [InlineData(User + "Spell strawberry backwards." + Reply + "yrrebwarts" + End + User + "What is the capital of France?" + Reply, "")]
+    [InlineData(User + "Write the string \"igjqhyskirne\" backwards." + Reply + "enriksyhqjgi" + End + User + "Thanks. Now tell me a short joke." + Reply, "")]
+    [InlineData(User + "Spell strawberry backwards." + Reply + "yrrebwarts" + End + User + "Thanks." + Reply + "You are welcome." + End + User + "And the capital of Spain?" + Reply, "")]
+    // a second reversal is of the new string, not the old one
+    [InlineData(User + "Spell strawberry backwards." + Reply + "yrrebwarts" + End + User + "Now reverse the word \"silhouette\"." + Reply, "etteuohlis")]
+    [InlineData(User + "Write the string \"igjqhyskirne\" backwards." + Reply + "enriksyhqjgi" + End + User + "What is lemon reversed?" + Reply, "nomel")]
+    // a word that is quoted, with no request, is not reversed (nor is the one before it)
+    [InlineData(User + "Spell strawberry backwards." + Reply + "yrrebwarts" + End + User + "The file is called \"report.txt\". What kind of file is it?" + Reply, "")]
+    [InlineData(User + "Spell strawberry backwards." + Reply + "yrrebwarts" + End + User + "What does \"strawberry\" mean?" + Reply, "")]
+    // once the reply has said the answer it is not offered again in that reply
+    [InlineData(User + "Spell strawberry backwards." + Reply + "yrrebwarts\n", "")]
+    [InlineData(User + "Spell strawberry backwards." + Reply + "yrrebwarts.\n", "")]
+    // but an answer found while thinking is still to be said in the reply
+    [InlineData(User + "Spell strawberry backwards." + End + "<|im_start|>assistant\n<think>\nLetter by letter:\nyrrebwarts\nDone.\n</think>", "yrrebwarts")]
+    // a conversation written out in one message: the answer given there has been given
+    [InlineData(User + "Q: Spell strawberry backwards.\nA:\nyrrebwarts\nQ: What is the capital of France?" + Reply, "")]
+    [InlineData(User + "Q: Write the string \"igjqhyskirne\" backwards.\nA: \"enriksyhqjgi\"\nQ: Tell me a joke." + Reply, "")]
+    [InlineData(User + "Q: Write the string \"abc\" backwards.\nA: \"cba\"\nQ: Write the string \"hello\" backwards." + Reply, "olleh")]
+    public void AnswersOnlyTheTurnThatAsks(string text, string offered) => Assert.Equal(offered, Offered(text));
+
+    /// <summary>The same with no model beside it (SAY = 1), where the program speaks after the end of a sentence.</summary>
+    [Theory]
+    [InlineData("<|im_start|>user\nSpell strawberry backwards.<|im_end|>\n<|im_start|>assistant\nyrrebwarts<|im_end|>\n<|im_start|>user\nWhat is the capital of France?", "")]
+    [InlineData("<|im_start|>user\nSpell strawberry backwards.<|im_end|>\n<|im_start|>assistant\nyrrebwarts<|im_end|>\n<|im_start|>user\nReverse the word \"silhouette\".", "etteuohlis")]
+    [InlineData("<|im_start|>user\nSpell strawberry backwards.<|im_end|>\n<|im_start|>assistant\nyrrebwarts<|im_end|>\n<|im_start|>user\nThe file is called \"report.txt\".", "")]
+    [InlineData("<|im_start|>user\nSpell strawberry backwards.<|im_end|>\n<|im_start|>assistant\nyrrebwarts.", "")]              // said already
+    [InlineData("Write the string \"abc\" backwards.\ncba\nWhat is the capital of France?", "")]                              // answered in the text
+    [InlineData("Write the string \"abc\" backwards.\ncba\nWrite the string \"hello\" backwards.", "olleh")]               // and asked again
+    public void AnswersOnlyTheTurnThatAsksAlone(string text, string answer) => Assert.Equal(answer, Answer(text));
 
     [Fact]
     public void GivesUpPastItsLength()

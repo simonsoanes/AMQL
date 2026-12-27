@@ -37,6 +37,13 @@ program reverse
 # first characters, the rest is said whatever the model thinks of it: the
 # token the model would cut next if it gives one any weight, a lone character
 # if not.
+#
+# What was asked is answered once. When the reply has said the whole string the
+# program is silent for the rest of that reply (but for the end of thinking:
+# an answer found while thinking is still to be said in the reply). A string and
+# its request are given up when another's turn begins, and when the answer is
+# read in a text that is no reply (a conversation written out in one message,
+# with its earlier answers): only a string asked for after that is reversed.
 
 const N        = 64        # characters of the longest string kept
 const ML       = 16        # characters of the longest token in the table
@@ -144,11 +151,14 @@ token " words", " list", " array", " digits", " lines", " each", " every", " sor
 
 # ─── 2. Whose turn it is ────────────────────────────────────────────────────
 
-state lims, lasst
-state asst, newU
+state lims, lasst, lansw, ldone
+state asst, newU, drop
 entail asst when lims, tAsst
 entail asst when lasst, not tIms
 entail newU when lims, not tAsst
+# what was asked is given up: another's turn begins, or its answer was read in a text that is no reply (see 6)
+entail drop when newU
+entail drop when lansw, not newU
 
 # ─── 3. Which string ────────────────────────────────────────────────────────
 
@@ -207,19 +217,19 @@ entail inN when linN, tSW + tBl >= 1
 
 state trig, poison
 entail trig when tTrig, not asst, not linq
-entail trig when ltrig, not newU, not tTrig
+entail trig when ltrig, not drop, not tTrig
 entail poison when tPoison, not asst
 entail poison when lpoison, not newU, not tPoison
 
-# kept: a quoted string that was closed, or the word; until another's turn begins
+# kept: a quoted string that was closed, or the word; until it is given up
 state lock, lockq
 entail lockq when qclose
 entail lockq when qclose2
-entail lockq when llockq, not newU
+entail lockq when llockq, not drop
 entail lock when qclose
 entail lock when qclose2
 entail lock when wkeep
-entail lock when llock, not newU, not qopen
+entail lock when llock, not drop, not qopen
 
 # the stack
 state hold, ins, psh[ML + 1], R[N], rl
@@ -258,15 +268,19 @@ entail rl = xl - sp when wstart, not wkeep
 
 # ─── 4. Where an answer may stand ───────────────────────────────────────────
 
-state ok
+# okr: a string is kept and its reversal asked for. quiet: the reply has said it already
+# (thinking is no reply: where it ends the answer is still to be said).
+state okr, quiet, ok
+entail okr when lock, trig, not poison, rl >= MINL
+entail quiet when ldone, not tThink, not newU
 if SAY == 1
-    entail ok when lock, trig, not poison, rl >= MINL
+    entail ok when okr, not quiet
 else
-    entail ok when lock, trig, not poison, rl >= MINL, asst
+    entail ok when okr, asst, not quiet
 end
 
 state lthink, lpS
-state pS, pM
+state pS, pM, pR
 if SAY == 1
     entail pS when ok, tEnd
 else
@@ -275,6 +289,8 @@ else
     entail pS when ok, tWrap + tQ >= 1, lpS
     entail pM when ok, tWrap + tQ + tNL + tColon >= 1, not pS, not lthink
 end
+# where an answer given already may stand in a text that is no reply: nothing is offered there, it is only read
+entail pR when okr, not asst, tWrap + tQ + tNL + tColon >= 1, not pS
 
 # ─── 5. The reply read back ─────────────────────────────────────────────────
 # W is what is still to be written, the next character at 0: the whole string
@@ -283,7 +299,7 @@ end
 
 state lW[N], lrun, lrunS, lpl, lplS
 state wgo, m0[ML + 1], m1[ML + 1]
-entail wgo when ok, xt, lrun + lpl >= 1
+entail wgo when okr, xt, lrun + lpl >= 1
 # (a run of characters is compared six at a time, as one number in base B)
 for k in 1 to ML
     # the token's characters in order are xr[k-1] .. xr[0]
@@ -338,6 +354,7 @@ entail runS when acc, lplS
 entail runS when acc, lrunS
 entail pl when pS
 entail pl when pM
+entail pl when pR
 entail plS when pS
 
 # ─── 6. The next character, offered ─────────────────────────────────────────
@@ -345,9 +362,21 @@ entail plS when pS
 state offS, offM, offO, offF, fin, gAny, og[OL]
 entail offS when pS, not acc
 entail offM when pM, not acc
-entail offO when acc, not runS, W[0] >= 1
+if SAY == 1
+    entail offO when acc, not runS, W[0] >= 1
+else
+    entail offO when acc, not runS, W[0] >= 1, asst
+end
 entail offF when runS, W[0] >= 1
 entail fin when acc, W[0] <= 0
+
+# The whole string has been written: what was asked is answered. In a reply the program says no
+# more of it (done, until thinking ends or another's turn begins); read in any other text, the
+# string and its request are given up (answ: drop, in 2).
+state answ, done
+entail answ when fin, not asst
+entail done when fin, asst
+entail done when quiet, not fin
 entail gAny when offS + offM + offO + offF >= 1
 # the next OL characters, one lane a value, only where something is offered
 state ch[OL * 96]
@@ -399,8 +428,10 @@ else
 end
 
 # no token that begins with a letter or a digit may be joined to a finished answer
+state finA
 if SAY == 0
-    forbid matching "[A-Za-z0-9]{CHAR}{0,{MLO}}" when fin
+    entail finA when fin, asst
+    forbid matching "[A-Za-z0-9]{CHAR}{0,{MLO}}" when finA
 end
 
 state lsaid, said
@@ -435,3 +466,5 @@ carry lrunS from runS
 carry lpl from pl
 carry lplS from plS
 carry lsaid from said
+carry lansw from answ
+carry ldone from done

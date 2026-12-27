@@ -566,7 +566,10 @@ token's characters with the top of the stack as one number in base 128, six char
 time, so a token of any length is taken if it is right. Once a reply has begun with the
 string's first characters the rest is asked for at a probability of 1e-200: the answer is
 finished whatever the model thinks, which is what a reversal needs, because the model's own
-next token is confidently wrong. The table is written by nobody: the compiler expands the
+next token is confidently wrong. A request is answered once: when the reply has said the whole
+string the program is silent for the rest of it (an answer found while thinking is still said
+in the reply), the string is given up when another's turn begins, and also when its answer is
+read in the message itself, as in a conversation written out in one message. The table is written by nobody: the compiler expands the
 loop over the vocabulary of the model the adapter is built for, in about a second and a half.
 
 Ask the question before the text where you can. A fold that knows the question keeps one
