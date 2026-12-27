@@ -4110,7 +4110,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 }
                 else if (!fromDisk)
                 {
-                    seq = _engine.NewSequence();
+                    seq = NewSequence();
                     _engine.SetExactRows(seq, ExactFor(prompt), _paging.ExactF16);
                 }
                 _engine.SetLora(seq!, lora);   // a reused sequence already runs it; a new or restored one runs it from here
@@ -4469,6 +4469,27 @@ internal sealed partial class BatchScheduler : IDisposable
                     continue;
                 }
                 Evict(NextOut(), "making room for a longer prompt");
+            }
+        }
+    }
+
+    /// <summary>A sequence for a new conversation. Without the memory for it, kept sequences leave the
+    /// device, least recently used first, before the request fails.</summary>
+    private GpuSequence NewSequence()
+    {
+        while (true)
+        {
+            try
+            {
+                return Device(() => _engine.NewSequence());
+            }
+            catch (InvalidOperationException) when (_free.Count > 0)
+            {
+                if (ShedRestarts() > 0)
+                {
+                    continue;
+                }
+                Evict(NextOut(), "making room for a new conversation");
             }
         }
     }

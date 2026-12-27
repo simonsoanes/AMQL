@@ -7,7 +7,8 @@ namespace Amql.Inference;
 /// <summary>
 /// The engine's visit path: a plan that <see cref="ComponentOpPlan.RunsByVisit"/>
 /// (a depth loop, a block residual, attention conditioned without a rotary
-/// embedding, packed experts) run on the device, op for op what
+/// embedding, packed experts), or one on a multi-stream residual with static
+/// gates (GpuEngine.StreamResidual.cs), run on the device, op for op what
 /// <see cref="GenericRuntime"/>'s row-exact path runs on the CPU
 /// (docs/depth-ops.md), over the primitives of <c>native/amql_cuda/amql_depth.cu</c>.
 /// <para>
@@ -42,6 +43,11 @@ public sealed partial class GpuEngine
     /// decodes each chosen expert once for more tokens, for more scratch and ring rows.</summary>
     public static readonly int DepthChunk =
         int.TryParse(Environment.GetEnvironmentVariable("AMQL_DEPTH_CHUNK"), out var c) && c is >= 64 and <= MaxDepthChunk && c % 64 == 0 ? c : 512;
+
+    /// <summary>The positions a new sequence has room for. Its rows grow by doubling as it reads
+    /// (<see cref="DepthRoom"/>), so a short conversation holds a short cache: several sequences
+    /// served together do not each reserve rows for a long one.</summary>
+    internal const int DepthStartRows = 512;
 
     /// <summary>The rows a borrowed prompt chunk holds at most.</summary>
     public const int MaxDepthChunk = 1024;
@@ -120,6 +126,9 @@ public sealed partial class GpuEngine
 
         /// <summary>Set for a single-branch layer (GpuEngine.Branches.cs).</summary>
         public BranchDevice? Branch;
+
+        /// <summary>Set for a layer on a multi-stream residual with static gates (GpuEngine.StreamResidual.cs).</summary>
+        public StreamLayerDevice? Stream;
         public DepthMat Wq, Wk, Wv, Wo, Router;
         public DepthMat? Rel, SinkProj, OutGate, KTaps, VTaps;
         public IntPtr QScale, RelScale, RelTable, SinkStatic;
@@ -159,6 +168,7 @@ public sealed partial class GpuEngine
         public IntPtr KHist, VHist, MixerHist, FfnHist;
         public IntPtr DeltaHist, DeltaState;   // a delta-steps layer's convolution history and state (GpuEngine.Branches.cs)
         public long DeltaHistBytes, DeltaStateBytes;
+        public IntPtr IndexKeys;               // a token indexer's keys by position, f32 (GpuEngine.StreamResidual.cs)
         public int Layer, C;
         public bool Ring;
     }
@@ -199,6 +209,7 @@ public sealed partial class GpuEngine
         // or a long prompt's borrowed one.
         public DepthScratch Base = null!, W = null!;
         public StateLoopDevice? StateLoop;
+        public StreamSiteDevice? StreamRead;   // the final read of a multi-stream residual; null on a single-stream one
         public int ScratchQ, ScratchC, ScratchRel, ScratchTaps, ScratchExperts, ScratchTopK, ScratchWidth, ScratchGates, ScratchRank;
         public IntPtr Logits;
         // A step's message mixes for a whole pass of the loop in one launch: every
@@ -223,6 +234,7 @@ public sealed partial class GpuEngine
         public IntPtr HostTokens;   // Rows tokens, then the position
         public IntPtr Part;         // a borrowed chunk's attention partials; zero: the sequence's
         public BranchScratch? B;    // single-branch layers' rows (GpuEngine.Branches.cs)
+        public StreamScratch? S;    // a multi-stream residual's rows (GpuEngine.StreamResidual.cs)
         public readonly List<IntPtr> Owned = new();
     }
 
@@ -231,6 +243,10 @@ public sealed partial class GpuEngine
     /// <summary>Why the visit path cannot run this plan, or null when it can.</summary>
     private static string? VisitUnsupported(ComponentOpPlan plan)
     {
+        if (HasStaticStreams(plan))
+        {
+            return StreamUnsupported(plan);
+        }
         if (plan.StateLoop is not null || plan.Layers.Any(l => l.Branch is not null))
         {
             return BranchUnsupported(plan);
@@ -424,6 +440,10 @@ public sealed partial class GpuEngine
         {
             return UploadBranchLayer(weights, lp);
         }
+        if (lp.StreamResidual is not null)
+        {
+            return UploadStreamLayer(weights, lp);
+        }
         int d = _hidden;
         var attn = lp.Attention!;
         var routed = lp.Ffn!.Routed!;
@@ -579,6 +599,7 @@ public sealed partial class GpuEngine
             MaxBank = plan.BlockResidual is { } b ? plan.Layers.Count / b.BlockSize + 1 : 1,
         };
         vd.StateLoop = UploadStateLoop(plan, weights);
+        vd.StreamRead = plan.FinalRead is { } finalRead ? UploadStreamSite(weights, finalRead) : null;
         if (plan.BlockResidual is { } block)
         {
             vd.OutputQuery = Vector(weights, block.OutputQuery.Queries, d);
@@ -654,7 +675,8 @@ public sealed partial class GpuEngine
         }
         try
         {
-            w.H = Enumerable.Range(0, vd.Schedule.Count + 1).Select(_ => A(R * d * 4)).ToArray();
+            // A multi-stream residual is one buffer written in place (w.S): only the embedding has rows here.
+            w.H = Enumerable.Range(0, vd.Schedule.Count + 1).Select(v => A(vd.StreamRead is null || v == 0 ? R * d * 4 : 0)).ToArray();
             w.Tokens = A((R + 1) * 4);
             w.Q = A(R * vd.ScratchQ * 4);
             w.Gate = A(R * vd.ScratchQ * 4);
@@ -700,6 +722,7 @@ public sealed partial class GpuEngine
                 w.Every = A(R * vd.Vocab * 4);
             }
             w.B = NewBranchScratch(R, A);
+            w.S = NewStreamScratch(R, A);
             if (!dry)
             {
                 Check(Native.amqe_memset(_engine, w.SplitCounts, 0, (nuint)(R * vd.MaxHeads * 4)), "zero");
@@ -902,9 +925,10 @@ public sealed partial class GpuEngine
                 var slot = new DepthSlot { Layer = vd.SlotLayer[i], C = c, Ring = ring };
                 if (c > 0)   // a slot of a layer without attention holds no rows
                 {
-                    slot.Kv = AllocDepthKv(s, DepthSlotRows(L, capacity), c, L.KvHeads, ring ? KvF32 : format, ring);
+                    slot.Kv = AllocDepthKv(s, DepthSlotRows(L, capacity), c, L.KvHeads, ring || L.Stream?.Indexer is not null ? KvF32 : format, ring);
                 }
                 AllocBranchSlot(s, slot, L);
+                AllocStreamSlot(s, slot, L);
                 if (L.ConvKernel > 0)
                 {
                     slot.KHist = SeqCarried(s, 4L * (L.ConvKernel - 1) * c);
@@ -935,6 +959,7 @@ public sealed partial class GpuEngine
     {
         Native.amqe_sync(_engine);
         DropLoopSegments(s);
+        DropRowsGraphs(s);   // the batch steps captured over its buffers (GpuEngine.VisitRows.cs)
         if (s.Graph != IntPtr.Zero)
         {
             Native.amqe_pass_free(s.Graph);
@@ -950,6 +975,7 @@ public sealed partial class GpuEngine
     private void DropDepthGraph(DepthSequence s)
     {
         DropLoopSegments(s);
+        DropRowsGraphs(s);   // the batch steps captured over its buffers (GpuEngine.VisitRows.cs)
         if (s.Graph != IntPtr.Zero)
         {
             Native.amqe_sync(_engine);
@@ -1022,6 +1048,7 @@ public sealed partial class GpuEngine
             Copy(grown.V, old.V, n * slot.C * el);
         }
         Check(Native.amqe_sync(_engine), "grow");
+        GrowIndexKeys(s, slot, L, rows, position);
         foreach (var p in new[] { old.K, old.V, old.Ks, old.Vs, old.Kg, old.Vg })
         {
             SeqFree(s, p);
@@ -1264,7 +1291,7 @@ public sealed partial class GpuEngine
     // runs in the projection's epilogue and never writes it.
     private void Tap(Action<int, int, float[], float[]> tap, int visit, DepthLayer L, int T)
     {
-        if (L.Branch is { Attention: false })
+        if (L.Branch is { Attention: false } || L.Stream is { Delta: not null })
         {
             return;   // no attention in this visit
         }
@@ -1335,6 +1362,11 @@ public sealed partial class GpuEngine
         IntPtr h = vd.W.H[0];
         var embed = vd.Embed;
         Check(DepthNative.amqe_embed_rows(_engine, ref embed, vd.W.Tokens, vd.EmbedNorm, vd.EmbedNormed ? 1 : 0, vd.EmbedEps, h, T), "embed");
+        if (vd.StreamRead is not null)
+        {
+            Check(StreamNative.amqe_repeat_streams(_engine, h, vd.W.S!.X, T, _plan.ResidualStreams, _hidden), "streams");
+            h = vd.W.S.X;
+        }
         TapResidual(-1, h, T);
         Prefetch(T, AttentionMatrices(vd.Layers[vd.Schedule[0].Layer]));
         return new DepthWalk { H = h };
@@ -1394,7 +1426,9 @@ public sealed partial class GpuEngine
                 BranchLoopEntry(enter, walk, visit, T);
             }
             // Buffer 0 holds the embedding, buffer v + 1 visit v's output.
-            walk.H = L.Branch is not null
+            walk.H = L.Stream is not null
+                ? StreamVisit(L, s.Slots[visit.CacheSlot], walk.H, T, position, v)
+                : L.Branch is not null
                 ? BranchVisit(L, s.Slots[visit.CacheSlot], walk.H, vd.W.H[v + 1], T, PassVector(vd.StateLoop?.Op, visit), v)
                 : DepthVisit(L, s.Slots[visit.CacheSlot], walk.H, walk.Bank, messages, vd.W.H[v + 1], T, position, nextVisit, v);
             if (vd.StateLoop is { } leave && visit.Layer == leave.Op.End - 1)
@@ -1420,6 +1454,10 @@ public sealed partial class GpuEngine
         if (_plan.BlockResidual is not null)
         {
             Mix(walk.Bank, walk.H, vd.OutputQuery, 1, vd.W.Mixed, T, vd.OutputMixEps, [vd.FinalNorm], [vd.W.Normed], vd.FinalEps);
+        }
+        else if (vd.StreamRead is { } streams)
+        {
+            StreamReadInto(walk.H, streams, vd.W.Normed, T);
         }
         else
         {
@@ -1643,6 +1681,10 @@ public sealed partial class GpuEngine
         {
             throw new ArgumentOutOfRangeException(nameof(visit));
         }
+        if (vd.StreamRead is not null)
+        {
+            throw new NotSupportedException("a multi-stream residual is written in place: no visit's output is kept");
+        }
         if (_lastChunkBorrowed)
         {
             throw new InvalidOperationException("the last prompt ran in a borrowed chunk, whose visit outputs are freed");
@@ -1674,7 +1716,12 @@ public sealed partial class GpuEngine
         {
             var L = vd.Layers[layer];
             int c = L.KvHeads * L.HeadDim;
-            total += DepthKvBytes(DepthSlotRows(L, positions), c, L.KvHeads, L.Window > 0 ? KvF32 : KvFormatCode(format));
+            total += DepthKvBytes(DepthSlotRows(L, positions), c, L.KvHeads, L.Window > 0 || L.Stream?.Indexer is not null ? KvF32 : KvFormatCode(format));
+            total += 4L * positions * (L.Stream?.Indexer?.HeadDim ?? 0);
+            if (L.Stream?.Delta is { } delta)
+            {
+                total += 4L * (delta.ConvDim * (long)Math.Max(1, delta.ConvKernel - 1) + (long)delta.NumVHeads * delta.HeadKDim * delta.HeadVDim);
+            }
             total += 4L * (Math.Max(0, L.ConvKernel - 1) * 2L * c + Math.Max(0, L.MixerConvKernel - 1) * (long)_hidden +
                            Math.Max(0, L.FfnConvKernel - 1) * (long)_hidden);
         }

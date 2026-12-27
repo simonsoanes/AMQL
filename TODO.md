@@ -31,20 +31,17 @@ docs before clearing `obj/`).
   the CPU path in a test. Before committing what exists: check that the n-gram
   edits are inert for Qwen4 (its n-gram tests), and leave out the files nothing
   references. A real run needs a plan for the two 98 GB tables.
-- [ ] **Mistral 5 Nano: the GPU path and the rest of the model.** Final state
-  2026-12-27. Model: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (not gated, 63.3 GB,
-  Mistral-native `params.json`, 95B total / about 7B active). Done and tested: the
-  import (`MistralParamsImport.cs`), the CPU path on a tiny model (10 tests: logits
-  within 2e-3 of the reference, one-token decode matches prefill), and two device
-  kernels shared with Dory 2 (`amql_streams.cu`: delta-rule steps and gated group
-  norm, 11 GPU tests against the CPU kernel). The model does NOT run on the GPU
-  engine: it refuses the plan. To do: compile the drafted device kernels (stream
-  read/write, clamped squared-ReLU, token select, latent experts; draft kept at
-  `docs/pending/amql_streams.pending.cu.txt`, never compiled), wire them in
-  `GpuEngine.Layer`, add a GPU parity test; then tokenizer (tekken), chat template,
-  thinking and tool calls, vision tower, MTP, docs page. The reference is a NumPy
-  reading of the vendor source, not vendor code. A real first run on the CPU needs
-  about 45 GB for expert rows.
+- [ ] **Mistral 5 Nano: the rest of the model.** Model:
+  `mistralai/NemoChonk-Nano-95B-A7B-Preview` (not gated, 63.3 GB, Mistral-native
+  `params.json`, 95B total / about 7B active); docs/mistral-5-nano.md. Done and
+  tested on a tiny model only (2026-12-27): the import, the CPU path, and the device
+  engine (`GpuEngine.StreamResidual.cs`, `amql_streams.cu`; 11 GPU tests: prompts,
+  steps, batches, marks, reset). The real checkpoint has never been run. To do:
+  tokenizer (tekken), chat template, thinking and tool calls, vision tower, MTP; a
+  first real run on a 128 GB machine (expert rows about 45 GB, no host offload on
+  this path, so not on the 5090); device tests for softmax layers without an indexer
+  and for BF16 / f32 latent experts. The reference is a NumPy reading of the vendor
+  source, not vendor code.
 - [ ] **Nvidia Dory 2: serving features.** The model runs (2026-12-27): tiny model
   and the real 4B checkpoint, CPU and GPU, 23 tests; on the 5090 under a 14 GiB cap
   1,377 tok/s prefill and 78 tok/s decode at 2 loops (993 and 49 at 4), 9.1-9.6 GiB
@@ -76,18 +73,53 @@ docs before clearing `obj/`).
   longer refuses batches for looped models, so the server will build a batch
   scheduler for them, and that was NOT run. Done: a looped model (the tiny fixture,
   then a real container) served through the scheduler with two replies at once,
-  with adapters, giving the same text as one at a time. Untested on this path:
+  with adapters, giving the same text as one at a time. First check 2026-12-27
+  (Kaja-Ink, local server, dc3c3703): chat, thinking, streaming, tool calls and
+  the adapters work through the scheduler; two and four replies at once give the
+  same text as alone, with no speed gain at stage 1 (two took as long as one
+  after the other; stage 2, next item, shares the rows' weight reads). Memory (fixed 2026-12-27, uncommitted): a new sequence on
+  this path now holds 512 positions and doubles as it reads (it reserved 4,096),
+  kept conversations are released before a new one is refused, and running out
+  says so ("GPU memory: no room for N more under --gpu-memory ..."). The same
+  Kaja-Ink checks peak at 21.4 GiB (was 25.3). The model itself holds about 19.2
+  GiB, so `--gpu-memory 20` serves one or two short conversations and refuses
+  four at once or a 4K prompt; 22 serves them all. Bit-exactness follows the rows
+  a slot holds (attention splits by capacity), so a sequence that grew further
+  matches one that read less only within rounding. Untested on this path:
   different loop-pass counts (`--loop-exit`), speculation and drafts, forks (still
   throw), saved marks and restart points, Entail adapters, response-only steering,
-  NVFP4 KV rows in a batch. In-server LoRA training reads `BatchRefusal`
-  (`LoraTrainer`) and would now try shared prefixes on such an engine: review that
-  under the training-code rule before any training run on a looped model.
-- [ ] **Batched decode for looped models, stage 2 (speed).** Stage 1 is exact but
-  not faster per row. Stage 2 shares the weight reads across the rows of a batch:
-  a many-row form of the one-row step GEMV in `amql_depth.cu` with the same per-row
-  summation order (norm and conv epilogues included), a batched step record, and
-  per-row exit handling. One native build and a real-model timing run. The design
-  and the contract for batchable ops are in the ledger file above.
+  NVFP4 KV rows in a batch. Training on a looped engine, reviewed 2026-12-27
+  (`LoopedTrainingGpuTests`): LoRA training (CLI, hot runs, bakes, solve) is still
+  refused up front by `RowLoraRefusal` ("no per-row FFN seam"; an Inkling 2 import
+  is refused even earlier, for its softcapped head), before the trainer's
+  `BatchRefusal` reads (shared prefixes), which stay unreachable there;
+  `LowerLayersRefusal` now names visits instead of reading `BatchRefusal`. The
+  on-policy sampler (`TokenPolicy`, train `--teacher`) used to throw on a looped
+  engine for any group of samples and now steps them together (one at a time if
+  the engine refuses batches); its weight updates (`OverwriteWeights`) on that
+  engine score as a fresh build, to the bit (tiny fixtures only). Not checked: an in-situ (`over`) run's
+  result put into a served looped model now takes the in-place swap
+  (`StageWeights`/`ApplyWeights`) where it used to reload the model.
+- [ ] **Batched decode for looped models: the launches still made once a sequence.**
+  Stage 2 landed 2026-12-27 (uncommitted; `GpuEngine.VisitRows.cs`, B-row step GEMV
+  in `amql_depth.cu`): the rows of a batch share the projections, gates, mixes and
+  the head, bit-identical to lone steps (tiny fixture and Kaja-Ink, 2 to 8 rows).
+  Kaja-Ink on the 5090, engine only: 182 tok/s alone; in all 252 for 2 rows, 298
+  for 4, 327 for 8 (queued form: 177-182 whatever the rows). Server, 120 tokens:
+  two together 1.43-1.50 s -> 1.09-1.17 s, four 2.85-2.97 s -> 1.77-2.03 s; alone
+  unchanged (0.72 s). What is left, by a timing probe (rows 1.. skipped): the
+  per-sequence launches (prep, attention, experts, FFN conv) cost about 1.3-1.5 ms
+  a row a token, and the shared launches about 1.1 ms for each further row; with
+  both gone 8 rows would step in about 5 ms. To do: one launch for all rows for
+  the prep, the attention (per-row slot pointers and split counts in a table)
+  and the experts (their weight reads are per row unless rows pick the same
+  expert); look at why the B-row GEMV costs 1.1 ms a further row (per-row input
+  loads, the head's 201K rows). Not built: `--loop-exit` in a shared batch (those
+  batches run in turn), sharing under residual steering, and plans with
+  single-branch layers, a state loop or several streams (queued form). Seen on
+  the server and NOT caused by this (same with the previous native library and
+  sharing off): the first 4.4K-token prompt after a start returns an empty reply
+  in 3.5 s; the second identical request answers right in 1.35 s.
 - [ ] **Kimi K3 (low priority).** Stopped 2026-12-27: generic stack code written
   but never tested, no import on disk, no GPU work. The checkpoint stores
   `self_attn.A_log` as [128] where the released code indexes it per head (96):

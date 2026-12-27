@@ -155,18 +155,15 @@ public class StreamResidualStackTests
     }
 
     [Fact]
-    public void The_Device_Engine_Runs_It_Or_Says_Why_Not()
+    public void The_Device_Engine_Takes_The_Plan()
     {
         using var dir = new TempDir();
         using var container = Vindex3Container.Open(Encode(dir));
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
         Assert.False(plan.RunsByVisit);
-        // Held against the managed path in GpuEngineTests when the engine takes the plan.
-        if (GpuEngine.Unsupported(plan) is { } refusal)
-        {
-            Assert.Contains("stream", refusal);
-        }
+        // Held against the managed path in StreamResidualGpuTests.
+        Assert.Null(GpuEngine.Unsupported(plan));
     }
 
     [Theory]

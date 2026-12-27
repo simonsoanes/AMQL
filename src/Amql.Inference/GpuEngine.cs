@@ -227,10 +227,11 @@ public sealed partial class GpuEngine : IDisposable
                 return;   // a targeted LoRA change rebuilds chosen buffers into it (GpuEngine.Patch.cs)
             }
             StartProbing(weights);
-            if (plan.RunsByVisit)
+            if (TakesVisitPath(plan))
             {
                 // The visit path (GpuEngine.Visits.cs): its own layers, scratch and sequences.
                 _vocab = plan.Output!.VocabSize;
+                _resWidth = plan.ResidualWidth;   // what a residual tap copies
                 _layers = [];
                 _embed = _head = null!;   // the visit path's own (VisitDevice)
                 BuildVisitDevice(plan, weights);
@@ -747,7 +748,7 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>Why the engine cannot run this plan, or null when it can.</summary>
     public static string? Unsupported(ComponentOpPlan plan)
     {
-        if (plan.RunsByVisit)
+        if (TakesVisitPath(plan))
         {
             return VisitUnsupported(plan);
         }
@@ -760,21 +761,17 @@ public sealed partial class GpuEngine : IDisposable
             return hyper;
         }
         // Ops the device engine has no kernels for: the managed runtime runs them.
-        if (plan.FinalRead is not null || plan.Layers.Any(l => l.StreamResidual is not null))
-        {
-            return "a multi-stream residual with static gates";
-        }
         if (plan.Layers.Any(l => l.LinearAttention is { DeltaSteps: > 1 } or { GateBeforeNorm: true }))
         {
-            return "linear attention with several delta steps per token or a gate before its norm";
+            return "linear attention with several delta steps per token or a gate before its norm outside a multi-stream residual";
         }
         if (plan.Layers.Any(l => l.Attention?.TokenIndexer is not null))
         {
-            return "a token top-k attention indexer";
+            return "a token top-k attention indexer outside a multi-stream residual";
         }
         if (plan.Layers.Any(l => l.Ffn?.Dense is { Activation: Activation.ClampedReluSquared }))
         {
-            return "a clamped squared-ReLU FFN";
+            return "a clamped squared-ReLU FFN outside a multi-stream residual";
         }
         // The visit path's ops (above) run only there.
         foreach (var layer in plan.Layers)
@@ -982,7 +979,7 @@ public sealed partial class GpuEngine : IDisposable
     {
         if (_visits is not null)
         {
-            var depth = new GpuSequence(0) { Depth = NewDepthSequence(4096) };
+            var depth = new GpuSequence(0) { Depth = NewDepthSequence(DepthStartRows) };
             _sequences.Add(depth);
             return depth;
         }
@@ -5528,7 +5525,14 @@ public sealed partial class GpuEngine : IDisposable
         IntPtr ptr = _mapExperts && _inExpertStack && _recordingWeights && bytes >= 2 * ExpertPages.Block
             ? ExpertPages.Map(bytes, IntPtr.Zero, null) : IntPtr.Zero;
         if (ptr == IntPtr.Zero)
-            Check(Native.amqe_alloc(out ptr, (nuint)Math.Max(16, bytes)), $"allocate {bytes} bytes");
+        {
+            int status = Native.amqe_alloc(out ptr, (nuint)Math.Max(16, bytes));
+            if (status == OutOfDeviceMemory)
+            {
+                throw new CudaException(NoRoom(bytes));
+            }
+            Check(status, $"allocate {bytes} bytes");
+        }
         else
             CountMapped(bytes);
         _allocations.Add(ptr);
@@ -5543,6 +5547,20 @@ public sealed partial class GpuEngine : IDisposable
             _capWeightBytes += bytes;
         }
         return ptr;
+    }
+
+    private const int OutOfDeviceMemory = -2;
+
+    /// <summary>What an allocation the device (or <c>--gpu-memory</c>) has no room for says: the size asked, what the
+    /// process holds, and the limit it ran into.</summary>
+    internal static string NoRoom(long bytes)
+    {
+        var (held, measured, _) = DeviceBudget.ProcessHeld();
+        string holds = measured ? $"; this process holds {DeviceBudget.Gib(held)}" : "";
+        string asked = bytes < 1L << 28 ? $"{Math.Max(1, bytes >> 20)} MiB" : DeviceBudget.Gib(bytes);
+        return DeviceBudget.Cap is { } cap
+            ? $"GPU memory: no room for {asked} more under --gpu-memory {DeviceBudget.Gib(cap)}{holds}. Raise --gpu-memory, or lower the context or the number of requests served together"
+            : $"GPU memory: the device has no room for {asked} more{holds}";
     }
 
     // The device bytes this engine's own weight buffers took while it built them, against --gpu-memory (DeviceBudget).
@@ -5719,6 +5737,7 @@ public sealed partial class GpuEngine : IDisposable
         FreeVocabulary();       // a distributed coordinator's host lookups (GpuEngine.Vocabulary.cs); none otherwise
         if (_visits is { } visits)
         {
+            DropRowsGraphs(null);   // GpuEngine.VisitRows.cs
             foreach (var seq in _sequences)
             {
                 if (seq.Depth is { } depth && depth.Graph != IntPtr.Zero)

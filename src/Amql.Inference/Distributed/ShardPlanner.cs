@@ -39,9 +39,9 @@ public static class ShardPlanner
         {
             throw new ArgumentException("vocabulary units are at least one row", nameof(options));
         }
-        if (plan.RunsByVisit)
+        if (GpuEngine.TakesVisitPath(plan))
         {
-            throw new UnsupportedOperatorException("tensor parallelism: a plan that runs by visit (a depth loop, a block residual or a row-exact layer op)");
+            throw new UnsupportedOperatorException("tensor parallelism: a plan that runs by visit (a depth loop, a block residual, a multi-stream residual with static gates or a row-exact layer op)");
         }
         if (options.DrafterBytes < 0)
         {

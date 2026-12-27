@@ -365,21 +365,8 @@ public sealed partial class GpuEngine
         IntPtr branch = vd.W.Attn;
         if (B.Attention)
         {
-            IntPtr pos = At(vd.W.Tokens, vd.W.Rows);
             Proj(T, (L.Wq, n, vd.W.Q), (L.Wk, n, vd.W.K), (L.Wv, n, vd.W.V));
-            var kv = slot.Kv;
-            Check(DepthNative.amqe_step_prep(_engine, vd.W.Q, IntPtr.Zero, L.HeadDim, L.QkClip,
-                IntPtr.Zero, IntPtr.Zero, 0, L.RelClip, L.Heads, 0, 0, 0f,
-                ref kv, vd.W.K, vd.W.V, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
-                0, 0, slot.C, L.HeadDim, 0, L.KvHeads, T, L.QkClip, 0, L.VEps, pos), "queries, keys and values");
-            int splits = DepthNative.amqe_depth_attention_splits(kv.Cap, kv.Ring);
-            if (T > 1)
-            {
-                splits = Math.Min(splits, DepthRowSplits);
-            }
-            Check(DepthNative.amqe_depth_attention_merged(_engine, vd.W.Q, IntPtr.Zero, IntPtr.Zero, vd.W.Rb, ref kv, DepthPartOf(),
-                L.Heads, L.KvHeads, L.HeadDim, 0, 0, 0, splits, L.Scale, T, 0, pos,
-                vd.W.SplitCounts, IntPtr.Zero, 0, IntPtr.Zero, vd.W.Tmp), "attention");
+            PlainAttention(L, slot, At(vd.W.Tokens, vd.W.Rows), T);
             TapMixerInput(visitIndex, vd.W.Tmp, L.Wo.Cols, T);
             Proj(T, (L.Wo, vd.W.Tmp, branch));
         }
@@ -404,6 +391,26 @@ public sealed partial class GpuEngine
         }
         Affine(branch, conditioned ? At(B.Gate, (long)vector * d) : IntPtr.Zero, IntPtr.Zero, h, IntPtr.Zero, output, T, d);
         return output;
+    }
+
+    /// <summary>Causal attention without positions over every key so far: the projected keys and values into the
+    /// slot's rows, then the queries at W.Q over them into W.Tmp.</summary>
+    private void PlainAttention(DepthLayer L, DepthSlot slot, IntPtr pos, int T)
+    {
+        var w = _visits!.W;
+        var kv = slot.Kv;
+        Check(DepthNative.amqe_step_prep(_engine, w.Q, IntPtr.Zero, L.HeadDim, L.QkClip,
+            IntPtr.Zero, IntPtr.Zero, 0, L.RelClip, L.Heads, 0, 0, 0f,
+            ref kv, w.K, w.V, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+            0, 0, slot.C, L.HeadDim, 0, L.KvHeads, T, L.QkClip, 0, L.VEps, pos), "queries, keys and values");
+        int splits = DepthNative.amqe_depth_attention_splits(kv.Cap, kv.Ring);
+        if (T > 1)
+        {
+            splits = Math.Min(splits, DepthRowSplits);
+        }
+        Check(DepthNative.amqe_depth_attention_merged(_engine, w.Q, IntPtr.Zero, IntPtr.Zero, w.Rb, ref kv, DepthPartOf(),
+            L.Heads, L.KvHeads, L.HeadDim, 0, 0, 0, splits, L.Scale, T, 0, pos,
+            w.SplitCounts, IntPtr.Zero, 0, IntPtr.Zero, w.Tmp), "attention");
     }
 
     /// <summary>The delta-steps mixer for T rows (see <c>DeltaStepsSurface</c>): six projections, the causal

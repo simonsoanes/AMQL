@@ -6,15 +6,22 @@ namespace Amql.Inference;
 /// Several sequences stepped together on the visit path (GpuEngine.Visits.cs), and
 /// a sequence's marks there.
 /// <para>
-/// A batch step is each sequence's own step, queued on the engine's stream one
-/// after another, with one wait for all of them: sequence i's token and position
-/// go to the device, its captured graph is replayed (the same graph a lone step
-/// replays), and its logits are copied to host row i. Every row of a batch is
-/// therefore the lone step's, to the bit, whatever the other rows are; a lone
-/// sequence takes the lone step's code unchanged. What a batch saves is the
-/// host's wait per sequence, and what it gives is several replies advancing
-/// together; each weight is still read once per sequence (sharing those reads
-/// between rows needs a many-row form of the step's GEMV: docs/depth-ops.md).
+/// A batch step takes one of three forms, each row the lone step's to the bit
+/// whatever the other rows are (for sequences that hold the same rows: an
+/// attention's split count follows a slot's capacity); a lone sequence takes the
+/// lone step's code unchanged.
+/// Shared (GpuEngine.VisitRows.cs): the sequences' tokens walk the schedule
+/// together as rows of the scratch; the launches that read only weights run once
+/// for the rows on the B-row form of the step's GEMV, each weight read once, and
+/// those on a sequence's own slot once a sequence.
+/// Queued, for a plan with an op the shared walk does not take
+/// (<see cref="SharedBatchRefusal"/>), under residual steering, or with
+/// <see cref="ShareBatchRows"/> off: each sequence's own step, queued on the
+/// engine's stream one after another, with one wait for all of them: sequence
+/// i's token and position go to the device, its captured graph is replayed (the
+/// graph a lone step replays), and its logits are copied to host row i. That
+/// saves the host's wait per sequence only: each weight is read once a sequence.
+/// In turn (below): each sequence's step waited for.
 /// </para>
 /// <para>
 /// What makes that sound, and what an op added to the visit path must keep to
@@ -27,10 +34,13 @@ namespace Amql.Inference;
 /// </para>
 /// <para>
 /// A step that leaves the loop by its own test (<see cref="LoopExit"/>), a tapped
-/// or calibrating step, one without graphs and one under a response-only steering
-/// table wait for the device inside the step, so a batch of those runs its
-/// sequences in turn: the same rows, without the shared wait. Each sequence then
-/// takes its own number of loop passes (<see cref="LastBatchLoopPasses"/>).
+/// or calibrating step and one under a response-only steering table wait for the
+/// device inside the step, so a batch of those runs its sequences in turn: the
+/// same rows, without the shared wait. Each sequence then takes its own number
+/// of loop passes (<see cref="LastBatchLoopPasses"/>). So a per-token loop exit
+/// is not shared between rows yet: rows that leave after different passes would
+/// have to drop out of the later passes' launches. Without graphs a batch shares
+/// its launches run directly, or runs in turn where it cannot share.
 /// </para>
 /// <para>
 /// A mark saves the carried state and, for a windowed slot, the window's rows
@@ -57,7 +67,7 @@ public sealed partial class GpuEngine
     /// batch ran every pass (no <see cref="LoopExit"/>).</summary>
     public IReadOnlyList<int>? LastBatchLoopPasses { get; private set; }
 
-    /// <summary>Batch steps the visit path queued together, and those it ran sequence by sequence.</summary>
+    /// <summary>Batch steps the visit path ran with one wait (shared or queued), and those it ran sequence by sequence.</summary>
     public long VisitBatchesTogether { get; private set; }
     public long VisitBatchesInTurn { get; private set; }
 
@@ -90,10 +100,14 @@ public sealed partial class GpuEngine
         }
     }
 
+    /// <summary>Whether a step's launches run without the host waiting inside it: nothing read back
+    /// or uploaded between them (no exit test, tap, calibration or response table).</summary>
+    private bool VisitStepsPlain => !LoopExits && AttentionTap is null && ResidualTap is null && MixerInputTap is null &&
+        _gramLayer < 0 && !(_steering is not null && _steerTable != IntPtr.Zero);
+
     /// <summary>Whether a step's launches can be queued behind another sequence's without the host
     /// waiting in between: one captured graph a sequence, nothing read back or uploaded inside it.</summary>
-    private bool VisitStepsQueue => UseGraphs && !LoopExits && AttentionTap is null && ResidualTap is null && MixerInputTap is null &&
-        _gramLayer < 0 && !(_steering is not null && _steerTable != IntPtr.Zero);
+    private bool VisitStepsQueue => UseGraphs && VisitStepsPlain;
 
     /// <summary>One token for each of the sequences on the visit path; sequence i's logits are
     /// <see cref="HostLogits"/>(i), each the lone step's to the bit.</summary>
@@ -126,6 +140,11 @@ public sealed partial class GpuEngine
             }
         }
         EnsureVisitBatchHost();
+        if (VisitStepsShare)
+        {
+            DepthStepShared(seqs, tokens);   // GpuEngine.VisitRows.cs
+            return;
+        }
         long row = (long)vd.Vocab * 4;
         if (!VisitStepsQueue)
         {

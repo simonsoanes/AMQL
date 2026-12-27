@@ -382,13 +382,23 @@ struct Gemv1
     int segs[8];
     int norm[8];
     float eps;
+    // Several steps' rows (rows > 1, each a different sequence's token): row b of
+    // an input is x + b * (cols / segs), of an output y + b * m.rows, of normOut
+    // + b * cols; the conv's add and out rows are m.rows apart, and its history
+    // and position are row b's own (hist[b], pos[b]; conv.hist and conv.pos unused).
+    int rows;
+    float* hist[8];
+    const int* pos[8];
 };
 
-template <int S, int U>
+// NB: the rows a warp carries (1: a lone step). A weight chunk is loaded once
+// and dotted with every row's input, each row's sums kept apart and added in
+// the order a lone step adds them, so row b's outputs are a lone step's to the bit.
+template <int S, int U, int NB>
 __global__ void __launch_bounds__(256) k_gemv1(Gemv1 a)
 {
-    __shared__ float part[8][4];
-    __shared__ float inv[1][1];
+    __shared__ float part[8][NB][4];
+    __shared__ float inv[NB];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * (8 / S) + warp / S, sp = warp % S;
     const bool live = row < a.first[a.n];
@@ -397,7 +407,11 @@ __global__ void __launch_bounds__(256) k_gemv1(Gemv1 a)
     const Mat m = a.m[i];
     const int r = live ? row - a.first[i] : 0, cols = m.cols, segs = a.segs[i], n8 = cols / 8, seg8 = n8 / segs;
     const bool bf = m.type == W_BF16, norm = a.norm[i];
-    float dot[2] = { 0.f, 0.f }, ss[2] = { 0.f, 0.f };
+    const int nb = NB == 1 ? 1 : a.rows;
+    const long long xw = (long long)seg8 * 8;   // an input row's width
+    float dot[NB][2], ss[NB][2];
+    #pragma unroll
+    for (int b = 0; b < NB; b++) { dot[b][0] = 0.f; dot[b][1] = 0.f; ss[b][0] = 0.f; ss[b][1] = 0.f; }
     const int step = 32 * S;
     if (live)
     {
@@ -431,75 +445,124 @@ __global__ void __launch_bounds__(256) k_gemv1(Gemv1 a)
                 const int c = c0 + u * step;
                 if (c >= n8) break;
                 const int s = c >= seg8 ? 1 : 0, cc = c - s * seg8;
-                const float4* xp = (const float4*)a.x[i][s] + 2 * cc;
-                float4 xa = xp[0], xb = xp[1];
-                if (norm)
+                const float* g = norm ? a.g[i][s] : nullptr;
+                float4 ga = make_float4(1.f, 1.f, 1.f, 1.f), gb = ga;
+                if (g)
                 {
-                    ss[s] += xa.x * xa.x + xa.y * xa.y + xa.z * xa.z + xa.w * xa.w + xb.x * xb.x + xb.y * xb.y + xb.z * xb.z + xb.w * xb.w;
-                    if (const float* g = a.g[i][s])
-                    {
-                        const float4* gp = (const float4*)g + 2 * cc;
-                        float4 ga = gp[0], gb = gp[1];
-                        xa.x *= ga.x; xa.y *= ga.y; xa.z *= ga.z; xa.w *= ga.w;
-                        xb.x *= gb.x; xb.y *= gb.y; xb.z *= gb.z; xb.w *= gb.w;
-                    }
+                    const float4* gp = (const float4*)g + 2 * cc;
+                    ga = gp[0]; gb = gp[1];
                 }
-                dot[s] += wv[u][0] * xa.x + wv[u][1] * xa.y + wv[u][2] * xa.z + wv[u][3] * xa.w
-                        + wv[u][4] * xb.x + wv[u][5] * xb.y + wv[u][6] * xb.z + wv[u][7] * xb.w;
+                #pragma unroll
+                for (int b = 0; b < NB; b++)
+                {
+                    if (b >= nb) break;
+                    const float4* xp = (const float4*)(a.x[i][s] + b * xw) + 2 * cc;
+                    float4 xa = xp[0], xb = xp[1];
+                    if (norm)
+                    {
+                        ss[b][s] += xa.x * xa.x + xa.y * xa.y + xa.z * xa.z + xa.w * xa.w + xb.x * xb.x + xb.y * xb.y + xb.z * xb.z + xb.w * xb.w;
+                        if (g)
+                        {
+                            xa.x *= ga.x; xa.y *= ga.y; xa.z *= ga.z; xa.w *= ga.w;
+                            xb.x *= gb.x; xb.y *= gb.y; xb.z *= gb.z; xb.w *= gb.w;
+                        }
+                    }
+                    dot[b][s] += wv[u][0] * xa.x + wv[u][1] * xa.y + wv[u][2] * xa.z + wv[u][3] * xa.w
+                               + wv[u][4] * xb.x + wv[u][5] * xb.y + wv[u][6] * xb.z + wv[u][7] * xb.w;
+                }
             }
         }
     }
     #pragma unroll
-    for (int s = 0; s < 2; s++) { dot[s] = warp_sum(dot[s]); if (norm) ss[s] = warp_sum(ss[s]); }
+    for (int b = 0; b < NB; b++)
+    {
+        if (b >= nb) break;
+        #pragma unroll
+        for (int s = 0; s < 2; s++) { dot[b][s] = warp_sum(dot[b][s]); if (norm) ss[b][s] = warp_sum(ss[b][s]); }
+    }
     if (S > 1)
     {
-        if (lane == 0) { part[warp][0] = dot[0]; part[warp][1] = dot[1]; part[warp][2] = ss[0]; part[warp][3] = ss[1]; }
+        if (lane == 0)
+        {
+            #pragma unroll
+            for (int b = 0; b < NB; b++)
+            {
+                if (b >= nb) break;
+                part[warp][b][0] = dot[b][0]; part[warp][b][1] = dot[b][1]; part[warp][b][2] = ss[b][0]; part[warp][b][3] = ss[b][1];
+            }
+        }
         __syncthreads();
         if (sp == 0)
         {
             #pragma unroll
-            for (int s = 0; s < 2; s++)
+            for (int b = 0; b < NB; b++)
             {
-                float t = 0.f, q = 0.f;
+                if (b >= nb) break;
                 #pragma unroll
-                for (int k = 0; k < S; k++) { t += part[warp + k][s]; q += part[warp + k][2 + s]; }
-                dot[s] = t; ss[s] = q;
+                for (int s = 0; s < 2; s++)
+                {
+                    float t = 0.f, q = 0.f;
+                    #pragma unroll
+                    for (int k = 0; k < S; k++) { t += part[warp + k][b][s]; q += part[warp + k][b][2 + s]; }
+                    dot[b][s] = t; ss[b][s] = q;
+                }
             }
         }
     }
-    float iv[2] = { 1.f, 1.f };
-    if (norm)
-        #pragma unroll
-        for (int s = 0; s < 2; s++) iv[s] = rsqrtf(ss[s] / (seg8 * 8) + a.eps);
+    float iv[NB][2];
+    #pragma unroll
+    for (int b = 0; b < NB; b++)
+    {
+        iv[b][0] = 1.f; iv[b][1] = 1.f;
+        if (norm && b < nb)
+            #pragma unroll
+            for (int s = 0; s < 2; s++) iv[b][s] = rsqrtf(ss[b][s] / (seg8 * 8) + a.eps);
+    }
     if (live && sp == 0 && lane == 0)
     {
-        const float v = segs == 2 ? iv[0] * dot[0] + iv[1] * dot[1] : iv[0] * dot[0];
-        if (i == 0 && a.conv.out)
+        #pragma unroll
+        for (int b = 0; b < NB; b++)
         {
-            // Matrix 0's residual short conv, channel r (as k_shortconv): out = conv(y) + add.
-            const ResConv& c = a.conv;
-            const float add = c.add ? c.add[r] : 0.f;
-            if (c.w == nullptr) c.out[r] = v + add;
-            else
+            if (b >= nb) break;
+            const float v = segs == 2 ? iv[b][0] * dot[b][0] + iv[b][1] * dot[b][1] : iv[b][0] * dot[b][0];
+            if (i == 0 && a.conv.out)
             {
-                const int K = c.K, C = m.rows, t = *c.pos;
-                float sum = c.w[r * K + K - 1] * v;
-                for (int lag = 1; lag < K; lag++)
-                    if (t - lag >= 0) sum += c.w[r * K + K - 1 - lag] * c.hist[((t - lag) % (K - 1)) * C + r];
-                c.hist[(t % (K - 1)) * C + r] = v;
-                c.out[r] = (sum + v) * rsqrtf((float)(K + 1)) + add;
+                // Matrix 0's residual short conv, channel r (as k_shortconv): out = conv(y) + add.
+                const ResConv& c = a.conv;
+                const int C = m.rows;
+                const long long ro = (long long)b * C;
+                float* hist = NB == 1 ? c.hist : a.hist[b];
+                const float add = c.add ? c.add[ro + r] : 0.f;
+                if (c.w == nullptr) c.out[ro + r] = v + add;
+                else
+                {
+                    const int K = c.K, t = NB == 1 ? *c.pos : *a.pos[b];
+                    float sum = c.w[r * K + K - 1] * v;
+                    for (int lag = 1; lag < K; lag++)
+                        if (t - lag >= 0) sum += c.w[r * K + K - 1 - lag] * hist[((t - lag) % (K - 1)) * C + r];
+                    hist[(t % (K - 1)) * C + r] = v;
+                    c.out[ro + r] = (sum + v) * rsqrtf((float)(K + 1)) + add;
+                }
             }
+            else a.y[i][(long long)b * m.rows + r] = v;
         }
-        else a.y[i][r] = v;
     }
     // Block 0's first row is matrix 0's: its warp 0 holds that input's norm.
     if (blockIdx.x != 0 || !a.normOut) return;
-    if (threadIdx.x == 0) inv[0][0] = iv[0];
+    if (threadIdx.x == 0)
+        #pragma unroll
+        for (int b = 0; b < NB; b++) { if (b >= nb) break; inv[b] = iv[b][0]; }
     __syncthreads();
-    const float f = inv[0][0];
-    const float* x = a.x[0][0];
     const float* g = a.g[0][0];
-    for (int k = threadIdx.x; k < a.m[0].cols; k += blockDim.x) a.normOut[k] = x[k] * f * (g ? g[k] : 1.f);
+    #pragma unroll
+    for (int b = 0; b < NB; b++)
+    {
+        if (b >= nb) break;
+        const float f = inv[b];
+        const float* x = a.x[0][0] + (long long)b * a.m[0].cols;
+        float* no = a.normOut + (long long)b * a.m[0].cols;
+        for (int k = threadIdx.x; k < a.m[0].cols; k += blockDim.x) no[k] = x[k] * f * (g ? g[k] : 1.f);
+    }
 }
 
 // Several matrices times T rows each (row t of x[i] is x[i] + t * cols): a
@@ -2016,8 +2079,19 @@ __global__ void k_expand_factor(const float* __restrict__ factor, int rows, long
 // Projections that share nothing but a launch: one row (a step) as GEMVs, T
 // rows (a chunk) as the engine's GEMMs (BF16 tensor cores, or f32 SGEMM with
 // prompts kept at f32).
+template <int NB>
+void launch_gemv1(cudaStream_t st, const Gemv1& a)
+{
+    const int rows = a.first[a.n];
+    // Enough warps to keep the device's loads in flight: split short matrices' rows.
+    if (rows >= 1024) k_gemv1<1, 4, NB><<<(rows + 7) / 8, 256, 0, st>>>(a);
+    else if (rows >= 512) k_gemv1<2, 2, NB><<<(rows + 3) / 4, 256, 0, st>>>(a);
+    else if (rows >= 256) k_gemv1<4, 2, NB><<<(rows + 1) / 2, 256, 0, st>>>(a);
+    else k_gemv1<8, 2, NB><<<rows, 256, 0, st>>>(a);
+}
+
 // One row through a.n matrices on k_gemv1 (a.first, the inputs and options
-// filled in): false when a shape or alignment does not fit it.
+// filled in), or a.rows steps' rows: false when a shape or alignment does not fit it.
 bool gemv1(cudaStream_t st, Gemv1& a)
 {
     auto al = [](const void* p) { return ((uintptr_t)p & 15) == 0; };
@@ -2030,12 +2104,13 @@ bool gemv1(cudaStream_t st, Gemv1& a)
         for (int s = 0; s < a.segs[i]; s++) if (!al(a.x[i][s]) || !al(a.g[i][s])) return false;
         a.first[i + 1] = a.first[i] + m.rows;
     }
-    int rows = a.first[a.n];
-    // Enough warps to keep the device's loads in flight: split short matrices' rows.
-    if (rows >= 1024) k_gemv1<1, 4><<<(rows + 7) / 8, 256, 0, st>>>(a);
-    else if (rows >= 512) k_gemv1<2, 2><<<(rows + 3) / 4, 256, 0, st>>>(a);
-    else if (rows >= 256) k_gemv1<4, 2><<<(rows + 1) / 2, 256, 0, st>>>(a);
-    else k_gemv1<8, 2><<<rows, 256, 0, st>>>(a);
+    if (a.rows > 8) return false;
+    // Several steps' rows carry as many sums a warp (2, 4 or 8); the split of a
+    // matrix's rows over warps is the lone step's, whatever the rows.
+    if (a.rows > 4) launch_gemv1<8>(st, a);
+    else if (a.rows > 2) launch_gemv1<4>(st, a);
+    else if (a.rows == 2) launch_gemv1<2>(st, a);
+    else launch_gemv1<1>(st, a);
     return true;
 }
 
@@ -2312,6 +2387,118 @@ DEPTH_EXPORT int amqe_message_gates(Engine* e, int n, const float* const* h, con
     }
     if (int rc = proj(e, ms, xs, ys, 2 * n, T)) return rc;
     k_gate_combine<<<dim3((unsigned)(((long long)T * d + 255) / 256), n), 256, 0, st>>>(gm, (long long)T * d);
+    return 0;
+}
+
+// ── several steps' rows through the step's own GEMV ──────────────────────────
+//
+// B rows that are B sequences' steps (not B tokens of one prompt): each row's
+// arithmetic is a lone step's, in a lone step's order, and each weight is read
+// once for all the rows. Row b of a buffer is b rows of its natural width on.
+// A shape the step GEMV does not take runs each row as the lone step would.
+
+/// amqe_projections (normed 0) or amqe_projections_normed (normed 1) for B steps' rows.
+DEPTH_EXPORT int amqe_steps_projections(Engine* e, const Mat* m, const float* const* x, float* const* y, int n, int B,
+                                        int normed, const float* const* normW, float* const* normOut, float eps, int keepFirst)
+{
+    if (n < 1 || n > 8 || B < 1 || B > 8) return -4000;
+    cudaStream_t st = amqe_stream(e);
+    if (B > 1)
+    {
+        Gemv1 a = {};
+        a.n = n;
+        a.eps = eps;
+        a.rows = B;
+        for (int i = 0; i < n; i++)
+        {
+            a.m[i] = m[i]; a.x[i][0] = x[i]; a.y[i] = y[i]; a.segs[i] = 1;
+            if (normed) { a.g[i][0] = normW[i]; a.norm[i] = 1; }
+        }
+        a.normOut = normed && keepFirst ? normOut[0] : nullptr;
+        if (gemv1(st, a)) return 0;
+    }
+    for (int b = 0; b < B; b++)
+    {
+        const float* xb[8];
+        float* yb[8];
+        float* ob[8];
+        for (int i = 0; i < n; i++)
+        {
+            xb[i] = x[i] + (long long)b * m[i].cols;
+            yb[i] = y[i] + (long long)b * m[i].rows;
+            ob[i] = normed && normOut[i] ? normOut[i] + (long long)b * m[i].cols : nullptr;
+        }
+        int rc = normed ? amqe_projections_normed(e, m, xb, yb, n, 1, normW, ob, eps, keepFirst) : proj(e, m, xb, yb, n, 1);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+/// amqe_projection_conv for B steps' rows: row b's conv reads and advances its
+/// own history hist[b] at its own position *pos[b].
+DEPTH_EXPORT int amqe_steps_projection_conv(Engine* e, const Mat* m, const float* x, float* y, int B,
+                                            const float* w, float* const* hist, const float* add, float* out, int K,
+                                            const int* const* pos)
+{
+    if (w && K < 2) return -4007;
+    if (B < 1 || B > 8) return -4000;
+    cudaStream_t st = amqe_stream(e);
+    if (B > 1)
+    {
+        Gemv1 a = {};
+        a.n = 1;
+        a.rows = B;
+        a.m[0] = *m; a.x[0][0] = x; a.y[0] = y; a.segs[0] = 1;
+        a.conv = ResConv{ w, nullptr, add, out, K, nullptr };
+        for (int b = 0; b < B; b++) { a.hist[b] = hist ? hist[b] : nullptr; a.pos[b] = pos[b]; }
+        if (gemv1(st, a)) return 0;
+    }
+    for (int b = 0; b < B; b++)
+    {
+        int rc = amqe_projection_conv(e, m, x + (long long)b * m->cols, y + (long long)b * m->rows, 1, w, hist ? hist[b] : nullptr,
+                                      add ? add + (long long)b * m->rows : nullptr, out + (long long)b * m->rows, K, pos[b]);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+/// amqe_message_gates for B steps' rows (cat and g as there: n x stride x 2d and n x stride x rank).
+DEPTH_EXPORT int amqe_steps_message_gates(Engine* e, int n, const float* const* h, const float* const* m, float* const* out,
+                                          const Mat* down, const Mat* forget, const Mat* gain, float* cat, float* g, int stride,
+                                          int B, int d, int rank, float eps)
+{
+    if (n < 1 || n > 3 || B < 1 || B > 8 || B > stride) return -4003;
+    cudaStream_t st = amqe_stream(e);
+    if (B > 1 && down[0].cols == 2 * d)
+    {
+        GateApplies ga = {};
+        Gemv1 a = {};
+        a.n = n;
+        a.eps = eps;
+        a.rows = B;
+        for (int i = 0; i < n; i++)
+        {
+            float* gi = g + (long long)i * stride * rank;
+            ga.forget[i] = forget[i]; ga.gain[i] = gain[i];
+            ga.g[i] = gi; ga.h[i] = h[i]; ga.m[i] = m[i]; ga.out[i] = out[i];
+            a.m[i] = down[i]; a.x[i][0] = h[i]; a.x[i][1] = m[i]; a.y[i] = gi; a.segs[i] = 2; a.norm[i] = 1;
+        }
+        if (gemv1(st, a))
+        {
+            k_gate_apply<<<dim3((d + 7) / 8, B, n), 256, 0, st>>>(ga, d, rank);
+            return 0;
+        }
+    }
+    for (int b = 0; b < B; b++)
+    {
+        const float* hb[3];
+        const float* mb[3];
+        float* ob[3];
+        for (int i = 0; i < n; i++) { hb[i] = h[i] + (long long)b * d; mb[i] = m[i] + (long long)b * d; ob[i] = out[i] + (long long)b * d; }
+        int rc = amqe_message_gates(e, n, hb, mb, ob, down, forget, gain, cat + (long long)b * 2 * d, g + (long long)b * rank, stride, 1,
+                                    d, rank, eps);
+        if (rc) return rc;
+    }
     return 0;
 }
 

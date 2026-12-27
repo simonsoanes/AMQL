@@ -38,7 +38,7 @@ public sealed partial class GpuEngine
     internal static (long Bytes, int[] Mixers, string? What) DrafterPieces(ComponentOpPlan full, OperandStore store,
         Func<OperandRef, long> bytesOf, ShardOptions options)
     {
-        if (Environment.GetEnvironmentVariable("AMQL_MTP") is "0" || full.RunsByVisit || full.Output is null || full.FinalNorm is null)
+        if (Environment.GetEnvironmentVariable("AMQL_MTP") is "0" || TakesVisitPath(full) || full.Output is null || full.FinalNorm is null)
         {
             return (0, [], null);
         }

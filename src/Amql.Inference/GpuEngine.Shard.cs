@@ -83,7 +83,7 @@ public sealed partial class GpuEngine
     /// <paramref name="weights"/> serves the slices (<see cref="WeightLoader.WithSlices"/>).</summary>
     internal static GpuEngine CreateShard(ShardRole role, ComponentOpPlan sliced, WeightLoader weights)
     {
-        if (role.Full.RunsByVisit)
+        if (TakesVisitPath(role.Full))
         {
             throw new UnsupportedOperatorException("tensor parallelism: a plan that runs by visit");
         }

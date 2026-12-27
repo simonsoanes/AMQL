@@ -109,17 +109,50 @@ nine blocks in the bank). The C# side walks `plan.Schedule` the way
   `ExactPrefill` (`AMQL_GPU_PREFILL=f32`) keeps a chunk at f32 (SGEMMs, the
   f32 expert kernels, the per-query attention); `AMQL_TILED_ATTENTION=0` keeps
   the per-query attention only.
-- **Batches** (`GpuEngine.VisitBatch.cs`, `VisitBatchGpuTests`). `Step` takes up
-  to eight sequences: each sequence's own captured step is queued on the stream
-  in turn (its token and position, its graph, its logits to host row i) and the
-  host waits once. A row of a batch is the lone step to the bit, and a lone
-  sequence runs the lone step's code. This lets several replies advance
-  together; it does not share weight reads between rows, so device time per
-  token is the lone step's (sharing them needs a many-row form of the step's
-  GEMV with the one-row summation order: designed, not built). A step with
-  `--loop-exit`, a tap, no graphs or a response-only steering table waits inside
-  the step, so a batch of those runs its sequences in turn; each sequence then
-  takes its own number of loop passes.
+- **Batches** (`GpuEngine.VisitBatch.cs`, `GpuEngine.VisitRows.cs`,
+  `VisitBatchGpuTests`). `Step` takes up to eight sequences. A row of a batch is
+  the lone step to the bit for sequences that hold the same rows (an
+  attention's split count follows a slot's capacity), and a lone sequence runs
+  the lone step's code. A batch step takes one of three forms:
+  - **Shared** (the default for a looped or block-residual plan). The
+    sequences' tokens walk the schedule together as rows 0..B-1 of the engine's
+    scratch, row order fixed by when a sequence first stepped in a batch. One
+    launch for the B rows: the embedding, every depth mix with the norm fused
+    after it, the message gates, the attention's projections, the output
+    projection with its residual conv, the router's projection, the final
+    norm, the head and its softcap. The projections run on the B-row form of
+    the step's GEMV (`k_gemv1<S, U, NB>`, exports `amqe_steps_projections`,
+    `amqe_steps_projection_conv`, `amqe_steps_message_gates`): a warp loads a
+    weight chunk once and dots it with every row's input, keeping each row's
+    sums apart and adding them in the lone step's order (the same split of a
+    matrix's rows over warps), with the input norm, the two-segment gate input
+    and the conv epilogue per row; the conv reads and advances row b's own
+    sequence's history at its own position. One launch a sequence, on its row
+    of the scratch, with the lone step's own kernels: the queries' prep with
+    the key and value rows (their convs, the slot's write), the attention over
+    the slot (its own split count and partials), the experts (routing inside
+    their first kernel) and the FFN's residual conv with its history. Each
+    row's position is read from a device buffer of the batch. A set of
+    sequences runs its launches directly the first time and from a captured
+    graph from the second (up to 12 sets kept; a sequence whose rows move, or
+    that is released, drops the graphs that hold its buffers). A shape the
+    step GEMV does not take runs each row through the lone step's kernel.
+    `GpuEngine.ShareBatchRows = false` (`AMQL_GPU_SHARED_STEPS=0`) turns it off.
+  - **Queued**, for a plan the shared walk does not take
+    (`SharedBatchRefusal`: single-branch layers or a state loop, a multi-stream
+    residual), under residual steering, or with sharing off: each sequence's own
+    captured step queued on the stream in turn (its token and position, its
+    graph, its logits to host row i) and one wait. Every weight is read once a
+    sequence, so device time per token is the lone step's.
+  - **In turn**: a step with `--loop-exit`, a tap, calibration or a
+    response-only steering table waits inside the step, so a batch of those
+    runs its sequences one after another; each then takes its own number of
+    loop passes. So a per-token loop exit is not shared between rows: rows that
+    leave after different passes would have to drop out of the later passes'
+    launches (not built).
+  `GpuEngine.VisitRows.cs` mirrors the step's launches in `DepthVisit`,
+  `DepthVisits` and `DepthHead`: a change to a step's launches in those needs
+  the same change in the rows' walk, and the tests hold the two equal to the bit.
 - **Marks.** `Mark` and `Rewind` (two marks a sequence) copy the sequence's
   carried state and each windowed slot's window rows; full slots need no copy.
   No forks, saved or restored marks (`SavesMarks` is false: no disk tier, peers
@@ -131,11 +164,13 @@ nine blocks in the bank). The C# side walks `plan.Schedule` the way
   scratch or native statics. (2) That state is either rows by position or
   fixed-size state allocated with `SeqCarried`, which marks copy whole.
   (3) Scratch is written before it is read within a step. (4) The position is
-  read from device memory (`const int* pos`). For shared weight reads later:
-  (5) output row r depends on input row r and that row's sequence only, and
-  ops take scratch by pointer; (6) a row's arithmetic does not depend on how
-  many rows the launch has; (7) host decisions inside a step are per sequence.
-  (8) An op that cannot keep 1-4 names itself in `VisitBatchRefusal`.
+  read from device memory (`const int* pos`). For the shared form: (5) output
+  row r depends on input row r and that row's sequence only, and ops take
+  scratch by pointer; (6) a row's arithmetic does not depend on how many rows
+  the launch has; (7) host decisions inside a step are per sequence. (8) An op
+  that cannot keep 1-4 names itself in `VisitBatchRefusal`; one that keeps 1-4
+  but is not in the shared walk names itself in `SharedBatchRefusal` and its
+  plan's batches run queued.
 
 Held to the planned CPU path (`DepthGpuTests`): on the tiny fixture, plain and
 with NVFP4, MXFP8 and plain experts mixed in the loop, every position of 3-,
