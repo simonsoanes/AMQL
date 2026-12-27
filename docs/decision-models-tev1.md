@@ -106,6 +106,18 @@ checkpoint when `decision_config.json` (format `…code-readout-v1`) and `readou
 `ReadoutTests` hold the engine to the managed path, and `MaskedDiffusionTests` hold that path's two-way
 attention to PyTorch. d3-mini's own runtime has not been run beside AMQL's; its accuracy below is the check.
 
+## Requests together
+
+A request is checked, written out and tokenised before it waits. When the model's turn comes, everything that
+waits is read in the same passes, up to 8 prompts a turn (a request with more questions goes alone), in the order
+it came. What the questions of one request share is still read once for that request.
+
+- A pass holds 2,048 tokens unless the container's `prompt_chunk` setting says otherwise.
+- No draft layer or attached drafter is loaded, whatever the `drafter` setting: nothing is generated.
+- Up to 9 sequences' buffers stay for the next requests, those that grew past 8,192 tokens excepted.
+- A decision goes ahead of the language models waiting for the GPU. While one of them is replying or reading, the
+  next decision turn starts no sooner than a quarter of the last one's time after it.
+
 ## Measured
 
 2026-12-27, RTX 5090, one request at a time, all 4B models at BF16 unless marked. `typed-decisions`: 400 requests
@@ -119,11 +131,25 @@ question with known answers. Median time a request:
 | KnowLine-4B-Gen5.5, NVFP4 | 77.8% | 89.3% | 147 ms | 72 ms |
 | d3-mini (two-way, readout) | 73.7% | 89.8% (939) | 169 ms | 58 ms |
 
+Those times are from before requests were read together. KnowLine since, same card, same answers to all 2,400
+questions tried: 70 ms and 48 ms. Requests of about 750 tokens on one kept connection take 42 ms, and 100 tokens 13 ms.
+
+| KnowLine, about 700 tokens a request | Before | After |
+|---|---:|---:|
+| 1 at once | 65 ms, 15.6/s | 39 ms, 23.4/s |
+| 4 at once | 201 ms, 19.8/s | 138 ms, 28.9/s |
+| 8 at once | 403 ms, 19.8/s | 276 ms, 29.0/s |
+| Beside a 4B chat model: its reply, during one stream of decisions | 21 tokens/s | 71 tokens/s |
+| Beside a 4B chat model: the decisions | 57 ms | 50 ms |
+
 - KnowLine over tev1: +12.1 points (95% interval 9.7 to 14.4) and +4.3 (2.3 to 6.6). KnowLine and d3-mini
   tie on `decision-bench`. Tev1 did better on its 60 product questions (80% against 60%).
 - `typed-decisions` is a public set. Whether a model saw it, or its like, in training is not known.
 - The public Decision Index 0.4.1 agrees: KnowLine 56.0, d3-mini 50.0, tev1 33.7.
-- NVFP4 holds 3.1 GiB of weights against 7.8 and is not faster on this card.
+- NVFP4 holds 3.1 GiB of weights against 7.8 and is not faster on this card with 16-bit inputs. With 4-bit inputs
+  too (`AMQE_DENSE_W4A4=1 AMQE_DENSE_W4A4_FROM=64`) a 512-token pass took 16.7 ms against 26.7 for BF16, and accuracy
+  held within the noise (-0.6 and -1.0 points). The server does not use it for decisions. On a DGX Spark it is not
+  known: beside a busy language model both formats read about 2,460 tokens/s.
 - Tev1 with the `tev1` layout on 150 requests of each set: 318 ms a five-question request before the single
   read, 155 ms after, with the same accuracy. One question took 60 and 65 ms: there is nothing to share.
 - 200 questions asked together and alone: probabilities differ by 0.001 (median), 0.004 at most, and one

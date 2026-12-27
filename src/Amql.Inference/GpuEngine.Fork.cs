@@ -17,9 +17,11 @@ public sealed partial class GpuEngine
     /// <see cref="RestoreMark"/> (<see cref="InvalidDataException"/>). Not on a distributed engine.
     /// The source keeps its marks; the fork has none. Sequences run by visits (looped
     /// plans) cannot be forked: their slots do not batch either.
+    /// <paramref name="into"/>: a sequence at position 0 to copy into instead of a new one (<see cref="SequencePool"/>);
+    /// not on a distributed engine.
     /// </para>
     /// </summary>
-    public GpuSequence Fork(GpuSequence source, int? exactRows = null)
+    public GpuSequence Fork(GpuSequence source, int? exactRows = null, GpuSequence? into = null)
     {
         if (_visits is not null)
         {
@@ -28,9 +30,9 @@ public sealed partial class GpuEngine
         NotWhole("a fork");
         if (_shard?.Coordinator is not null && !_tpQuiet)
         {
-            if (exactRows is not null)
+            if (exactRows is not null || into is not null)
             {
-                throw new InvalidOperationException("a distributed engine forks a sequence with its own exact rows");
+                throw new InvalidOperationException("a distributed engine forks a sequence with its own exact rows, into a new one");
             }
             return ShardFork(source);   // forked here, then on every worker
         }
@@ -49,7 +51,7 @@ public sealed partial class GpuEngine
             }
             exact = want;
         }
-        var seq = NewSequence();
+        var seq = into ?? NewSequence();
         try
         {
             SetExactRows(seq, exact, source.ExactF16);

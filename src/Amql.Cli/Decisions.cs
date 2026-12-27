@@ -24,6 +24,43 @@ public interface IDecisionEngine
     JsonObject Decide(JsonElement request);
 }
 
+/// <summary>A decision engine that reads the prompts of several requests together. <see cref="Prepare"/> and
+/// <see cref="PreparedDecision.Answer"/> need no turn on the device; <see cref="Read"/> does.</summary>
+public interface ISharedDecisionEngine : IDecisionEngine
+{
+    /// <summary>A request checked, written out and tokenised.</summary>
+    PreparedDecision Prepare(JsonElement request);
+
+    /// <summary>Reads every prompt of every request.</summary>
+    void Read(IReadOnlyList<PreparedDecision> requests);
+}
+
+/// <summary>A decision request between its prompts and its answer.</summary>
+public sealed class PreparedDecision
+{
+    private readonly Func<PreparedDecision, JsonObject> _answer;
+
+    internal PreparedDecision(List<int[]> prompts, Func<PreparedDecision, JsonObject> answer)
+    {
+        Prompts = prompts;
+        _answer = answer;
+    }
+
+    /// <summary>One prompt a question.</summary>
+    public IReadOnlyList<int[]> Prompts { get; }
+
+    /// <summary>Told when the read of the request begins, after any wait for its turn.</summary>
+    public Action? Reading { get; set; }
+
+    public int Tokens => Prompts.Sum(p => p.Length);
+
+    /// <summary>The logits after each prompt, once read.</summary>
+    internal float[]?[] Rows { get; set; } = [];
+
+    /// <summary>The response, once <see cref="ISharedDecisionEngine.Read"/> has read the request.</summary>
+    public JsonObject Answer() => _answer(this);
+}
+
 /// <summary>
 /// Answers TypeSafe-style decision requests (<c>POST /v1/decisions</c> on
 /// jevai.org, <c>/v1/systemone</c> on openjev.sh) with a Von container:

@@ -22,6 +22,8 @@ public sealed class TpDeviceGate
 
     private int _urgent;        // waiters for whom the lock is a matter of latency (speech, transcription)
     private int _urgentHeld;    // such work holding the lock now
+    private int _entering;      // threads waiting in Enter
+    private long _lastExit;     // when a thread last gave it back through Exit (Stopwatch ticks)
     private long _lastUrgent;   // when such work last gave it back (Stopwatch ticks)
 
     /// <summary>Takes the lock for device work on this thread. While an urgent waiter is waiting
@@ -29,14 +31,22 @@ public sealed class TpDeviceGate
     /// between slices of a long prompt would otherwise take it straight back.</summary>
     public void Enter()
     {
+        Interlocked.Increment(ref _entering);
         var since = System.Diagnostics.Stopwatch.GetTimestamp();
         while (Volatile.Read(ref _urgent) > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(since).TotalSeconds < UrgentPatienceSeconds)
         {
             Thread.Sleep(1);
         }
         _lock.Wait();
+        Interlocked.Decrement(ref _entering);
         Volatile.Write(ref _holder, Environment.CurrentManagedThreadId);
     }
+
+    /// <summary>Whether a scheduler has the device, waits for it, or gave it back within the last <paramref name="seconds"/>
+    /// (between two steps of a reply, that is).</summary>
+    public bool ScheduledWithin(double seconds) =>
+        Volatile.Read(ref _entering) > 0 || Volatile.Read(ref _holder) != 0 || (Volatile.Read(ref _lastExit) is var t and not 0 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds < seconds);
 
     /// <summary>How long <see cref="Enter"/> stands aside for urgent waiters at most.</summary>
     public const double UrgentPatienceSeconds = 10;
@@ -75,6 +85,7 @@ public sealed class TpDeviceGate
     /// <summary>Gives the lock back (the thread that entered).</summary>
     public void Exit()
     {
+        Volatile.Write(ref _lastExit, System.Diagnostics.Stopwatch.GetTimestamp());
         Volatile.Write(ref _holder, 0);
         _lock.Release();
     }

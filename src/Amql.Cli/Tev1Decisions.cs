@@ -40,7 +40,7 @@ namespace Amql.Cli;
 /// against the router's confidence thresholds before retiring Ollama.
 /// </para>
 /// </summary>
-public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
+public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
 {
     /// <summary>Ollama admits 1–64 questions per request.</summary>
     public const int MaxQuestions = 64;
@@ -65,6 +65,7 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
     private readonly string[] _labels;
     private readonly int[] _letterIds;
     private readonly int _contextLength;
+    private SequencePool? _pool;
 
     public string ModelId { get; }
 
@@ -92,6 +93,13 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
 
     public JsonObject Decide(JsonElement request)
     {
+        var prepared = Prepare(request);
+        Read([prepared]);
+        return prepared.Answer();
+    }
+
+    public PreparedDecision Prepare(JsonElement request)
+    {
         var questions = ValidateRequest(request);
         JsonElement state = request.GetProperty("state");
 
@@ -111,7 +119,15 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
             prompts.Add(prompt);
         }
 
-        float[][] rows = Read(prompts);
+        // Ollama echoes the model the caller asked for.
+        string model = request.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String
+            ? m.GetString()!
+            : ModelId;
+        return new PreparedDecision(prompts, read => Respond(model, asked, inputTokens, read.Rows));
+    }
+
+    private JsonObject Respond(string model, List<DecisionPrompt> asked, long inputTokens, float[]?[] rows)
+    {
         var answers = new JsonObject();
         for (int k = 0; k < asked.Count; k++)
         {
@@ -119,7 +135,7 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
             var letterLogits = new double[options.Count];
             for (int i = 0; i < options.Count; i++)
             {
-                float v = rows[k][_letterIds[i]];
+                float v = rows[k]![_letterIds[i]];
                 if (!float.IsFinite(v))
                 {
                     throw new CliException($"the model returned a non-finite logit for option {options[i].Label} of '{id}'");
@@ -129,10 +145,6 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
             answers[id] = Answer(type, options, Softmax(letterLogits));
         }
 
-        // Ollama echoes the model the caller asked for.
-        string model = request.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String
-            ? m.GetString()!
-            : ModelId;
         return new JsonObject
         {
             ["model"] = model,
@@ -142,7 +154,7 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
                 ["input_tokens"] = inputTokens,
                 // Ollama's scorer counts the letters plus one shared stop
                 // step when several rows score together (1→1, 2→3, 3→4).
-                ["output_tokens"] = questions.Count + (questions.Count > 1 ? 1 : 0),
+                ["output_tokens"] = asked.Count + (asked.Count > 1 ? 1 : 0),
             },
         };
     }
@@ -150,66 +162,78 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
     /// <summary>What every question's prompts share is worth a pass of its own from here on.</summary>
     private const int SharedWorthReading = 64;
 
-    /// <summary>The logits after each prompt, every prompt read once and nothing generated. On the device engine
-    /// what the prompts share (the state, above all) is read once for all of them, and the rest of each goes
-    /// through together, <see cref="GpuEngine.MaxBatch"/> at a time.</summary>
-    private float[][] Read(List<int[]> prompts)
+    /// <summary>Every prompt read once and nothing generated. On the device engine what a request's prompts share
+    /// (the state, above all) is read once for all of them, and everything else goes through together, whichever
+    /// request it is from, <see cref="GpuEngine.MaxBatch"/> prompts at a time.</summary>
+    public void Read(IReadOnlyList<PreparedDecision> requests)
     {
-        var rows = new float[prompts.Count][];
+        foreach (var request in requests)
+        {
+            request.Rows = new float[]?[request.Prompts.Count];
+            request.Reading?.Invoke();
+        }
         if (_session.DeviceEngine() is not { } engine)
         {
-            for (int i = 0; i < prompts.Count; i++)
+            foreach (var request in requests)
             {
-                _session.Reset();
-                rows[i] = _session.Prefill(prompts[i]).Row(0).ToArray();
+                for (int i = 0; i < request.Prompts.Count; i++)
+                {
+                    _session.Reset();
+                    request.Rows[i] = _session.Prefill(request.Prompts[i]).Row(0).ToArray();
+                }
             }
-            return rows;
+            return;
         }
-        // A stack that attends both ways has nothing to share: what follows a row changes it.
-        int shared = prompts.Count == 1 || _session.Runtime.Plan.ReadsWhole ? 0 : SharedPrefix(prompts);
-        if (shared < SharedWorthReading)
-        {
-            shared = 0;
-        }
+        var pool = _pool ??= new SequencePool(engine);
         var held = new List<GpuSequence>();
         GpuSequence Hold(GpuSequence seq)
         {
             held.Add(seq);
             return seq;
         }
+        void Give(GpuSequence seq)
+        {
+            held.Remove(seq);
+            pool.Give(seq);
+        }
+        float[][] Pass(List<GpuSequence> seqs, List<int[]> prompts, bool logits) => seqs.Count == 1
+            ? [engine.PrefillSlice(seqs[0], prompts[0], logits)]
+            : engine.PrefillMany(seqs, prompts);
         try
         {
-            if (prompts.Count == 1)
+            // What each request's prompts share. A stack that attends both ways has nothing to share: what
+            // follows a row changes it.
+            var shared = requests.Select(r => r.Prompts.Count == 1 || _session.Runtime.Plan.ReadsWhole ? 0 : SharedPrefix(r.Prompts))
+                .Select(n => n < SharedWorthReading ? 0 : n).ToArray();
+            var starts = new GpuSequence?[requests.Count];
+            foreach (var some in Enumerable.Range(0, requests.Count).Where(r => shared[r] > 0).Chunk(GpuEngine.MaxBatch))
             {
-                rows[0] = engine.PrefillSlice(Hold(engine.NewSequence()), prompts[0], produceLogits: true);
-                return rows;
-            }
-            GpuSequence? start = null;
-            if (shared > 0)
-            {
-                start = Hold(engine.NewSequence());
-                engine.PrefillSlice(start, prompts[0].AsSpan(0, shared), produceLogits: false);
-            }
-            for (int from = 0; from < prompts.Count; from += GpuEngine.MaxBatch)
-            {
-                int count = Math.Min(GpuEngine.MaxBatch, prompts.Count - from);
-                var seqs = new List<GpuSequence>(count);
-                for (int i = 0; i < count; i++)
+                foreach (int r in some)
                 {
-                    seqs.Add(Hold(start is null ? engine.NewSequence() : engine.Fork(start)));
+                    starts[r] = Hold(pool.Take());
                 }
-                engine.PrefillMany(seqs, prompts.GetRange(from, count).Select(p => p[shared..]).ToList()).CopyTo(rows, from);
-                foreach (var seq in seqs)
+                Pass(some.Select(r => starts[r]!).ToList(), some.Select(r => requests[r].Prompts[0][..shared[r]]).ToList(), false);
+            }
+            var left = Enumerable.Range(0, requests.Count).Select(r => requests[r].Prompts.Count).ToArray();
+            var all = requests.SelectMany((r, k) => Enumerable.Range(0, r.Prompts.Count).Select(i => (Request: k, Prompt: i)));
+            foreach (var some in all.Chunk(GpuEngine.MaxBatch))
+            {
+                var seqs = some.Select(p => Hold(starts[p.Request] is { } start ? pool.Fork(start) : pool.Take())).ToList();
+                var rows = Pass(seqs, some.Select(p => requests[p.Request].Prompts[p.Prompt][shared[p.Request]..]).ToList(), true);
+                for (int j = 0; j < some.Length; j++)
                 {
-                    held.Remove(seq);
-                    engine.Release(seq);
+                    requests[some[j].Request].Rows[some[j].Prompt] = rows[j];
+                    if (--left[some[j].Request] == 0 && starts[some[j].Request] is { } done)
+                    {
+                        Give(done);
+                    }
+                    Give(seqs[j]);
                 }
             }
-            return rows;
         }
         finally
         {
-            foreach (var seq in held)
+            foreach (var seq in held)   // a pass failed
             {
                 engine.Release(seq);
             }

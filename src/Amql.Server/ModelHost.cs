@@ -95,12 +95,17 @@ public sealed partial class ModelHost : IDisposable
     /// someone is listening for it, while a chat model's reply only pauses between its steps or prompt slices.</summary>
     public async Task EnterAsync(CancellationToken cancel)
     {
+        if (Rest() is var rest && rest > TimeSpan.Zero)
+        {
+            await Task.Delay(rest, cancel);
+        }
         // A batching model's scheduler tells the governor of each reply itself.
         var demand = !SharesDevice ? null : GpuGovernor.Shared.Open(
-            Urgent ? GpuWork.Speech : GpuWork.Interactive);
+            Speaks ? GpuWork.Speech : GpuWork.Interactive);
+        bool urgent = Urgent;
         try
         {
-            await (Urgent ? DeviceTurns.EnterUrgentAsync(cancel) : Gate.WaitAsync(cancel));
+            await (urgent ? DeviceTurns.EnterUrgentAsync(cancel) : Gate.WaitAsync(cancel));
         }
         catch
         {
@@ -109,9 +114,15 @@ public sealed partial class ModelHost : IDisposable
         }
         if (demand is not null)
         {
-            _demand = demand;   // one holder at a time: the device gate is held from here to Exit
+            // One holder at a time: the device gate is held from here to Exit.
+            _demand = demand;
+            _urgentTurn = urgent;
+            _turnStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         }
     }
+
+    private bool _urgentTurn;
+    private long _turnStarted, _turnEnded, _turnTicks;
 
     private GpuDemand? _demand;
 
@@ -121,8 +132,11 @@ public sealed partial class ModelHost : IDisposable
         if (SharesDevice)
         {
             Interlocked.Exchange(ref _demand, null)?.Dispose();
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            Volatile.Write(ref _turnTicks, now - _turnStarted);
+            Volatile.Write(ref _turnEnded, now);
         }
-        if (Urgent)
+        if (SharesDevice && _urgentTurn)
         {
             DeviceTurns.ExitUrgent();
         }
@@ -132,7 +146,32 @@ public sealed partial class ModelHost : IDisposable
         }
     }
 
-    private bool Urgent => SharesDevice && (Recognizer is not null || Synthesizer is not null);
+    private bool Speaks => Recognizer is not null || Synthesizer is not null;
+
+    /// <summary>Whether its turns go ahead of the models waiting for theirs: someone listens for speech, and an
+    /// agent waits for a decision before it goes on.</summary>
+    private bool Urgent => SharesDevice && (Speaks || Decisions is not null);
+
+    /// <summary>The part of a decision turn's time that replies being written get before the next one. Decisions can
+    /// come without end (a table being sorted), and each would otherwise leave a reply one step.</summary>
+    private const double DecisionRest = 0.25;
+
+    /// <summary>How long after a scheduler's last step its replies are taken to be still going.</summary>
+    private const double StepGapSeconds = 0.02;
+
+    /// <summary>What is left of the rest a decision model owes the replies beside it; zero when there are none.</summary>
+    private TimeSpan Rest()
+    {
+        if (Speaks || Decisions is null || !SharesDevice || !DeviceTurns.ScheduledWithin(StepGapSeconds))
+        {
+            return TimeSpan.Zero;
+        }
+        double owed = Volatile.Read(ref _turnTicks) * DecisionRest - (System.Diagnostics.Stopwatch.GetTimestamp() - Volatile.Read(ref _turnEnded));
+        return owed > 0 ? TimeSpan.FromSeconds(owed / System.Diagnostics.Stopwatch.Frequency) : TimeSpan.Zero;
+    }
+
+    /// <summary>The decision requests waiting for this model, read together; null where its engine takes one at a time.</summary>
+    internal SharedTurns<PreparedDecision>? DecisionTurns { get; private init; }
 
     /// <summary>This model's own defaults for requests that leave a setting
     /// out; what it leaves unset falls back to the server's.</summary>
@@ -213,6 +252,9 @@ public sealed partial class ModelHost : IDisposable
         // A batching model takes many requests and schedules the device itself;
         // anything else on the GPU waits its turn behind every other model.
         Gate = generator?.Concurrency > 1 ? new SemaphoreSlim(BatchQueue, BatchQueue) : CudaShim.Enabled ? DeviceGate : new SemaphoreSlim(1, 1);
+        DecisionTurns = decisions is ISharedDecisionEngine shared
+            ? new SharedTurns<PreparedDecision>(EnterAsync, Exit, shared.Read, d => d.Prompts.Count, GpuEngine.MaxBatch)
+            : null;
     }
 
     /// <param name="adapters">Entail adapter directories to run beside a
@@ -554,7 +596,7 @@ public sealed partial class ModelHost : IDisposable
             // question is one read of its prompt, scored over the option labels.
             if (Tev1DecisionEngine.Serves(path))
             {
-                var decisionSession = Session(plan, store);
+                var decisionSession = Session(plan.ForReading(), store);
                 var decisions = new Tev1DecisionEngine(decisionSession, tokenizer, template,
                     (int)(surface?.ContextLength ?? int.MaxValue), container.Index.Model, DecisionLayout.Load(path));
                 notes.Add("decision model: /v1/decisions and /v1/systemone answer typed questions; no chat surface");

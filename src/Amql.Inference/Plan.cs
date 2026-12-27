@@ -659,6 +659,20 @@ public sealed class ComponentOpPlan
         DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual, StateLoop = StateLoop,
     };
 
+    /// <summary>Rows of a pass of a model that only reads prompts, unless its settings say: several short prompts,
+    /// or one of a few hundred tokens and its tail, go through together.</summary>
+    public const int ReadingChunkRows = 2048;
+
+    /// <summary>The same plan for a model that reads prompts and never writes (a decision model): no drafter, whose
+    /// layer would run over every prompt for nothing, and passes of <see cref="ReadingChunkRows"/>.</summary>
+    public ComponentOpPlan ForReading() => new()
+    {
+        ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = "none",
+        PromptChunkRows = PromptChunkRows ?? (Layers.Any(l => l.Ffn?.Routed is not null) ? null : ReadingChunkRows),
+        DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual, StateLoop = StateLoop,
+    };
+
     /// <summary>The same plan with its loop and schedule replaced (see <see cref="LoopDepth.WithPasses"/>).</summary>
     internal ComponentOpPlan WithLoop(DepthLoopOp loop, IReadOnlyList<LayerVisit> visits) => new()
     {

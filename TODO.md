@@ -125,12 +125,13 @@ docs before clearing `obj/`).
 
 ## Serving
 
-- [ ] **Decision models: speed beside a language model.** On the DGX nodes a tev1 request of about 640
-  tokens took 933 ms (median of 3 days to 2026-12-27) where its own work is about 550. Decision requests run at
-  the language models' stream priority; micromodels go one above. To do: give a decision model that
-  priority (it is set where the native engine makes its stream), and read concurrent requests together
-  (`PrefillMany` does it for the questions of one request; `ServerApp.Decisions` still takes one request at a
-  time). Done when both are measured on a DGX beside Qwen4 replies. Also measure BF16 against NVFP4 there.
+- [ ] **Decision models: measured on the cluster.** Shared reads, kept buffers and going ahead of the language
+  models ([docs](docs/decision-models-tev1.md#requests-together)) are timed on an RTX 5090 only. Done when
+  KnowLine's times on a DGX Spark beside Qwen4 replies are in the docs. Not tried: a higher CUDA stream priority.
+- [ ] **Decision models: 4-bit inputs.** On an RTX 5090 they cut KnowLine's 512-token pass from 26.7 to 16.7 ms with
+  accuracy inside the noise ([docs](docs/decision-models-tev1.md#measured)), but only from 1,024 rows a pass by default
+  and not in the decision engine. To do: time BF16 against W4A4 on an idle DGX Spark, and if it wins, honour
+  `prompt_precision` there with a row threshold of its own (a process-wide one would change the language models).
 - [ ] **Readout models: held to the original's answers.** d3-mini runs and scores well
   ([docs](docs/decision-models-tev1.md#measured)), but its own runtime has not been run on the same
   prompts and compared.

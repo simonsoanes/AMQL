@@ -736,6 +736,26 @@ public static partial class ServerApp
 
     // ── decisions ────────────────────────────────────────────────────────
 
+    /// <summary>One request's answer. Its prompts are written before its turn, so all that waits when the turn
+    /// comes is read in shared passes (<see cref="SharedTurns{T}"/>).</summary>
+    private static async Task<JsonObject> Decide(ModelHost model, JsonElement request, CancellationToken cancel)
+    {
+        if (model.DecisionTurns is not { } turns)
+        {
+            return await Locked(model, cancel, () => model.Decisions!.Decide(request));
+        }
+        var trace = ServerStats.Current;
+        var prepared = ((ISharedDecisionEngine)model.Decisions!).Prepare(request);
+        if (trace is not null)
+        {
+            trace.PromptTokens += prepared.Tokens;
+            prepared.Reading = () => trace.ReadStarted(prepared.Tokens);
+        }
+        await turns.Run(prepared, cancel);
+        trace?.Read(prepared.Tokens);
+        return prepared.Answer();
+    }
+
     private static async Task<IResult> Decisions(HttpContext ctx, ModelRegistry models, bool envelope)
     {
         JsonDocument doc;
@@ -752,7 +772,7 @@ public static partial class ServerApp
             var model = await Route(ctx, models, doc.RootElement, Capability.Decisions, lenientName: true);
             try
             {
-                var response = await Locked(model, ctx.RequestAborted, () => model.Decisions!.Decide(doc.RootElement));
+                var response = await Decide(model, doc.RootElement, ctx.RequestAborted);
                 return Results.Json(envelope ? new JsonObject { ["code"] = 0, ["message"] = "ok", ["data"] = response } : response, Json);
             }
             catch (DecisionRequestException e)
