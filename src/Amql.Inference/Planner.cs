@@ -127,10 +127,12 @@ public static partial class Planner
         // The diffusion surface and the bidirectional mask come together: the
         // objective reads logits that only a full-span stack produces, and a
         // bidirectional decoder has no generation procedure without one.
-        if ((surface.Diffusion is not null) != attnSurface.Bidirectional)
+        // The one exception is a readout, which scores the whole prompt once.
+        bool readout = surface.Head?.ReadoutRows is not null;
+        if ((surface.Diffusion is not null) != attnSurface.Bidirectional && !(readout && surface.Diffusion is null))
         {
             throw new ContainerException(attnSurface.Bidirectional
-                ? $"component '{componentId}': a bidirectional decoder stack declares no diffusion objective"
+                ? $"component '{componentId}': a bidirectional decoder stack declares neither a diffusion objective nor a readout"
                 : $"component '{componentId}': a masked diffusion surface over a causal attention surface");
         }
         if (surface.Diffusion is { Objective: not "masked_diffusion" } other)
@@ -791,6 +793,22 @@ public static partial class Planner
         if (headSurface.UnpaddedVocabSize is { } unpadded && (unpadded <= 0 || unpadded > headSurface.VocabSize))
         {
             throw new ContainerException($"head surface: {unpadded} unpadded tokens of a {headSurface.VocabSize}-row vocabulary");
+        }
+        if (headSurface.ReadoutRows is { } answers)
+        {
+            if (answers < 2 || headSurface.HeadReusesEmbedding)
+            {
+                throw new ContainerException($"head surface: a readout of {answers} rows{(headSurface.HeadReusesEmbedding ? " tied to the embedding" : "")}");
+            }
+            Require(store, headObj.Id, "weight", 0, "readout");
+            return new OutputOp
+            {
+                Projection = new OperandRef(headObj.Id, "weight"),
+                VocabSize = answers,
+                HiddenSize = hiddenSize,
+                Multiplier = headSurface.OutputMultiplier,
+                Readout = true,
+            };
         }
         int scored = headSurface.UnpaddedVocabSize ?? headSurface.VocabSize;
         int? tableRows = scored < headSurface.VocabSize ? headSurface.VocabSize : null;

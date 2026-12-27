@@ -38,7 +38,7 @@ Deeper technical reference for the VIndex3 model container format and AMQL's arc
 - [Memory packs](memory-packs.md) — Knowledge added with no training: the model's own hidden states over a corpus and what came next, looked up by its state as it decodes (kNN-LM): the pack format, the int8 cell index and its timing, how λ is set, `KeepHidden` in the engine, serving, and what is still to be measured on a model.
 - [Depth and conditioning ops](depth-ops.md) — Stacks that loop their layers or mix their residual over depth: the ops, the visit schedule, and loop depth (a fixed count of passes, a per-token exit, and how to measure either)
 - [Entail for reasoning](entail-reasoning.md) — Programs that run beside a model while it reasons: stop-circling, checkpoints, the thinking budget, and the reasoning bench
-- [Decision Models — Tev1](decision-models-tev1.md) — Generative decision models from a GGUF: `from-gguf`, Ollama's `/v1/systemone` rendering and answer arithmetic reproduced, and how close the margins are.
+- [Decision Models — Tev1, KnowLine and readout models](decision-models-tev1.md) — Decision models that answer from one read of the prompt: `decision.json`, two-way attention with a readout head, and the accuracy and speed of four of them.
 - [Decision Models — Von](decision-models-von.md) — Importing, exporting and running the Von option-marker decision model (ModernBERT backbone + `option_marker.pt` scoring head): the PyTorch checkpoint reader/writer, the in-process encoder, `amql-cli decide` for TypeSafe `/v1/decisions` requests, and how each was verified against the real weights.
 - [Classifier Models — Jev sequence-classification](classifier-models-jev.md) — Ingesting classifier/sequence-classification checkpoints (Qwen3_5ForSequenceClassification, openjev-style) into VIndex3, the `score` head + label table + last-non-pad pooling contract, and the `classify` / inspect / export paths.
 
@@ -49,6 +49,6 @@ Deeper technical reference for the VIndex3 model container format and AMQL's arc
 | [vindex3-overview.md](vindex3-overview.md) | Understanding the container format, segment layout, schema versions, and encoding (FP32/BF16/Q4_0/FP4) |
 | [architecture.md](architecture.md) | How AMQL's components fit together, the planner, and the model-agnostic inference model |
 | [embedding-models-nomic-embed-text.md](embedding-models-nomic-embed-text.md) | Embedding-model support: the nomic-embed-text-v1.5 contract, schema additions (encoder stack, bidirectional attention, pooling), the `embed` command, and the two export tiers |
-| [decision-models-tev1.md](decision-models-tev1.md) | Tev1: the decision prompt, the letter softmax, confidence/score/noul, limits and fidelity against Ollama |
+| [decision-models-tev1.md](decision-models-tev1.md) | Generative and readout decision models: the prompt layouts, the single read, confidence/score/noul, limits, measurements |
 | [decision-models-von.md](decision-models-von.md) | Von / ModernBERT: the checkpoint layout, `encoder` and `option_marker` surface facts, `TorchCheckpoint`, and what is (not) served |
 | [classifier-models-jev.md](classifier-models-jev.md) | Classifier-model support: the Jev/openjev `score`-head contract, `ClassifierSurface` and last-non-pad pooling schema additions, the `classify` command, and classifier create/inspect/export |

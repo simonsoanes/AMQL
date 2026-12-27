@@ -113,6 +113,11 @@ public static partial class ArchMapper
         // families) is carried verbatim as unresolved and refused by the
         // planner naming the kind.
         DiffusionSurface? diffusion = JudgeDiffusion(facts);
+        ReadoutHead? readout = ReadoutHead.Judge(inventory, facts.HiddenSize);
+        if (readout is not null && (diffusion is not null || classification is { HasScoreTensor: true }))
+        {
+            throw new ModelConfigException("a decision readout beside a diffusion objective or a classifier head is not served");
+        }
         PositionPolicy position = JudgePosition(facts, conventions);
         bool anySliding = false;
         var shapes = stackTensors.ToDictionary(t => t.Name, t => t.Shape, StringComparer.Ordinal);
@@ -236,7 +241,7 @@ public static partial class ArchMapper
                     : HasPerHeadGate(inventory, facts)
                         ? JsonSerializer.SerializeToElement(new { per_head_gate = true }, ViJson.Options)
                         : null,
-                Bidirectional = diffusion is not null,
+                Bidirectional = diffusion is not null || readout is { Bidirectional: true },
                 RopeInterleaved = conventions.RopeInterleaved,
             },
             Ffn = new FfnSurface
@@ -267,7 +272,8 @@ public static partial class ArchMapper
             Head = new HeadSurface
             {
                 VocabSize = facts.VocabSize,
-                HeadReusesEmbedding = tied,
+                HeadReusesEmbedding = tied && readout is null,
+                ReadoutRows = readout?.Rows,
                 EmbeddingNorm = conventions.EmbeddingRmsNorm
                     ? new EmbeddingNorm { Kind = NormType.RmsNorm, Eps = facts.RmsNormEps }
                     : null,
@@ -277,7 +283,9 @@ public static partial class ArchMapper
                              ?? (conventions.EmbedScaleSqrtHidden ? Math.Sqrt(facts.HiddenSize) : null),
                 // Granite divides the logits by logits_scaling; Cohere
                 // multiplies them by logit_scale; the head op multiplies.
-                OutputMultiplier = facts.LogitsScaling is { } scaling && scaling != 0.0
+                OutputMultiplier = readout is not null
+                    ? readout.Temperature == 1.0 ? null : 1.0 / readout.Temperature
+                    : facts.LogitsScaling is { } scaling && scaling != 0.0
                     ? 1.0 / scaling
                     : facts.LogitScale ?? facts.OutputMultiplier,
                 FinalLogitSoftcapping = facts.FinalLogitSoftcapping is { } finalCap ? (float)finalCap : null,
@@ -348,7 +356,9 @@ public static partial class ArchMapper
         // lm_head tensor) or — as Qwen3.8 does — untied, with the 248k-row
         // lm_head named at the TOP level of the wrapper checkpoint, not
         // under the text prefix.
-        bool untied = !tied;
+        // A readout takes the head's place: its own tensor, whatever the checkpoint ties.
+        bool untied = !tied || readout is not null;
+        string headEncoding = readout is null ? encoding : EncodingFor(inventory, ReadoutHead.Weight) ?? encoding;
         var objects = new List<LogicalObject>
         {
             TextObject("target.embedding", ObjectKind.Embedding, prefix, "embed_tokens", encoding),
@@ -366,13 +376,13 @@ public static partial class ArchMapper
                 SourceBindings = untied
                     ? new List<SourceBinding>
                     {
-                        new() { Artifact = prefix, TensorPrefix = "lm_head", Tensors = 1, Bytes = 0 },
+                        new() { Artifact = prefix, TensorPrefix = readout is null ? "lm_head" : ReadoutHead.WeightFile, Tensors = 1, Bytes = 0 },
                     }
                     : new List<SourceBinding>(),
                 Representations = untied
                     ? new List<Representation>
                     {
-                        new() { Encoding = encoding, Fidelity = Fidelity.Canonical },
+                        new() { Encoding = headEncoding, Fidelity = Fidelity.Canonical },
                     }
                     : new List<Representation>(), // tied: no dedicated segment
             },
@@ -573,7 +583,9 @@ public static partial class ArchMapper
         };
         if (untied)
         {
-            reps.Add(Rep("target.output_head", encoding, BindOutputHead(inventory, prefix)));
+            reps.Add(Rep("target.output_head", headEncoding, readout is null
+                ? BindOutputHead(inventory, prefix)
+                : [ToTensorData(inventory, ReadoutHead.Weight, "weight")]));
         }
         if (classification is { HasScoreTensor: true })
         {

@@ -361,6 +361,10 @@ public sealed partial class GpuEngine : IDisposable
             {
                 _promptTuner = new PromptChunkTuner(_chunkRows);
             }
+            if (plan.ReadsWhole)
+            {
+                _chunkRows = WholeRowsFor(shard is not null);   // GpuEngine.Whole.cs
+            }
             long rows = _chunkRows;
             _tokens = Alloc(rows * 4);
             _x = Alloc(rows * _resWidth * 4);
@@ -821,7 +825,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (layer.Attention is { } attn)
             {
-                if (!attn.Causal || attn.VFromK || attn.HeadGate is not null ||
+                if ((!attn.Causal && (attn.Window is not null || attn.Indexer is not null)) || attn.VFromK || attn.HeadGate is not null ||
                     // Run per head with a weight of ones; over the whole projection, or beside a learned weight, it is not.
                     ((attn.ParameterFreeQkNorm.Q || attn.ParameterFreeQkNorm.K) &&
                      (attn.QkNormScope != QkNormScope.PerHead || attn.QNorm is not null || attn.KNorm is not null)))
@@ -2347,6 +2351,11 @@ public sealed partial class GpuEngine : IDisposable
         {
             return ShardPrefill(seq, tokens, produceLogits);
         }
+        if (_plan.ReadsWhole)
+        {
+            CheckWhole(seq, tokens.Length);
+            tuner = null;   // one chunk, whatever its length
+        }
         ChooseRope(seq, tokens.Length);
         using var keeping = KeepingPrefill();   // KeepHidden: the last row to its own buffer
         // Growing moves the KV buffers, and the captured decode graph holds their old
@@ -2405,6 +2414,7 @@ public sealed partial class GpuEngine : IDisposable
                 _tapping = _lowerLayer < 0 && _toLayer >= _layers.Length && (BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null));
                 // Before the prompt's end, and at it when only the state is wanted, the last residual has no reader.
                 bool ends = start + rows == ids.Length;
+                SeeWhole([0], [rows]);
                 Forward(new[] { seq }, rows, head: produceLogits && ends, hidden: drafting, images: seq.Images is not null,
                     unread: !ends || (!produceLogits && !_keepHidden));
                 if (!produceLogits && _keepHidden && start + rows == ids.Length)
@@ -2459,6 +2469,7 @@ public sealed partial class GpuEngine : IDisposable
     /// </summary>
     public void Verify(GpuSequence seq, ReadOnlySpan<int> tokens)
     {
+        NotReadout("a verify");
         if (_visits is not null)
         {
             throw NotOnVisits("a verify");
@@ -3103,6 +3114,7 @@ public sealed partial class GpuEngine : IDisposable
     /// </summary>
     public void StepInPlace(IReadOnlyList<GpuSequence> seqs, ReadOnlySpan<int> tokens)
     {
+        NotReadout("a step");
         if (_visits is not null)
         {
             if (seqs.Count != 1 || tokens.Length != 1)
@@ -4289,10 +4301,10 @@ public sealed partial class GpuEngine : IDisposable
                 // the host: prompts are never captured); decode steps, and
                 // chunks whose scores would pass the scratch budget, use the
                 // attention kernels.
-                bool reaching = _reaching && kv is null && window > 0;
+                bool reaching = kv is null && (attn.Causal ? _reaching && window > 0 : true);
                 if (reaching)
                 {
-                    Check(Native.amqe_set_reach(_engine, _reach), "attention");
+                    Check(Native.amqe_set_reach(_engine, _reach + (nint)(at * 4)), "attention");
                 }
                 int rc = (n > 8 && RowsAttention) || reaching
                     ? Native.amqe_attention_rows(_engine, q, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i], gate, ctx, kv?.HostPos ?? RowOf(seq, i),

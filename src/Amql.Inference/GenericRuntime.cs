@@ -1099,6 +1099,10 @@ public sealed partial class GenericRuntime
     /// recurrent state.</summary>
     public Tensor2D StepForward(int token)
     {
+        if (_plan.Output is { Readout: true })
+        {
+            throw new UnsupportedOperatorException("the head scores answers, not tokens: this model generates nothing");
+        }
         if (_plan.Diffusion is not null)
         {
             // A cached prefix is only valid when later tokens cannot change

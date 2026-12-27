@@ -19,7 +19,7 @@ doing; everything below applies whichever way it is started.
 | Container | Endpoints |
 |---|---|
 | Von decision model (ModernBERT + option-marker head) | `POST /v1/decisions`, `POST /v1/systemone` (OpenJEV's path), `POST /api/v1/decisions` (jevai.org's `{ code, message, data }` envelope) |
-| Tev1 generative decision model (`decision.json` renderer `tev1`, [docs](decision-models-tev1.md)) | the same three decision endpoints; decisions only, never chat |
+| Generative or readout decision model with a `decision.json` (KnowLine, Tev1, d3; [docs](decision-models-tev1.md)) | the same three decision endpoints; decisions only, never chat |
 | Embedding container (`convert-to-embedding`, an `embedding` surface) | `POST /v1/embeddings` |
 | nomic-bert embedding model (nomic-embed-text-v1.5) | `POST /v1/embeddings`, on the GPU when there is one ([docs](embedding-models-nomic-embed-text.md#65-serving-the-dedicated-nomic-bert-encoder)) |
 | Generative decoder with a chat template | `POST /v1/chat/completions`, `POST /v1/responses`, streaming (SSE) or not, with the reasoning and tools its [template](#chat-templates) writes |
@@ -1506,7 +1506,7 @@ instead of 2.9 s: its scratch buffers no longer fit, and the driver paged device
 
 The body and response are TypeSafe's, answered by the same engine as `amql-cli decide` — see
 [decision-models-von.md](decision-models-von.md) for Von and [decision-models-tev1.md](decision-models-tev1.md)
-for Tev1, which answers each question with one greedy generation scored over the option letters. Invalid requests are 422: an OpenAI-shaped `error` on `/v1`,
+for generative and readout models, which read each question's prompt once, sharing the state between them. Invalid requests are 422: an OpenAI-shaped `error` on `/v1`,
 `{ "code": 422, "message": …, "data": null }` on `/api/v1/decisions`.
 
 ## Embeddings

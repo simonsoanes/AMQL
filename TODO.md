@@ -125,6 +125,15 @@ docs before clearing `obj/`).
 
 ## Serving
 
+- [ ] **Decision models: speed beside a language model.** On the DGX nodes a tev1 request of about 640
+  tokens took 933 ms (median of 3 days to 2026-12-27) where its own work is about 550. Decision requests run at
+  the language models' stream priority; micromodels go one above. To do: give a decision model that
+  priority (it is set where the native engine makes its stream), and read concurrent requests together
+  (`PrefillMany` does it for the questions of one request; `ServerApp.Decisions` still takes one request at a
+  time). Done when both are measured on a DGX beside Qwen4 replies. Also measure BF16 against NVFP4 there.
+- [ ] **Readout models: held to the original's answers.** d3-mini runs and scores well
+  ([docs](docs/decision-models-tev1.md#measured)), but its own runtime has not been run on the same
+  prompts and compared.
 - [ ] **Reply share on the cluster: a clean comparison.** `reply_share` is live on
   DGX-01/02 (589f44b9). Measured only under live traffic. Done: `reply_share` 0
   against 50 with both nodes idle, a reply running beside an unseen long prompt, in

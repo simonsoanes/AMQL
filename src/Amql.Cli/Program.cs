@@ -3141,7 +3141,7 @@ internal static partial class Program
                 var template = ChatTemplate.Load(containerDir)
                     ?? throw new CliException("the decision container carries no chat template");
                 engine = new Tev1DecisionEngine(new DecodeSession(plan, store), tokenizer, template,
-                    (int)(component.Execution?.ContextLength ?? int.MaxValue), container.Index.Model);
+                    (int)(component.Execution?.ContextLength ?? int.MaxValue), container.Index.Model, DecisionLayout.Load(containerDir));
             }
             else
             {

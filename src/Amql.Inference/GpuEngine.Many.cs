@@ -100,6 +100,10 @@ public sealed partial class GpuEngine
         {
             throw new ArgumentException("prefill requires at least one token", nameof(prompts));
         }
+        for (int s = 0; _plan.ReadsWhole && s < seqs.Count; s++)
+        {
+            CheckWhole(seqs[s], prompts[s].Length);
+        }
         var done = new int[seqs.Count];
         var order = Enumerable.Range(0, seqs.Count).OrderBy(s => prompts[s].Length).ToArray();
         while (true)
@@ -114,6 +118,10 @@ public sealed partial class GpuEngine
                 if (left == 0 || budget == 0)
                 {
                     continue;
+                }
+                if (_plan.ReadsWhole && left > budget)
+                {
+                    break;   // never part of a prompt; the rest are longer still
                 }
                 int n = Math.Min(left, budget);
                 members.Add(s);
@@ -196,6 +204,7 @@ public sealed partial class GpuEngine
         _segStart = start;
         _segRows = segRows;
         _tapping = _block is not null;
+        SeeWhole(start, segRows);
         try
         {
             Forward(seqs, rows, head, unread: !head);

@@ -549,16 +549,21 @@ public sealed partial class ModelHost : IDisposable
             {
                 return recognizer;
             }
-            // A generative decision model (Tev1): the same engine a chat model
-            // runs on, but only the decisions endpoint serves it — each
-            // question is one greedy pass scored over the option letters.
+            // A decision model that reads its answer off a head: the same engine a
+            // chat model runs on, but only the decisions endpoint serves it — each
+            // question is one read of its prompt, scored over the option labels.
             if (Tev1DecisionEngine.Serves(path))
             {
                 var decisionSession = Session(plan, store);
                 var decisions = new Tev1DecisionEngine(decisionSession, tokenizer, template,
-                    (int)(surface?.ContextLength ?? int.MaxValue), container.Index.Model);
+                    (int)(surface?.ContextLength ?? int.MaxValue), container.Index.Model, DecisionLayout.Load(path));
                 notes.Add("decision model: /v1/decisions and /v1/systemone answer typed questions; no chat surface");
                 return new ModelHost(id, path, container, store, decisions, null, null, null, notes);
+            }
+            if (plan.Output is { Readout: true })
+            {
+                notes.Add("a decision readout with no decision.json to say how its questions are written: nothing serves it");
+                return new ModelHost(id, path, container, store, null, null, null, null, notes);
             }
             var loaded = new List<IEntailAdapter>();
             var loadedDirs = new List<string>();

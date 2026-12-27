@@ -122,7 +122,8 @@ public sealed class AttentionSurface
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? AttentionBias { get; init; }
 
-    /// <summary>Every position attends to every other — no causal mask. A
+    /// <summary>Every position attends to every other — no causal mask in the
+    /// softmax layers (a recurrent layer still runs forwards). A
     /// masked diffusion LM converted from a causal checkpoint keeps the same
     /// weights and changes only this, so it must be recorded: run causally,
     /// the same tensors give a different (and wrong) distribution.</summary>
@@ -535,6 +536,12 @@ public sealed class HeadSurface
     /// padding, never scored.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? UnpaddedVocabSize { get; init; }
+
+    /// <summary>Set when the head is a readout: this many answer rows, not a
+    /// vocabulary. The last position's final-normed state times
+    /// <c>[rows x hidden]</c> scores answer 0, 1, …; nothing is generated.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ReadoutRows { get; init; }
 }
 
 // ── Pooling surface (shared by embedding and classifier families) ────────

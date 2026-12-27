@@ -87,8 +87,8 @@ The figures below were measured on an AMD Threadripper and NVIDIA RTX 5090 works
 - **Gemma 4 26B A4B** with its drafter, images, tool calls and the whole 256K context in
   24 GB ([docs](docs/gemma-4.md)), and the Qwen 3.5 family on the device engine.
 - **Embeddings and decisions.** nomic-embed-text-v1.5 on a fused GPU encoder (5-14 ms an
-  embedding, [docs](docs/embedding-models-nomic-embed-text.md)); Tev1 generative decision
-  models from their GGUF, answering exactly as Ollama's `/v1/systemone` does
+  embedding, [docs](docs/embedding-models-nomic-embed-text.md)); generative decision
+  models (KnowLine, Tev1) and readout models with two-way attention, each question one read
   ([docs](docs/decision-models-tev1.md)); and Von option-marker models
   ([docs](docs/decision-models-von.md)).
 - **Clusters.** One model split across GPUs and machines (tensor parallelism, inference
@@ -534,8 +534,8 @@ decoder stack, final norm, output head, vision tower, MTP drafter). Tensors open
 
 ### Server
 
-`amql-server --model <container> [--model …]` serves containers over HTTP: TypeSafe `/v1/decisions` for Von
-and Tev1 decision models, and OpenAI-compatible `/v1/embeddings`, `/v1/chat/completions`, `/v1/responses`
+`amql-server --model <container> [--model …]` serves containers over HTTP: TypeSafe `/v1/decisions` for
+decision models, and OpenAI-compatible `/v1/embeddings`, `/v1/chat/completions`, `/v1/responses`
 (streaming included, with the model's own chat template, tools, reasoning and `previous_response_id`), and
 `/v1/classify` for classifier containers — each endpoint only where the container can serve it.
 `--adapter` runs Entail adapters beside a chat model, so an agent harness can use the model with, for

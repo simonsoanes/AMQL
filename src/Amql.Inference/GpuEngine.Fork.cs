@@ -25,6 +25,7 @@ public sealed partial class GpuEngine
         {
             throw NotOnVisits("a fork");
         }
+        NotWhole("a fork");
         if (_shard?.Coordinator is not null && !_tpQuiet)
         {
             if (exactRows is not null)

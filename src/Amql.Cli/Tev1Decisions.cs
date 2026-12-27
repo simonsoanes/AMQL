@@ -10,7 +10,7 @@ namespace Amql.Cli;
 /// Answers TypeSafe-style decision requests with a generative decision model
 /// (Together AI's Tev1 family): the same <c>POST /v1/decisions</c> /
 /// <c>/v1/systemone</c> contract <see cref="VonDecisionEngine"/> serves, but
-/// each question is one greedy generation whose first token is scored over
+/// each question is one read of its prompt, the next token scored over
 /// the option letters. The rendering, the softmax and the response shape are
 /// Ollama's <c>/v1/systemone</c> for tev1, emulated exactly:
 /// <list type="bullet">
@@ -23,11 +23,13 @@ namespace Amql.Cli;
 /// rendering, which a renderer-less decision model uses);</item>
 /// <item>the messages go through the container's own chat template with
 /// thinking off;</item>
-/// <item>probabilities: softmax over the first generated token's logits at
-/// the option letters' token ids;</item>
+/// <item>probabilities: softmax over the logits after the prompt at the
+/// option letters' token ids. Nothing is generated;</item>
 /// <item>confidence: <c>1 − H(p)/ln n</c> (Ollama's <c>Concentration</c>);
 /// score: <c>Σ j·p[j]</c>; noul: the true option's probability. No rounding.</item>
 /// </list>
+/// That is the <c>tev1</c> layout; a container's <c>decision.json</c> can name
+/// another (<see cref="DecisionLayout"/>).
 /// A decision container serves decisions only — it is not a chat model.
 /// <para>
 /// Known limitation: the selected option matches Ollama, and the prompt is
@@ -59,6 +61,8 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
     private readonly DecodeSession _session;
     private readonly HfTokenizer _tokenizer;
     private readonly ChatTemplate _template;
+    private readonly DecisionLayout _layout;
+    private readonly string[] _labels;
     private readonly int[] _letterIds;
     private readonly int _contextLength;
 
@@ -66,43 +70,18 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
 
     /// <summary>The container's <c>decision.json</c> names the renderer;
     /// <c>from-gguf</c> writes it for a GGUF tagged <c>decision-model</c>.</summary>
-    public static bool Serves(string containerDir)
-    {
-        string path = Path.Combine(containerDir, "decision.json");
-        if (!File.Exists(path))
-        {
-            return false;
-        }
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
-            return doc.RootElement.TryGetProperty("renderer", out var r) && r.GetString() == "tev1";
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
+    public static bool Serves(string containerDir) => DecisionLayout.Load(containerDir) is not null;
 
     public Tev1DecisionEngine(DecodeSession session, HfTokenizer tokenizer, ChatTemplate template,
-        int contextLength, string modelId)
+        int contextLength, string modelId, DecisionLayout? layout = null)
     {
         _session = session;
         _tokenizer = tokenizer;
         _template = template;
         _contextLength = contextLength;
         ModelId = modelId;
-        _letterIds = new int[MaxCandidates];
-        for (int i = 0; i < MaxCandidates; i++)
-        {
-            string letter = ((char)('A' + i)).ToString();
-            int[] ids = tokenizer.EncodeToIds(letter).ToArray();
-            if (ids.Length != 1)
-            {
-                throw new CliException($"the tokenizer does not encode the option letter '{letter}' as one token");
-            }
-            _letterIds[i] = ids[0];
-        }
+        _layout = layout ?? DecisionLayout.Default;
+        (_labels, _letterIds) = _layout.Labels(tokenizer, session.Runtime.Plan.Output is { Readout: true } head ? head.VocabSize : null);
     }
 
     public void Dispose() => _session.Dispose();
@@ -116,67 +95,38 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
         var questions = ValidateRequest(request);
         JsonElement state = request.GetProperty("state");
 
-        // Every question's prompt carries the full question set: compile all
-        // fields once, then score each against the same schema.
-        var compiled = questions.Select(q => (q.Id, Compiled: Compile(q.Id, q.Question))).ToList();
-        var schema = new JsonArray(compiled.Select(c => (JsonNode)new JsonObject
-        {
-            ["name"] = c.Id,
-            ["description"] = c.Compiled.Instructions,
-            ["choices"] = c.Compiled.SchemaChoices.DeepClone(),
-        }).ToArray());
-
-        var answers = new JsonObject();
+        var asked = _layout.Render(state, questions, _template, _labels);
+        var prompts = new List<int[]>(asked.Count);
         long inputTokens = 0;
-        foreach (var (id, c) in compiled)
+        int longest = Math.Min(_contextLength, _session.DeviceEngine()?.LongestPrompt ?? int.MaxValue);
+        foreach (var q in asked)
         {
-            List<Option> options = c.Options;
-            int[] prompt = EncodePrompt(state, schema, id);
+            int[] prompt = _tokenizer.EncodeToIds(q.Text).ToArray();
             inputTokens += prompt.Length;
-            if (prompt.Length > _contextLength)
+            if (prompt.Length > longest)
             {
                 throw new DecisionRequestException(
-                    $"questions.{id}: the rendered prompt is {prompt.Length} tokens, over the {_contextLength}-token context");
+                    $"questions.{q.Id}: the rendered prompt is {prompt.Length} tokens, over the {longest} tokens this model reads");
             }
+            prompts.Add(prompt);
+        }
 
-            _session.Reset();
-            var logitsTensor = _session.Prefill(prompt);
-            // The model completes the empty think block ("…") before
-            // the letter: advance greedily until a letter is the top token
-            // and score the logits there, as Ollama's decision scorer does
-            // (its output_tokens count the tokens generated to reach it).
-            for (int step = 0; step < 8; step++)
-            {
-                var row = logitsTensor.Row(0);
-                int top = 0;
-                float best = float.NegativeInfinity;
-                for (int i = 0; i < row.Length; i++)
-                {
-                    if (row[i] > best)
-                    {
-                        best = row[i];
-                        top = i;
-                    }
-                }
-                if (Array.IndexOf(_letterIds, top) >= 0)
-                {
-                    break;
-                }
-                logitsTensor = _session.Step(top);
-            }
-            var logits = logitsTensor.Row(0);
+        float[][] rows = Read(prompts);
+        var answers = new JsonObject();
+        for (int k = 0; k < asked.Count; k++)
+        {
+            var (id, type, _, options) = asked[k];
             var letterLogits = new double[options.Count];
             for (int i = 0; i < options.Count; i++)
             {
-                float v = logits[_letterIds[i]];
+                float v = rows[k][_letterIds[i]];
                 if (!float.IsFinite(v))
                 {
                     throw new CliException($"the model returned a non-finite logit for option {options[i].Label} of '{id}'");
                 }
                 letterLogits[i] = v;
             }
-            double[] p = Softmax(letterLogits);
-            answers[id] = Answer(c.Type, options, p);
+            answers[id] = Answer(type, options, Softmax(letterLogits));
         }
 
         // Ollama echoes the model the caller asked for.
@@ -197,16 +147,101 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
         };
     }
 
-    private int[] EncodePrompt(JsonElement state, JsonArray schema, string name)
+    /// <summary>What every question's prompts share is worth a pass of its own from here on.</summary>
+    private const int SharedWorthReading = 64;
+
+    /// <summary>The logits after each prompt, every prompt read once and nothing generated. On the device engine
+    /// what the prompts share (the state, above all) is read once for all of them, and the rest of each goes
+    /// through together, <see cref="GpuEngine.MaxBatch"/> at a time.</summary>
+    private float[][] Read(List<int[]> prompts)
     {
-        string user = UserPayload(state, schema, name);
-        var messages = new[] { new ChatMessage("system", SystemPrompt), new ChatMessage("user", user) };
-        string rendered = _template.Apply(messages, enableThinking: false);
-        // Ollama's template conversion emits the empty think block without
-        // the trailing newlines the HF template writes; trimming them
-        // reproduces its prompts token-for-token (verified against Ollama
-        // 0.40.2: 964 input tokens on the reference request).
-        return _tokenizer.EncodeToIds(rendered.TrimEnd('\n')).ToArray();
+        var rows = new float[prompts.Count][];
+        if (_session.DeviceEngine() is not { } engine)
+        {
+            for (int i = 0; i < prompts.Count; i++)
+            {
+                _session.Reset();
+                rows[i] = _session.Prefill(prompts[i]).Row(0).ToArray();
+            }
+            return rows;
+        }
+        // A stack that attends both ways has nothing to share: what follows a row changes it.
+        int shared = prompts.Count == 1 || _session.Runtime.Plan.ReadsWhole ? 0 : SharedPrefix(prompts);
+        if (shared < SharedWorthReading)
+        {
+            shared = 0;
+        }
+        var held = new List<GpuSequence>();
+        GpuSequence Hold(GpuSequence seq)
+        {
+            held.Add(seq);
+            return seq;
+        }
+        try
+        {
+            if (prompts.Count == 1)
+            {
+                rows[0] = engine.PrefillSlice(Hold(engine.NewSequence()), prompts[0], produceLogits: true);
+                return rows;
+            }
+            GpuSequence? start = null;
+            if (shared > 0)
+            {
+                start = Hold(engine.NewSequence());
+                engine.PrefillSlice(start, prompts[0].AsSpan(0, shared), produceLogits: false);
+            }
+            for (int from = 0; from < prompts.Count; from += GpuEngine.MaxBatch)
+            {
+                int count = Math.Min(GpuEngine.MaxBatch, prompts.Count - from);
+                var seqs = new List<GpuSequence>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    seqs.Add(Hold(start is null ? engine.NewSequence() : engine.Fork(start)));
+                }
+                engine.PrefillMany(seqs, prompts.GetRange(from, count).Select(p => p[shared..]).ToList()).CopyTo(rows, from);
+                foreach (var seq in seqs)
+                {
+                    held.Remove(seq);
+                    engine.Release(seq);
+                }
+            }
+            return rows;
+        }
+        finally
+        {
+            foreach (var seq in held)
+            {
+                engine.Release(seq);
+            }
+        }
+    }
+
+    /// <summary>How many tokens every prompt starts with, leaving each at least one of its own.</summary>
+    public static int SharedPrefix(IReadOnlyList<int[]> prompts)
+    {
+        int shared = prompts.Min(p => p.Length) - 1;
+        for (int i = 1; i < prompts.Count; i++)
+        {
+            shared = Math.Min(shared, prompts[0].AsSpan(0, shared).CommonPrefixLength(prompts[i]));
+        }
+        return Math.Max(shared, 0);
+    }
+
+    /// <summary>The <c>tev1</c> layout: each question scored against the state and the whole question set,
+    /// compiled once.</summary>
+    internal static List<DecisionPrompt> SchemaPrompts(JsonElement state, List<(string Id, JsonElement Question)> questions,
+        ChatTemplate template)
+    {
+        var compiled = questions.Select(q => (q.Id, Compiled: Compile(q.Id, q.Question))).ToList();
+        var schema = new JsonArray(compiled.Select(c => (JsonNode)new JsonObject
+        {
+            ["name"] = c.Id,
+            ["description"] = c.Compiled.Instructions,
+            ["choices"] = c.Compiled.SchemaChoices.DeepClone(),
+        }).ToArray());
+        return compiled.Select(c => new DecisionPrompt(c.Id, c.Compiled.Type,
+            template.Apply([new ChatMessage("system", SystemPrompt), new ChatMessage("user", UserPayload(state, schema, c.Id))], enableThinking: false),
+            c.Compiled.Options)).ToList();
     }
 
     /// <summary>The user message: the full state-and-schema payload rendered
@@ -455,8 +490,7 @@ public sealed class Tev1DecisionEngine : IDecisionEngine, IDisposable
         switch (type)
         {
             case "noul":
-                // options[0] is false, options[1] true
-                return new JsonObject { ["type"] = "noul", ["noul"] = p[1] };
+                return new JsonObject { ["type"] = "noul", ["noul"] = p[options.FindIndex(o => o.Key == "true")] };
             case "choice":
             {
                 int winner = Array.IndexOf(p, p.Max());

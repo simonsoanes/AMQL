@@ -559,6 +559,10 @@ public sealed class OutputOp
     public int? TableRows { get; init; }
 
     public int StoredRows => TableRows ?? VocabSize;
+
+    /// <summary>The rows are answers, not tokens (<see cref="HeadSurface.ReadoutRows"/>):
+    /// a prompt is scored and nothing can be generated.</summary>
+    public bool Readout { get; init; }
 }
 
 /// <summary>The complete generic operation program for one component —
@@ -634,6 +638,12 @@ public sealed class ComponentOpPlan
     public bool RunsByVisit => _runsByVisit ??= StateLoop is not null || DepthLoop is not null || BlockResidual is not null || Layers.Any(l => l.IsRowOnly);
 
     private bool? _runsByVisit;
+
+    /// <summary>A softmax layer attends both ways: a prompt is read whole, in one pass from its first token,
+    /// since a later token changes the earlier rows. No cached prefix, no steps.</summary>
+    public bool ReadsWhole => _readsWhole ??= Layers.Any(l => l.Attention is { Causal: false });
+
+    private bool? _readsWhole;
 
     /// <summary>The visit schedule, explicit or the default one.</summary>
     public IReadOnlyList<LayerVisit> Schedule => Visits ?? Layers.Select((_, l) => new LayerVisit(l, 0, l)).ToList();
