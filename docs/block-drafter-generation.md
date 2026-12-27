@@ -1,6 +1,7 @@
 # Generating a block drafter for a container
 
-Design, 2026-12-27. Not built yet. It extends [block-drafter.md](block-drafter.md), which
+Design, 2026-12-27. Being built in the order of section 8; each section says what exists
+and what was measured. It extends [block-drafter.md](block-drafter.md), which
 describes the drafter, the engine side and the first attempt (`attach --block-from-mtp`,
 `block-data`, `train-block`).
 
@@ -50,8 +51,8 @@ CLI and the server are both thin callers of it, as the dynamic-adapter bake is.
 
 The policy is read from the parent's graph with the checks `BlockDrafterFromMtp` already
 makes: heads, head width, KV heads, rotary width and theta, score scale, norm epsilon, mask
-token. Defaults: 3 layers, block 8, window 512, conv group 16, top-k 16, rank 0 until the
-selector stage. Taps: by default five spaced through the second half, and always including
+token. Defaults: 3 layers, block 8, window 2048 (was 512; see 3.3), conv group 16, top-k 16,
+rank 0 until the selector stage. Taps: by default five spaced through the second half, and always including
 the first transplanted layer (3.2). Nothing names a model family.
 
 ### 3.2 Starting weights (three candidates)
@@ -91,6 +92,64 @@ attention projections close to any parent layer's (cosine after matching head or
 far are its convolutions from the identity, what are its tap layers, depth and window.
 This says which of 3.2's guesses match a drafter known to work. It is a report in this
 document, not a feature, and RadixArk's drafter stays a measured reference only.
+
+**Findings (2026-12-27).** RadixArk's checkpoint against the parent's BF16 source weights,
+in f32 on the CPU (a one-off script, kept with the session notes, not in the repository).
+
+*Structure.* 5 layers, block 8, window 2048 (every layer sliding), taps after layers
+19, 23, 27, 31, 35 (AMQL's default spacing, `TapLayers` 20…36), conv group 16, a pair table
+of rank 256 over the top 16, rotary theta 10⁷ as the parent's. Its attention is **not the
+parent's shape**: 16 heads of 128 with 2 KV heads, no output gate and full rotary, where the
+parent's full-attention layers have heads of 256, a sigmoid output gate and a quarter of each
+head turned. Its MLP is dense and 6,144 wide (3 × hidden); the parent's layers are 256
+experts of 512 and a shared expert of 512.
+
+*`fc`* does not select a tap. Each tap's 2048 × 2048 block has no identity part (cosine with
+I −0.0005 to 0.0003, as a random matrix) and a stable rank of 64–177; the deeper taps weigh
+more (share of ‖fc‖²: 6%, 13%, 20%, 30%, 32% from the shallowest).
+
+*Attention* is no parent layer's. Overlap of the top-64 subspaces of q, k, v (rows) and o
+(columns) with each parent full-attention layer and the MTP layer, as the mean squared
+cosine of the principal angles: 0.031–0.033 for every pair, where random subspaces give
+0.031. The one exception is o of drafter layers 3 and 4 (0.069 with parent layer 27, 0.076
+with the MTP layer). Its own layers' key subspaces overlap 0.10–0.33 with each other.
+
+*MLP* is no expert's. A gate row's best |cosine| with any expert gate row of parent layers
+36, 39 or the MTP layer has a median of 0.100–0.106, the same as random rows (0.100). The
+exception is the last layer's `down_proj`: its top-64 column space overlaps the shared
+expert's of parent layer 39 and of the MTP layer by 0.23 (random 0.03). The last layer
+writes where the parent's last layers write, which is what the shared head reads.
+
+*Norms.* `norm.weight` (mean 2.9) has cosine 0.94–0.95 with three of the four streams of
+the parent's final norm, which runs over the 4 × 2048 hyper-connection streams (means 3.3,
+2.3, 3.0; the fourth stream, mean 0.9, gives 0.71). `hidden_norm` is close to one (mean
+0.95), unlike any parent norm.
+
+*Convolutions* are close to the identity in their base (own tap 1.0 ± 0.1–0.3, previous tap
+0.00 ± 0.1–0.3, the spread growing with depth to ±0.76 in layer 4's second half), but the
+per-row additions are large: a unit-RMS row gets additions of norm 3–6 from
+`kernel_projection`.
+
+**What this changes in 3.1 and 3.2.**
+
+- The working drafter derived nothing from the parent except the final norm and, in effect,
+  the last layer's output directions. That is no evidence against 3.2's starts (it was
+  trained from its own initialisation, which this cannot see), but none of `fc` selecting
+  one tap, copied attention or experts is what a drafter known to work looks like. The
+  tournament (3.4) decides; `plain` is a real contender.
+- **Window: 2048, not 512.** The reference uses 2048. 512 was chosen for the trainer's
+  memory, which the rectangular attention (4.3) removes, and the engine's draft cost grows
+  little with the window.
+- **Depth stays 3 by default**, an open choice: the reference has 5, and every layer costs
+  draft time on every step (RadixArk's 5 take 1.3 ms at NVFP4 on the 5090). Depth is a run
+  setting; whether 5 pays here is not measured.
+- **Attention shape.** The derived candidates keep the parent's attention shape (heads,
+  head width, gate, rotary), which `tail` and `mtp` need. A drafter of its own shape, as the
+  reference's, is possible for `plain` but is not built: the engine supports both.
+- **Final norm.** On a model whose final norm runs over several residual streams there is no
+  hidden-wide norm to copy. The start is the mean over the streams of that norm's weights
+  (the reference is 0.94 alike with three of them); a single-stream model's final norm is
+  copied as it is.
 
 ### 3.4 Choosing the start
 
