@@ -222,11 +222,11 @@ public sealed partial class GpuEngine
         var logits = new float[count][];
         if (head)
         {
-            var all = new float[(long)count * _vocab];
+            var all = new float[(long)count * Scored];
             Download(all, _logits);
             for (int s = 0; s < count; s++)
             {
-                logits[s] = all.AsSpan(s * _vocab, _vocab).ToArray();
+                logits[s] = all.AsSpan(s * Scored, Scored).ToArray();
             }
         }
         for (int s = 0; s < count; s++)

@@ -66,6 +66,7 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
     private readonly int[] _letterIds;
     private readonly int _contextLength;
     private SequencePool? _pool;
+    private bool _labelsOnly;   // the device engine scores the labels alone: a row is theirs, in order
 
     public string ModelId { get; }
 
@@ -135,7 +136,7 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
             var letterLogits = new double[options.Count];
             for (int i = 0; i < options.Count; i++)
             {
-                float v = rows[k]![_letterIds[i]];
+                float v = rows[k]![_labelsOnly ? i : _letterIds[i]];
                 if (!float.IsFinite(v))
                 {
                     throw new CliException($"the model returned a non-finite logit for option {options[i].Label} of '{id}'");
@@ -184,7 +185,12 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
             }
             return;
         }
-        var pool = _pool ??= new SequencePool(engine);
+        if (_pool is null)
+        {
+            _labelsOnly = engine.ScoreOnly(_letterIds);
+            _pool = new SequencePool(engine);
+        }
+        var pool = _pool;
         var held = new List<GpuSequence>();
         GpuSequence Hold(GpuSequence seq)
         {

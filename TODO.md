@@ -125,10 +125,10 @@ docs before clearing `obj/`).
 
 ## Serving
 
-- [ ] **Decision models: faster passes on a DGX Spark.** Since 9699015b most of a decision's time there is the pass
-  itself ([docs](docs/decision-models-tev1.md#on-a-dgx-spark)): 700 tokens take 133 ms, 2,000 take 345. Chat replies
-  beside a non-stop decision stream run at 16 tokens/s, from 58 alone. Done when a profile says what the pass is bound
-  by, and whether a shared question prefix can be kept between requests. 4-bit inputs were timed and are not the way.
+- [ ] **Decision models: faster passes on a DGX Spark.** A profile ([docs](docs/decision-models-tev1.md#on-a-dgx-spark))
+  leaves 112 ms for 731 tokens: 70 in BF16 products and 28 in the Gated DeltaNet kernels, which are bound by memory
+  like the feed-forward layers were. To do: cut those kernels' f32 traffic (Qwen4 runs them too, so measure both), and
+  try 8-bit products with an accuracy run. Chat replies beside a non-stop decision stream run at 16 tokens/s, from 58.
 - [ ] **Readout models: held to the original's answers.** d3-mini runs and scores well
   ([docs](docs/decision-models-tev1.md#measured)), but its own runtime has not been run on the same
   prompts and compared.

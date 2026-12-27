@@ -3310,10 +3310,10 @@ public sealed partial class GpuEngine : IDisposable
         IntPtr host = fromDevice ? _hostPrefillLogits : _hostLogits;
         if (fromDevice)
         {
-            Check(Native.amqe_download(_engine, _hostPrefillLogits, _logits, (nuint)((long)_vocab * 4)), "logits");
+            Check(Native.amqe_download(_engine, _hostPrefillLogits, _logits, (nuint)((long)Scored * 4)), "logits");
         }
-        var logits = GC.AllocateUninitializedArray<float>(_vocab);
-        Marshal.Copy(host + row * _vocab * 4, logits, 0, _vocab);
+        var logits = GC.AllocateUninitializedArray<float>(Scored);
+        Marshal.Copy(host + row * Scored * 4, logits, 0, Scored);
         return logits;
     }
 
@@ -3733,22 +3733,22 @@ public sealed partial class GpuEngine : IDisposable
             else if (_finalMixer is not null)
             {
                 HyperRead(_finalMixer, first, headRows, _hn, _hyInj);
-                Linear(_head, _hn, _hidden, headRows, _logits, _vocab, IntPtr.Zero, n: _vocab, what: "head");
+                Linear(ScoredHead, _hn, _hidden, headRows, _logits, Scored, IntPtr.Zero, n: Scored, what: "head");
             }
             else if (FusesNorm(headRows, finalNorm))
             {
                 // n: the scored rows of a padded table (every row of any other)
-                Linear(_head, first, _hidden, headRows, _logits, _vocab, IntPtr.Zero, n: _vocab, norm: finalNorm, what: "head");
+                Linear(ScoredHead, first, _hidden, headRows, _logits, Scored, IntPtr.Zero, n: Scored, norm: finalNorm, what: "head");
             }
             else
             {
                 ApplyNorm(finalNorm, first, _hn, headRows);
-                Linear(_head, _hn, _hidden, headRows, _logits, _vocab, IntPtr.Zero, n: _vocab);
+                Linear(ScoredHead, _hn, _hidden, headRows, _logits, Scored, IntPtr.Zero, n: Scored);
             }
             var output = _shard?.Full.Output ?? _plan.Output!;
             if (output.Multiplier is not null || output.LogitSoftcapping is not null)
             {
-                Check(Native.amqe_logit_post(_engine, _logits, (long)headRows * _vocab, (float)(output.Multiplier ?? 1.0),
+                Check(Native.amqe_logit_post(_engine, _logits, (long)headRows * Scored, (float)(output.Multiplier ?? 1.0),
                     output.Multiplier is null ? 0 : 1, output.LogitSoftcapping ?? 0f), "logit post");
             }
         }
@@ -4475,14 +4475,17 @@ public sealed partial class GpuEngine : IDisposable
             }
             Gram(GramFfnIn, fIn, hidden, rows, hidden);
         }
-        Linear(l.Up, fIn, hidden, rows, _ffn, inter, l.UpBias, act: l.Act, glu: dense.IsGated, n: inter, norm: ffnNorm);
-        if (gram)
-        {
-            Gram(GramDownIn, _ffn, inter, rows, inter);
-        }
         bool ffnDirect = l.PostFfn is null && !parallel && l.OutScale == 1f && l.MixerHc is null;
-        Linear(l.Down!, _ffn, inter, rows, ffnDirect ? _x : _branch2, hidden, l.DownBias,
-            residual: ffnDirect ? _x : IntPtr.Zero, resScale: residualScale);
+        if (gram || ffnNorm is not null || !GluFfn(l, dense, fIn, rows, ffnDirect ? _x : _branch2, ffnDirect, residualScale))
+        {
+            Linear(l.Up, fIn, hidden, rows, _ffn, inter, l.UpBias, act: l.Act, glu: dense.IsGated, n: inter, norm: ffnNorm);
+            if (gram)
+            {
+                Gram(GramDownIn, _ffn, inter, rows, inter);
+            }
+            Linear(l.Down!, _ffn, inter, rows, ffnDirect ? _x : _branch2, hidden, l.DownBias,
+                residual: ffnDirect ? _x : IntPtr.Zero, resScale: residualScale);
+        }
         // A sequence's own LoRA beside the down-projection: on the residual where the epilogue has joined
         // it already, else on the branch before its write or join (GpuEngine.RowLora.cs).
         CaptureSite(IntPtr.Zero, rows);
@@ -4751,6 +4754,48 @@ public sealed partial class GpuEngine : IDisposable
         Check(Native.amqe_linear(_engine, w.Ptr, w.Type, outputs, w.Cols, x, ldx, rows, y, ldy,
             bias, residual, ldy, resScale, act, glu ? 1 : 0, _raw,
             norm is null ? IntPtr.Zero : nm.W, nm.Off, nm.B, nm.Eps, nm.Kind, w.Scales, w.RowScale), what);
+    }
+
+    /// <summary>A prompt chunk's gated feed-forward layer in one call (amql_ffn.cu): the same arithmetic as its two
+    /// projections with a fraction of the memory traffic. False where that does not apply, among them any pass that
+    /// reads the layer's middle values afterwards; nothing has run then.</summary>
+    private bool GluFfn(LayerDevice l, DenseFfnOp dense, IntPtr x, int rows, IntPtr y, bool join, float scale)
+    {
+        if (rows < GemmFrom || !dense.IsGated || l.Up!.Type != 0 || l.Down!.Type != 0 || l.UpBias != IntPtr.Zero || l.DownBias != IntPtr.Zero ||
+            (join && scale != 1f) || _loras.Count > 0 || _capture is not null || !FfnNative.Present)
+        {
+            return false;
+        }
+        int done = FfnNative.amqe_glu_ffn(_engine, l.Up.Ptr, l.Down.Ptr, dense.IntermediateSize, l.Up.Cols, l.Down.Rows, x, _hidden, rows,
+            l.Act, join ? 1 : 0, y, _hidden, _ffn, _raw);
+        Check(Math.Min(done, 0), "feed-forward");
+        return done == 1;
+    }
+
+    private static class FfnNative
+    {
+        private const string Lib = "amql_cuda";
+
+        /// <summary>Whether the native library has the call: one built before it runs the two projections.</summary>
+        public static readonly bool Present = Has();
+
+        private static bool Has()
+        {
+            try
+            {
+                amqe_ffn_strip(-1);
+                return true;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return false;
+            }
+        }
+
+        [DllImport(Lib)] private static extern long amqe_ffn_strip(long kb);
+
+        [DllImport(Lib)] public static extern int amqe_glu_ffn(IntPtr e, IntPtr up, IntPtr down, int inter, int k, int n,
+            IntPtr x, int ldx, int rows, int act, int join, IntPtr y, int ldy, IntPtr mid, IntPtr raw);
     }
 
     /// <summary>Whether a norm can run inside the projection that reads it: a

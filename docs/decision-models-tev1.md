@@ -171,6 +171,29 @@ KnowLine in BF16 on two nodes that also hold Qwen4 35B, otherwise quiet, 2026-12
 
 A Qwen4 reply alone ran at 52-63 tokens/s. Most of the time left is the pass over the prompt, about 6,000 tokens/s.
 
+A trace of that pass (nsys, one request, 731 tokens, 129 ms) and what was done about it:
+
+- 5.5 ms scored the whole vocabulary: 1.3 GB read for each prompt. An engine that only reads prompts now scores the
+  option labels alone (`GpuEngine.ScoreOnly`), 0.02 ms.
+- The feed-forward layers wrote their gate and up products out as f32, read them back, and did so again with the
+  gated value: some 500 MB a layer at 2,000 tokens, on a device that moves 230 GB/s. They now work through a strip of
+  columns at a time that stays in the L2 cache, straight to BF16 (`amql_ffn.cu`, `AMQE_FFN_STRIP_KB`, 8192 there; 0
+  turns it off). A card with memory of its own does the layer whole: 8 MB strips made an RTX 5090 10 to 15% slower. Any model with gated BF16 feed-forward layers gets this for prompts, unless an adapter or a capture reads the
+  middle values.
+- Probabilities differ by 1.4e-6 at most over 60 requests.
+
+| Side by side on a quiet node | 9699015b | With both |
+|---|---:|---:|
+| 139 tokens | 57 ms | 51 ms |
+| 386 tokens | 84 ms | 76 ms |
+| 737 tokens | 131 ms | 115 ms |
+| 2,037 tokens | 346 ms | 326-334 ms |
+| 8 at once, 650 tokens each | 918 ms, 8.7/s | 835 ms, 9.3/s |
+| Five questions, 737 tokens each | 192 ms | 176 ms |
+
+Of the 112 ms then left at 731 tokens, about 70 are cuBLAS's BF16 products and 28 the Gated DeltaNet kernels. Nothing
+can be kept between requests with different states: this layout puts the state before the question.
+
 BF16 against NVFP4 with 4-bit inputs, both in one side server on an idle node, requests alternating (medians of 9):
 43 ms against 58 for BF16 at 138 tokens, equal at 437, then slower: 142 against 130 at 736 and 401 against 345 at
 2,036. BF16 stays.
