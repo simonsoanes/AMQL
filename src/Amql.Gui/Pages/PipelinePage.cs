@@ -719,6 +719,15 @@ public sealed class PipelinePage : UserControl
 
     private FrameworkElement StageView(PipelineDocument doc, PipelineStage stage)
     {
+        // The header and content are kept across renders: take them out of the last view before placing them again.
+        if (_stageHeader.Parent is Border oldHeader)
+        {
+            oldHeader.Child = null;
+        }
+        if (_stageContent.Parent is Panel oldDock)
+        {
+            oldDock.Children.Remove(_stageContent);
+        }
         var dock = new DockPanel();
         var header = new Border { Padding = new Thickness(28, 16, 28, 10), BorderThickness = new Thickness(0, 0, 0, 1) };
         header.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
