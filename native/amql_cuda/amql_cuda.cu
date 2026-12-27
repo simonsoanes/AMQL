@@ -3253,6 +3253,61 @@ __global__ void rope(float* __restrict__ qkv, int t, int hidden, int heads, int 
     }
 }
 
+#ifndef AMQL_HIP
+// Nomic's 64-wide heads. Eight warps score independent keys, preserving
+// the original 32,16,...,1 reduction order without per-key block barriers.
+__global__ void attention64(const float* qkv, float* out, int t, int hidden, float scale)
+{
+    extern __shared__ float scores[];
+    __shared__ float red[256];
+    int d = threadIdx.x, lane = d % 32, warp = d / 32;
+    int offset = blockIdx.x * 64, i = blockIdx.y;
+    const float* q = qkv + i * (3 * hidden) + offset;
+    float a = q[lane], b = q[lane + 32];
+    float mx = -INFINITY;
+    for (int j = warp; j < t; j += 8)
+    {
+        const float* k = qkv + j * (3 * hidden) + hidden + offset;
+        float v = __fmul_rn(a, k[lane]) + __fmul_rn(b, k[lane + 32]);
+        for (int s = 16; s; s >>= 1)
+            v += __shfl_down_sync(0xffffffff, v, s);
+        if (!lane)
+        {
+            scores[j] = v * scale;
+            mx = fmaxf(mx, v * scale);
+        }
+    }
+    if (!lane) red[warp] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, red[w]);
+    __syncthreads();
+    float sum = 0;
+    for (int j = d; j < t; j += 256)
+    {
+        scores[j] = expf(scores[j] - mx);
+        sum += scores[j];
+    }
+    red[d] = sum;
+    __syncthreads();
+    for (int s = 128; s; s >>= 1)
+    {
+        if (d < s) red[d] += red[d + s];
+        __syncthreads();
+    }
+    for (int j = d; j < t; j += 256) scores[j] /= red[0];
+    __syncthreads();
+    // Four groups of 64 split the value rows.
+    float acc = 0;
+    for (int j = d / 64; j < t; j += 4)
+        acc += scores[j] * qkv[j * (3 * hidden) + 2 * hidden + offset + d % 64];
+    red[d] = acc;
+    __syncthreads();
+    if (d < 64)
+        out[i * hidden + offset + d] = (red[d] + red[d+64]) + (red[d+128] + red[d+192]);
+}
+#endif
+
 // Bidirectional multi-head attention. One block per (head, query i); blockDim =
 // headDim threads. scores over all keys in dynamic shared memory, softmax, then
 // context = probs @ v. q,k,v are the thirds of qkv[t, 3*hidden].
@@ -3413,7 +3468,12 @@ AMQL_EXPORT int amql_nomic_forward(
             qkv, t, hidden, heads, headDim, ropeTheta);
         dim3 grid(heads, t);
         size_t shmem = (size_t)t * sizeof(float);
-        nomic::attention<<<grid, headDim, shmem, stream>>>(qkv, attn, t, hidden, heads, headDim, scale);
+#ifndef AMQL_HIP
+        if (headDim == 64 && t >= 16)
+            nomic::attention64<<<grid, 256, shmem, stream>>>(qkv, attn, t, hidden, scale);
+        else
+#endif
+            nomic::attention<<<grid, headDim, shmem, stream>>>(qkv, attn, t, hidden, heads, headDim, scale);
         if (sgemm_tb(attn, wo[l], resid, t, hidden, hidden)) return -6;
         nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, resid, n1w[l], n1b[l], hidden, eps, 1);
         if (sgemm_tb(x, fc11[l], up, t, hidden, inter)) return -7;

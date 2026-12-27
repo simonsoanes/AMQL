@@ -788,8 +788,18 @@ public static partial class ServerApp
                 $"this model embeds into {embedder.Dimensions} dimensions and records no Matryoshka truncation", param: "dimensions");
         }
 
+        var timer = System.Diagnostics.Stopwatch.StartNew();
         var inputs = EmbeddingInputs(input, embedder);
-        var vectors = await Locked(model, ctx.RequestAborted, () => inputs.Select(embedder.Embed).ToList());
+        double preparation = timer.Elapsed.TotalMilliseconds;
+        var vectors = await Locked(model, ctx.RequestAborted, () =>
+        {
+            double start = timer.Elapsed.TotalMilliseconds;
+            var result = inputs.Select(embedder.Embed).ToList();
+            double elapsed = timer.Elapsed.TotalMilliseconds - start;
+            ctx.Response.Headers["Server-Timing"] = FormattableString.Invariant(
+                $"prepare;dur={preparation:F3}, queue;dur={start - preparation:F3}, embed;dur={elapsed:F3}");
+            return result;
+        });
 
         var data = new JsonArray();
         for (int i = 0; i < vectors.Count; i++)

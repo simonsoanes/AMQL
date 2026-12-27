@@ -41,6 +41,7 @@ public sealed class NomicBertEncoder
     private readonly Layer[] _layers;
     private readonly double _eps;
     private readonly GpuWeights? _gpu;
+    private int _reportedFallback;
     private readonly float _ropeTheta;
 
     [System.Runtime.InteropServices.DllImport("amql_cuda")]
@@ -201,6 +202,8 @@ public sealed class NomicBertEncoder
             }
         }
 
+        if (gpu is null && CudaShim.Enabled)
+            Console.Error.WriteLine("Nomic GPU weights unavailable. Using CPU inference.");
         return new NomicBertEncoder(words, tokenTypes, embNormW, embNormB, layers, eps,
             hidden, heads, headDim, inter, vocab, surface.ContextLength ?? long.MaxValue, gpu, ropeTheta);
     }
@@ -233,6 +236,8 @@ public sealed class NomicBertEncoder
             {
                 return new Tensor2D(outBuf, t, h);
             }
+            if (Interlocked.Exchange(ref _reportedFallback, 1) == 0)
+                Console.Error.WriteLine($"Nomic GPU forward failed (code {rc}, {t} tokens). Falling back to CPU.");
         }
         var x = new Tensor2D(new float[t * h], t, h);
         for (int i = 0; i < t; i++)
