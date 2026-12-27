@@ -585,6 +585,29 @@ AMQT_EXPORT int amqt_rope(i64 rows, int cols, int headDim, const float* x, const
     return Status();
 }
 
+// ── the best column of each row ──────────────────────────────────────────
+
+// One block a row: the row's largest value, then the first column holding it (the CPU's loop
+// keeps the first of equal values too). out[row] is that column, as a float.
+__global__ void k_row_argmax(int cols, const float* x, float* out) {
+    i64 row = blockIdx.x;
+    const float* xr = x + row * cols;
+    float mx = -INFINITY;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) mx = fmaxf(mx, xr[j]);
+    mx = block_max(mx);
+    __shared__ int first;
+    if (threadIdx.x == 0) first = cols;
+    __syncthreads();
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) if (xr[j] == mx) { atomicMin(&first, j); break; }
+    __syncthreads();
+    if (threadIdx.x == 0) out[row] = (float)(first < cols ? first : 0);
+}
+
+AMQT_EXPORT int amqt_row_argmax(i64 rows, int cols, const float* x, float* out) { AMQL_BIND_DEVICE();
+    if (rows > 0) k_row_argmax<<<(unsigned)rows, 256, 0, TrainStream()>>>(cols, x, out);
+    return Status();
+}
+
 // ── softmax attention ────────────────────────────────────────────────────
 
 // In place over each row of scores: the cap, the mask, the softmax. A row's query is query

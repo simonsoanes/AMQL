@@ -306,6 +306,9 @@ public partial interface IBackend : IDisposable
     /// </summary>
     void CrossEntropy(Tensor logits, IndexTensor targets, Tensor weight, Tensor loss);
 
+    /// <summary>Each row's largest value's column (the first of equal values) into best[row], as a float.</summary>
+    void RowArgmax(Tensor x, Tensor best);
+
     /// <summary>Σ x².</summary>
     double SumSquares(Tensor x);
 

@@ -63,6 +63,7 @@ internal static class TrainNative
         IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch);
     [DllImport(Lib)] public static extern int amqt_attn_rect_bwd_bf16(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
         IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch, IntPtr work);
+    [DllImport(Lib)] public static extern int amqt_row_argmax(long rows, int cols, IntPtr x, IntPtr best);
     [DllImport(Lib)] public static extern int amqt_conv_fwd(int batch, int seq, int ch, int kernel, IntPtr x, IntPtr w, IntPtr bias, int silu, IntPtr y, IntPtr pre);
     [DllImport(Lib)] public static extern int amqt_conv_bwd(int batch, int seq, int ch, int kernel, IntPtr x, IntPtr w, int silu, IntPtr pre,
         IntPtr dy, IntPtr dx, IntPtr dw, IntPtr db, IntPtr scratch);
@@ -556,7 +557,9 @@ public sealed partial class CudaBackend : IBackend
         Tensor a, long aOffset, int lda, Tensor b, long bOffset, int ldb,
         float beta, Tensor c, long cOffset, int ldc)
     {
-        if (Bf16 && m != 0 && n != 0)
+        // An operand held only as BF16 (packed) is read as it is, not widened whole to f32 for the product.
+        bool packed = a.Storage is { Packed: not 0, Wide: 0 } || b.Storage is { Packed: not 0, Wide: 0 };
+        if ((Bf16 || packed) && m != 0 && n != 0)
         {
             // Pack only the addressed rows, including any inter-row padding.
             using var left = ProductInput(a, aOffset, transA ? k : m, transA ? m : k, lda, out var pa);
@@ -691,6 +694,9 @@ public sealed partial class CudaBackend : IBackend
     }
 
     // ── loss and optimiser ───────────────────────────────────────────────
+
+    public void RowArgmax(Tensor x, Tensor best) =>
+        Check(TrainNative.amqt_row_argmax(x.Rows, x.Cols, x.Device, best.Device), "row argmax");
 
     public void CrossEntropy(Tensor logits, IndexTensor targets, Tensor weight, Tensor loss) =>
         Check(TrainNative.amqt_cross_entropy(logits.Rows, logits.Cols, logits.Device, targets.Device, weight.Device, loss.Device), "cross entropy");

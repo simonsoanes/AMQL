@@ -70,8 +70,10 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <param name="head">The model's output head, [vocab, hidden].</param>
     /// <param name="embedRows">The model's embedding of each token (scaled as the model scales it), [n, hidden].</param>
     /// <param name="positions">The longest sequence a step will see, plus a block.</param>
+    /// <param name="bf16Head">Holds the head as BF16 on a CUDA backend (half the memory; its products then
+    /// read their other operand as BF16 too). The CPU backend keeps it f32.</param>
     public BlockDrafterTrainer(IBackend backend, BlockDraftPolicy policy, int hidden, int tapLayers, IReadOnlyDictionary<string, float[]> weights,
-        float[] head, int vocab, double? headMultiplier, float? softcap, Func<int[], float[]> embedRows, int layers, int positions)
+        float[] head, int vocab, double? headMultiplier, float? softcap, Func<int[], float[]> embedRows, int layers, int positions, bool bf16Head = false)
     {
         _b = backend;
         _p = policy;
@@ -91,6 +93,10 @@ public sealed class BlockDrafterTrainer : IDisposable
         }
         _head = backend.Alloc(vocab, hidden);
         backend.Upload(_head, head);
+        if (bf16Head && backend is CudaBackend gpu)
+        {
+            gpu.Pack(_head);
+        }
         int rotary = policy.RotaryDim ?? policy.HeadDim;
         _rope = RopeTable.Build(backend, new PositionPartialRope { Theta = policy.RopeTheta, RotaryFactor = (double)rotary / policy.HeadDim },
             policy.HeadDim, policy.RopeInterleaved, positions);
@@ -395,15 +401,12 @@ public sealed class BlockDrafterTrainer : IDisposable
             }
             if (best is not null)
             {
-                var host = logits.ToArray();
+                using var arg = _b.Alloc(cn, 1);
+                _b.RowArgmax(logits, arg);
+                var host = arg.ToArray();
                 for (int i = 0; i < cn; i++)
                 {
-                    int arg = 0;
-                    for (int v = 1; v < _vocab; v++)
-                    {
-                        if (host[(long)i * _vocab + v] > host[(long)i * _vocab + arg]) arg = v;
-                    }
-                    best[r0 + i] = arg;
+                    best[r0 + i] = (int)host[i];
                 }
             }
             using var t = _b.Indices(targets.AsSpan(r0, cn));
@@ -430,6 +433,38 @@ public sealed class BlockDrafterTrainer : IDisposable
             capped?.Dispose();
         }
         return (total, dHidden);
+    }
+
+    /// <summary>
+    /// The model's top token for each of <paramref name="rows"/> final-normed hidden rows ([rows, hidden],
+    /// as the model's head reads them), through the head this trainer holds: what a prefill's every
+    /// row would choose, for <see cref="BlockExample.Predicted"/>.
+    /// </summary>
+    public int[] Predict(ReadOnlySpan<float> hidden, int rows)
+    {
+        if (hidden.Length != (long)rows * _h)
+        {
+            throw new ArgumentException($"{hidden.Length} values are not {rows} rows of {_h}");
+        }
+        var result = new int[rows];
+        int chunk = Math.Max(1, (int)Math.Min(rows, (64L << 20) / _vocab));
+        for (int r0 = 0; r0 < rows; r0 += chunk)
+        {
+            int cn = Math.Min(chunk, rows - r0);
+            using var x = _b.Alloc(cn, _h);
+            _b.Upload(x, hidden.Slice(r0 * _h, cn * _h));
+            using var logits = _b.Alloc(cn, _vocab);
+            // A positive multiplier and a softcap (increasing) do not move the largest logit.
+            _b.Gemm(false, true, cn, _vocab, _h, _headMultiplier, x, 0, _h, _head, 0, _h, 0f, logits, 0, _vocab);
+            using var arg = _b.Alloc(cn, 1);
+            _b.RowArgmax(logits, arg);
+            var host = arg.ToArray();
+            for (int i = 0; i < cn; i++)
+            {
+                result[r0 + i] = (int)host[i];
+            }
+        }
+        return result;
     }
 
     /// <summary>The square root of Σ‖gradient‖².</summary>

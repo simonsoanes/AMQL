@@ -34,17 +34,17 @@ public sealed record BlockDrafterMemory(long FixedBytes, long PerAnchorBytes, lo
         return lo;
     }
 
-    public static BlockDrafterMemory Of(BlockDraftPolicy p, int hidden, int tapLayers, int vocab, int layers, int positions, bool softcap = false)
+    public static BlockDrafterMemory Of(BlockDraftPolicy p, int hidden, int tapLayers, int vocab, int layers, int positions, bool softcap = false, bool bf16Head = false)
     {
         long h = hidden, kv = p.KvHeads * p.HeadDim, qd = p.Heads * p.HeadDim, qp = p.OutputGate ? 2 * qd : qd, inter = p.Intermediate;
         long g = hidden / p.ConvGroup, taps = (long)tapLayers * hidden, block = p.Block;
         // Parameters: value, gradient and two moments each.
         long perLayer = 2 * h + qp * h + 2 * kv * h + h * qd + 2 * p.HeadDim + 3 * inter * h + 2 * (4 * h + 4 * g * h);
         long parameters = h * taps + 2 * h + layers * perLayer;
-        // The head (f32) and the rotary table (two values a position and column). The head's loss runs over
+        // The head (f32, or BF16 in half) and the rotary table (two values a position and column). The head's loss runs over
         // the drafted rows in chunks of up to 64 M logits (BlockDrafterTrainer.HeadLoss): the logits, and with
         // a softcap a capped copy and the gradient before it.
-        long head = (long)vocab * h;
+        long head = (long)vocab * h / (bf16Head ? 2 : 1);
         long rope = 2L * positions * p.HeadDim;
         long fixedFloats = 4 * parameters + head + rope;
         int logitRows = (int)Math.Max(1, (64L << 20) / vocab);

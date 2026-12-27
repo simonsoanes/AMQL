@@ -302,6 +302,46 @@ public class BlockDrafterTrainerTests
     }
 
     [Fact]
+    public void Predict_Picks_Each_Rows_Best_Token_On_Both_Backends()
+    {
+        var s = Make(gated: true, seed: 3);
+        var r = new Random(4);
+        const int rows = 9;
+        var hidden = Enumerable.Range(0, rows * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
+        var want = new int[rows];
+        for (int i = 0; i < rows; i++)
+        {
+            double best = double.NegativeInfinity;
+            for (int v = 0; v < Vocab; v++)
+            {
+                double z = 0;
+                for (int c = 0; c < Hidden; c++) z += (double)s.Head[v * Hidden + c] * hidden[i * Hidden + c];
+                if (z > best) { best = z; want[i] = v; }
+            }
+        }
+        using var cpu = new CpuBackend(threads: 2);
+        using (var t = Trainer(cpu, s))
+        {
+            Assert.Equal(want, t.Predict(hidden, rows));
+        }
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;
+        }
+        using (var t = Trainer(gpu, s))
+        {
+            Assert.Equal(want, t.Predict(hidden, rows));
+        }
+        // A BF16 head on the device: the same loss to BF16's precision.
+        using var f32 = Trainer(gpu, s);
+        using var bf16 = new BlockDrafterTrainer(gpu, s.Policy, Hidden, Taps, s.W, s.Head, Vocab, 1.5, null,
+            ids => ids.SelectMany(id => s.Embed.AsSpan(id * Hidden, Hidden).ToArray()).ToArray(), Layers, 64, bf16Head: true) { Decay = 3.0 };
+        double a = f32.Run(s.Ex, backward: false), b = bf16.Run(s.Ex, backward: false);
+        Assert.True(Math.Abs(a - b) < 2e-2 * Math.Max(1, Math.Abs(a)), $"f32 head {a}, BF16 head {b}");
+    }
+
+    [Fact]
     public void Rows_Past_A_Disagreement_Are_Not_Scored()
     {
         // The same text, once as a greedy reply and once with the model disagreeing: the loss must differ,

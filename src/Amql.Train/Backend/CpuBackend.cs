@@ -1264,6 +1264,23 @@ public sealed partial class CpuBackend : IBackend
 
     // ── loss and optimiser ───────────────────────────────────────────────
 
+    public void RowArgmax(Tensor x, Tensor best)
+    {
+        var xs = H(x);
+        var bs = H(best);
+        int cols = x.Cols;
+        For(x.Rows, r =>
+        {
+            var row = xs.AsSpan((int)((long)r * cols), cols);
+            int arg = 0;
+            for (int i = 1; i < cols; i++)
+            {
+                if (row[i] > row[arg]) arg = i;
+            }
+            bs[r] = arg;
+        });
+    }
+
     public void CrossEntropy(Tensor logits, IndexTensor targets, Tensor weight, Tensor loss)
     {
         var ls = H(logits);
