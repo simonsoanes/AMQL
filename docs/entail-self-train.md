@@ -303,6 +303,11 @@ reply:
   adapter's 2921 days was lost. A miss now costs nothing.
 - **Not a label:** every adapter runs, as before routing.
 
+The question is a separate read of the request, and the reply reuses none of it. So a request whose routing
+prompt is over 2,048 tokens is not asked: it goes unrouted and every adapter runs, as for normal (before
+2026-12-27 an 80,000-token message was read twice, 25 s each on a DGX node). The answer for a request is
+remembered, so the steps of an agent's turn, which all carry the same user message, ask once.
+
 The reply itself runs on the weights alone. The `X-Amql-Entail-Route`
 response header names the choice. `"entail_route": false` in a request
 skips routing. `GET /v1/models/{id}/router` shows the router, and

@@ -111,16 +111,58 @@ public sealed class EntailRouter : IDisposable
         return live.Where(a => names.Contains(Key(a))).Take(1).ToHashSet(StringComparer.Ordinal);
     }
 
+    /// <summary>The longest routing prompt asked, in tokens. The question is a whole read of the request through the
+    /// router's LoRA, of which the reply reuses nothing: a few milliseconds for the short requests the router was taught
+    /// on, but as long again as the reply's own read for a pasted document (an 80,000-token message was read twice).
+    /// A longer request is not asked: it goes unrouted, and every adapter runs, as for normal.</summary>
+    internal const int LongestPrompt = 2048;
+
+    /// <summary>Whether a routing prompt of this many tokens is asked.</summary>
+    internal static bool Asked(int promptTokens) => promptTokens <= LongestPrompt;
+
+    // The answers given already, by request: every step of an agent's turn carries the same latest user message, and
+    // would ask the same question again before each reply.
+    private readonly Dictionary<string, string?> _answers = new(StringComparer.Ordinal);
+    private const int AnswersKept = 256;
+
+    /// <summary>The answer for a request, asked once: later calls with the same request return what was said then.</summary>
+    internal string? Remembered(string request, Func<string?> ask)
+    {
+        string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(request)));
+        lock (_answers)
+        {
+            if (_answers.TryGetValue(key, out var known))
+                return known;
+        }
+        string? answer = ask();
+        lock (_answers)
+        {
+            if (_answers.Count >= AnswersKept)
+                _answers.Clear();
+            _answers[key] = answer;
+        }
+        return answer;
+    }
+
     /// <summary>
     /// Asks the routing question for the latest user message: one greedy token through the router's LoRA, with no Entail
-    /// adapter running. Returns the class, or null when there is no user message or the answer is not a label.
+    /// adapter running. Returns the class, or null when the answer is not a label or the request is too long to ask
+    /// (<see cref="LongestPrompt"/>). A request asked before is answered from memory.
     /// </summary>
     internal string? Route(TextGenerator generator, string request, CancellationToken cancel)
     {
-        var prompt = generator.Tokenizer.EncodeToIds(Prompt(generator.Template, request)).ToArray();
-        var p = new GenerationParams(1, 0f, 1f, 0, []) { Lora = Lora, EntailOnly = new HashSet<string>() };
-        var result = generator.Generate(prompt, p, null, cancel);
-        return ClassOf(result.Text);
+        // A token is at least one character, so a request this long in characters is surely too long: not even tokenised.
+        if (request.Length > LongestPrompt * 16)
+            return null;
+        return Remembered(request, () =>
+        {
+            var prompt = generator.Tokenizer.EncodeToIds(Prompt(generator.Template, request)).ToArray();
+            if (!Asked(prompt.Length))
+                return null;
+            var p = new GenerationParams(1, 0f, 1f, 0, []) { Lora = Lora, EntailOnly = new HashSet<string>() };
+            var result = generator.Generate(prompt, p, null, cancel);
+            return ClassOf(result.Text);
+        });
     }
 
     /// <summary>Takes the LoRA off the device (once no sequence runs it).</summary>

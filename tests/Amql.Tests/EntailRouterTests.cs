@@ -19,6 +19,31 @@ public sealed class EntailRouterTests
     }
 
     [Fact]
+    public void A_long_request_is_not_asked()
+    {
+        Assert.True(EntailRouter.Asked(200));
+        Assert.True(EntailRouter.Asked(EntailRouter.LongestPrompt));
+        Assert.False(EntailRouter.Asked(EntailRouter.LongestPrompt + 1));
+        Assert.False(EntailRouter.Asked(80_000));
+        // Too long in characters to be short in tokens: answered (unrouted) without a tokenizer or a model.
+        Assert.Null(Router().Route(null!, new string('a', EntailRouter.LongestPrompt * 16 + 1), CancellationToken.None));
+    }
+
+    [Fact]
+    public void A_request_is_asked_once()
+    {
+        var r = Router();
+        int asked = 0;
+        Assert.Equal("ledger", r.Remembered("add 4 to 9", () => { asked++; return "ledger"; }));
+        Assert.Equal("ledger", r.Remembered("add 4 to 9", () => { asked++; return "normal"; }));
+        Assert.Null(r.Remembered("something else", () => { asked++; return null; }));
+        Assert.Null(r.Remembered("something else", () => { asked++; return "ledger"; }));   // "no label" is remembered too
+        Assert.Equal(2, asked);
+        // Another router (a retrained one) starts with nothing remembered.
+        Assert.Equal("normal", Router().Remembered("add 4 to 9", () => "normal"));
+    }
+
+    [Fact]
     public void A_program_runs_only_its_adapter_clarify_runs_none_normal_and_unknown_run_all()
     {
         var r = Router();
