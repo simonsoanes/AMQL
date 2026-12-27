@@ -93,8 +93,18 @@ public static class LayerOperators
     /// this build has not judged must refuse, never approximate.</summary>
     public const string LinearAttention = "linear_attention";
 
+    /// <summary>No mixer: the layer is its FFN alone, under one pre-norm.</summary>
+    public const string None = "none";
+
+    /// <summary>The delta rule with several writes per token (see <c>DeltaStepsSurface</c>).</summary>
+    public const string DeltaSteps = "delta_steps";
+
+    /// <summary>Attention over a window of shared key-value latents and a selected compressed
+    /// memory (see <c>WindowMemorySurface</c>).</summary>
+    public const string WindowMemory = "window_memory";
+
     public static readonly IReadOnlyList<string> Known =
-        new[] { Softmax, GatedDelta, Kda, Mamba2, Recurrent, Mla, ConvQkvAttention, Conv, LinearAttention };
+        new[] { Softmax, GatedDelta, Kda, Mamba2, Recurrent, Mla, ConvQkvAttention, Conv, LinearAttention, None, DeltaSteps, WindowMemory };
 
     public static bool IsKnown(string op) => Known.Contains(op);
 }

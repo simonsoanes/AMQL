@@ -35,6 +35,9 @@ public sealed partial class GenericRuntime
         public readonly List<float[]> ValueHistory = new();
         public readonly List<float[]> MixerHistory = new();
         public readonly List<float[]> FfnHistory = new();
+
+        /// <summary>A delta-steps layer's convolution history and state.</summary>
+        public LinearAttentionState? Delta;
     }
 
     private readonly Dictionary<int, VisitSlot> _visitSlots = new();
@@ -69,6 +72,7 @@ public sealed partial class GenericRuntime
         internal List<float[]>? LastBank { get; init; }
         internal Dictionary<int, (int Keys, int Values, List<float[]> KeyHistory, List<float[]> ValueHistory,
             List<float[]> MixerHistory, List<float[]> FfnHistory)> Slots { get; init; } = new();
+        internal Dictionary<int, LinearAttentionState> Delta { get; init; } = new();
     }
 
     /// <summary>The row-exact path's state after the tokens stepped so far, so
@@ -79,6 +83,7 @@ public sealed partial class GenericRuntime
         LastBank = _lastBank?.ToList(),
         Slots = _visitSlots.ToDictionary(s => s.Key, s => (s.Value.Keys.Count, s.Value.Values.Count,
             s.Value.KeyHistory.ToList(), s.Value.ValueHistory.ToList(), s.Value.MixerHistory.ToList(), s.Value.FfnHistory.ToList())),
+        Delta = _visitSlots.Where(s => s.Value.Delta is not null).ToDictionary(s => s.Key, s => CloneDelta(s.Value.Delta!)),
     };
 
     /// <summary>Takes the row-exact path back to a state <see cref="SaveRowState"/>
@@ -103,6 +108,7 @@ public sealed partial class GenericRuntime
             Reset(slot.ValueHistory, saved.ValueHistory);
             Reset(slot.MixerHistory, saved.MixerHistory);
             Reset(slot.FfnHistory, saved.FfnHistory);
+            slot.Delta = state.Delta.TryGetValue(index, out var delta) ? CloneDelta(delta) : null;
         }
         _lastBank = state.LastBank?.ToList();
         SessionPosition = state.Position;
@@ -119,9 +125,18 @@ public sealed partial class GenericRuntime
     /// <summary>Why the row-exact path cannot run this plan, or null when it can.</summary>
     public static string? RowPathRefusal(ComponentOpPlan plan)
     {
+        if (plan.StateLoop is not null || plan.Layers.Any(l => l.Branch is not null))
+        {
+            return "single-branch layers or a state loop (they run on their own row path, see BranchPathRefusal)";
+        }
         if (plan.Diffusion is not null || plan.FinalMixer is not null || plan.ResidualScale != 1.0)
         {
             return "masked diffusion, a gated residual or a residual scale";
+        }
+        if (plan.BlockResidual is { OutputQuery.HasOptions: true } ||
+            plan.Layers.Any(l => l.MixerInputMix is { HasOptions: true } || l.FfnInputMix is { HasOptions: true }))
+        {
+            return "a depth mix with a score scale, gains or raw values (host row path only, see HostRowPathRefusal)";
         }
         if (plan.Embedding is null || plan.Output is null || plan.FinalNorm is null)
         {
@@ -183,9 +198,13 @@ public sealed partial class GenericRuntime
     /// output (1 × hidden) and keeps the bank for the final norm.</summary>
     private Tensor2D StepVisits(int token)
     {
+        if (RunsBranches)
+        {
+            return StepBranches(token);
+        }
         if (!_rowPathChecked)
         {
-            if (RowPathRefusal(_plan) is { } refusal)
+            if (HostRowPathRefusal(_plan) is { } refusal)
             {
                 throw new UnsupportedOperatorException($"the row-exact path cannot run this plan: {refusal}");
             }
@@ -281,7 +300,6 @@ public sealed partial class GenericRuntime
     private float[] RunRowLayer(int l, LayerPlan layer, VisitSlot slot, float[] h, List<float[]> bank,
         (List<float[]> Bank, float[] Output)? messages)
     {
-        var attn = layer.Attention!;
         var blockInput = h;
         float[] xq = h, xk = h, xv = h;
         if (layer.MixerInputMix is { } mix)
@@ -300,7 +318,7 @@ public sealed partial class GenericRuntime
         float[] kIn = ReferenceEquals(xk, xq) && layer.KInputNorm is null ? qIn : RowNorm(xk, layer.KInputNorm ?? layer.PreAttentionNorm);
         float[] vIn = ReferenceEquals(xv, xq) && layer.VInputNorm is null ? qIn : RowNorm(xv, layer.VInputNorm ?? layer.PreAttentionNorm);
 
-        var mixerOut = RowAttention(attn, slot, qIn, kIn, vIn);
+        var mixerOut = RowMixer(layer, slot, qIn, kIn, vIn);
         if (layer.MixerOutputConv is { } mixerConv)
         {
             mixerOut = ResidualConv(mixerConv, slot.MixerHistory, mixerOut, null);
@@ -323,7 +341,9 @@ public sealed partial class GenericRuntime
         {
             ffnIn = GateInput(layer, "ffn", ffnIn, fm);
         }
-        var ffnOut = PackedExpertsRow(l, layer.Ffn!.Routed!, RowNorm(ffnIn, layer.PreFfnNorm));
+        var ffnOut = layer.Ffn is { Routed: { Latent: null, SharedExpert: null } plain }
+            ? PackedExpertsRow(l, plain, RowNorm(ffnIn, layer.PreFfnNorm))
+            : RowFfn(l, layer, RowNorm(ffnIn, layer.PreFfnNorm));
         if (layer.FfnOutputConv is { } ffnConv)
         {
             ffnOut = ResidualConv(ffnConv, slot.FfnHistory, ffnOut, null);

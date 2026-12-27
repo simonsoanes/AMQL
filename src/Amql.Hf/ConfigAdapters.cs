@@ -12,11 +12,12 @@ public static class ConfigAdapters
 {
     /// <summary>Whether an adapter reads <paramref name="configPath"/>. Its config
     /// travels verbatim (export writes it back as it was).</summary>
-    public static bool Reads(string configPath) => File.Exists(configPath) && Inkling2.Describes(configPath);
+    public static bool Reads(string configPath) => File.Exists(configPath) && (Inkling2.Describes(configPath) || Dory2.Describes(configPath));
 
     /// <summary>The container spec the adapter that <see cref="Reads"/> the config writes.</summary>
     public static ContainerSpec Map(string modelId, string configPath, HfInventory inventory, ArchMapper.EncodeOptions options) =>
-        ArchMapper.MapInkling2(modelId, configPath, inventory, options);
+        Dory2.Describes(configPath) ? ArchMapper.MapDory2(modelId, configPath, inventory, options)
+        : ArchMapper.MapInkling2(modelId, configPath, inventory, options);
 }
 
 /// <summary>

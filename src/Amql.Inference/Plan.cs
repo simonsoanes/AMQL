@@ -112,6 +112,10 @@ public sealed class AttentionOp
     /// each query may attend to; null attends to every visible key.</summary>
     public SparseIndexerOp? Indexer { get; init; }
 
+    /// <summary>The layer's token top-k indexer, when it selects its keys per
+    /// token (see <see cref="TokenIndexerOp"/>).</summary>
+    public TokenIndexerOp? TokenIndexer { get; init; }
+
     /// <summary>Width of the q_proj operand: QDim when ungated, 2×QDim
     /// when the output gate is declared.</summary>
     public int QProjWidth => OutputGate ? 2 * QDim : QDim;
@@ -209,6 +213,20 @@ public sealed class DepthMixOp
     public required OperandRef Queries { get; init; }
     public required int Count { get; init; }
     public required double Eps { get; init; }
+
+    /// <summary>What a score is multiplied by; null is 1/√hidden.</summary>
+    public double? ScoreScale { get; init; }
+
+    /// <summary>The mix is of the states themselves, not of the normalised ones.</summary>
+    public bool RawValues { get; init; }
+
+    /// <summary>[hidden]: the normalised states are multiplied by this before
+    /// the query scores them; null scores them as they are.</summary>
+    public OperandRef? Gain { get; init; }
+
+    /// <summary>Whether the mix is other than the plain one
+    /// (<c>Σ softmax(q·rms(s)/√d) rms(s)</c>).</summary>
+    public bool HasOptions => ScoreScale is not null || RawValues || Gain is not null;
 }
 
 /// <summary>One message gate on a looped layer's input (see <c>MessageGateSurface</c>).</summary>
@@ -286,6 +304,13 @@ public sealed class DenseFfnOp
     public required int IntermediateSize { get; init; }
     public required int HiddenSize { get; init; }
 
+    /// <summary>The clamp of <see cref="Activation.ClampedReluSquared"/>.</summary>
+    public double? ActivationClamp { get; init; }
+
+    /// <summary>The gate arithmetic of a gated FFN when it is not the plain
+    /// <c>act(gate)·up</c> (a softcapped GLU); null is the plain one.</summary>
+    public ExpertGatePolicy? GatePolicy { get; init; }
+
     public bool IsGated => Gate is not null;
 }
 
@@ -341,6 +366,10 @@ public sealed class RoutedFfnOp
 
     /// <summary>The expert gate arithmetic (the plain gated activation unless stated).</summary>
     public ExpertGatePolicy GatePolicy { get; init; } = ExpertGatePolicy.GatedDefault;
+
+    /// <summary>The experts work in a latent width between two projections and a
+    /// norm; the router and any shared expert read the FFN's input itself.</summary>
+    public LatentExpertsOp? Latent { get; init; }
 
     /// <summary>A tensor-parallel node's share of a layer's experts (ShardSlicer): its
     /// <see cref="NumExperts"/> experts are <c>[FirstExpert, FirstExpert + NumExperts)</c> of the
@@ -407,11 +436,23 @@ public sealed class LinearAttentionOp
     /// where the surface declares it (<c>output_gate_type</c>).</summary>
     public bool SigmoidGate { get; init; }
 
+    /// <summary>Delta-rule updates a token makes to the state (a product of
+    /// that many Householder-like steps): the token carries one query and
+    /// <see cref="DeltaSteps"/> keys, values and betas per head, laid out
+    /// [head, step, dim]. The decay applies on the first step, the query reads
+    /// after the last. 1 is the plain gated delta rule.</summary>
+    public int DeltaSteps { get; init; } = 1;
+
+    /// <summary>The output is <c>rmsnorm(o · gate(z)) · w</c> with a weight over
+    /// the whole value width, rather than <c>rmsnorm(o) · w · gate(z)</c> with a
+    /// weight per head dim.</summary>
+    public bool GateBeforeNorm { get; init; }
+
     public int KeyDim => NumKHeads * HeadKDim;
     public int ValueDim => NumVHeads * HeadVDim;
 
-    /// <summary>The conv stream width — qkv concatenated.</summary>
-    public int ConvDim => 2 * KeyDim + ValueDim;
+    /// <summary>The conv stream width — q, then every step's k, then every step's v.</summary>
+    public int ConvDim => KeyDim + DeltaSteps * (KeyDim + ValueDim);
 }
 
 /// <summary>
@@ -441,6 +482,13 @@ public sealed class LayerPlan
     /// <summary>The linear-attention op (present on linear layers).</summary>
     public LinearAttentionOp? LinearAttention { get; init; }
 
+    /// <summary>Delta-rule linear attention with a per-channel bounded decay
+    /// (present on the linear layers of a stack that declares it).</summary>
+    public ChannelDeltaOp? ChannelDelta { get; init; }
+
+    /// <summary>Softmax attention with low-rank normed projections (present on <c>mla</c> layers).</summary>
+    public LatentAttentionOp? LatentAttention { get; init; }
+
     /// <summary>The short-convolution op (present on conv layers).</summary>
     public ConvOp? Conv { get; init; }
 
@@ -460,6 +508,11 @@ public sealed class LayerPlan
     public HyperConnectionOp? MixerHyperConnection { get; init; }
     public HyperConnectionOp? FfnHyperConnection { get; init; }
 
+    /// <summary>The layer's sites on a multi-stream residual with static gates
+    /// (present on every layer of such a stack, which then carries no norms of
+    /// its own outside the sites).</summary>
+    public StreamResidualLayerOp? StreamResidual { get; init; }
+
     /// <summary>The hashed n-gram embedding, added to the residual streams before
     /// the mixer reads them.</summary>
     public NgramEmbeddingOp? Ngram { get; init; }
@@ -473,7 +526,7 @@ public sealed class LayerPlan
 
     /// <summary>Whether this layer carries a stateful operator (its states
     /// must advance position by position — prefill cannot batch rows).</summary>
-    public bool IsStateful => LinearAttention is not null || Conv is not null || Ngram is not null ||
+    public bool IsStateful => LinearAttention is not null || ChannelDelta is not null || Conv is not null || Ngram is not null ||
                               MixerOutputConv is not null || FfnOutputConv is not null;
 
     // ── separate attention inputs, the depth bank, messages, residual convs ──
@@ -499,8 +552,14 @@ public sealed class LayerPlan
     public ResidualConvOp? MixerOutputConv { get; init; }
     public ResidualConvOp? FfnOutputConv { get; init; }
 
+    /// <summary>Set when the layer is a single branch under one pre-norm (see
+    /// <see cref="BranchLayerOp"/>); such a layer runs on the row-exact path only.</summary>
+    public BranchLayerOp? Branch { get; init; }
+
     /// <summary>Whether anything here needs the row-exact path.</summary>
     public bool IsRowOnly =>
+        ChannelDelta is not null || LatentAttention is not null || Ffn?.Dense?.GatePolicy is not null ||
+        Branch is not null ||
         QInputNorm is not null || MixerInputMix is not null || FfnInputMix is not null || OpensBlock ||
         MessageGates is not null || MixerOutputConv is not null || FfnOutputConv is not null ||
         Attention is { IsConditioned: true } || Ffn?.Routed is { Packed: not null } or { SelectionBias: not null } ||
@@ -546,6 +605,10 @@ public sealed class ComponentOpPlan
     /// streams wide, and this read (without a write) narrows it to the hidden
     /// state the head reads, where other stacks apply the final norm.</summary>
     public HyperConnectionOp? FinalMixer { get; init; }
+
+    /// <summary>Under a multi-stream residual with static gates: the read that
+    /// narrows the streams to the hidden state (its norm is the final norm).</summary>
+    public StreamSiteOp? FinalRead { get; init; }
 
     public OutputOp? Output { get; init; }
 
@@ -594,7 +657,7 @@ public sealed class ComponentOpPlan
     /// no layer-major entry (<see cref="GenericRuntime.RunLayerInternal"/> refuses
     /// it) and prefills position by position.
     /// </summary>
-    public bool RunsByVisit => _runsByVisit ??= DepthLoop is not null || BlockResidual is not null || Layers.Any(l => l.IsRowOnly);
+    public bool RunsByVisit => _runsByVisit ??= StateLoop is not null || DepthLoop is not null || BlockResidual is not null || Layers.Any(l => l.IsRowOnly);
 
     private bool? _runsByVisit;
 
@@ -603,23 +666,35 @@ public sealed class ComponentOpPlan
 
     internal ComponentOpPlan With(DrafterPlan? drafter, BlockDrafterPlan? blockDrafter) => new()
     {
-        ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
+        ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
         Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = drafter, BlockDrafter = blockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = DrafterChoice,
-        DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual,
+        DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual, StateLoop = StateLoop,
     };
 
     /// <summary>The same plan with its loop and schedule replaced (see <see cref="LoopDepth.WithPasses"/>).</summary>
     internal ComponentOpPlan WithLoop(DepthLoopOp loop, IReadOnlyList<LayerVisit> visits) => new()
     {
-        ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
+        ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
         Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = DrafterChoice,
-        DepthLoop = loop, Visits = visits, BlockResidual = BlockResidual,
+        DepthLoop = loop, Visits = visits, BlockResidual = BlockResidual, StateLoop = StateLoop,
+    };
+
+    /// <summary>A range of layers run several times on a carried state, with pass
+    /// conditioning (null: none). Its schedule is <see cref="Visits"/>.</summary>
+    public StateLoopOp? StateLoop { get; init; }
+
+    /// <summary>The same plan with its state loop run another number of times.</summary>
+    internal ComponentOpPlan WithStateLoop(StateLoopOp loop, IReadOnlyList<LayerVisit> visits) => new()
+    {
+        ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = DrafterChoice,
+        DepthLoop = DepthLoop, Visits = visits, BlockResidual = BlockResidual, StateLoop = loop,
     };
 
     public int HiddenSize => FinalMixer?.HiddenSize ?? FinalNorm!.Width;
 
     /// <summary>Parallel residual streams: 1, or the gated residual's count.</summary>
-    public int ResidualStreams => FinalMixer?.Streams ?? 1;
+    public int ResidualStreams => FinalMixer?.Streams ?? FinalRead?.Streams ?? 1;
 
     /// <summary>Width of the residual the layers pass along.</summary>
     public int ResidualWidth => ResidualStreams * HiddenSize;
@@ -706,6 +781,15 @@ public sealed class NgramEmbeddingOp
     public required OperandRef NormQuery { get; init; }
     public required OperandRef NormConv { get; init; }
     public required OperandRef Conv { get; init; }
+
+    /// <summary>Every token's class, when the surface hashes classes
+    /// (<see cref="NgramEmbeddingSurface.TokenClasses"/>).</summary>
+    public OperandRef? TokenClass { get; init; }
+
+    /// <summary>The grid the looked-up rows are rounded to before the two
+    /// projections, when the container states one for products with
+    /// block-scaled weights and the projections are such.</summary>
+    public BlockQuantSpec? InputQuant { get; init; }
     public required int Streams { get; init; }
     public required int HiddenSize { get; init; }
     public required double Eps { get; init; }

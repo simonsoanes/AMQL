@@ -73,6 +73,12 @@ public static class LoopDepth
     /// <paramref name="passes"/> times, or null when it can.</summary>
     public static string? Refusal(ComponentOpPlan plan, int passes)
     {
+        if (plan.StateLoop is { } state)
+        {
+            return passes < 1 ? $"the loop runs at least once, not {passes} times"
+                : passes > state.MaxPasses ? $"the loop's pass conditioning was trained for at most {state.MaxPasses} passes, not {passes}"
+                : null;
+        }
         if (plan.DepthLoop is not { } loop)
         {
             return "this model runs each of its layers once: it has no loop to run more or fewer times";
@@ -95,6 +101,11 @@ public static class LoopDepth
         if (Refusal(plan, passes) is { } refusal)
         {
             throw new UnsupportedOperatorException($"--loop-iterations {passes}: {refusal}");
+        }
+        if (plan.StateLoop is { } state)
+        {
+            return state.Passes == passes ? plan
+                : plan.WithStateLoop(state.WithPasses(passes), Visits(plan.Layers.Count, state.Start, state.End, passes));
         }
         var loop = plan.DepthLoop!;
         if (loop.Passes == passes)

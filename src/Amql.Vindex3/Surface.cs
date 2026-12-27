@@ -56,6 +56,11 @@ public sealed class NormSurface
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public NormSpec? Post { get; init; }
 
+    /// <summary>The norm into the FFN, when it is not <see cref="Post"/>'s spec (a
+    /// block whose input norms share one epsilon and whose output norms another).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public NormSpec? PreFfn { get; init; }
+
     public required NormSpec FinalNorm { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -232,6 +237,28 @@ public sealed class BlockResidualSurface
     public required IReadOnlyList<string?> MixerQueries { get; init; }
     public required IReadOnlyList<string> FfnQueries { get; init; }
     public required string OutputQuery { get; init; }
+
+    /// <summary>What a score <c>query · s_i</c> is multiplied by; null is 1/√hidden.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ScoreScale { get; init; }
+
+    /// <summary>The mix is of the states themselves, <c>Σ_i w_i state_i</c>; the
+    /// normalised states only score.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RawValues { get; init; }
+
+    /// <summary>Per site, a gain [hidden] of <see cref="QueryObject"/> the states
+    /// are scored through (<c>query · (s_i ⊙ gain)</c>: the scoring norm's weight);
+    /// null lists, or a null entry, score without one. One entry per layer, as
+    /// <see cref="MixerQueries"/> and <see cref="FfnQueries"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string?>? MixerQueryGains { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string?>? FfnQueryGains { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OutputQueryGain { get; init; }
 }
 
 /// <summary>
@@ -327,6 +354,14 @@ public enum Activation
     Gelu,
     GeluTanh,
     Relu,
+
+    /// <summary><c>relu(c · tanh(x / c))²</c>, c being
+    /// <see cref="FfnSurface.ActivationClamp"/>: a squared ReLU whose input is
+    /// softly clamped. Ungated FFNs only.</summary>
+    ClampedReluSquared,
+
+    /// <summary><c>relu(x)²</c>. Ungated FFNs only.</summary>
+    ReluSquared,
 }
 
 /// <summary>How an expert router's selected weights are normalised. The
@@ -343,6 +378,10 @@ public enum ExpertRoutingPolicy
     /// to one (over their sum + 1e-20) and multiplied by
     /// <see cref="MoeSurface.RouteScale"/>.</summary>
     SigmoidNormalisedOverSelected,
+
+    /// <summary>As <see cref="SigmoidNormalisedOverSelected"/> with the scores
+    /// <c>sqrt(softplus(router · x))</c>.</summary>
+    SqrtSoftplusNormalisedOverSelected,
 }
 
 /// <summary>Expert gate arithmetic. <c>Gated</c> is the plain
@@ -354,6 +393,7 @@ public enum ExpertRoutingPolicy
 [JsonDerivedType(typeof(ExpertGateGated), "gated")]
 [JsonDerivedType(typeof(ExpertGateClampedGlu), "clamped_glu")]
 [JsonDerivedType(typeof(ExpertGateSoftcappedGlu), "softcapped_glu")]
+[JsonDerivedType(typeof(ExpertGateClampedSwiglu), "clamped_swiglu")]
 public abstract class ExpertGatePolicy
 {
     public static ExpertGatePolicy GatedDefault { get; } = new ExpertGateGated();
@@ -376,6 +416,15 @@ public sealed class ExpertGateSoftcappedGlu : ExpertGatePolicy
 {
     public double GateCap { get; init; }
     public double UpCap { get; init; }
+}
+
+/// <summary>A SwiGLU with hard clamps:
+/// <c>silu(min(g, Limit)) · clamp(u, −Limit, Limit)</c> (the gate is clamped
+/// from above only). A routed expert's weight multiplies this product, before
+/// the down projection.</summary>
+public sealed class ExpertGateClampedSwiglu : ExpertGatePolicy
+{
+    public double Limit { get; init; }
 }
 
 public sealed class MoeSurface
@@ -435,6 +484,23 @@ public sealed class MoeSurface
     /// says how gate and up rows sit in the first.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool PackedExperts { get; init; }
+
+    /// <summary>The routed experts work in a latent of this width rather than
+    /// at hidden width: <c>latent_up(rmsnorm(Σ_e w_e · expert_e(latent_down(r))))</c>,
+    /// each expert an ungated <c>down(act(up(·)))</c> of
+    /// [<see cref="ExpertIntermediateSize"/>, latent] and [latent, intermediate].
+    /// The router and the down-projection read r, the layer's expert read (see
+    /// <see cref="StreamResidualSurface"/>). Stack tensors, layer index first:
+    /// <c>experts.router.weight</c> [E, hidden], <c>experts.router.selection_bias</c>
+    /// [E], <c>experts.latent_down.weight</c> [latent, hidden],
+    /// <c>experts.latent_norm.weight</c> [latent], <c>experts.latent_up.weight</c>
+    /// [hidden, latent], <c>experts.up</c> [E, intermediate, latent] and
+    /// <c>experts.down</c> [E, latent, intermediate] in their stored format
+    /// (plain, or FP4 with an E8M0 <c>_scale</c> per 32 — MXFP4), and an
+    /// always-on expert at hidden width beside them when
+    /// <c>experts.shared.up.weight</c> and <c>.down.weight</c> are present.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LatentSize { get; init; }
 }
 
 /// <summary>Values of <see cref="MoeSurface.GateUpLayout"/> for packed experts.</summary>
@@ -451,6 +517,10 @@ public sealed class FfnSurface
     public required FfnType FfnType { get; init; }
 
     public ExpertGatePolicy GatePolicy { get; init; } = ExpertGatePolicy.GatedDefault;
+
+    /// <summary>The clamp c of <see cref="Activation.ClampedReluSquared"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ActivationClamp { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public MoeSurface? Moe { get; init; }
@@ -723,6 +793,25 @@ public sealed class NgramEmbeddingSurface
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? TokenizerSha256 { get; init; }
 
+    /// <summary>True hashes a class per token rather than its id: the stack's
+    /// <c>ple.token_class</c> [vocabulary] gives every token's class (tokens
+    /// that normalise alike share one). <see cref="EosTokenId"/> is then the
+    /// class that fills the history before the first token, and
+    /// <see cref="VocabSize"/> the number of classes.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool TokenClasses { get; init; }
+
+    /// <summary>The hash multipliers, [layer in <see cref="Layers"/>][tokens
+    /// back], when the checkpoint's are not the seeded ones.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<List<long>>? Multipliers { get; init; }
+
+    /// <summary>True when the history fill is not a boundary: an n-gram reads
+    /// every earlier token as it is, and only the positions before the first
+    /// token read as <see cref="EosTokenId"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Unbounded { get; init; }
+
     public int NgramHeads => (NgramSize - 1) * HeadsPerNgram;
 }
 
@@ -803,9 +892,59 @@ public sealed class ExecutionSurface
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SparseAttentionSurface? SparseAttention { get; init; }
 
+    /// <summary>A multi-stream residual with static per-stream gates (see
+    /// <see cref="StreamResidualSurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StreamResidualSurface? StreamResidual { get; init; }
+
+    /// <summary>Token top-k attention: softmax layers that carry an indexer
+    /// select their keys per token (see <see cref="TokenIndexerSurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TokenIndexerSurface? TokenIndexer { get; init; }
+
+    /// <summary>Doubly-stochastic stream mixing (see <see cref="StreamMixSurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StreamMixSurface? StreamMix { get; init; }
+
+    /// <summary>Window-and-memory attention, on the layers whose operator is
+    /// <c>window_memory</c> (see <see cref="WindowMemorySurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WindowMemorySurface? WindowMemory { get; init; }
+
+    /// <summary>Activation quantisation the weights were trained under (see
+    /// <see cref="ActivationQuantSurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ActivationQuantSurface? ActivationQuant { get; init; }
+
     /// <summary>The hashed n-gram embedding on selected layers.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public NgramEmbeddingSurface? NgramEmbedding { get; init; }
+
+    /// <summary>Delta-rule linear attention with a per-channel bounded decay, on
+    /// the linear layers (see <see cref="ChannelDeltaSurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ChannelDeltaSurface? ChannelDelta { get; init; }
+
+    /// <summary>Softmax attention with low-rank normed projections and a shared
+    /// key part, on the <c>mla</c> layers (see <see cref="LatentAttentionSurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LatentAttentionSurface? LatentAttention { get; init; }
+
+    /// <summary>The delta rule with several writes per token, on the layers whose
+    /// operator is <c>delta_steps</c> (see <see cref="DeltaStepsSurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DeltaStepsSurface? DeltaSteps { get; init; }
+
+    /// <summary>A range of layers run several times on a carried state, with
+    /// pass conditioning (see <see cref="StateLoopSurface"/>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StateLoopSurface? StateLoop { get; init; }
+
+    /// <summary>Every layer is a single branch under one pre-norm: a mixer alone
+    /// (its policy row's operator) or, where the operator is <c>none</c>, an FFN
+    /// alone. The norm is the role the branch reads (attention-in or FFN-in).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BranchLayers { get; init; }
 
     /// <summary>Keys of the surface this build does not read (a graph written
     /// by another build): the planner refuses a component that has any, naming

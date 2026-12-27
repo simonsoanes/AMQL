@@ -243,7 +243,7 @@ public sealed partial class GpuEngine : IDisposable
                     EndAdopt();
                     return;
                 }
-                Check(Native.amqe_host_alloc(out _hostLogits, (nuint)((long)_vocab * 4)), "host alloc");
+                Check(Native.amqe_host_alloc(out _hostLogits, (nuint)((long)MaxBatch * _vocab * 4)), "host alloc");   // a row a sequence of a batch step
                 _main = NewSequence();
                 CapDenseCache();
                 ReportDeviceMemory();
@@ -282,6 +282,7 @@ public sealed partial class GpuEngine : IDisposable
                 _embed = Matrix(weights, embedOp.Table, embedOp.VocabSize, embedOp.HiddenSize);
                 _hasEmbedScale = embedOp.Scale is not null;
                 _embedScale = (float)(embedOp.Scale ?? 1.0);
+                BindEmbedNorm(weights, embedOp);
                 _head = HeadMatrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, linear: true,
                     tied: plan.Output.ReusesEmbedding);
                 if (plan.FinalMixer is { } fm)
@@ -493,6 +494,16 @@ public sealed partial class GpuEngine : IDisposable
                         ld.KNormOff = kn.WeightOffset;
                         ld.KNormEps = (float)kn.Eps;
                         ld.KNormRow = kn.Width != attn.HeadDim;
+                    }
+                    if (attn.QNorm is null && attn.ParameterFreeQkNorm.Q)
+                    {
+                        ld.QNormW = UnitVector(attn.HeadDim);   // the weightless norm, as the weighted kernel's
+                        ld.QNormEps = (float)attn.ParameterFreeQkNormEps;
+                    }
+                    if (attn.KNorm is null && attn.ParameterFreeQkNorm.K)
+                    {
+                        ld.KNormW = UnitVector(attn.HeadDim);
+                        ld.KNormEps = (float)attn.ParameterFreeQkNormEps;
                     }
                     if (attn.ParameterFreeQkNorm.V)
                     {
@@ -748,6 +759,23 @@ public sealed partial class GpuEngine : IDisposable
         {
             return hyper;
         }
+        // Ops the device engine has no kernels for: the managed runtime runs them.
+        if (plan.FinalRead is not null || plan.Layers.Any(l => l.StreamResidual is not null))
+        {
+            return "a multi-stream residual with static gates";
+        }
+        if (plan.Layers.Any(l => l.LinearAttention is { DeltaSteps: > 1 } or { GateBeforeNorm: true }))
+        {
+            return "linear attention with several delta steps per token or a gate before its norm";
+        }
+        if (plan.Layers.Any(l => l.Attention?.TokenIndexer is not null))
+        {
+            return "a token top-k attention indexer";
+        }
+        if (plan.Layers.Any(l => l.Ffn?.Dense is { Activation: Activation.ClampedReluSquared }))
+        {
+            return "a clamped squared-ReLU FFN";
+        }
         // The visit path's ops (above) run only there.
         foreach (var layer in plan.Layers)
         {
@@ -760,9 +788,9 @@ public sealed partial class GpuEngine : IDisposable
         {
             return "no embedding or output head";
         }
-        if (embed.Norm is not null)
+        if (EmbedNormRefusal(embed) is { } embedNormRefusal)   // GpuEngine.EmbedNorm.cs
         {
-            return "embedding norm";
+            return embedNormRefusal;
         }
         if (plan.Output.HiddenSize != plan.HiddenSize || embed.HiddenSize != plan.HiddenSize)
         {
@@ -796,7 +824,9 @@ public sealed partial class GpuEngine : IDisposable
             if (layer.Attention is { } attn)
             {
                 if (!attn.Causal || attn.VFromK || attn.HeadGate is not null ||
-                    attn.ParameterFreeQkNorm.Q || attn.ParameterFreeQkNorm.K)
+                    // Run per head with a weight of ones; over the whole projection, or beside a learned weight, it is not.
+                    ((attn.ParameterFreeQkNorm.Q || attn.ParameterFreeQkNorm.K) &&
+                     (attn.QkNormScope != QkNormScope.PerHead || attn.QNorm is not null || attn.KNorm is not null)))
                 {
                     return "attention variant";
                 }
@@ -1052,9 +1082,11 @@ public sealed partial class GpuEngine : IDisposable
     {
         if (_visits is not null)
         {
-            // Every row and history is written before it is read.
+            // Every row and history is written before it is read; a recurrence's carried state starts from zero.
             Live(seq);
             seq.Position = 0;
+            DepthForgetMarks(seq);
+            ZeroBranchState(seq.Depth!);
             return;
         }
         Live(seq);
@@ -1110,7 +1142,8 @@ public sealed partial class GpuEngine : IDisposable
     {
         if (_visits is not null)
         {
-            throw NotOnVisits("a mark");
+            DepthMarkHere(seq, keepEarlier);   // GpuEngine.VisitBatch.cs
+            return;
         }
         Live(seq);
         keepEarlier &= seq.MarkedAt > 0 && seq.MarkedAt < seq.Position;
@@ -1198,7 +1231,8 @@ public sealed partial class GpuEngine : IDisposable
     {
         if (_visits is not null)
         {
-            throw NotOnVisits("a rewind");
+            DepthRewind(seq, earlier, keepLater);   // GpuEngine.VisitBatch.cs
+            return;
         }
         Live(seq);
         if (earlier)
@@ -3074,7 +3108,8 @@ public sealed partial class GpuEngine : IDisposable
         {
             if (seqs.Count != 1 || tokens.Length != 1)
             {
-                throw NotOnVisits("a batch of sequences");
+                DepthStepBatch(seqs, tokens);   // GpuEngine.VisitBatch.cs
+                return;
             }
             Live(seqs[0]);
             DepthStep(seqs[0], tokens[0]);
@@ -3540,6 +3575,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 // The gated residual starts every stream as a copy of the embedding.
                 Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, _tokens, rows, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, _hn), "embed");
+                EmbedNorm(_hn, rows);
                 if (images)
                 {
                     PlaceImages(seqs[0], seqs[0].Position, rows, _hn);   // every stream starts with the image
@@ -3549,10 +3585,12 @@ public sealed partial class GpuEngine : IDisposable
             else
             {
                 Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, _tokens, rows, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, _x), "embed");
+                EmbedNorm(_x, rows);
             }
         }
         else
         {
+            NoEmbedNorm("an embedding table on another device");
             ShardEmbed(rows);   // a distributed coordinator without the table on its device (GpuEngine.Vocabulary.cs)
         }
         PlaceRow();   // a row step's input over the embedding (GpuEngine.RowStep.cs)

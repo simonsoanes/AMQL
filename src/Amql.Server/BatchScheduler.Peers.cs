@@ -33,7 +33,7 @@ internal sealed partial class BatchScheduler
     /// own nodes. <paramref name="fingerprint"/> names the weights and adapters the model runs now.</summary>
     internal void UsePeers(KvPeers peers, Func<string> fingerprint)
     {
-        if (!_engine.IsDistributed && KvPeers.Enabled)
+        if (!_engine.IsDistributed && KvPeers.Enabled && _engine.SavesMarks)
         {
             _fingerprint = fingerprint;
             _peers = peers;

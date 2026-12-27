@@ -102,7 +102,7 @@ public sealed class DepthGpuTests : IDisposable
         Assert.Null(GpuEngine.Unsupported(plan));
         using var gpu = GpuEngine.TryCreate(plan, new WeightLoader(store), out var reason);
         Assert.True(gpu is not null, reason);
-        Assert.NotNull(gpu.BatchRefusal);
+        Assert.Null(gpu.BatchRefusal);   // sequences step together (VisitBatchGpuTests)
         gpu.ExactPrefill = true;
         var (ids, _) = ArchZooTests.Golden("inkling2_loop");
         foreach (int length in new[] { 3, 21, 200 })

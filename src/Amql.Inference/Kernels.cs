@@ -14,6 +14,13 @@ public static class Activations
 
     public static float Relu(float x) => x > 0f ? x : 0f;
 
+    /// <summary><c>relu(c · tanh(x / c))²</c>: a squared ReLU whose input is softly clamped at c.</summary>
+    public static float ClampedReluSquared(float x, double clamp)
+    {
+        double v = clamp * Math.Tanh(x / clamp);
+        return v > 0 ? (float)(v * v) : 0f;
+    }
+
     /// <summary>Dispatch table for FFN operations. <c>gelu</c> and
     /// <c>gelu_tanh</c> share the tanh kernel; <c>relu</c> refuses on a
     /// gated path (no kernel, matching the reference's panic).</summary>
@@ -25,6 +32,8 @@ public static class Activations
         Activation.Relu => gated
             ? throw new UnsupportedOperatorException("Activation Relu has no gate/up FFN kernel")
             : Relu,
+        Activation.ClampedReluSquared => throw new UnsupportedOperatorException(
+            "a clamped squared ReLU takes its clamp from the op: this kernel has no form of it"),
         _ => throw new UnsupportedOperatorException($"unknown activation {(int)activation}"),
     };
 }

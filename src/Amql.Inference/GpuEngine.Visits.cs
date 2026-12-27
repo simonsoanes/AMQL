@@ -29,7 +29,8 @@ namespace Amql.Inference;
 /// the experts' first kernel and their weighted sum in the conv after them; a
 /// step's experts on lane-group kernels and a chunk's grouped on the tensor
 /// cores. A step brings the next matrices into L2 while its small kernels run.
-/// It runs one sequence at a time (no batching, marks or drafts).
+/// Several sequences step together, each on its own slots, and a sequence
+/// keeps marks (GpuEngine.VisitBatch.cs); no drafts, forks or saved marks.
 /// </para>
 /// </summary>
 public sealed partial class GpuEngine
@@ -63,9 +64,10 @@ public sealed partial class GpuEngine
 
     private VisitDevice? _visits;
 
-    /// <summary>Why this engine runs one sequence at a time without marks, drafts
-    /// or batching; null when it batches.</summary>
-    public string? BatchRefusal => _visits is null ? null : "looped depth runs one sequence at a time on the GPU engine";
+    /// <summary>Why this engine runs one sequence at a time without marks or
+    /// batching; null when it batches. A plan run by visits batches unless one of
+    /// its ops keeps state outside the sequence (<see cref="VisitBatchRefusal"/>).</summary>
+    public string? BatchRefusal => _visits is null ? null : _visitBatchRefusal;
 
     /// <summary>False runs each visit-path step's launches directly instead of
     /// replaying its captured graph (<c>AMQL_GPU_GRAPHS=0</c>).</summary>
@@ -115,6 +117,9 @@ public sealed partial class GpuEngine
     private sealed class DepthLayer
     {
         public required LayerPlan Plan { get; init; }
+
+        /// <summary>Set for a single-branch layer (GpuEngine.Branches.cs).</summary>
+        public BranchDevice? Branch;
         public DepthMat Wq, Wk, Wv, Wo, Router;
         public DepthMat? Rel, SinkProj, OutGate, KTaps, VTaps;
         public IntPtr QScale, RelScale, RelTable, SinkStatic;
@@ -152,6 +157,8 @@ public sealed partial class GpuEngine
     {
         public DepthKv Kv;
         public IntPtr KHist, VHist, MixerHist, FfnHist;
+        public IntPtr DeltaHist, DeltaState;   // a delta-steps layer's convolution history and state (GpuEngine.Branches.cs)
+        public long DeltaHistBytes, DeltaStateBytes;
         public int Layer, C;
         public bool Ring;
     }
@@ -166,6 +173,11 @@ public sealed partial class GpuEngine
         public IntPtr Graph;    // the step's captured pass, or zero
         public readonly List<IntPtr> Owned = new();
         public long Bytes;
+        // What the sequence carries from one token to the next beside its rows by
+        // position: every fixed-size state buffer, registered when it is allocated
+        // (SeqCarried). A mark copies them whole (GpuEngine.VisitBatch.cs).
+        public readonly List<(IntPtr Ptr, long Bytes)> Carried = new();
+        public DepthMark? Mark, Earlier;
     }
 
     /// <summary>What the visit path holds beside the layers: the model-wide
@@ -186,6 +198,7 @@ public sealed partial class GpuEngine
         // The engine's own chunk scratch (DepthChunk rows), and the one in use: it
         // or a long prompt's borrowed one.
         public DepthScratch Base = null!, W = null!;
+        public StateLoopDevice? StateLoop;
         public int ScratchQ, ScratchC, ScratchRel, ScratchTaps, ScratchExperts, ScratchTopK, ScratchWidth, ScratchGates, ScratchRank;
         public IntPtr Logits;
         // A step's message mixes for a whole pass of the loop in one launch: every
@@ -209,6 +222,7 @@ public sealed partial class GpuEngine
         public IntPtr SplitCounts;  // [Rows x heads] ints, zero between launches
         public IntPtr HostTokens;   // Rows tokens, then the position
         public IntPtr Part;         // a borrowed chunk's attention partials; zero: the sequence's
+        public BranchScratch? B;    // single-branch layers' rows (GpuEngine.Branches.cs)
         public readonly List<IntPtr> Owned = new();
     }
 
@@ -217,6 +231,10 @@ public sealed partial class GpuEngine
     /// <summary>Why the visit path cannot run this plan, or null when it can.</summary>
     private static string? VisitUnsupported(ComponentOpPlan plan)
     {
+        if (plan.StateLoop is not null || plan.Layers.Any(l => l.Branch is not null))
+        {
+            return BranchUnsupported(plan);
+        }
         if (GenericRuntime.RowPathRefusal(plan) is { } refusal)
         {
             return refusal;
@@ -402,6 +420,10 @@ public sealed partial class GpuEngine
 
     private DepthLayer UploadDepthLayer(WeightLoader weights, LayerPlan lp)
     {
+        if (lp.Branch is not null)
+        {
+            return UploadBranchLayer(weights, lp);
+        }
         int d = _hidden;
         var attn = lp.Attention!;
         var routed = lp.Ffn!.Routed!;
@@ -556,6 +578,7 @@ public sealed partial class GpuEngine
             Vocab = output.VocabSize,
             MaxBank = plan.BlockResidual is { } b ? plan.Layers.Count / b.BlockSize + 1 : 1,
         };
+        vd.StateLoop = UploadStateLoop(plan, weights);
         if (plan.BlockResidual is { } block)
         {
             vd.OutputQuery = Vector(weights, block.OutputQuery.Queries, d);
@@ -598,6 +621,7 @@ public sealed partial class GpuEngine
         vd.ScratchGates = gates;
         vd.ScratchRank = rank;
         _visits = vd;
+        _visitBatchRefusal = VisitBatchRefusal(plan);
         vd.Base = vd.W = NewScratch(DepthChunk, part: false, dry: false, out _);
         vd.Logits = Alloc((long)vd.Vocab * 4);
         Check(Native.amqe_host_alloc(out vd.HostLogits, (nuint)((long)vd.Vocab * 4)), "host alloc");
@@ -675,6 +699,7 @@ public sealed partial class GpuEngine
             {
                 w.Every = A(R * vd.Vocab * 4);
             }
+            w.B = NewBranchScratch(R, A);
             if (!dry)
             {
                 Check(Native.amqe_memset(_engine, w.SplitCounts, 0, (nuint)(R * vd.MaxHeads * 4)), "zero");
@@ -875,19 +900,23 @@ public sealed partial class GpuEngine
                 bool ring = L.Window > 0;
                 // Windowed slots keep f32 rows of their window (a window is small); full slots the format asked for.
                 var slot = new DepthSlot { Layer = vd.SlotLayer[i], C = c, Ring = ring };
-                slot.Kv = AllocDepthKv(s, DepthSlotRows(L, capacity), c, L.KvHeads, ring ? KvF32 : format, ring);
+                if (c > 0)   // a slot of a layer without attention holds no rows
+                {
+                    slot.Kv = AllocDepthKv(s, DepthSlotRows(L, capacity), c, L.KvHeads, ring ? KvF32 : format, ring);
+                }
+                AllocBranchSlot(s, slot, L);
                 if (L.ConvKernel > 0)
                 {
-                    slot.KHist = SeqAlloc(s, 4L * (L.ConvKernel - 1) * c);
-                    slot.VHist = SeqAlloc(s, 4L * (L.ConvKernel - 1) * c);
+                    slot.KHist = SeqCarried(s, 4L * (L.ConvKernel - 1) * c);
+                    slot.VHist = SeqCarried(s, 4L * (L.ConvKernel - 1) * c);
                 }
                 if (L.MixerConvKernel > 0)
                 {
-                    slot.MixerHist = SeqAlloc(s, 4L * (L.MixerConvKernel - 1) * _hidden);
+                    slot.MixerHist = SeqCarried(s, 4L * (L.MixerConvKernel - 1) * _hidden);
                 }
                 if (L.FfnConvKernel > 0)
                 {
-                    slot.FfnHist = SeqAlloc(s, 4L * (L.FfnConvKernel - 1) * _hidden);
+                    slot.FfnHist = SeqCarried(s, 4L * (L.FfnConvKernel - 1) * _hidden);
                 }
                 s.Slots[i] = slot;
             }
@@ -946,7 +975,7 @@ public sealed partial class GpuEngine
         {
             var L = vd.Layers[slot.Layer];
             int rows = DepthSlotRows(L, capacity);
-            if (rows <= slot.Kv.Cap)
+            if (rows <= slot.Kv.Cap || slot.C == 0)
             {
                 continue;
             }
@@ -1235,6 +1264,10 @@ public sealed partial class GpuEngine
     // runs in the projection's epilogue and never writes it.
     private void Tap(Action<int, int, float[], float[]> tap, int visit, DepthLayer L, int T)
     {
+        if (L.Branch is { Attention: false })
+        {
+            return;   // no attention in this visit
+        }
         var vd = _visits!;
         int width = L.Wo.Cols;
         Proj(T, (L.Wo, vd.W.Tmp, vd.W.Attn));
@@ -1283,12 +1316,13 @@ public sealed partial class GpuEngine
     private sealed class DepthWalk
     {
         public IntPtr H, Saved, MessageOut;
+        public IntPtr LoopIn, State, PassIn;   // a state loop's input, carried state and this pass's input
         public List<IntPtr> Bank = new();
         public List<IntPtr>? SavedBank, MessageBank;
 
         public DepthWalk Copy() => new()
         {
-            H = H, Saved = Saved, MessageOut = MessageOut, Bank = Bank.ToList(),
+            H = H, Saved = Saved, MessageOut = MessageOut, Bank = Bank.ToList(), LoopIn = LoopIn, State = State, PassIn = PassIn,
             SavedBank = SavedBank?.ToList(), MessageBank = MessageBank?.ToList(),
         };
     }
@@ -1355,8 +1389,18 @@ public sealed partial class GpuEngine
                 }
             }
             var nextVisit = v + 1 < vd.Schedule.Count ? vd.Layers[vd.Schedule[v + 1].Layer] : null;
+            if (vd.StateLoop is { } enter && visit.Layer == enter.Op.Start)
+            {
+                BranchLoopEntry(enter, walk, visit, T);
+            }
             // Buffer 0 holds the embedding, buffer v + 1 visit v's output.
-            walk.H = DepthVisit(L, s.Slots[visit.CacheSlot], walk.H, walk.Bank, messages, vd.W.H[v + 1], T, position, nextVisit, v);
+            walk.H = L.Branch is not null
+                ? BranchVisit(L, s.Slots[visit.CacheSlot], walk.H, vd.W.H[v + 1], T, PassVector(vd.StateLoop?.Op, visit), v)
+                : DepthVisit(L, s.Slots[visit.CacheSlot], walk.H, walk.Bank, messages, vd.W.H[v + 1], T, position, nextVisit, v);
+            if (vd.StateLoop is { } leave && visit.Layer == leave.Op.End - 1)
+            {
+                BranchLoopExit(leave, walk, visit, T);
+            }
             SteerResidual(v, walk.H, T);   // GpuEngine.Steering.cs: nothing unless steering is set
             TapResidual(v, walk.H, T);
             if (AttentionTap is { } tap && TappedVisits?.Contains(v) == true)
@@ -1401,7 +1445,7 @@ public sealed partial class GpuEngine
     }
 
     private static DepthMat[] AttentionMatrices(DepthLayer L) =>
-        new DepthMat?[] { L.Wq, L.Rel, L.SinkProj, L.OutGate, L.Wk, L.Wv, L.KTaps, L.VTaps }.OfType<DepthMat>().ToArray();
+        new DepthMat?[] { L.Wq, L.Rel, L.SinkProj, L.OutGate, L.Wk, L.Wv, L.KTaps, L.VTaps }.OfType<DepthMat>().Where(m => m.W != IntPtr.Zero).ToArray();
 
     /// <summary>A step's matrices into L2 on a side branch (<see cref="PrefetchWeights"/>).</summary>
     private void Prefetch(int T, params DepthMat[] mats)
@@ -1617,7 +1661,7 @@ public sealed partial class GpuEngine
         return Enumerable.Range(0, rows).Select(r => flat.AsSpan(r * _hidden, _hidden).ToArray()).ToArray();
     }
 
-    private InvalidOperationException NotOnVisits(string what) => new($"{what}: {BatchRefusal}");
+    private InvalidOperationException NotOnVisits(string what) => new($"{what}: {BatchRefusal ?? "not on a plan run by visits (looped depth)"}");
 
     /// <summary>Device bytes a visit-path sequence of <paramref name="positions"/>
     /// would hold in <paramref name="format"/> (f32, fp16, nvfp4): every slot's rows

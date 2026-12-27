@@ -109,9 +109,33 @@ nine blocks in the bank). The C# side walks `plan.Schedule` the way
   `ExactPrefill` (`AMQL_GPU_PREFILL=f32`) keeps a chunk at f32 (SGEMMs, the
   f32 expert kernels, the per-query attention); `AMQL_TILED_ATTENTION=0` keeps
   the per-query attention only.
-- **One sequence at a time.** `GpuEngine.BatchRefusal` says so: no batched
-  steps, marks, rewinds or drafts on this path, and the server runs such a
-  model one request at a time.
+- **Batches** (`GpuEngine.VisitBatch.cs`, `VisitBatchGpuTests`). `Step` takes up
+  to eight sequences: each sequence's own captured step is queued on the stream
+  in turn (its token and position, its graph, its logits to host row i) and the
+  host waits once. A row of a batch is the lone step to the bit, and a lone
+  sequence runs the lone step's code. This lets several replies advance
+  together; it does not share weight reads between rows, so device time per
+  token is the lone step's (sharing them needs a many-row form of the step's
+  GEMV with the one-row summation order: designed, not built). A step with
+  `--loop-exit`, a tap, no graphs or a response-only steering table waits inside
+  the step, so a batch of those runs its sequences in turn; each sequence then
+  takes its own number of loop passes.
+- **Marks.** `Mark` and `Rewind` (two marks a sequence) copy the sequence's
+  carried state and each windowed slot's window rows; full slots need no copy.
+  No forks, saved or restored marks (`SavesMarks` is false: no disk tier, peers
+  or stored prefixes), restart points, drafts or verifies. `BatchRefusal` is
+  null unless an op names itself in `VisitBatchRefusal`.
+- **What an op on this path must keep to, to be batchable.** (1) Everything it
+  carries from one token to the next is a device buffer of the sequence
+  (`SeqAlloc`), passed to the kernel on every call: nothing in the engine, the
+  scratch or native statics. (2) That state is either rows by position or
+  fixed-size state allocated with `SeqCarried`, which marks copy whole.
+  (3) Scratch is written before it is read within a step. (4) The position is
+  read from device memory (`const int* pos`). For shared weight reads later:
+  (5) output row r depends on input row r and that row's sequence only, and
+  ops take scratch by pointer; (6) a row's arithmetic does not depend on how
+  many rows the launch has; (7) host decisions inside a step are per sequence.
+  (8) An op that cannot keep 1-4 names itself in `VisitBatchRefusal`.
 
 Held to the planned CPU path (`DepthGpuTests`): on the tiny fixture, plain and
 with NVFP4, MXFP8 and plain experts mixed in the loop, every position of 3-,

@@ -2955,7 +2955,7 @@ internal sealed partial class BatchScheduler : IDisposable
     public void Configure(KvPaging paging, KvPageStore? store, Action<string>? log)
     {
         _paging = paging;
-        _store = store;
+        _store = store = _engine.SavesMarks ? store : null;   // a plan run by visits keeps its marks on the device
         _log = log;
         if (store is not null && _engine.IsDistributed)
         {

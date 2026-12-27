@@ -50,7 +50,7 @@ public static partial class Planner
     public static ComponentOpPlan Plan(Vindex3Container container, string componentId, OperandStore store)
     {
         var plan = PlanStack(container, componentId, store);
-        if (LoopDepth.RequestedIterations is not null && (plan.DepthLoop is not null ||
+        if (LoopDepth.RequestedIterations is not null && (plan.DepthLoop is not null || plan.StateLoop is not null ||
             container.Graph?.Component(componentId).Role == ComponentRole.PrimaryText))
         {
             plan = LoopDepth.ApplyRequested(plan);
@@ -174,10 +174,25 @@ public static partial class Planner
         var layers = new List<LayerPlan>(component.NumLayers);
         for (int l = 0; l < component.NumLayers; l++)
         {
+            if (surface.StreamResidual is { } streamResidual)
+            {
+                // Static-gated streams: the layer is bound whole by its sites (Planner.StreamResidual.cs).
+                layers.Add(BuildStreamLayer(store, stack.Id, l, policies[l], surface, attnSurface, ffnSurface, normSurface, component.HiddenSize, streamResidual));
+                continue;
+            }
+            if (HasLatentLayers(surface))
+            {
+                // Channel-delta and latent-attention layers are bound whole (Planner.Latent.cs).
+                var latent = BuildLatentLayer(store, stack.Id, l, policies[l], surface, ffnSurface, normSurface, roles, component.HiddenSize);
+                layers.Add(DecorateDepth(store, stack.Id, l, latent, surface, normSurface, roles, component.HiddenSize, component.NumLayers));
+                continue;
+            }
             var built = BuildLayer(store, stack.Id, l, policies[l], surface, ffnSurface, normSurface, roles, component.HiddenSize, ngramOwner);
             layers.Add(DecorateDepth(store, stack.Id, l, built, surface, normSurface, roles, component.HiddenSize, component.NumLayers));
         }
         var (depthLoop, visits) = DepthSchedule(surface, component.NumLayers, layers);
+        var (stateLoop, stateVisits) = BindStateLoop(store, surface, component.NumLayers, component.HiddenSize, layers);
+        visits = stateVisits ?? visits;
         var blockResidual = BindBlockResidual(store, surface, component.HiddenSize);
         if (surface.NgramEmbedding is { } ngram && ngram.Layers.Any(l => l < 0 || l >= component.NumLayers))
         {
@@ -192,6 +207,10 @@ public static partial class Planner
             : null;
 
         var settings = ModelSettings.Load(container.Root);
+        var finalNormOp = finalMixer is not null
+            ? null
+            : NormOp.From(Bound(store, finalNormObj.Id, normSurface.FinalNormWeight ?? "weight"), normSurface.FinalNorm, component.HiddenSize,
+                store.ContainsTensor(finalNormObj.Id, "bias") ? new OperandRef(finalNormObj.Id, "bias") : null);
         return new ComponentOpPlan
         {
             ComponentId = componentId,
@@ -200,17 +219,18 @@ public static partial class Planner
             DrafterChoice = settings.Choice("drafter"),
             Embedding = BuildEmbedding(store, embedObj, surface, component.HiddenSize),
             Layers = layers,
-            FinalNorm = finalMixer is not null
-                ? null
-                : NormOp.From(Bound(store, finalNormObj.Id, normSurface.FinalNormWeight ?? "weight"), normSurface.FinalNorm, component.HiddenSize,
-                    store.ContainsTensor(finalNormObj.Id, "bias") ? new OperandRef(finalNormObj.Id, "bias") : null),
+            FinalNorm = finalNormOp,
             FinalMixer = finalMixer,
+            FinalRead = surface.StreamResidual is { } finalStreams && finalNormOp is not null
+                ? BindFinalRead(store, finalNormObj.Id, finalStreams, finalNormOp)
+                : null,
             Output = BuildOutput(store, embedObj, headObj, surface, component.HiddenSize),
             ResidualScale = surface.ResidualScale ?? 1.0,
             Diffusion = surface.Diffusion is { } diffusion
                 ? new MaskedDiffusionOp { MaskTokenId = diffusion.MaskTokenId }
                 : null,
             DepthLoop = depthLoop,
+            StateLoop = stateLoop,
             Visits = visits,
             BlockResidual = blockResidual,
         };
@@ -228,6 +248,10 @@ public static partial class Planner
         int hiddenSize,
         string ngramOwner)
     {
+        if (surface.BranchLayers)
+        {
+            return BuildBranchLayer(store, stackId, layer, policy, surface, ffnSurface, normSurface, roles, hiddenSize);
+        }
         bool linear = policy.Operator == LayerOperators.LinearAttention;
         bool softmax = policy.Operator == LayerOperators.Softmax;
         bool conv = policy.Operator == LayerOperators.Conv;
@@ -262,7 +286,7 @@ public static partial class Planner
         // pre spec, every other site the post spec.
         NormOp? preAttention = BindRoleNorm(store, stackId, layer, roles, TensorRoles.AttnIn, normSurface.Pre, hiddenSize);
         NormOp? postAttention = BindRoleNorm(store, stackId, layer, roles, TensorRoles.AttnOut, normSurface.Post!, hiddenSize);
-        NormOp? preFfn = BindRoleNorm(store, stackId, layer, roles, TensorRoles.FfnIn, normSurface.Post!, hiddenSize);
+        NormOp? preFfn = BindRoleNorm(store, stackId, layer, roles, TensorRoles.FfnIn, normSurface.PreFfn ?? normSurface.Post!, hiddenSize);
         NormOp? postFfn = BindRoleNorm(store, stackId, layer, roles, TensorRoles.FfnOut, normSurface.Post!, hiddenSize);
         if (preAttention is null && postAttention is null && preFfn is null && postFfn is null)
         {
@@ -519,6 +543,8 @@ public static partial class Planner
             ConvKernel = ConvKernel,
             HiddenSize = hiddenSize,
             NormEps = normSurface.Pre.Eps,
+            DeltaSteps = Int(json, "delta_steps") ?? 1,
+            GateBeforeNorm = json.TryGetProperty("gate_before_norm", out var gateFirst) && gateFirst.ValueKind == System.Text.Json.JsonValueKind.True,
             SigmoidGate = (json.TryGetProperty("gate_activation", out var gateAct) ? gateAct.GetString() : null) switch
             {
                 null or "silu" => false,
@@ -948,9 +974,19 @@ public static partial class Planner
         int pleIndex, int streams, NormSpec spec, int hiddenSize)
     {
         string prefix = $"{layer}.ple.";
+        // Without a conv after the gate (kernel 0) there are no conv tensors: their
+        // operands then name the key norm and are never read.
+        bool conv = surface.ConvKernel > 0;
         foreach (var stem in new[] { "key_proj.weight", "value_proj.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight", "conv1d.weight" })
         {
-            Require(store, stackId, prefix + stem, layer, "n-gram embedding");
+            if (conv || !stem.Contains("conv", StringComparison.Ordinal))
+            {
+                Require(store, stackId, prefix + stem, layer, "n-gram embedding");
+            }
+        }
+        if (surface.TokenClasses)
+        {
+            Require(store, stackId, "ple.token_class", layer, "n-gram token classes");
         }
         if (surface.NgramHeads <= 0 || surface.EmbedDim % surface.NgramHeads != 0)
         {
@@ -988,8 +1024,9 @@ public static partial class Planner
             ValueProj = new OperandRef(stackId, prefix + "value_proj.weight"),
             NormKey = new OperandRef(stackId, prefix + "norm_key.weight"),
             NormQuery = new OperandRef(stackId, prefix + "norm_query.weight"),
-            NormConv = new OperandRef(stackId, prefix + "norm_conv.weight"),
-            Conv = new OperandRef(stackId, prefix + "conv1d.weight"),
+            NormConv = new OperandRef(stackId, prefix + (conv ? "norm_conv.weight" : "norm_key.weight")),
+            Conv = new OperandRef(stackId, prefix + (conv ? "conv1d.weight" : "norm_key.weight")),
+            TokenClass = surface.TokenClasses ? new OperandRef(stackId, "ple.token_class") : null,
             Streams = streams,
             HiddenSize = hiddenSize,
             Eps = spec.Eps,

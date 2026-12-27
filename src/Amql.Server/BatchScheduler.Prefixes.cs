@@ -121,7 +121,7 @@ internal sealed partial class BatchScheduler
     /// <summary>Gives the scheduler its frequent-prefix store (false: not on a distributed engine). Before the first request.</summary>
     public bool UsePrefixes(PrefixStore store)
     {
-        if (_engine.IsDistributed)
+        if (_engine.IsDistributed || !_engine.SavesMarks)
         {
             return false;
         }
