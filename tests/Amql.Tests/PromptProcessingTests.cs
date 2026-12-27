@@ -5,6 +5,13 @@ namespace Amql.Tests;
 
 public class PromptProcessingTests
 {
+    [Theory]
+    [InlineData(64, 6, 4096)]
+    [InlineData(128, 5, 1024)]
+    [InlineData(32, 8, 1024)]
+    public void AutomaticPromptCapacityUsesMemoryBudget(int total, int free, int expected)
+        => Assert.Equal(expected, GpuEngine.AutomaticMoeRows((long)total << 30, (long)free << 30));
+
     [Fact]
     public void TunerIgnoresWarmupAndOutliersAndStops()
     {

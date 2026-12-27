@@ -607,6 +607,9 @@ public sealed class ComponentOpPlan
     /// <c>block</c>, <c>mtp</c> (any other) or <c>none</c>; null or <c>auto</c> is a block drafter where there is one.</summary>
     public string? DrafterChoice { get; init; }
 
+    /// <summary>Container-specific GPU prompt capacity, or null for the engine default.</summary>
+    public int? PromptChunkRows { get; init; }
+
     /// <summary>The container's drafter over this component's caches, when it has one.</summary>
     public DrafterPlan? Drafter { get; init; }
 
@@ -652,6 +655,7 @@ public sealed class ComponentOpPlan
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
         Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = drafter, BlockDrafter = blockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = DrafterChoice,
+        PromptChunkRows = PromptChunkRows,
         DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual, StateLoop = StateLoop,
     };
 
@@ -660,6 +664,7 @@ public sealed class ComponentOpPlan
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
         Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = DrafterChoice,
+        PromptChunkRows = PromptChunkRows,
         DepthLoop = loop, Visits = visits, BlockResidual = BlockResidual, StateLoop = StateLoop,
     };
 
@@ -672,6 +677,7 @@ public sealed class ComponentOpPlan
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
         Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = DrafterChoice,
+        PromptChunkRows = PromptChunkRows,
         DepthLoop = DepthLoop, Visits = visits, BlockResidual = BlockResidual, StateLoop = loop,
     };
 

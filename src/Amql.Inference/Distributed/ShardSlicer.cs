@@ -275,6 +275,7 @@ public static class ShardSlicer
             Output = output,
             ResidualScale = full.ResidualScale,
             NgramFormat = full.NgramFormat,
+            PromptChunkRows = full.PromptChunkRows,
         };
         return new ShardSlice { Node = node, Plan = sliced, Slices = slices };
     }

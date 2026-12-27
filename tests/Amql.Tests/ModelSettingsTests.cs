@@ -152,6 +152,13 @@ public sealed class ModelSettingsTests(ServerClusterTests.ChatModel chat) : ICla
             Assert.Equal(["mtp"], ModelSettings.DraftersOf(container.Graph!));
         }
         Assert.Null(Plan().DrafterChoice);
+        Assert.Null(Plan().PromptChunkRows);
+        ModelSettings.Change(path, [Set("prompt_chunk", "4K")]);
+        Assert.Equal(4096, Plan().PromptChunkRows);
+        Assert.Equal(4096, Plan().With(null, null).PromptChunkRows);
+        Assert.Throws<FormatException>(() => ModelSettings.Change(path, [Set("prompt_chunk", 513)]));
+        ModelSettings.Change(path, [Set("prompt_chunk", null)]);
+        Assert.Null(Plan().PromptChunkRows);
         ModelSettings.Change(path, [Set("drafter", "none"), Set("kv_format", "f32")]);
         Assert.Equal(("none", "f32"), (Plan().DrafterChoice, Plan().KvFormat));
 
@@ -160,17 +167,18 @@ public sealed class ModelSettingsTests(ServerClusterTests.ChatModel chat) : ICla
         {
             return;
         }
-        bool HasDrafter()
+        bool HasDrafter(int rows)
         {
             using var container = Vindex3Container.Open(path);
             using var store = container.CreateOperandStore();
             using var session = new DecodeSession(Planner.Plan(container, "target", store), store) { ExactGpuPrefill = true };
             session.Prefill([1]);
+            Assert.Equal(rows, session.DeviceEngine()!.PromptChunkRows);
             return session.DeviceEngine()!.HasDrafter;
         }
-        Assert.False(HasDrafter());
-        ModelSettings.Change(path, [Set("drafter", null)]);
-        Assert.True(HasDrafter());
+        Assert.False(HasDrafter(GpuEngine.ChunkRows));
+        ModelSettings.Change(path, [Set("drafter", null), Set("prompt_chunk", 4096)]);
+        Assert.True(HasDrafter(4096));
     }
 
     [Fact]

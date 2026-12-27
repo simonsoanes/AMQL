@@ -220,6 +220,7 @@ public static partial class Planner
             KvFormat = settings.Choice("kv_format") ?? TunedKvFormat(container.Index),
             NgramFormat = settings.Choice("ngram_format") ?? TunedNgramFormat(container.Index),
             DrafterChoice = settings.Choice("drafter"),
+            PromptChunkRows = settings.Whole("prompt_chunk"),
             Embedding = BuildEmbedding(store, embedObj, surface, component.HiddenSize),
             Layers = layers,
             FinalNorm = finalNormOp,

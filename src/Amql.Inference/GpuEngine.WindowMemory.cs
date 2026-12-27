@@ -39,7 +39,7 @@ public sealed partial class GpuEngine
     }
 
     /// <summary>Rows of a prompt chunk on this path (<see cref="MoeChunkRows"/>). The logits do not depend on it.</summary>
-    internal int WalkChunkRows { get; set; } = MoeChunkRows;
+    internal int WalkChunkRows { get; set; } = ChunkRows;
 
     /// <summary>For tests: called with (layer, pass row, memory entries) and (layer, pass row, experts); each call waits for the device.</summary>
     internal void TraceWalk(Action<int, int, int[]>? selection, Action<int, int, int[]>? routing)

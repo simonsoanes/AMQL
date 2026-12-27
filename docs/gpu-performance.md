@@ -8,8 +8,19 @@ full intermediate text slices inside the engine, excluding queue time.
 No prompt is replayed. Images, exact mode, distributed engines, visit schedules,
 direct prefill calls and trainer passes bypass tuning.
 
-The allocation stays fixed. The MoE ceiling is `AMQL_PROMPT_CHUNK` (default
-4,096 on devices with at least 64 GiB and 1,024 elsewhere). The tuner starts at
+The allocation stays fixed until reload. A container's `prompt_chunk` sets the
+ceiling in tokens (512–16,384, multiples of 64). For example, use
+`amql-cli settings containers/Qwen4-35B-A3B-nvfp4-gptq prompt_chunk=4096`.
+Use `--unset prompt_chunk` to return to the default. Explicit settings take
+precedence over `AMQL_PROMPT_CHUNK` and automatic sizing, so allow enough
+memory for the larger scratch buffers.
+
+Without a container override, dense models use 512 rows. Routed models use
+`AMQL_PROMPT_CHUNK` when set. Otherwise they use 4,096 rows with a GPU budget
+of at least 64 GiB and 6 GiB available after weight placement, or 1,024 rows
+with less memory. Tensor-parallel nodes use the total budget alone and must
+agree on the chunk size. Changing boundaries can change floating-point results.
+The tuner starts at
 the ceiling and tries the next smaller power of two. It stops at 512 rows,
 or 128 for engines starting at 512, including dense models.
 
@@ -644,7 +655,7 @@ kept in a budgeted cache (`AMQE_DENSE_CACHE_MB`). On that path the blocks and ru
 laid out on the device from the per-expert counts, so a routed layer no longer stops the
 stream to download them (`AMQE_MOE_DEVICE_PLAN=0` keeps the host layout; bit-identical,
 +1-3% prefill on Qwen4-35B-A3B, [nvfp4-moe-perf.md](nvfp4-moe-perf.md#expert-blocks-planned-on-the-device-2026-12-07)). Prompt chunks for routed models are
-4,096 rows on devices of 64 GB or more, else 1,024 (`AMQL_PROMPT_CHUNK`), and the server
+sized by the [prompt chunk policy](#automatic-local-prompt-chunk-tuning), and the server
 reads waiting prompts together in shared passes so each expert sees more rows.
 
 ### Grouped launches on the managed path

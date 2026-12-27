@@ -91,6 +91,10 @@ public sealed record ModelSetting(string Key, string Group, string Title, string
                 {
                     return number;
                 }
+                if (Key == "prompt_chunk" && number % 64 != 0)
+                {
+                    throw new FormatException("'prompt_chunk' must be a multiple of 64");
+                }
                 return number == Math.Floor(number) && Math.Abs(number) <= int.MaxValue ? (int)number
                     : throw new FormatException($"'{Key}' is a whole number, not '{text}'");
         }
@@ -191,6 +195,10 @@ public sealed class ModelSettings
             "How many tokens must match earlier text before the rest is copied from it. Fewer copies more often and is wrong more often.",
             SettingKind.Integer, "8") { Min = 3, Max = 32, Unit = "tokens" },
 
+        new("prompt_chunk", Prompts, "Prompt chunk size",
+            "Override automatic GPU memory sizing for prompt passes. Larger chunks use more GPU memory. Choose a multiple of 64.",
+            SettingKind.Integer, "automatic")
+            { Min = 512, Max = 16384, Unit = "tokens", NeedsReload = true },
         new("prompt_precision", Prompts, "Prompt arithmetic",
             "How a long prompt is multiplied through a model stored in NVFP4. Rounding the inputs to 4 bits as well is faster and " +
             "costs a little accuracy. Replies are always written with 16 bits.",

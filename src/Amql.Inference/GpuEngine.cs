@@ -34,22 +34,41 @@ public sealed partial class GpuEngine : IDisposable
     public const int ChunkRows = 512;
 
     /// <summary>
-    /// Rows of a prompt chunk on a model with routed experts, whose cost falls as
-    /// each expert gets more rows at once: <c>AMQL_PROMPT_CHUNK</c> (512 to 16384),
-    /// else 4096 on a device of 64 GB or more and 1024 on a smaller one. A prompt
-    /// shorter than this is one chunk, so only longer requests read in larger
-    /// ones. The scratch grows with it (about 0.3 MB a row on a 35B-A3B model).
-    /// Every node of a distributed model must agree on it.
+    /// Routed model fallback when the container has no prompt_chunk. A process
+    /// override takes precedence over automatic sizing. Distributed engines
+    /// must agree before allocating their exchange buffers.
     /// </summary>
-    public static int MoeChunkRows { get; set; } = DefaultMoeChunkRows();
+    public static int MoeChunkRows
+    {
+        get
+        {
+            if (_configuredRows is int rows) return rows;
+            CudaShim.TryMemoryInfo(out _, out long total);
+            return AutomaticMoeRows(Math.Min(total, DeviceBudget.Cap ?? long.MaxValue), long.MaxValue);
+        }
+        set => _configuredRows = value;
+    }
 
-    private static int DefaultMoeChunkRows()
+    private static int? _configuredRows = ConfiguredMoeChunkRows();
+
+    private static int? ConfiguredMoeChunkRows()
     {
         if (int.TryParse(Environment.GetEnvironmentVariable("AMQL_PROMPT_CHUNK"), out int set) && set > 0)
         {
             return Math.Clamp(set / 64 * 64, 512, 16384);
         }
-        return CudaShim.TryMemoryInfo(out _, out long total) && total >= 64L << 30 ? 4096 : 1024;
+        return null;
+    }
+
+    // For local models sample after weight placement, leaving space for KV growth.
+    // Shards use total memory only: free memory varies between nodes and passes.
+    internal static int AutomaticMoeRows(long total, long free)
+        => total >= 64L << 30 && free >= 6L << 30 ? 4096 : 1024;
+
+    private static int LocalMoeRows()
+    {
+        if (_configuredRows is int rows) return rows;
+        return AutomaticMoeRows(Math.Min(DeviceMemoryTotal(), DeviceBudget.Cap ?? long.MaxValue), DeviceMemoryAvailable());
     }
 
     private readonly int _chunkRows = ChunkRows;
@@ -246,6 +265,10 @@ public sealed partial class GpuEngine : IDisposable
                     return;
                 }
                 Check(Native.amqe_host_alloc(out _hostLogits, (nuint)((long)MaxBatch * _vocab * 4)), "host alloc");   // a row a sequence of a batch step
+                if (_visits?.Walk is not null)
+                {
+                    _chunkRows = WalkChunkRows = plan.PromptChunkRows ?? LocalMoeRows();
+                }
                 _main = NewSequence();
                 CapDenseCache();
                 ReportDeviceMemory();
@@ -356,7 +379,14 @@ public sealed partial class GpuEngine : IDisposable
                 SetAttentionSegments(0, 0, scratch << 20);
             }
             // Every node of a distributed model chunks a prompt alike: from the whole model.
-            _chunkRows = (shard is null ? _moePairs > 0 : AnyRouted(shard.Full)) ? MoeChunkRows : ChunkRows;
+            if (shard is not null)
+            {
+                _chunkRows = ChunkRowsFor(shard.Full);
+            }
+            else
+            {
+                _chunkRows = plan.PromptChunkRows ?? (_moePairs > 0 ? LocalMoeRows() : ChunkRows);
+            }
             if (shard is null && Environment.GetEnvironmentVariable("AMQL_PROMPT_AUTOTUNE")?.Trim().ToLowerInvariant() is not ("0" or "off" or "false"))
             {
                 _promptTuner = new PromptChunkTuner(_chunkRows);

@@ -375,7 +375,7 @@ public sealed partial class GpuEngine
     private static bool AnyRouted(ComponentOpPlan plan) => plan.Layers.Any(l => l.Ffn?.Routed is not null);
 
     /// <summary>The rows a prompt chunk of this model takes (every node of a cluster alike).</summary>
-    internal static int ChunkRowsFor(ComponentOpPlan full) => AnyRouted(full) ? MoeChunkRows : ChunkRows;
+    internal static int ChunkRowsFor(ComponentOpPlan full) => full.PromptChunkRows ?? (AnyRouted(full) ? MoeChunkRows : ChunkRows);
 
     private Exception NotDistributed(string what) =>
         new UnsupportedOperatorException($"tensor parallelism: {what} is not available on a distributed model");
