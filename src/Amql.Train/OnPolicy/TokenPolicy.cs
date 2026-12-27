@@ -137,9 +137,11 @@ public sealed class TokenPolicy : IDisposable
     {
         if (_engine is { } engine)
         {
-            for (int g0 = 0; g0 < count; g0 += GpuEngine.MaxBatch)
+            // An engine that refuses batches (a looped plan with an op whose state is not the sequence's) steps one at a time.
+            int group = engine.BatchRefusal is null ? GpuEngine.MaxBatch : 1;
+            for (int g0 = 0; g0 < count; g0 += group)
             {
-                RunOnEngine(engine, Enumerable.Range(g0, Math.Min(GpuEngine.MaxBatch, count - g0)).ToArray(), prompt, next, done);
+                RunOnEngine(engine, Enumerable.Range(g0, Math.Min(group, count - g0)).ToArray(), prompt, next, done);
             }
             return;
         }

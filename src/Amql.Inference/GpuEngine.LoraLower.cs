@@ -75,10 +75,11 @@ public sealed partial class GpuEngine
     /// <summary>Why a pass here may not start at <paramref name="layer"/> from a kept residual, or null.</summary>
     public string? LowerLayersRefusal(int layer)
     {
+        // First: a visit engine holds no layers of its own (_layers is empty), and its BatchRefusal is null when it batches.
+        if (_visits is not null)
+            return "a plan run by visits (looped depth) has no pass that starts at a layer";
         if (layer <= 0 || layer >= _layers.Length)
             return layer <= 0 ? "no layer below the lowest LoRA layer" : "no such layer";
-        if (_visits is not null)
-            return BatchRefusal;
         if (_shard is not null)
             return "a distributed model runs its layers apart";
         if (_window > 0)
