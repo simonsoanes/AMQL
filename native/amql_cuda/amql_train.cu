@@ -587,10 +587,11 @@ AMQT_EXPORT int amqt_rope(i64 rows, int cols, int headDim, const float* x, const
 
 // ── softmax attention ────────────────────────────────────────────────────
 
-// In place over each row of scores: the cap, the mask, the softmax.
-__global__ void k_attn_softmax(int seq, float* p, float* capped, float cap, int causal, int window) {
+// In place over each row of scores: the cap, the mask, the softmax. A row's query is query
+// row % queries of its head, at position offset + that in the sequence of keys.
+__global__ void k_attn_softmax(int seq, int queries, int offset, float* p, float* capped, float cap, int causal, int window) {
     i64 row = blockIdx.x;
-    int i = (int)(row % seq);
+    int i = offset + (int)(row % queries);
     float* pr = p + row * seq;
     float mx = -INFINITY;
     for (int j = threadIdx.x; j < seq; j += blockDim.x) {
@@ -629,31 +630,31 @@ __global__ void k_attn_softmax_bwd(int seq, const float* p, float* dp, const flo
 }
 
 // q [B·T, Hq·D], k/v [B·T, Hkv·D], o [B·T, Hq·D], probs [B·Hq·T, T].
-static int amqt_attn_fwd_impl(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+static int amqt_attn_fwd_impl(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
     int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped, unsigned short* work) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
-    i64 tt = (i64)seq * seq;
+    i64 tt = (i64)queries * seq;
     for (int b = 0; b < batch; b++) {
-        const float* qb = q + (i64)b * seq * qDim;
+        const float* qb = q + (i64)b * queries * qDim;
         const float* kb = k + (i64)b * seq * kvDim;
         const float* vb = v + (i64)b * seq * kvDim;
         float* pb = probs + (i64)b * qHeads * tt;
         for (int j = 0; j < group; j++) {
             // S[h] = scale·Q_h·K_kvᵀ for h = kv·group + j, batched over kv.
-            int s = GemmBatched(work, 0, 1, seq, seq, headDim, scale,
+            int s = GemmBatched(work, 0, 1, queries, seq, headDim, scale,
                 qb + j * headDim, qDim, (i64)group * headDim,
                 kb, kvDim, headDim,
                 0.f, pb + (i64)j * tt, seq, (i64)group * tt, kvHeads);
             if (s) return s;
         }
         int threads = seq >= 1024 ? 1024 : (seq >= 256 ? 256 : 64);
-        k_attn_softmax<<<(unsigned)(qHeads * seq), threads, 0, TrainStream()>>>(seq, pb, capped ? capped + (i64)b * qHeads * tt : nullptr, cap, causal, window);
+        k_attn_softmax<<<(unsigned)(qHeads * queries), threads, 0, TrainStream()>>>(seq, queries, seq - queries, pb, capped ? capped + (i64)b * qHeads * tt : nullptr, cap, causal, window);
         for (int j = 0; j < group; j++) {
-            int s = GemmBatched(work, 0, 0, seq, headDim, seq, 1.f,
+            int s = GemmBatched(work, 0, 0, queries, headDim, seq, 1.f,
                 pb + (i64)j * tt, seq, (i64)group * tt,
                 vb, kvDim, headDim,
-                0.f, o + (i64)b * seq * qDim + j * headDim, qDim, (i64)group * headDim, kvHeads);
+                0.f, o + (i64)b * queries * qDim + j * headDim, qDim, (i64)group * headDim, kvHeads);
             if (s) return s;
         }
     }
@@ -662,51 +663,63 @@ static int amqt_attn_fwd_impl(int batch, int seq, int qHeads, int kvHeads, int h
 
 AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped) {
-    return amqt_attn_fwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, nullptr);
+    return amqt_attn_fwd_impl(batch, seq, seq, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, nullptr);
+}
+
+// The last Tq rows of each sequence as queries against all T of its keys (a block's queries
+// against context and block): q and o [B·Tq, Hq·D], k/v [B·T, Hkv·D], probs [B·Hq·Tq, T].
+AMQT_EXPORT int amqt_attn_rect_fwd(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped) {
+    return amqt_attn_fwd_impl(batch, seq, queries, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, nullptr);
 }
 
 #ifndef AMQL_HIP
 AMQT_EXPORT int amqt_attn_fwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped, unsigned short* work) {
-    return amqt_attn_fwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, work);
+    return amqt_attn_fwd_impl(batch, seq, seq, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, work);
+}
+
+AMQT_EXPORT int amqt_attn_rect_fwd_bf16(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped, unsigned short* work) {
+    return amqt_attn_fwd_impl(batch, seq, queries, qHeads, kvHeads, headDim, scale, cap, causal, window, q, k, v, o, probs, capped, work);
 }
 #endif
 
-// scratch: [Hq·T, T] floats.
-static int amqt_attn_bwd_impl(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+// scratch: [Hq·Tq, T] floats.
+static int amqt_attn_bwd_impl(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
     const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
     float* dq, float* dk, float* dv, float* scratch, unsigned short* work) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
-    i64 tt = (i64)seq * seq;
+    i64 tt = (i64)queries * seq;
     int threads = seq >= 1024 ? 1024 : (seq >= 256 ? 256 : 64);
     for (int b = 0; b < batch; b++) {
-        i64 qo = (i64)b * seq * qDim, ko = (i64)b * seq * kvDim;
+        i64 qo = (i64)b * queries * qDim, ko = (i64)b * seq * kvDim;
         const float* pb = probs + (i64)b * qHeads * tt;
         for (int j = 0; j < group; j++) {
             // dP = dO_h·V_kvᵀ
-            int s = GemmBatched(work, 0, 1, seq, seq, headDim, 1.f,
+            int s = GemmBatched(work, 0, 1, queries, seq, headDim, 1.f,
                 dOut + qo + j * headDim, qDim, (i64)group * headDim,
                 v + ko, kvDim, headDim,
                 0.f, scratch + (i64)j * tt, seq, (i64)group * tt, kvHeads);
             if (s) return s;
             // dV_kv += P_hᵀ·dO_h
-            s = GemmBatched(work, 1, 0, seq, headDim, seq, 1.f,
+            s = GemmBatched(work, 1, 0, seq, headDim, queries, 1.f,
                 pb + (i64)j * tt, seq, (i64)group * tt,
                 dOut + qo + j * headDim, qDim, (i64)group * headDim,
                 1.f, dv + ko, kvDim, headDim, kvHeads);
             if (s) return s;
         }
-        k_attn_softmax_bwd<<<(unsigned)(qHeads * seq), threads, 0, TrainStream()>>>(seq, pb, scratch,
+        k_attn_softmax_bwd<<<(unsigned)(qHeads * queries), threads, 0, TrainStream()>>>(seq, pb, scratch,
             capped ? capped + (i64)b * qHeads * tt : nullptr, cap, scale);
         for (int j = 0; j < group; j++) {
             // dQ_h += dS_h·K_kv;  dK_kv += dS_hᵀ·Q_h
-            int s = GemmBatched(work, 0, 0, seq, headDim, seq, 1.f,
+            int s = GemmBatched(work, 0, 0, queries, headDim, seq, 1.f,
                 scratch + (i64)j * tt, seq, (i64)group * tt,
                 k + ko, kvDim, headDim,
                 1.f, dq + qo + j * headDim, qDim, (i64)group * headDim, kvHeads);
             if (s) return s;
-            s = GemmBatched(work, 1, 0, seq, headDim, seq, 1.f,
+            s = GemmBatched(work, 1, 0, seq, headDim, queries, 1.f,
                 scratch + (i64)j * tt, seq, (i64)group * tt,
                 q + qo + j * headDim, qDim, (i64)group * headDim,
                 1.f, dk + ko, kvDim, headDim, kvHeads);
@@ -719,14 +732,27 @@ static int amqt_attn_bwd_impl(int batch, int seq, int qHeads, int kvHeads, int h
 AMQT_EXPORT int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
     float* dq, float* dk, float* dv, float* scratch) {
-    return amqt_attn_bwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, nullptr);
+    return amqt_attn_bwd_impl(batch, seq, seq, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, nullptr);
+}
+
+// As amqt_attn_bwd for amqt_attn_rect_fwd's shapes; scratch: [Hq·Tq, T] floats.
+AMQT_EXPORT int amqt_attn_rect_bwd(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
+    float* dq, float* dk, float* dv, float* scratch) {
+    return amqt_attn_bwd_impl(batch, seq, queries, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, nullptr);
 }
 
 #ifndef AMQL_HIP
 AMQT_EXPORT int amqt_attn_bwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
     float* dq, float* dk, float* dv, float* scratch, unsigned short* work) {
-    return amqt_attn_bwd_impl(batch, seq, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, work);
+    return amqt_attn_bwd_impl(batch, seq, seq, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, work);
+}
+
+AMQT_EXPORT int amqt_attn_rect_bwd_bf16(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
+    float* dq, float* dk, float* dv, float* scratch, unsigned short* work) {
+    return amqt_attn_bwd_impl(batch, seq, queries, qHeads, kvHeads, headDim, scale, cap, q, k, v, probs, capped, dOut, dq, dk, dv, scratch, work);
 }
 #endif
 

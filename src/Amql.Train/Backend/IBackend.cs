@@ -141,6 +141,14 @@ public readonly record struct AttentionShape(
 {
     public int QDim => QHeads * HeadDim;
     public int KvDim => KvHeads * HeadDim;
+
+    /// <summary>When positive, only the last this many rows of each sequence are queries: q and
+    /// the output are [Batch·Queries, QDim], probabilities [Batch·QHeads·Queries, Seq], and query
+    /// i stands at row Seq − Queries + i for the causal mask and the window. Zero: every row.</summary>
+    public int Queries { get; init; }
+
+    /// <summary>The query rows of each sequence.</summary>
+    public int QueryRows => Queries > 0 ? Queries : Seq;
 }
 
 /// <summary>The gated delta-rule recurrence of one batch of equal-length sequences.</summary>

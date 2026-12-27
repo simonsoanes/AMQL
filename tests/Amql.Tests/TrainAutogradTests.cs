@@ -167,6 +167,13 @@ public partial class TrainAutogradTests
             yield return new Case(name, new[] { (10, 32), (10, 16), (10, 16) }, (t, v) =>
                 Ops.Attention(t, v[0], v[1], v[2], new AttentionShape(2, 5, 4, 2, 8, 0.35f, cap, causal, window)));
         }
+        // Only the last rows of each sequence queried (a block against its context): two sequences of
+        // 7 keys, the last 3 rows queried; GQA, with and without a window that cuts into the context.
+        foreach (var (name, window, cap) in new[] { ("attn-rect", 0, 0f), ("attn-rect-window", 4, 0f), ("attn-rect-softcap", 3, 3f) })
+        {
+            yield return new Case(name, new[] { (6, 32), (14, 16), (14, 16) }, (t, v) =>
+                Ops.Attention(t, v[0], v[1], v[2], new AttentionShape(2, 7, 4, 2, 8, 0.35f, cap, true, window) { Queries = 3 }));
+        }
         yield return new Case("conv-silu", new[] { (8, 3), (3, 4), (1, 3) }, (t, v) => Ops.CausalConv(t, v[0], v[1], v[2], 2, 4, 4, silu: true));
         yield return new Case("conv", new[] { (6, 5), (5, 2) }, (t, v) => Ops.CausalConv(t, v[0], v[1], null, 2, 3, 2, silu: false));
         yield return new Case("gates", new[] { (4, 3), (4, 3), (1, 3), (1, 3) }, (t, v) =>

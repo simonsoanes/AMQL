@@ -274,6 +274,10 @@ public static partial class Ops
     public static Var AttentionEx(Tape tape, Var q, Var k, Var v, AttentionShape s, Var? profile, int extent, Var? sinks)
     {
         var b = tape.Backend;
+        if (s.Queries > 0 && s.Queries != s.Seq)
+        {
+            throw new NotSupportedException("biased attention queries every row (AttentionShape.Queries is not supported here)");
+        }
         var o = tape.Output(b.Alloc(q.Rows, s.QDim), Any(q, k, v, profile, sinks));
         int probRows = s.Batch * s.QHeads * s.Seq;
         var probs = b.Alloc(probRows, s.Seq);

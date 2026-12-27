@@ -251,8 +251,12 @@ public static partial class Ops
     public static Var Attention(Tape tape, Var q, Var k, Var v, AttentionShape s)
     {
         var b = tape.Backend;
+        if (q.Rows != s.Batch * s.QueryRows || k.Rows != s.Batch * s.Seq || v.Rows != k.Rows)
+        {
+            throw new ArgumentException($"attention of {s.Batch} sequences of {s.Seq} rows ({s.QueryRows} queried) given {q.Rows} query rows and {k.Rows} key rows");
+        }
         var o = tape.Output(b.Alloc(q.Rows, s.QDim), Any(q, k, v));
-        int probRows = s.Batch * s.QHeads * s.Seq;
+        int probRows = s.Batch * s.QHeads * s.QueryRows;
         var probs = b.Alloc(probRows, s.Seq);
         Tensor? capped = s.Softcap > 0 ? b.Alloc(probRows, s.Seq) : null;
         b.AttentionForward(s, q.Value, k.Value, v.Value, o.Value, probs, capped);

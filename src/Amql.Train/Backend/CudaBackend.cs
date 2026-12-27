@@ -55,6 +55,14 @@ internal static class TrainNative
         IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch);
     [DllImport(Lib)] public static extern int amqt_attn_bwd_bf16(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
         IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch, IntPtr work);
+    [DllImport(Lib)] public static extern int amqt_attn_rect_fwd(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
+        int causal, int window, IntPtr q, IntPtr k, IntPtr v, IntPtr o, IntPtr probs, IntPtr capped);
+    [DllImport(Lib)] public static extern int amqt_attn_rect_fwd_bf16(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
+        int causal, int window, IntPtr q, IntPtr k, IntPtr v, IntPtr o, IntPtr probs, IntPtr capped, IntPtr work);
+    [DllImport(Lib)] public static extern int amqt_attn_rect_bwd(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
+        IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch);
+    [DllImport(Lib)] public static extern int amqt_attn_rect_bwd_bf16(int batch, int seq, int queries, int qHeads, int kvHeads, int headDim, float scale, float cap,
+        IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch, IntPtr work);
     [DllImport(Lib)] public static extern int amqt_conv_fwd(int batch, int seq, int ch, int kernel, IntPtr x, IntPtr w, IntPtr bias, int silu, IntPtr y, IntPtr pre);
     [DllImport(Lib)] public static extern int amqt_conv_bwd(int batch, int seq, int ch, int kernel, IntPtr x, IntPtr w, int silu, IntPtr pre,
         IntPtr dy, IntPtr dx, IntPtr dw, IntPtr db, IntPtr scratch);
@@ -593,6 +601,20 @@ public sealed partial class CudaBackend : IBackend
 
     public void AttentionForward(AttentionShape s, Tensor q, Tensor k, Tensor v, Tensor o, Tensor probs, Tensor? capped)
     {
+        if (s.Queries > 0 && s.Queries != s.Seq)
+        {
+            // Only the last rows of each sequence are queries (a block against its context).
+            if (Bf16)
+            {
+                using var w = AttentionWorkspace(s);
+                Check(TrainNative.amqt_attn_rect_fwd_bf16(s.Batch, s.Seq, s.Queries, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap, s.Causal ? 1 : 0,
+                    s.Window, q.Device, k.Device, v.Device, o.Device, probs.Device, P(capped), w.Device), "attention");
+                return;
+            }
+            Check(TrainNative.amqt_attn_rect_fwd(s.Batch, s.Seq, s.Queries, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap, s.Causal ? 1 : 0, s.Window,
+                q.Device, k.Device, v.Device, o.Device, probs.Device, P(capped)), "attention");
+            return;
+        }
         if (Bf16)
         {
             using var work = AttentionWorkspace(s);
@@ -607,7 +629,20 @@ public sealed partial class CudaBackend : IBackend
     public void AttentionBackward(AttentionShape s, Tensor q, Tensor k, Tensor v, Tensor probs, Tensor? capped, Tensor dOut,
         Tensor dq, Tensor dk, Tensor dv)
     {
-        using var scratch = Alloc(s.QHeads * s.Seq, s.Seq);
+        using var scratch = Alloc(s.QHeads * s.QueryRows, s.Seq);
+        if (s.Queries > 0 && s.Queries != s.Seq)
+        {
+            if (Bf16)
+            {
+                using var w = AttentionWorkspace(s);
+                Check(TrainNative.amqt_attn_rect_bwd_bf16(s.Batch, s.Seq, s.Queries, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap,
+                    q.Device, k.Device, v.Device, probs.Device, P(capped), dOut.Device, dq.Device, dk.Device, dv.Device, scratch.Device, w.Device), "attention backward");
+                return;
+            }
+            Check(TrainNative.amqt_attn_rect_bwd(s.Batch, s.Seq, s.Queries, s.QHeads, s.KvHeads, s.HeadDim, s.Scale, s.Softcap,
+                q.Device, k.Device, v.Device, probs.Device, P(capped), dOut.Device, dq.Device, dk.Device, dv.Device, scratch.Device), "attention backward");
+            return;
+        }
         if (Bf16)
         {
             using var work = AttentionWorkspace(s);

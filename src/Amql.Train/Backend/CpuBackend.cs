@@ -762,21 +762,21 @@ public sealed partial class CpuBackend : IBackend
         var os = H(o);
         var ps = H(probs);
         var cs = capped is null ? null : H(capped);
-        int t = s.Seq;
+        int t = s.Seq, tq = s.QueryRows, off = t - tq;
         int d = s.HeadDim;
         int group = s.QHeads / s.KvHeads;
-        For(s.Batch * s.QHeads * t, task =>
+        For(s.Batch * s.QHeads * tq, task =>
         {
-            int i = task % t;
-            int h = task / t % s.QHeads;
-            int b = task / t / s.QHeads;
+            int i = task % tq;
+            int h = task / tq % s.QHeads;
+            int b = task / tq / s.QHeads;
             int kvh = h / group;
-            long probRow = ((long)(b * s.QHeads + h) * t + i) * t;
-            var qRow = qs.AsSpan((int)(((long)b * t + i) * s.QDim + h * d), d);
+            long probRow = ((long)(b * s.QHeads + h) * tq + i) * t;
+            var qRow = qs.AsSpan((int)(((long)b * tq + i) * s.QDim + h * d), d);
             double max = double.NegativeInfinity;
             for (int j = 0; j < t; j++)
             {
-                if (Masked(s, i, j))
+                if (Masked(s, off + i, j))
                 {
                     ps[probRow + j] = float.NegativeInfinity;
                     continue;
@@ -799,7 +799,7 @@ public sealed partial class CpuBackend : IBackend
                 sum += e;
             }
             float invSum = sum > 0 ? (float)(1.0 / sum) : 0f;
-            var oRow = os.AsSpan((int)(((long)b * t + i) * s.QDim + h * d), d);
+            var oRow = os.AsSpan((int)(((long)b * tq + i) * s.QDim + h * d), d);
             oRow.Clear();
             for (int j = 0; j < t; j++)
             {
@@ -829,7 +829,7 @@ public sealed partial class CpuBackend : IBackend
         var dqs = H(dq);
         var dks = H(dk);
         var dvs = H(dv);
-        int t = s.Seq;
+        int t = s.Seq, tq = s.QueryRows;
         int d = s.HeadDim;
         int group = s.QHeads / s.KvHeads;
         // One task per (sequence, kv head): its keys and values collect from
@@ -841,10 +841,10 @@ public sealed partial class CpuBackend : IBackend
             var dS = new float[t];
             for (int h = kvh * group; h < (kvh + 1) * group; h++)
             {
-                for (int i = 0; i < t; i++)
+                for (int i = 0; i < tq; i++)
                 {
-                    long probRow = ((long)(b * s.QHeads + h) * t + i) * t;
-                    int qOff = (int)(((long)b * t + i) * s.QDim + h * d);
+                    long probRow = ((long)(b * s.QHeads + h) * tq + i) * t;
+                    int qOff = (int)(((long)b * tq + i) * s.QDim + h * d);
                     var doRow = dos.AsSpan(qOff, d);
                     double dot = 0;
                     for (int j = 0; j < t; j++)
