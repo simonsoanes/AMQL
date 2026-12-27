@@ -148,12 +148,32 @@ questions tried: 70 ms and 48 ms. Requests of about 750 tokens on one kept conne
 - The public Decision Index 0.4.1 agrees: KnowLine 56.0, d3-mini 50.0, tev1 33.7.
 - NVFP4 holds 3.1 GiB of weights against 7.8 and is not faster on this card with 16-bit inputs. With 4-bit inputs
   too (`AMQE_DENSE_W4A4=1 AMQE_DENSE_W4A4_FROM=64`) a 512-token pass took 16.7 ms against 26.7 for BF16, and accuracy
-  held within the noise (-0.6 and -1.0 points). The server does not use it for decisions. On a DGX Spark it is not
-  known: beside a busy language model both formats read about 2,460 tokens/s.
+  held within the noise (-0.6 and -1.0 points). The server does not use it for decisions. On a DGX Spark it
+  is no gain ([below](#on-a-dgx-spark)).
 - Tev1 with the `tev1` layout on 150 requests of each set: 318 ms a five-question request before the single
   read, 155 ms after, with the same accuracy. One question took 60 and 65 ms: there is nothing to share.
 - 200 questions asked together and alone: probabilities differ by 0.001 (median), 0.004 at most, and one
   answer changed.
+
+### On a DGX Spark
+
+KnowLine in BF16 on two nodes that also hold Qwen4 35B, otherwise quiet, 2026-12-27, medians of 12 requests:
+
+| | Before | After (9699015b) |
+|---|---:|---:|
+| 141 tokens | 68 ms | 59-66 ms |
+| 739 tokens | 171 ms | 133 ms |
+| 2,039 tokens | 398 ms | 345 ms |
+| Five questions, 739 tokens each | 294 ms | 198 ms |
+| 8 at once, 650 tokens each | 1,300 ms, 6.1/s | 920 ms, 8.5/s |
+| A Qwen4 reply during one stream of decisions | 5 tokens/s | 16 tokens/s |
+| The decisions beside it | 150 ms | 137 ms |
+
+A Qwen4 reply alone ran at 52-63 tokens/s. Most of the time left is the pass over the prompt, about 6,000 tokens/s.
+
+BF16 against NVFP4 with 4-bit inputs, both in one side server on an idle node, requests alternating (medians of 9):
+43 ms against 58 for BF16 at 138 tokens, equal at 437, then slower: 142 against 130 at 736 and 401 against 345 at
+2,036. BF16 stays.
 
 ## Fidelity to Ollama's tev1
 

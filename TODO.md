@@ -125,13 +125,10 @@ docs before clearing `obj/`).
 
 ## Serving
 
-- [ ] **Decision models: measured on the cluster.** Shared reads, kept buffers and going ahead of the language
-  models ([docs](docs/decision-models-tev1.md#requests-together)) are timed on an RTX 5090 only. Done when
-  KnowLine's times on a DGX Spark beside Qwen4 replies are in the docs. Not tried: a higher CUDA stream priority.
-- [ ] **Decision models: 4-bit inputs.** On an RTX 5090 they cut KnowLine's 512-token pass from 26.7 to 16.7 ms with
-  accuracy inside the noise ([docs](docs/decision-models-tev1.md#measured)), but only from 1,024 rows a pass by default
-  and not in the decision engine. To do: time BF16 against W4A4 on an idle DGX Spark, and if it wins, honour
-  `prompt_precision` there with a row threshold of its own (a process-wide one would change the language models).
+- [ ] **Decision models: faster passes on a DGX Spark.** Since 9699015b most of a decision's time there is the pass
+  itself ([docs](docs/decision-models-tev1.md#on-a-dgx-spark)): 700 tokens take 133 ms, 2,000 take 345. Chat replies
+  beside a non-stop decision stream run at 16 tokens/s, from 58 alone. Done when a profile says what the pass is bound
+  by, and whether a shared question prefix can be kept between requests. 4-bit inputs were timed and are not the way.
 - [ ] **Readout models: held to the original's answers.** d3-mini runs and scores well
   ([docs](docs/decision-models-tev1.md#measured)), but its own runtime has not been run on the same
   prompts and compared.
