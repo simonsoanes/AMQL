@@ -227,8 +227,9 @@ on the server changes.
 ### Sending a model
 
 **Send to remote servers…** (the arrow beside a model on the Server page, or the button on a remote server's
-page) copies a container folder to the stores of the servers you tick. The files are read once to work out
-each one's SHA-256, then sent to each server in turn in 64 MiB pieces, with its own progress and speed; each
+page) copies a container folder to the stores of the servers you tick. Each file's SHA-256 is worked out
+as it is first read and kept in the container (`file-hashes.json`), so sending it again, or an update of it, reads and
+sends only what changed. The files go to each server in turn in 64 MiB pieces, with its own progress and speed; each
 server checks every file against the hashes before the container appears in its store. A piece that fails is
 sent again from where the server says the file stopped, and a send that was stopped (the Stop button, the
 dialog closed, the network lost) carries on from there when sent again. The container's `kv-cache` folder

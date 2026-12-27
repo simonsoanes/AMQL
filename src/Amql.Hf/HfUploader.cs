@@ -132,13 +132,20 @@ public static class HfUploader
         }
 
         // 3. Each file's identity; LFS bytes the Hub lacks.
+        // A container keeps its files' hashes: only one that changed, or was never hashed, is read for its own.
+        string? record = File.Exists(System.IO.Path.Combine(dir, "index.json")) ? Amql.Vindex3.ContainerHashes.PathIn(System.IO.Path.GetFullPath(dir)) : null;
         var results = new List<HfUploadedFile>();
         var commit = new List<JsonObject>();
         foreach (var f in files)
         {
             bool isLfs = lfs.Contains(f.Path);
-            log?.Invoke($"hashing {f.Path} ({f.Size / 1e9:F2} GB)");
-            string sha256 = await Sha256Async(f.Full, cancel);
+            string? sha256 = record is null ? null : Amql.Vindex3.ContainerHashes.Load(record).Of(f.Path, f.Full)?.Sha256;
+            if (sha256 is null)
+            {
+                log?.Invoke($"hashing {f.Path} ({f.Size / 1e9:F2} GB)");
+                sha256 = record is null ? await Sha256Async(f.Full, cancel)
+                    : (await Amql.Vindex3.ContainerHashes.OfFileAsync(record, f.Path, f.Full, cancel)).Sha256;
+            }
             bool same = remote.TryGetValue(f.Path, out var there) &&
                 (isLfs ? there.Lfs == sha256 : there.Blob == GitBlobSha1(f.Full, f.Size));
             results.Add(new HfUploadedFile(f.Path, f.Size, sha256, isLfs, !same));

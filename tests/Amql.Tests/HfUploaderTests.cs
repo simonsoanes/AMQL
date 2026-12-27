@@ -159,10 +159,13 @@ public class HfUploaderTests
         Assert.Equal(["README.md"], second.Files.Where(f => f.Sent).Select(f => f.Path));
         Assert.DoesNotContain(hub.Calls, c => c.Contains("lfs/objects/batch") || c.StartsWith("PUT"));
 
-        // And with nothing changed, no commit at all.
+        // And with nothing changed, no commit at all, nor anything hashed: the container keeps its files' hashes.
         hub.Calls.Clear();
-        var third = await HfUploader.UploadAsync(dir.Path, options, handler: hub, endpoint: "https://hub.test");
+        var log = new List<string>();
+        var third = await HfUploader.UploadAsync(dir.Path, options, log.Add, handler: hub, endpoint: "https://hub.test");
         Assert.Null(third.CommitUrl);
+        Assert.DoesNotContain(log, l => l.StartsWith("hashing"));
+        Assert.True(File.Exists(Amql.Vindex3.ContainerHashes.PathIn(dir.Path)));
         Assert.DoesNotContain(hub.Calls, c => c.Contains("/commit/"));
     }
 }

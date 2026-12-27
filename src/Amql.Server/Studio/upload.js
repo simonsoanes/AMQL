@@ -2,6 +2,7 @@
 // store"), so a send that was broken off, by either, carries on from what arrived. It outlives the page that began it.
 import { sleep } from './lib.js';
 
+const HashFile = 'file-hashes.json';   // a container's record of its files' hashes (Amql.Vindex3.ContainerHashes)
 const Piece = 16 << 20, Retries = [1000, 3000, 10000, 30000];
 
 export const uploads = [];
@@ -11,11 +12,11 @@ addEventListener('beforeunload', e => { if (uploads.some(u => u.running)) e.prev
 
 export const nameProblem = n => /^[A-Za-z0-9_\-+][A-Za-z0-9._\-+]{0,127}$/.test(n) ? null : "Use one folder name of letters, digits, '.', '_', '-' and '+', not starting with '.'";
 
-/** Whether a file goes with its container (Amql.Vindex3.ContainerState.Travels): not saved prompt state, nor what
+/** Whether a file goes with its container (Amql.Vindex3.ContainerState.Travels): not saved prompt state or file hashes, nor what
  *  dynamic adapters recorded of requests and replies, nor half-written files. */
 export function travels(path) {
   const p = path.toLowerCase().split('/'), last = p[p.length - 1];
-  if (p[0] === 'kv-cache') return false;
+  if (p[0] === 'kv-cache' || (p.length === 1 && last.startsWith(HashFile))) return false;
   if (p[0] !== 'adapters' || p[1] !== 'models') return true;
   if (p.some(x => /\.(unpacked|partial)$/.test(x)) || /\.(tmp|zip)$/.test(last)) return false;
   return p.length < 5 || p[3] !== 'dynamic-adapters' || !(['candidates', 'rejected-runs', 'counts'].includes(p[4]) || last === 'prefix.json' || last.endsWith('.jsonl'));
@@ -50,18 +51,31 @@ export function send(server, name, chosen, replace, { update = false, dropAdapte
   const u = { server, name, update, total: files.reduce((a, f) => a + f.file.size, 0), done: 0, sent: 0, skipped: 0, began: performance.now(), phase: 'Starting', running: true, error: null, result: null, stop: () => stop.abort() };
   uploads.unshift(u);
   tell();
-  run(u, files, replace || update, stop.signal, update, dropAdapters).then(r => { u.result = r; u.phase = update ? 'Served' : 'In the store'; }, e => {
+  run(u, files, replace || update, stop.signal, update, dropAdapters, chosen).then(r => { u.result = r; u.phase = update ? 'Served' : 'In the store'; }, e => {
     u.error = e.name === 'AbortError' ? 'Stopped. Send the same folder again to carry on.'
       : e.code === 'update_failed' ? `${e.message.replace(/[.\s]*$/, '.')} The old version is still serving, and what was sent is kept: mend it and send the update again.` : e.message;
   }).finally(() => { u.running = false; tell(); });
   return u;
 }
 
-async function run(u, files, replace, signal, update, dropAdapters) {
+/** The hashes the container keeps of its files: path => {sha256, blocks} while the file has the size and time they were taken at. */
+async function keptHashes(chosen) {
+  let record;
+  try { record = JSON.parse(await chosen.find(f => f.path === HashFile).file.text()); } catch { return () => null; }
+  if (record?.format !== 'amql-file-hashes-v1' || record.block_bytes !== Piece) return () => null;
+  return (path, file) => {
+    const h = record.files?.[path];
+    return h && h.bytes === file.size && Math.abs(Date.parse(h.modified) - file.lastModified) <= 1 ? h : null;
+  };
+}
+
+async function run(u, files, replace, signal, update, dropAdapters, chosen) {
   const at = '/amql/containers/' + encodeURIComponent(u.name), { server } = u;
   const begun = await server.call('POST', at + '/upload', { files: files.map(f => ({ path: f.path, bytes: f.file.size })), replace, update: update || undefined }, { signal });
   const received = new Map(begun.files.map(f => [f.path, f.received ?? 0])), base = new Set(begun.files.filter(f => f.base).map(f => f.path));
-  const worker = hasher(), blocks = update ? hasher() : null;
+  u.compared = base.size > 0;
+  const kept = await keptHashes(chosen);
+  const worker = hasher(), blocks = base.size ? hasher() : null;
   const sums = [];
   try {
     for (const { path, file } of files) {
@@ -71,26 +85,32 @@ async function run(u, files, replace, signal, update, dropAdapters) {
       const seeded = base.has(path) ? await server.call('POST', `${at}/files/base?path=${encodeURIComponent(path)}`, undefined, { signal }) : null;
       const theirs = seeded?.seeded ? seeded.blocks : null, have = theirs ? 0 : Math.min(received.get(path) ?? 0, file.size);
       const piece = theirs ? seeded.block_bytes : Piece;
+      const known = kept(path, file), compared = theirs && known && seeded.block_bytes === Piece ? known.blocks : null;
       for (let offset = 0; offset < file.size || (offset === 0 && file.size === 0); offset += piece) {
         const part = file.slice(offset, offset + piece), end = offset + part.size;
+        if (known && (compared ? compared[offset / piece] === theirs[offset / piece] : !theirs && end <= have && file.size > 0)) {
+          u.skipped += part.size;   // the server has it and its hash is known: not read at all
+          u.done += part.size;
+          tell();
+          continue;
+        }
         const bytes = await part.arrayBuffer().catch(() => { throw new Error(`${path} could not be read`); });
         let put = null, same = false;
         if (theirs) {
-          const mine = await blocks.ask(bytes.slice(0), true);
-          same = mine === theirs[offset / piece];
+          same = !compared && await blocks.ask(bytes.slice(0), true) === theirs[offset / piece];
           if (!same) put = putPiece(server, `${at}/files?path=${encodeURIComponent(path)}&offset=${offset}&patch=1`, part, signal);
         } else if (!(end <= have && file.size > 0)) {
           // What arrived before is read again only for its hash.
           put = putPiece(server, `${at}/files?path=${encodeURIComponent(path)}&offset=${offset}`, part, signal);
         } else same = true;
-        await Promise.all([worker.ask(bytes), put]);
+        await Promise.all([known ? null : worker.ask(bytes), put]);
         signal.throwIfAborted();
         if (put) u.sent += part.size; else if (same) u.skipped += part.size;
         u.done += part.size;
         tell();
         if (file.size === 0) break;
       }
-      sums.push({ path, sha256: await worker.end() });
+      sums.push({ path, sha256: known ? known.sha256 : await worker.end() });
     }
   } finally { worker.stop(); blocks?.stop(); }
   u.phase = update ? 'Checking on the server, then serving it' : 'Checking on the server';

@@ -274,7 +274,7 @@ replies. An export to a Hugging Face checkpoint or GGUF has no adapters in it.
 | `GET /amql/containers` | | `{store, free_bytes, data: [{name, path, bytes, files, models, versions, kind}], incoming: [{name, bytes, received}]}`; `models` are the ids that serve each container; `versions: [{version, path, retained_until, models}]` its version folders, oldest first |
 | `POST /amql/containers/{name}/upload` | `{"files": [{"path", "bytes"}, …], "replace"?: false}` | begins an upload, or resumes the same one (the same manifest); answers each file's `received` bytes. 409 `container_exists` without `replace`; 507 `insufficient_storage` when the disk lacks the room left to send plus 1 GiB |
 | `PUT /amql/containers/{name}/files?path=&offset=` | the bytes | writes a piece of a file from `offset` (the file is cut there first, so a piece sent again replaces itself); 409 `upload_gap` past the file's end; answers `received` |
-| `POST /amql/containers/{name}/commit` | `{"files": [{"path", "sha256"}, …], "replace"?: false}` | checks each file's size and SHA-256 (reading every byte), then moves the folder into the store: 201 `{name, path, bytes, files}`. A file that differs is discarded (422 `upload_corrupt`) and the upload resumes without it |
+| `POST /amql/containers/{name}/commit` | `{"files": [{"path", "sha256"}, …], "replace"?: false}` | checks each file's size and SHA-256 (reading back what was sent or changed; an unchanged file's hash is kept, see below), then moves the folder into the store: 201 `{name, path, bytes, files}`. A file that differs is discarded (422 `upload_corrupt`) and the upload resumes without it |
 | `POST /amql/containers/{name}/files/base?path=` | | an update's file: seeded from the store's current copy, answers each block's SHA-256 (see below) |
 | `POST /amql/containers/{name}/fold` | `{"model", "adapters": [names], "as"?}` | writes the container with some of the model's adapters folded in (see *Folding adapters into the container*): staged as an update of `{name}`, or a new container `as` |
 | `POST /amql/containers/{name}/versions/{n}/retain` | `{"until": "<ISO 8601 time>"}` | keeps version `n` from being swept until then (see *Keeping an old version*) |
@@ -290,12 +290,23 @@ Replacing a container that a model serves is refused (409 `container_in_use`) un
 ### Updating a container in place, even while it is served
 
 An upload begun with `"update": true` (it implies `replace`) is a new version of the container the store holds
-under that name. Its answer marks each file the current container also has with `"base": true`; for each,
+under that name. Its answer marks each file the current container also has with `"base": true` (as does the answer to an
+upload with `"replace": true` when the store holds the container); for each,
 `POST /amql/containers/{name}/files/base?path=` copies the current file into the upload (cut or grown to the
 manifest's size) and answers `{seeded, bytes, block_bytes, blocks}`, the SHA-256 of each 16 MiB block. The sender
 compares those with its own blocks and sends only the ones that differ, as `PUT …/files?path=&offset=&patch=1`
 (written over the seeded copy, nothing cut). Files the current container lacks are sent whole as usual. All of
 this happens beside the served files: the models keep serving.
+
+**Unchanged files are not hashed again.** A container keeps its files' hashes in `file-hashes.json` in its folder: for
+each file its size, modified time, SHA-256 and the SHA-256 of each 16 MiB block. Both ends have one: the sender's is
+written as a file is first sent, the store's as it is committed. An update compares the two records, so a file that did not
+change is neither read by the sender, nor sent, nor hashed by either (the server still copies it into the new
+version). A file whose size or modified time differs from its entry has changed: it is hashed again and its entry
+replaced. Hashes that are missing (a container from before they were kept, or put in the store by hand) are taken the
+first time they are wanted, and kept. The commit reads back and hashes what was sent or changed; for a file taken over
+unchanged it trusts the record, so it does not notice a copy damaged on the disk since: delete `file-hashes.json` to have
+everything read again. The record describes the files on one disk and never travels with the container.
 
 The commit with `"update": true` checks every file's SHA-256 as any commit does. A container nothing serves is
 simply swapped. When models are served from it, the new files become a **new version folder** beside the served

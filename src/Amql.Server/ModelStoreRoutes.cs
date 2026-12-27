@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Vindex3;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
@@ -25,6 +25,10 @@ internal static partial class ModelStoreRoutes
 
     private const string ManifestFile = ".manifest.json";
 
+    /// <summary>In an upload's folder: the hashes of its files as the server knows them (<see cref="ContainerHashes"/>), taken
+    /// over from the store's container with an update's unchanged files. The commit makes it the container's record.</summary>
+    private const string IncomingHashes = ".file-hashes.json";
+
     /// <summary>Beside a file of an update seeded from the store's container: its blocks are the base's, not received.</summary>
     private const string SeededSuffix = ".amql-seeded";
 
@@ -32,7 +36,7 @@ internal static partial class ModelStoreRoutes
     public const string PreviousFolder = ".previous";
 
     /// <summary>The block an update is compared in: a block whose SHA-256 differs from the base's is sent.</summary>
-    public const int BaseBlock = 16 << 20;
+    public const int BaseBlock = ContainerHashes.BlockBytes;
 
     /// <summary>Room left on the store's disk beyond what an upload needs.</summary>
     private const long DiskMargin = 1L << 30;
@@ -141,7 +145,7 @@ internal static partial class ModelStoreRoutes
                 }
                 WriteManifest(dir, manifest);
                 var answer = UploadJson(name, dir, manifest);
-                if (update && Directory.Exists(final))
+                if (replace && File.Exists(Path.Combine(final, "index.json")))
                 {
                     // Each file the store's current container also has can be sent as the blocks that differ from it.
                     foreach (var f in answer["files"]!.AsArray().OfType<JsonObject>())
@@ -197,6 +201,7 @@ internal static partial class ModelStoreRoutes
             }
             await using (file)
             {
+                ContainerHashes.Store(Path.Combine(dir, IncomingHashes), entry.Path, null);   // what is written here changes the file
                 bool patch = ctx.Request.Query["patch"].FirstOrDefault() is "1" or "true";
                 if (patch)
                 {
@@ -256,7 +261,8 @@ internal static partial class ModelStoreRoutes
 
         // Seeds an update's file from the same file of the container the store holds now (copied, then cut or grown to
         // the manifest's size) and answers the SHA-256 of each block, so the sender sends only the blocks that differ.
-        // A file already seeded (its full size) is only hashed. Nothing is changed in the container being served.
+        // The hashes are the ones the container keeps of its files; one it lacks is taken and kept in it. Only a file an
+        // update broken off had begun to change is read for them. Nothing else changes in the container being served.
         app.MapPost("/amql/containers/{name}/files/base", async (HttpContext ctx, string name) =>
         {
             ManagementRoutes.Manager(ctx, settings);
@@ -269,6 +275,17 @@ internal static partial class ModelStoreRoutes
                         ?? throw new ApiException(400, $"'{relative}' is not in the upload's manifest", param: "path");
             string target = FileIn(dir, entry.Path);
             string source = FileIn(CurrentDir(store, name), entry.Path);
+            string incoming = Path.Combine(dir, IncomingHashes);
+            IResult Seeded(IEnumerable<string> blocks) => Results.Json(new JsonObject
+            {
+                ["path"] = relative, ["seeded"] = true, ["bytes"] = entry.Bytes, ["block_bytes"] = BaseBlock,
+                ["blocks"] = new JsonArray(blocks.Select(b => (JsonNode?)b).ToArray()),
+            }, Json);
+            if (new FileInfo(target) is { Exists: true } there && there.Length == entry.Bytes &&
+                ContainerHashes.Load(incoming).Of(relative, target) is { } arrived)
+            {
+                return Seeded(arrived.Blocks);   // here already, whole and unchanged since it was hashed
+            }
             bool seeded = File.Exists(target) && new FileInfo(target).Length == entry.Bytes && File.Exists(target + SeededSuffix);
             if (!seeded)
             {
@@ -276,6 +293,7 @@ internal static partial class ModelStoreRoutes
                 {
                     return Results.Json(new JsonObject { ["path"] = relative, ["seeded"] = false }, Json);
                 }
+                var held = await ContainerHashes.OfFileAsync(ContainerHashes.PathIn(CurrentDir(store, name)), relative, source, ctx.RequestAborted);
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 await using (var from = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20, useAsync: true))
                 await using (var to = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20, useAsync: true))
@@ -295,32 +313,22 @@ internal static partial class ModelStoreRoutes
                     to.SetLength(entry.Bytes);   // the rest of a file that grew is sent as differing blocks
                 }
                 File.WriteAllText(target + SeededSuffix, "");
-            }
-            var blocks = new JsonArray();
-            await using (var file = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20, useAsync: true))
-            {
-                var buffer = GC.AllocateUninitializedArray<byte>(BaseBlock);
-                while (true)
+                if (File.GetLastWriteTimeUtc(source) == held.Modified)   // else it was written while it was copied: the copy is read below
                 {
-                    int filled = 0, read;
-                    while (filled < BaseBlock && (read = await file.ReadAsync(buffer.AsMemory(filled, BaseBlock - filled), ctx.RequestAborted)) > 0)
+                    if (held.Bytes == entry.Bytes)
                     {
-                        filled += read;
+                        ContainerHashes.Store(incoming, relative, held with { Modified = File.GetLastWriteTimeUtc(target) });
+                        return Seeded(held.Blocks);
                     }
-                    if (filled == 0)
-                    {
-                        break;
-                    }
-                    blocks.Add(Convert.ToHexStringLower(SHA256.HashData(buffer.AsSpan(0, filled))));
+                    // Cut or grown: the whole blocks both sizes have are the container's; the rest ("") is sent.
+                    long whole = Math.Min(held.Bytes, entry.Bytes) / BaseBlock;
+                    return Seeded(Enumerable.Range(0, (int)((entry.Bytes + BaseBlock - 1) / BaseBlock)).Select(i => i < whole ? held.Blocks[i] : ""));
                 }
             }
-            return Results.Json(new JsonObject
-            {
-                ["path"] = relative, ["seeded"] = true, ["bytes"] = entry.Bytes, ["block_bytes"] = BaseBlock, ["blocks"] = blocks,
-            }, Json);
+            return Seeded((await ContainerHashes.TakeAsync(target, ctx.RequestAborted)).Blocks);
         });
 
-        // Check every file (size and SHA-256) and move the container into the store under its name.
+        // Check every file (its size, and the SHA-256 of what was sent or changed) and move the container into the store under its name.
         app.MapPost("/amql/containers/{name}/commit", async (HttpContext ctx, string name) =>
         {
             ManagementRoutes.Manager(ctx, settings);
@@ -364,6 +372,9 @@ internal static partial class ModelStoreRoutes
             {
                 string dir = IncomingDir(store, name);
                 var manifest = ReadManifest(dir) ?? throw NoUpload(name);
+                // What arrived is read back and hashed; a file taken over unchanged from the store's container has its hash.
+                string incoming = Path.Combine(dir, IncomingHashes);
+                var known = ContainerHashes.Load(incoming);
                 foreach (var entry in manifest)
                 {
                     long received = Received(dir, entry);
@@ -375,11 +386,26 @@ internal static partial class ModelStoreRoutes
                     {
                         throw new ApiException(400, $"'files' gives no sha256 for '{entry.Path}'", param: "files");
                     }
-                    string actual = await HashAsync(FileIn(dir, entry.Path), ctx.RequestAborted);
-                    if (actual != expected)
+                    string arrived = FileIn(dir, entry.Path);
+                    if (known.Of(entry.Path, arrived) is not { } actual)
+                    {
+                        known.Set(entry.Path, actual = await ContainerHashes.TakeAsync(arrived, ctx.RequestAborted));
+                        if (entry.Bytes >= BaseBlock)
+                        {
+                            known.Save(incoming);   // a commit broken off does not read a large file again
+                        }
+                    }
+                    if (actual.Sha256 != expected)
                     {
                         // The file is cut, so the next upload sends it whole again.
-                        File.Delete(FileIn(dir, entry.Path));
+                        File.Delete(arrived);
+                        known.Remove(entry.Path);
+                        known.Save(incoming);
+                        if (File.Exists(arrived + SeededSuffix))
+                        {
+                            // Its unchanged blocks came from the store's copy: that one's hashes are taken afresh too.
+                            ContainerHashes.Store(ContainerHashes.PathIn(CurrentDir(store, name)), entry.Path, null);
+                        }
                         throw new ApiException(422, $"'{entry.Path}' arrived damaged (its SHA-256 differs from the sender's); it has been discarded, send it again",
                             code: "upload_corrupt");
                     }
@@ -395,11 +421,17 @@ internal static partial class ModelStoreRoutes
                     File.Delete(marker);
                 }
                 File.Delete(Path.Combine(dir, ManifestFile));
+                File.Delete(incoming);
+                known.Save(ContainerHashes.PathIn(dir));   // the container's record from here on
                 if (Directory.Exists(current) && !File.Exists(Path.Combine(dir, Amql.Vindex3.ModelSettings.FileName)))
                 {
                     Amql.Vindex3.ModelSettings.Carry(current, dir);   // a new version without settings keeps those people chose
                 }
-                void KeepUpload() => File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
+                void KeepUpload()
+                {
+                    File.Move(ContainerHashes.PathIn(dir), incoming, overwrite: true);
+                    WriteManifest(dir, manifest);
+                }
                 var reloaded = new JsonArray();
                 var swapped = new JsonArray();
                 double? outageMs = null;
@@ -560,7 +592,7 @@ internal static partial class ModelStoreRoutes
     internal static bool ValidRelative(string path) =>
         path.Length is > 0 and < 1024 && !path.Contains('\\') && !path.Contains(':') && !path.StartsWith('/') &&
         path.Split('/').All(part => part.Length > 0 && part != "." && part != ".." && part.IndexOfAny(Path.GetInvalidFileNameChars()) < 0) &&
-        path != ManifestFile && !path.EndsWith(SeededSuffix, StringComparison.OrdinalIgnoreCase);
+        path != ManifestFile && path != IncomingHashes && !path.EndsWith(SeededSuffix, StringComparison.OrdinalIgnoreCase);
 
     private static string IncomingDir(string store, string name) => Path.Combine(store, IncomingFolder, name);
 
@@ -874,7 +906,8 @@ internal static partial class ModelStoreRoutes
     {
         long bytes = 0;
         int files = 0;
-        foreach (var f in new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories))
+        string record = ContainerHashes.PathIn(Path.GetFullPath(dir));
+        foreach (var f in new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories).Where(f => f.FullName != record))
         {
             bytes += f.Length;
             files++;
@@ -906,12 +939,6 @@ internal static partial class ModelStoreRoutes
             : took > TimeSpan.FromMilliseconds(500) ? Math.Max(block / 2, MinWriteBlock)
             : block;
         Volatile.Write(ref _writeBlock, next);
-    }
-
-    private static async Task<string> HashAsync(string path, CancellationToken cancel)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
-        return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancel));
     }
 
     // A folder just released by an engine may stay open for a moment (mapped views closing): tried a few times.

@@ -66,7 +66,7 @@ export default async function (root, { server, signal }) {
     const mine = uploads.filter(u => u.server === server);
     sending.replaceChildren(mine.length ? table(['Container', 'Progress', ''], mine.map(u => [h('b', null, u.name),
       u.error ? h('span', { class: 'bad wrap' }, u.error) : h('div', { class: 'wrap' }, meter(u.total ? 100 * u.done / u.total : 100, true), h('div', { class: 'muted small' }, u.phase + (u.running && u.sent ? ` · ${bytes(u.sent / ((performance.now() - u.began) / 1000))}/s` : '')),
-        u.skipped ? h('div', { class: 'muted small' }, `${bytes(u.skipped)} did not have to be sent${u.update ? ' (the same as the server\'s blocks)' : ' (it had arrived before)'}`) : null, u.result && u.update ? updateResult(u.result) : null),
+        u.skipped ? h('div', { class: 'muted small' }, `${bytes(u.skipped)} did not have to be sent${u.compared ? ' (the same as the server\'s blocks)' : ' (it had arrived before)'}`) : null, u.result && u.update ? updateResult(u.result) : null),
       u.running ? h('div', { class: 'row' }, h('button', { onclick: u.stop }, 'Stop')) : u.error ? '' : h('a', { href: '#models?add=' + encodeURIComponent(u.name) }, 'Add as a model…')]), '') : '');
   }
   changed.addEventListener('change', () => { showSending(); if (!uploads[0]?.running) refresh(); }, { signal });

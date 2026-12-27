@@ -135,6 +135,10 @@ public sealed class ContainerFoldRouteTests : IDisposable
 
         var (committed, answer) = await Post(s, "/amql/containers/base/commit", Commit(fold, "facts", "maths"));
         Assert.True(committed == HttpStatusCode.Created, answer.ToJsonString());
+        // The new version keeps the hashes the fold took of its files.
+        var hashes = Amql.Vindex3.ContainerHashes.Load(Amql.Vindex3.ContainerHashes.PathIn(Path.Combine(Store, "base@2")));
+        Assert.All(fold["files"]!.AsArray(), f => Assert.Equal((string?)f!["sha256"],
+            hashes.Of((string)f["path"]!, Path.Combine(Store, "base@2", (string)f["path"]!))?.Sha256));
         Assert.Equal(Path.Combine(Store, "base@2"), (string?)answer["path"]);
         Assert.Equal(["m"], answer["reloaded"]!.AsArray().Select(a => (string)a!));   // on the CPU a weight swap is refused
         Assert.True((bool?)answer["effective_weights_unchanged"], answer.ToJsonString());

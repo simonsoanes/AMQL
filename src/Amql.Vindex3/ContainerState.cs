@@ -8,6 +8,7 @@ namespace Amql.Vindex3;
 /// for every model served from it.) They go with the container when it is sent, backed up or published.</item>
 /// <item><c>kv-cache/</c>: paged-out prompt state. It never leaves the machine, and neither does the text of requests
 /// and replies that dynamic adapters may keep.</item>
+/// <item><c>file-hashes.json</c> (<see cref="ContainerHashes"/>): the hashes of the files on this disk. It stays here too.</item>
 /// </list>
 /// A container made from another (folded, pruned, quantised, …) has other weights, so it takes neither.
 /// </summary>
@@ -29,15 +30,15 @@ public static class ContainerState
     public static bool IsModel(string relative)
     {
         var parts = Parts(relative);
-        return !Same(parts[0], KvCacheFolder) && !IsAdded(parts);
+        return !IsLocal(parts) && !IsAdded(parts);
     }
 
     /// <summary>Whether a file of a container goes with it to another machine: the model and its adapters, but not
-    /// prompt state, nor what dynamic adapters recorded of requests and replies, nor half-written files.</summary>
+    /// prompt state or file hashes, nor what dynamic adapters recorded of requests and replies, nor half-written files.</summary>
     public static bool Travels(string relative)
     {
         var parts = Parts(relative);
-        if (Same(parts[0], KvCacheFolder))
+        if (IsLocal(parts))
         {
             return false;
         }
@@ -78,6 +79,10 @@ public static class ContainerState
     }
 
     private static bool IsAdded(string[] parts) => parts.Length > 2 && Same(parts[0], Adapters) && Same(parts[1], Models);
+
+    /// <summary>What describes this machine only: saved prompt state, and the record of file hashes (or one half-written).</summary>
+    private static bool IsLocal(string[] parts) => Same(parts[0], KvCacheFolder) ||
+        (parts.Length == 1 && parts[0].StartsWith(ContainerHashes.FileName, StringComparison.OrdinalIgnoreCase));
 
     private static string[] Parts(string relative) => relative.Replace('\\', '/').Split('/');
 

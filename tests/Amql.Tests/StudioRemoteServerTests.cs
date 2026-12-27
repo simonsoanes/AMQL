@@ -6,6 +6,7 @@ using Amql.Gui.Services;
 using Amql.Hf;
 using Amql.Inference;
 using Amql.Server;
+using Amql.Vindex3;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -134,7 +135,8 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
     {
         var expected = ContainerTransfer.Files(source).Select(f => f.Path).ToList();
         var actual = Directory.EnumerateFiles(received, "*", SearchOption.AllDirectories)
-            .Select(f => Path.GetRelativePath(received, f).Replace('\\', '/')).OrderBy(p => p, StringComparer.Ordinal).ToList();
+            .Select(f => Path.GetRelativePath(received, f).Replace('\\', '/')).Where(p => p != ContainerHashes.FileName)   // the store's own record of them
+            .OrderBy(p => p, StringComparer.Ordinal).ToList();
         Assert.Equal(expected, actual);
         foreach (var p in expected)
         {
@@ -360,6 +362,107 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
         Assert.Equal("new file", File.ReadAllText(Path.Combine(stored, "added.txt")));
         Assert.Empty(Directory.EnumerateFiles(stored, "*.amql-seeded", SearchOption.AllDirectories));
         Assert.False(Directory.Exists(Path.Combine(s.Store!, ModelStoreRoutes.PreviousFolder, "upd")));
+    }
+
+    /// <summary>Changes a byte but not the size or modified time: only a reader of the file could tell.</summary>
+    private static void ChangeUnseen(string file, int at)
+    {
+        var modified = File.GetLastWriteTimeUtc(file);
+        var bytes = File.ReadAllBytes(file);
+        bytes[at] ^= 0xff;
+        File.WriteAllBytes(file, bytes);
+        File.SetLastWriteTimeUtc(file, modified);
+    }
+
+    private static Task<TransferOutcome> Update(string dir, string name, ServerClient client, bool update = true) =>
+        ContainerTransfer.SendAsync(ContainerTransfer.Files(dir), new TransferHashes(), name, new TransferTarget("test", client),
+            replace: true, null, CancellationToken.None, update);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]   // Replace, of a container nothing serves
+    public async Task Files_that_did_not_change_are_neither_sent_nor_hashed_again(bool update)
+    {
+        await using var s = await Start();
+        string dir = MakeContainer("kept"), stored = Path.Combine(s.Store!, "kept"), weights = Path.Combine("tensors", "weights.bin");
+        Assert.True((await Send(dir, "kept", s.Client())).Ok);
+        // The first send left the hashes at both ends, and they agree.
+        var here = ContainerHashes.Load(ContainerHashes.PathIn(dir)).Of("tensors/weights.bin", Path.Combine(dir, weights));
+        var there = ContainerHashes.Load(ContainerHashes.PathIn(stored)).Of("tensors/weights.bin", Path.Combine(stored, weights));
+        Assert.NotNull(here);
+        Assert.Equal(here.Sha256, there?.Sha256);
+
+        // Reading either copy again would find it differs: no one does, so the update has nothing of it to send.
+        ChangeUnseen(Path.Combine(dir, weights), 10);
+        ChangeUnseen(Path.Combine(stored, weights), 20);
+        var theirs = File.ReadAllBytes(Path.Combine(stored, weights));
+        File.WriteAllText(Path.Combine(dir, "index.json"), """{"format":"test","changed":true}""");
+        var outcome = await Update(dir, "kept", s.Client(), update);
+        Assert.True(outcome.Ok, outcome.Message);
+        Assert.Contains("(0.0 MiB of changed blocks sent)", outcome.Message);
+        Assert.Equal(theirs, File.ReadAllBytes(Path.Combine(outcome.Stored!.Path, weights)));
+        Assert.Equal(File.ReadAllText(Path.Combine(dir, "index.json")), File.ReadAllText(Path.Combine(outcome.Stored.Path, "index.json")));
+
+        // Both ends recorded the replaced file's new hash, and kept the other's.
+        var after = ContainerHashes.Load(ContainerHashes.PathIn(outcome.Stored.Path));
+        string index = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(Path.Combine(dir, "index.json"))));
+        Assert.Equal(index, after.Of("index.json", Path.Combine(outcome.Stored.Path, "index.json"))?.Sha256);
+        Assert.Equal(index, ContainerHashes.Load(ContainerHashes.PathIn(dir)).Of("index.json", Path.Combine(dir, "index.json"))?.Sha256);
+        Assert.Equal(here.Sha256, after.Of("tensors/weights.bin", Path.Combine(outcome.Stored.Path, weights))?.Sha256);
+        Assert.Equal(3, Assert.Single((await s.Client().GetStoreAsync()).Value!.Containers).Files);   // the record is not one of its files
+    }
+
+    [Fact]
+    public async Task Missing_hashes_are_taken_and_kept()
+    {
+        await using var s = await Start();
+        string dir = MakeContainer("old"), stored = Path.Combine(s.Store!, "old"), weights = Path.Combine("tensors", "weights.bin");
+        Assert.True((await Send(dir, "old", s.Client())).Ok);
+        File.Delete(ContainerHashes.PathIn(dir));       // a container from before hashes were kept, at both ends
+        File.Delete(ContainerHashes.PathIn(stored));
+        var outcome = await Update(dir, "old", s.Client());
+        Assert.True(outcome.Ok, outcome.Message);
+        Assert.Contains("(0.0 MiB of changed blocks sent)", outcome.Message);
+        AssertSameFiles(dir, outcome.Stored!.Path);
+        Assert.NotNull(ContainerHashes.Load(ContainerHashes.PathIn(dir)).Of("tensors/weights.bin", Path.Combine(dir, weights)));
+        Assert.NotNull(ContainerHashes.Load(ContainerHashes.PathIn(outcome.Stored.Path)).Of("tensors/weights.bin", Path.Combine(outcome.Stored.Path, weights)));
+    }
+
+    [Fact]
+    public async Task A_kept_hash_that_is_wrong_is_taken_again_when_the_server_refuses_the_file()
+    {
+        await using var s = await Start();
+        string dir = MakeContainer("wrong");
+        Assert.True((await Send(dir, "first", s.Client())).Ok);
+        ChangeUnseen(Path.Combine(dir, "tensors", "weights.bin"), 10);   // the hash kept here is now of other bytes
+        var outcome = await Send(dir, "second", s.Client());
+        Assert.True(outcome.Ok, outcome.Message);
+        AssertSameFiles(dir, outcome.Stored!.Path);
+    }
+
+    [Fact]
+    public async Task An_update_broken_off_part_way_carries_on()
+    {
+        await using var s = await Start();
+        var client = s.Client();
+        int block = ModelStoreRoutes.BaseBlock;
+        string dir = MakeContainer("part", bigBytes: 2 * block + 1000), weights = Path.Combine(dir, "tensors", "weights.bin");
+        Assert.True((await Send(dir, "part", client)).Ok);
+        var bytes = File.ReadAllBytes(weights);
+        bytes[5] ^= 0xff;
+        bytes[block + 5] ^= 0xff;
+        File.WriteAllBytes(weights, bytes);
+
+        // The first changed block arrives, then the connection "drops".
+        var files = ContainerTransfer.Files(dir);
+        Assert.True((await client.BeginUploadAsync("part", files.Select(f => (f.Path, f.Bytes)), true, update: true)).Ok);
+        Assert.True((await client.SeedFileAsync("part", "tensors/weights.bin")).Value!.Seeded);
+        Assert.True((await client.PutPieceAsync("part", "tensors/weights.bin", 0, new MemoryStream(bytes, 0, block), block, patch: true)).Ok);
+
+        var outcome = await Update(dir, "part", client);
+        Assert.True(outcome.Ok, outcome.Message);
+        Assert.Contains($"({block / 1048576.0:0.0} MiB of changed blocks sent)", outcome.Message);   // only the other one
+        AssertSameFiles(dir, outcome.Stored!.Path);
     }
 
     private static async Task<HttpStatusCode> Chat(Server s, string model)

@@ -192,12 +192,21 @@ internal static partial class ModelStoreRoutes
             }
             var files = new JsonArray();
             var manifest = new List<ManifestEntry>();
+            // A file copied unchanged from a version of the container has the size and modified time that version's record
+            // gives it, and so its hashes; only what was written is read back.
+            var sources = Versions(store, name).Select(v => Amql.Vindex3.ContainerHashes.Load(Amql.Vindex3.ContainerHashes.PathIn(v.Dir))).ToList();
+            string record = staged ? Path.Combine(target, IncomingHashes) : Amql.Vindex3.ContainerHashes.PathIn(target);
+            var hashes = Amql.Vindex3.ContainerHashes.Load(record);
             foreach (var (relative, path) in ContainerFiles(target).OrderBy(f => f.Key, StringComparer.Ordinal))
             {
                 long bytes = new FileInfo(path).Length;
                 manifest.Add(new ManifestEntry(relative, bytes));
-                files.Add(new JsonObject { ["path"] = relative, ["bytes"] = bytes, ["sha256"] = await HashAsync(path, cancel) });
+                var h = sources.Select(s => s.Of(relative, path)).FirstOrDefault(x => x is not null)
+                        ?? await Amql.Vindex3.ContainerHashes.TakeAsync(path, cancel);
+                hashes.Set(relative, h);
+                files.Add(new JsonObject { ["path"] = relative, ["bytes"] = bytes, ["sha256"] = h.Sha256 });
             }
+            hashes.Save(record);
             if (staged)
             {
                 WriteManifest(target, manifest);
