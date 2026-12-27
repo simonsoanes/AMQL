@@ -21,7 +21,7 @@
             </StackPanel>
             <StackPanel>
                 <TextBlock Text="Playground" Style="{StaticResource PageTitle}"/>
-                <TextBlock Style="{StaticResource PageSubtitle}" Text="Talk to a chat model on the running server, or send any request to its API."/>
+                <TextBlock Style="{StaticResource PageSubtitle}" Text="Talk to a chat model, classify text, ask a decision model, or send any request to the running server's API."/>
             </StackPanel>
         </DockPanel>
 
@@ -173,6 +173,71 @@
                     </StackPanel>
                 </Grid>
             </TabItem>
+            <TabItem Header="Classify">
+                <Grid Margin="0,10,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Text" Margin="0,0,0,4"/>
+                        <TextBox x:Name="ClassifyTextBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="90" MaxHeight="260"
+                                 VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" Text="The service was excellent."
+                                 ToolTip="The text to classify; with a hypothesis below, the premise of a pair"/>
+                        <TextBlock Text="Hypothesis (for pair models; leave empty for one text)" Margin="0,10,0,4"/>
+                        <TextBox x:Name="ClassifyHypothesisBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="40" MaxHeight="160"
+                                 VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <Button Click="OnClassify" Style="{DynamicResource AccentButtonStyle}" Padding="14,6"
+                                    ToolTip="Classify with the selected model, or the first classifier on the server">
+                                <TextBlock Text="Classify"/>
+                            </Button>
+                            <TextBlock x:Name="ClassifyStatsText" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="16,0,0,0"/>
+                        </StackPanel>
+                        <StackPanel x:Name="ClassifyResults" Margin="0,16,0,0"/>
+                    </StackPanel>
+                    <DockPanel Grid.Column="2">
+                        <TextBlock DockPanel.Dock="Top" Text="Response" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                        <TextBox x:Name="ClassifyResponseBox" Style="{StaticResource OutputBox}"/>
+                    </DockPanel>
+                </Grid>
+            </TabItem>
+
+            <TabItem Header="Decide">
+                <Grid Margin="0,10,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <DockPanel Grid.Column="0">
+                        <TextBlock DockPanel.Dock="Top" Text="State (text, or a JSON object or array)" Margin="0,0,0,4"/>
+                        <TextBox DockPanel.Dock="Top" x:Name="DecideStateBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="70" MaxHeight="200"
+                                 VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto"
+                                 Text="The customer asked for a refund after 40 days. Policy: refunds within 30 days."/>
+                        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,10,0,0">
+                            <Button Click="OnDecide" Style="{DynamicResource AccentButtonStyle}" Padding="14,6"
+                                    ToolTip="Ask the selected decision model, or the first one on the server">
+                                <TextBlock Text="Decide"/>
+                            </Button>
+                            <Button Click="OnDecideExample" Margin="8,0,0,0" Padding="14,6" Content="Example questions"
+                                    ToolTip="Put back a choice, a score and a yes/no question"/>
+                            <TextBlock x:Name="DecideStatsText" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="16,0,0,0"/>
+                        </StackPanel>
+                        <TextBlock DockPanel.Dock="Top" Margin="0,10,0,4"
+                                   Text="Questions (JSON: each has a type choice, score or noul, instructions and, for choice and score, criteria)"/>
+                        <TextBox x:Name="DecideQuestionsBox" AcceptsReturn="True" AcceptsTab="True" FontFamily="{StaticResource MonoFont}" FontSize="12"
+                                 VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
+                    </DockPanel>
+                    <DockPanel Grid.Column="2">
+                        <TextBlock DockPanel.Dock="Top" Text="Answers" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                        <StackPanel DockPanel.Dock="Top" x:Name="DecideResults" Margin="0,0,0,10"/>
+                        <TextBox x:Name="DecideResponseBox" Style="{StaticResource OutputBox}"/>
+                    </DockPanel>
+                </Grid>
+            </TabItem>
+
             <TabItem Header="Images">
                 <DockPanel Margin="12">
                     <TextBox DockPanel.Dock="Top" x:Name="ImagePrompt" MinHeight="72" TextWrapping="Wrap"
