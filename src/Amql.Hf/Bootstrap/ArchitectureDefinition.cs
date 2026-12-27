@@ -111,6 +111,9 @@ public sealed class ArchitectureDefinition
         ["attention_scale"] = null,
         ["value_norm"] = new[] { "rms" },
         ["router_input_norm"] = new[] { "rms" },
+        ["final_norm_weight_offset"] = null,
+        ["embedding_norm"] = new[] { "rms" },
+        ["qk_norm"] = new[] { "rms" },
     };
 
     private static readonly Regex Name = new(@"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}$", RegexOptions.Compiled);

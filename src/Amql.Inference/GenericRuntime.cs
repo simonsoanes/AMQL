@@ -106,6 +106,10 @@ public sealed partial class GenericRuntime
         {
             return RunHyperLayer(x, layer, layerPlan, queryPositions, kvPositions, appendKv, positionStreams);
         }
+        if (layerPlan.StreamResidual is not null)
+        {
+            return RunStreamLayer(x, layer, layerPlan, queryPositions, kvPositions, appendKv, positionStreams);
+        }
 
         // An n-gram embedding added to a plain residual joins it before the layer reads it.
         if (layerPlan.Ngram is { } ngram)
@@ -233,7 +237,12 @@ public sealed partial class GenericRuntime
         FfnInputCapture?.Invoke(layer, hf);
         Tensor2D ffnOut;
         long t = TraceStart;
-        if (ffn.Dense is { } dense)
+        if (ffn.Dense is { Activation: Activation.ClampedReluSquared } clamped)
+        {
+            ffnOut = RunClampedDense(hf, clamped);
+            Report(layer, "ffn_dense", clamped.Down, ffnOut, t);
+        }
+        else if (ffn.Dense is { } dense)
         {
             var gate = dense.Gate is null
                 ? null
@@ -395,6 +404,13 @@ public sealed partial class GenericRuntime
             SelectSparseKeys(h, layer, indexer, queryPositions, kvPositions, appendKv, kvSeq, positionStreams) is { } selection)
         {
             output = SparseAttention(q, kBuffer, kWidth, vBuffer, vWidth, attn, selection, queryPositions);
+            goto attentionDone;
+        }
+        // Token top-k attention: the same, with the keys chosen one token at a time.
+        if (attn.TokenIndexer is { } tokenIndexer &&
+            SelectTokenKeys(h, layer, tokenIndexer, queryPositions, kvPositions, appendKv, kvSeq) is { } tokenSelection)
+        {
+            output = SparseAttention(q, kBuffer, kWidth, vBuffer, vWidth, attn, tokenSelection, queryPositions);
             goto attentionDone;
         }
         // GPU attention path — fused QK^T + causal softmax + PV on device.
@@ -642,6 +658,7 @@ public sealed partial class GenericRuntime
         _convStates.Clear();
         ResetHyperConnectionState();
         ResetSparseAttentionState();
+        ResetTokenIndexerState();
         ResetVisitState();
         SessionPosition = 0;
         if (_patches.Count > 0)
@@ -670,6 +687,10 @@ public sealed partial class GenericRuntime
 
     private Tensor2D RunLinearAttention(Tensor2D h, int layer, LinearAttentionOp op)
     {
+        if (op.DeltaSteps > 1 || op.GateBeforeNorm)
+        {
+            return RunDeltaStepsAttention(h, layer, op);
+        }
         int t = h.Rows;
         var state = StateFor(layer, op);
 
@@ -1309,6 +1330,11 @@ public sealed partial class GenericRuntime
         {
             // A gated residual: the streams are read into one hidden state, not normalised in place.
             return HyperRead(hidden, mixer).Read;
+        }
+        if (_plan.FinalRead is { } finalRead)
+        {
+            // A stream residual: the streams are read into one hidden state under the final norm.
+            return StreamRead(hidden, finalRead);
         }
         if (_plan.RunsByVisit)
         {

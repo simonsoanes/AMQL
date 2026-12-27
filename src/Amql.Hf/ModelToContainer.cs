@@ -34,6 +34,9 @@ public static class ModelToContainer
         string configPath = Path.Combine(modelDir, "config.json");
         if (ImagePipelineImport.Matches(modelDir))
             return ImagePipelineImport.Encode(modelDir, containerOut, modelName, options);
+        // A checkpoint described by params.json instead of config.json has an import of its own.
+        if (MistralParamsImport.Matches(modelDir))
+            return MistralParamsImport.Encode(modelDir, containerOut, modelName, options);
         // A config the generic reader does not judge has its own adapter, which
         // reads its keys and describes its stack with the generic surfaces.
         bool adapted = ConfigAdapters.Reads(configPath);

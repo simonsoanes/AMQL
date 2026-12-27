@@ -142,6 +142,7 @@ public sealed partial class GpuEngine
     /// zero, from the device tokens read back first.</summary>
     private void EmbedRows(IntPtr deviceTokens, IntPtr hostTokens, int rows, IntPtr output, string what)
     {
+        NoEmbedNorm("a drafter's lookup");   // GpuEngine.EmbedNorm.cs
         if (_embed is not null)
         {
             Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, deviceTokens, rows, _hidden,

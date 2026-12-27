@@ -149,6 +149,21 @@ public sealed record TextArchitectureFacts(
     /// <summary>SmolLM3's <c>no_rope_layers</c>: per layer, 1 rotates and 0 is NoPE.</summary>
     public IReadOnlyList<int>? NoRopeLayers { get; init; }
 
+    /// <summary><c>layer_rope_theta</c>: each layer's own rotary base; 0 is a layer
+    /// with no position encoding.</summary>
+    public IReadOnlyList<double>? LayerRopeTheta { get; init; }
+
+    /// <summary><c>post_norm_eps</c>: the epsilon of the norms on a sub-block's output,
+    /// when it is not the input norms'.</summary>
+    public double? PostNormEps { get; init; }
+
+    /// <summary><c>qk_scale_factor</c>: what the (normalised) queries are multiplied by,
+    /// on top of the score scale.</summary>
+    public double? QkScaleFactor { get; init; }
+
+    /// <summary><c>output_multiplier</c>: the logits are multiplied by it (before any softcap).</summary>
+    public double? OutputMultiplier { get; init; }
+
     /// <summary>The config key the norm epsilon was read from. <c>layer_norm_eps</c>
     /// / <c>layer_norm_epsilon</c> name a LayerNorm; <c>rms_norm_eps</c> an RMSNorm.</summary>
     public string? NormEpsKey { get; init; }
@@ -472,6 +487,13 @@ public static class ModelConfig
                 NoRopeLayers = text.TryGetProperty("no_rope_layers", out var nrl) && nrl.ValueKind == JsonValueKind.Array
                     ? nrl.EnumerateArray().Select(e => e.GetInt32()).ToList()
                     : null,
+                LayerRopeTheta = text.TryGetProperty("layer_rope_theta", out var lrt) && lrt.ValueKind == JsonValueKind.Array &&
+                                 lrt.EnumerateArray().All(e => e.ValueKind == JsonValueKind.Number)
+                    ? lrt.EnumerateArray().Select(e => e.GetDouble()).ToList()
+                    : null,
+                PostNormEps = NumberOrNull(text, "post_norm_eps"),
+                QkScaleFactor = OptionalDouble(text, "qk_scale_factor"),
+                OutputMultiplier = OptionalDouble(text, "output_multiplier"),
                 NormEpsKey = normEpsKey,
                 SourceConfig = sourceRoot.Clone(),
             };

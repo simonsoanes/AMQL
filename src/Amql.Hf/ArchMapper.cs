@@ -64,6 +64,8 @@ public static partial class ArchMapper
             ? architecture.ToConventions()
             : FamilyConventions.For(facts.ModelType);
         var (stackTensors, fused) = BindLayers(inventory, prefix, facts);
+        // A gate with a projection of its own, stored as the gate the query projection holds.
+        bool foldedGate = FoldElementGates(inventory, prefix, facts, stackTensors);
         LayerRoleMap roles;
         try
         {
@@ -132,7 +134,7 @@ public static partial class ArchMapper
             anySliding |= sliding;
             HeadGeometry geometry = linear && facts.LinearAttention is { } lin
                 ? new HeadGeometry { HeadDim = lin.KeyHeadDim, NumKvHeads = lin.KeyHeads }
-                : SoftmaxGeometry(facts, roles, shapes, l, qwen4 is not null);
+                : SoftmaxGeometry(facts, roles, shapes, l, qwen4 is not null || foldedGate);
             bool sharedKv = !linear && SharesKvProjection(facts, roles, shapes, l);
             policies.Add(new AttentionLayerPolicy
             {
@@ -189,6 +191,20 @@ public static partial class ArchMapper
             Eps = facts.RmsNormEps,
             WeightOffset = conventions.NormWeightOffset,
         };
+        // The output norms' own epsilon, and the final norm's own affine, where the
+        // checkpoint or its conventions state one; otherwise every site shares the spec.
+        bool ownPostEps = facts.PostNormEps is { } pe && pe != facts.RmsNormEps;
+        var postSpec = ownPostEps
+            ? new NormSpec { Kind = normSpec.Kind, Eps = facts.PostNormEps!.Value, WeightOffset = normSpec.WeightOffset }
+            : normSpec;
+        var finalSpec = conventions.FinalNormWeightOffset is { } finalOffset && finalOffset != normSpec.WeightOffset
+            ? new NormSpec { Kind = normSpec.Kind, Eps = normSpec.Eps, WeightOffset = finalOffset }
+            : normSpec;
+        var provenance = new Dictionary<string, string>(conventions.Provenance, StringComparer.Ordinal);
+        if (foldedGate)
+        {
+            provenance[FoldedOutputGate] = $"'{GateStem}' stored in '{QueryStem}', each head's query rows then its gate rows";
+        }
         bool sandwich = roles.Name(TensorRoles.AttnOut) is not null || roles.Name(TensorRoles.FfnOut) is not null;
         var surface = new ExecutionSurface
         {
@@ -201,11 +217,13 @@ public static partial class ArchMapper
                 // Granite replaces the usual 1/sqrt(head_dim) with an explicit
                 // attention_multiplier; Gemma scales by query_pre_attn_scalar;
                 // everything else gets the standard scale.
-                ScoreScale = facts.AttentionMultiplier
+                ScoreScale = (facts.AttentionMultiplier
                              ?? (facts.QueryPreAttnScalar is { } qpas
                                  ? 1.0 / Math.Sqrt(qpas)
-                                 : conventions.AttentionScale ?? 1.0 / Math.Sqrt(facts.HeadDim)),
-                ParameterFreeQkNorm = new ParameterFreeQkNorm { V = conventions.ValueRmsNorm },
+                                 : conventions.AttentionScale ?? 1.0 / Math.Sqrt(facts.HeadDim)))
+                             // A factor on the queries is a factor on every score.
+                             * (facts.QkScaleFactor ?? 1.0),
+                ParameterFreeQkNorm = new ParameterFreeQkNorm { Q = conventions.QkRmsNorm, K = conventions.QkRmsNorm, V = conventions.ValueRmsNorm },
                 LogitSoftcapping = facts.AttnLogitSoftcapping is { } attnCap ? (float)attnCap : null,
                 QkNormScope = QkNormScope.PerHead,
                 QkNormWeightOffset = conventions.NormWeightOffset,
@@ -213,9 +231,9 @@ public static partial class ArchMapper
                 // LFM3 gates each head's output by sigmoid(gate_proj·x), one
                 // scalar per head — a different operator from Qwen3.5's
                 // elementwise gate folded into q_proj.
-                OutputGate = facts.AttentionOutputGate || qwen4 is not null
+                OutputGate = facts.AttentionOutputGate || qwen4 is not null || foldedGate
                     ? JsonSerializer.SerializeToElement(new { attn_output_gate = true }, ViJson.Options)
-                    : HasPerHeadGate(inventory)
+                    : HasPerHeadGate(inventory, facts)
                         ? JsonSerializer.SerializeToElement(new { per_head_gate = true }, ViJson.Options)
                         : null,
                 Bidirectional = diffusion is not null,
@@ -241,14 +259,18 @@ public static partial class ArchMapper
             Norm = new NormSurface
             {
                 Pre = normSpec,
-                Post = normSpec,
-                FinalNorm = normSpec,
+                Post = postSpec,
+                PreFfn = ownPostEps ? normSpec : null,
+                FinalNorm = finalSpec,
                 Placement = sandwich ? NormPlacement.Sandwich : NormPlacement.PreOnly,
             },
             Head = new HeadSurface
             {
                 VocabSize = facts.VocabSize,
                 HeadReusesEmbedding = tied,
+                EmbeddingNorm = conventions.EmbeddingRmsNorm
+                    ? new EmbeddingNorm { Kind = NormType.RmsNorm, Eps = facts.RmsNormEps }
+                    : null,
                 // Granite's embedding_multiplier scales every looked-up row;
                 // Gemma's convention is sqrt(hidden_size).
                 EmbedScale = facts.EmbeddingMultiplier
@@ -257,7 +279,7 @@ public static partial class ArchMapper
                 // multiplies them by logit_scale; the head op multiplies.
                 OutputMultiplier = facts.LogitsScaling is { } scaling && scaling != 0.0
                     ? 1.0 / scaling
-                    : facts.LogitScale,
+                    : facts.LogitScale ?? facts.OutputMultiplier,
                 FinalLogitSoftcapping = facts.FinalLogitSoftcapping is { } finalCap ? (float)finalCap : null,
             },
             // Granite multiplies each branch by residual_multiplier at BOTH
@@ -309,7 +331,7 @@ public static partial class ArchMapper
             Diffusion = diffusion,
             Roles = roles,
             ParallelResidual = parallel,
-            Provenance = conventions.Provenance.Count > 0 ? conventions.Provenance : null,
+            Provenance = provenance.Count > 0 ? provenance : null,
         };
 
         // ── canonical encoding: judged from the stored dtype, never
@@ -569,6 +591,21 @@ public static partial class ArchMapper
         {
             reps.Add(Rep("vision.projector", encoding, BindUnder(inventory, ProjectorPrefix(inventory) + ".")));
         }
+        if (options.IncludeVision && !objects.Any(o => o.Id == "vision.projector") && BindAdapterModules(inventory) is { } adapterModules)
+        {
+            objects.Add(new LogicalObject
+            {
+                Id = "vision.projector",
+                Component = "vision",
+                Kind = ObjectKind.FeatureProjector,
+                SourceBindings = new List<SourceBinding>
+                {
+                    new() { Artifact = "model", TensorPrefix = "model", Tensors = adapterModules.Count, Bytes = adapterModules.Sum(t => t.SourceLength) },
+                },
+                Representations = new List<Representation> { new() { Encoding = encoding, Fidelity = Fidelity.Canonical } },
+            });
+            reps.Add(Rep("vision.projector", encoding, adapterModules));
+        }
         AudioTowerImport.Add(facts, inventory, prefix, encoding, options.Preprocessor, objects, components, reps,
             stem => BindUnder(inventory, stem));
 
@@ -643,8 +680,9 @@ public static partial class ArchMapper
 
     /// <summary>Whether the attention layers carry LFM3's per-head output
     /// gate (<c>self_attn.gate_proj</c>, [heads, hidden]).</summary>
-    private static bool HasPerHeadGate(HfInventory inventory) =>
-        inventory.TensorNames.Any(n => n.EndsWith(".self_attn.gate_proj.weight", StringComparison.Ordinal));
+    private static bool HasPerHeadGate(HfInventory inventory, TextArchitectureFacts facts) =>
+        inventory.TensorNames.Any(n => n.EndsWith(".self_attn.gate_proj.weight", StringComparison.Ordinal) &&
+                                       inventory.Get(n).Shape is { Length: 2 } shape && shape[0] == facts.NumQueryHeads);
 
     /// <summary>A softmax layer's heads, read from its own projections (a stack's
     /// full and sliding layers may differ: Gemma 4's do); the config's where the
@@ -702,6 +740,21 @@ public static partial class ArchMapper
         if (facts.NoRopeLayers is { } noRope && layer < noRope.Count && noRope[layer] == 0)
         {
             return PositionPolicy.None;
+        }
+        if (facts.LayerRopeTheta is { } thetas && layer < thetas.Count)
+        {
+            // A base per layer: 0 is a layer without position encoding, the stack's
+            // own base its policy; any other base is that policy at this base.
+            if (thetas[layer] == 0)
+            {
+                return PositionPolicy.None;
+            }
+            return stackWide switch
+            {
+                PositionRope { Scaling: null, Mrope: null } plain when plain.Theta != thetas[layer] => new PositionRope { Theta = thetas[layer] },
+                PositionRope { Scaling: null, Mrope: null } => stackWide,
+                _ => new PositionUnresolved { Kind = "layer_rope_theta over a scaled or partial rotary", Payload = facts.RopeParameters.Clone() },
+            };
         }
         var rope = facts.RopeParameters;
         if (rope.ValueKind == JsonValueKind.Object && rope.TryGetProperty(layerType, out var block) &&

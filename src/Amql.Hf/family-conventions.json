@@ -14,6 +14,9 @@
     "  attention_scale     the factor on q·k when the config states none (the default is 1/sqrt(head_dim)).",
     "  value_norm          'rms' when each head's value is RMS-normalised without a weight.",
     "  router_input_norm   'rms' when the expert router reads its input RMS-normalised without a weight.",
+    "  final_norm_weight_offset  the final norm's offset (as norm_weight_offset) when it is not the layer norms'.",
+    "  embedding_norm      'rms' when every looked-up embedding row is RMS-normalised without a weight.",
+    "  qk_norm             'rms' when each query head and key head is RMS-normalised without a weight.",
     "  audio_tower         keyed by an audio encoder's own model_type: what its config and tensors leave unstated.",
     "                      front_end: the log-mel rule beside the preprocessor config's sizes; chunk_frames: the frames",
     "                      a chunk holds, as a config key times a factor; conv: stride, zero padding and activation of",
@@ -180,6 +183,8 @@
   "glm4": { "rope_interleaved": true },
   "helium": { "rope_interleaved": true },
   "exaone4": { "rope_on_full_layers": false },
+  "muse_glimmer": { "norm_weight_offset": 1, "final_norm_weight_offset": 0, "embedding_norm": "rms", "qk_norm": "rms" },
+  "muse_glimmer_text": { "norm_weight_offset": 1, "final_norm_weight_offset": 0, "embedding_norm": "rms", "qk_norm": "rms" },
   "lfm3": { "partial_rotary": "zero_tail" },
   "lfm3_vl": { "partial_rotary": "zero_tail" },
   "qwen3_omni_moe": {

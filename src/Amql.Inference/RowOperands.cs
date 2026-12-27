@@ -169,7 +169,7 @@ public sealed class PackedExpertStack
     public int Cols { get; }
 
     /// <summary>How the stack is held: "plain", "NVFP4" or "MXFP8".</summary>
-    public string Form => _plain is not null ? "plain" : _factor is not null ? "NVFP4" : "MXFP8";
+    public string Form => _plain is not null ? "plain" : _factor is not null ? "NVFP4" : _element == Dtype.FP4 ? "MXFP4" : "MXFP8";
 
     /// <summary>A stack held as f32 values, [experts·rows, cols].</summary>
     public static PackedExpertStack FromF32(int experts, int rows, int cols, float[] values) =>
@@ -188,6 +188,16 @@ public sealed class PackedExpertStack
         }
         switch (dtype)
         {
+            case Dtype.FP4 when operand.Amax is null && operand.Denominator is null:
+            {
+                // MXFP4: FP4 elements with an E8M0 exponent per 32 and no tensor scale.
+                var scale = Companion(operand.Scale, "scale");
+                if (scale.Dtype is not (Dtype.U8 or Dtype.F8_E8M0) || !scale.Shape.SequenceEqual(new long[] { experts, rows, cols / 32 }))
+                {
+                    throw new ContainerException($"{e.TensorName}: MXFP4 needs U8 exponents [{experts}x{rows}x{cols / 32}]");
+                }
+                return new PackedExpertStack(experts, rows, cols, Dtype.FP4, store.Resolve(e, SegmentRead.Once).Payload, scale.Payload, e8m0: true, block: 32, factor: null);
+            }
             case Dtype.FP4:
             {
                 var scale = Companion(operand.Scale, "scale");

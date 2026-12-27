@@ -26,6 +26,15 @@ public sealed record FamilyConventions
     /// <summary>The expert router reads its input RMS-normalised, with no weight (Gemma 4).</summary>
     public bool RouterInputRmsNorm { get; init; }
 
+    /// <summary>The final norm's affine convention, when it is not the layers' (<c>final_norm_weight_offset</c>).</summary>
+    public float? FinalNormWeightOffset { get; init; }
+
+    /// <summary>Every looked-up embedding row is RMS-normalised, with no weight (<c>embedding_norm</c>).</summary>
+    public bool EmbeddingRmsNorm { get; init; }
+
+    /// <summary>Each query head and key head is RMS-normalised, with no weight (<c>qk_norm</c>).</summary>
+    public bool QkRmsNorm { get; init; }
+
     /// <summary>An audio encoder's unstated facts (<c>audio_tower</c>), read by the audio tower's import.</summary>
     public JsonElement? AudioTower { get; init; }
 
@@ -70,6 +79,8 @@ public sealed record FamilyConventions
         var provenance = new Dictionary<string, string>(StringComparer.Ordinal);
         float offset = 0f;
         bool sqrtHidden = false, interleaved = false, zeroTail = false, ropeOnFull = true, valueNorm = false, routerNorm = false;
+        bool embeddingNorm = false, qkNorm = false;
+        float? finalOffset = null;
         double? attentionScale = null;
         JsonElement? audioTower = null, speechGeneration = null;
         JsonElement? speakerEncoder = null, codecDecoder = null, imageGeneration = null;
@@ -108,6 +119,19 @@ public sealed record FamilyConventions
                     routerNorm = fact.Value.GetString() == "rms"
                         ? true
                         : throw new ModelConfigException($"{source}: router_input_norm '{fact.Value}' is not a known convention");
+                    break;
+                case "final_norm_weight_offset":
+                    finalOffset = (float)fact.Value.GetDouble();
+                    break;
+                case "embedding_norm":
+                    embeddingNorm = fact.Value.GetString() == "rms"
+                        ? true
+                        : throw new ModelConfigException($"{source}: embedding_norm '{fact.Value}' is not a known convention");
+                    break;
+                case "qk_norm":
+                    qkNorm = fact.Value.GetString() == "rms"
+                        ? true
+                        : throw new ModelConfigException($"{source}: qk_norm '{fact.Value}' is not a known convention");
                     break;
                 case "speech_generation":
                     speechGeneration = fact.Value.ValueKind == JsonValueKind.Object
@@ -154,6 +178,9 @@ public sealed record FamilyConventions
             AttentionScale = attentionScale,
             ValueRmsNorm = valueNorm,
             RouterInputRmsNorm = routerNorm,
+            FinalNormWeightOffset = finalOffset,
+            EmbeddingRmsNorm = embeddingNorm,
+            QkRmsNorm = qkNorm,
             AudioTower = audioTower,
             SpeechGeneration = speechGeneration,
             SpeakerEncoder = speakerEncoder,

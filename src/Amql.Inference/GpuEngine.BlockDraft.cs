@@ -453,6 +453,7 @@ public sealed partial class GpuEngine
     {
         var d = _block!;
         int w = d.Width, g = d.Groups, qkv = d.QProj + 2 * d.KvDim, rows = seqs.Length * b;
+        NoEmbedNorm("a block drafter's lookup");   // GpuEngine.EmbedNorm.cs
         Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, tokens, rows, _hidden,
             _embedScale, _hasEmbedScale ? 1 : 0, d.X), "block embed");
         for (int i = 0; i < d.Layers.Length; i++)
