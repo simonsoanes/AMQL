@@ -122,16 +122,10 @@ docs before clearing `obj/`).
   the server and NOT caused by this (same with the previous native library and
   sharing off): the first 4.4K-token prompt after a start returns an empty reply
   in 3.5 s; the second identical request answers right in 1.35 s.
-- [ ] **Kimi K3 (low priority).** Stopped 2026-12-27: generic stack code written
-  but never tested, no import on disk, no GPU work. The checkpoint stores
-  `self_attn.A_log` as [128] where the released code indexes it per head (96):
-  settle that first. The real model (1.56 TB) cannot fit the hardware here.
+- Kimi K3: the untested work was removed on 2026-12-27 at Simon's request; the model is 1.56 TB and will not fit this hardware.
 - [ ] **Neutrino 2: check the import against the real files.** Import written, 15
   CPU tests pass, never run on the GPU, never given real weights (needs both
   published files, 9.6 GB). Decided 2026-12-27 not worth more effort for now.
-- [ ] **Latent-width experts: one wrapper.** Mistral's ungated walker and Kimi's
-  packed-experts wrapper each have their own latent down / norm / up code and
-  different role names; make it one surface and one wrapper.
 
 ## Serving
 

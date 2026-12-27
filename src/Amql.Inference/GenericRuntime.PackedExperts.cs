@@ -10,21 +10,17 @@ namespace Amql.Inference;
 /// </summary>
 public sealed partial class GenericRuntime
 {
-    /// <param name="expertInput">What the experts read and the width they write,
-    /// when it is not the router's input (experts in a latent width); null: x.</param>
-    private float[] PackedExpertsRow(int layer, RoutedFfnOp routed, float[] routerInput, float[]? expertInput = null)
+    private float[] PackedExpertsRow(int layer, RoutedFfnOp routed, float[] x)
     {
         var packed = routed.Packed!;
         var policy = (ExpertGateSoftcappedGlu)routed.GatePolicy;
-        int routerWidth = routed.HiddenSize, experts = routed.NumExperts, width = routed.ExpertIntermediateSize;
-        var x = expertInput ?? routerInput;
-        int d = x.Length;
-        var router = Rows.Vector(routed.Router, experts * routerWidth);
+        int d = routed.HiddenSize, experts = routed.NumExperts, width = routed.ExpertIntermediateSize;
+        var router = Rows.Vector(routed.Router, experts * d);
         var selectionBias = routed.SelectionBias is { } b ? Rows.Vector(b, experts) : null;
         var scores = new double[experts];
         for (int e = 0; e < experts; e++)
         {
-            scores[e] = 1.0 / (1.0 + Math.Exp(-RowMath.Dot(router.AsSpan(e * routerWidth, routerWidth), routerInput)));
+            scores[e] = 1.0 / (1.0 + Math.Exp(-RowMath.Dot(router.AsSpan(e * d, d), x)));
         }
         var chosen = Enumerable.Range(0, experts)
             .OrderByDescending(e => selectionBias is null ? scores[e] : scores[e] + selectionBias[e])

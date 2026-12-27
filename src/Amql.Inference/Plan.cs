@@ -213,20 +213,6 @@ public sealed class DepthMixOp
     public required OperandRef Queries { get; init; }
     public required int Count { get; init; }
     public required double Eps { get; init; }
-
-    /// <summary>What a score is multiplied by; null is 1/√hidden.</summary>
-    public double? ScoreScale { get; init; }
-
-    /// <summary>The mix is of the states themselves, not of the normalised ones.</summary>
-    public bool RawValues { get; init; }
-
-    /// <summary>[hidden]: the normalised states are multiplied by this before
-    /// the query scores them; null scores them as they are.</summary>
-    public OperandRef? Gain { get; init; }
-
-    /// <summary>Whether the mix is other than the plain one
-    /// (<c>Σ softmax(q·rms(s)/√d) rms(s)</c>).</summary>
-    public bool HasOptions => ScoreScale is not null || RawValues || Gain is not null;
 }
 
 /// <summary>One message gate on a looped layer's input (see <c>MessageGateSurface</c>).</summary>
@@ -307,10 +293,6 @@ public sealed class DenseFfnOp
     /// <summary>The clamp of <see cref="Activation.ClampedReluSquared"/>.</summary>
     public double? ActivationClamp { get; init; }
 
-    /// <summary>The gate arithmetic of a gated FFN when it is not the plain
-    /// <c>act(gate)·up</c> (a softcapped GLU); null is the plain one.</summary>
-    public ExpertGatePolicy? GatePolicy { get; init; }
-
     public bool IsGated => Gate is not null;
 }
 
@@ -366,10 +348,6 @@ public sealed class RoutedFfnOp
 
     /// <summary>The expert gate arithmetic (the plain gated activation unless stated).</summary>
     public ExpertGatePolicy GatePolicy { get; init; } = ExpertGatePolicy.GatedDefault;
-
-    /// <summary>The experts work in a latent width between two projections and a
-    /// norm; the router and any shared expert read the FFN's input itself.</summary>
-    public LatentExpertsOp? Latent { get; init; }
 
     /// <summary>A tensor-parallel node's share of a layer's experts (ShardSlicer): its
     /// <see cref="NumExperts"/> experts are <c>[FirstExpert, FirstExpert + NumExperts)</c> of the
@@ -482,13 +460,6 @@ public sealed class LayerPlan
     /// <summary>The linear-attention op (present on linear layers).</summary>
     public LinearAttentionOp? LinearAttention { get; init; }
 
-    /// <summary>Delta-rule linear attention with a per-channel bounded decay
-    /// (present on the linear layers of a stack that declares it).</summary>
-    public ChannelDeltaOp? ChannelDelta { get; init; }
-
-    /// <summary>Softmax attention with low-rank normed projections (present on <c>mla</c> layers).</summary>
-    public LatentAttentionOp? LatentAttention { get; init; }
-
     /// <summary>The short-convolution op (present on conv layers).</summary>
     public ConvOp? Conv { get; init; }
 
@@ -526,7 +497,7 @@ public sealed class LayerPlan
 
     /// <summary>Whether this layer carries a stateful operator (its states
     /// must advance position by position — prefill cannot batch rows).</summary>
-    public bool IsStateful => LinearAttention is not null || ChannelDelta is not null || Conv is not null || Ngram is not null ||
+    public bool IsStateful => LinearAttention is not null || Conv is not null || Ngram is not null ||
                               MixerOutputConv is not null || FfnOutputConv is not null;
 
     // ── separate attention inputs, the depth bank, messages, residual convs ──
@@ -558,7 +529,6 @@ public sealed class LayerPlan
 
     /// <summary>Whether anything here needs the row-exact path.</summary>
     public bool IsRowOnly =>
-        ChannelDelta is not null || LatentAttention is not null || Ffn?.Dense?.GatePolicy is not null ||
         Branch is not null ||
         QInputNorm is not null || MixerInputMix is not null || FfnInputMix is not null || OpensBlock ||
         MessageGates is not null || MixerOutputConv is not null || FfnOutputConv is not null ||

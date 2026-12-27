@@ -180,13 +180,6 @@ public static partial class Planner
                 layers.Add(BuildStreamLayer(store, stack.Id, l, policies[l], surface, attnSurface, ffnSurface, normSurface, component.HiddenSize, streamResidual));
                 continue;
             }
-            if (HasLatentLayers(surface))
-            {
-                // Channel-delta and latent-attention layers are bound whole (Planner.Latent.cs).
-                var latent = BuildLatentLayer(store, stack.Id, l, policies[l], surface, ffnSurface, normSurface, roles, component.HiddenSize);
-                layers.Add(DecorateDepth(store, stack.Id, l, latent, surface, normSurface, roles, component.HiddenSize, component.NumLayers));
-                continue;
-            }
             var built = BuildLayer(store, stack.Id, l, policies[l], surface, ffnSurface, normSurface, roles, component.HiddenSize, ngramOwner);
             layers.Add(DecorateDepth(store, stack.Id, l, built, surface, normSurface, roles, component.HiddenSize, component.NumLayers));
         }

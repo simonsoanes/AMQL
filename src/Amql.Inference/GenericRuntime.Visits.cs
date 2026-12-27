@@ -133,11 +133,6 @@ public sealed partial class GenericRuntime
         {
             return "masked diffusion, a gated residual or a residual scale";
         }
-        if (plan.BlockResidual is { OutputQuery.HasOptions: true } ||
-            plan.Layers.Any(l => l.MixerInputMix is { HasOptions: true } || l.FfnInputMix is { HasOptions: true }))
-        {
-            return "a depth mix with a score scale, gains or raw values (host row path only, see HostRowPathRefusal)";
-        }
         if (plan.Embedding is null || plan.Output is null || plan.FinalNorm is null)
         {
             return "no embedding, final norm or output head";
@@ -204,7 +199,7 @@ public sealed partial class GenericRuntime
         }
         if (!_rowPathChecked)
         {
-            if (HostRowPathRefusal(_plan) is { } refusal)
+            if (RowPathRefusal(_plan) is { } refusal)
             {
                 throw new UnsupportedOperatorException($"the row-exact path cannot run this plan: {refusal}");
             }
@@ -300,6 +295,7 @@ public sealed partial class GenericRuntime
     private float[] RunRowLayer(int l, LayerPlan layer, VisitSlot slot, float[] h, List<float[]> bank,
         (List<float[]> Bank, float[] Output)? messages)
     {
+        var attn = layer.Attention!;
         var blockInput = h;
         float[] xq = h, xk = h, xv = h;
         if (layer.MixerInputMix is { } mix)
@@ -318,7 +314,7 @@ public sealed partial class GenericRuntime
         float[] kIn = ReferenceEquals(xk, xq) && layer.KInputNorm is null ? qIn : RowNorm(xk, layer.KInputNorm ?? layer.PreAttentionNorm);
         float[] vIn = ReferenceEquals(xv, xq) && layer.VInputNorm is null ? qIn : RowNorm(xv, layer.VInputNorm ?? layer.PreAttentionNorm);
 
-        var mixerOut = RowMixer(layer, slot, qIn, kIn, vIn);
+        var mixerOut = RowAttention(attn, slot, qIn, kIn, vIn);
         if (layer.MixerOutputConv is { } mixerConv)
         {
             mixerOut = ResidualConv(mixerConv, slot.MixerHistory, mixerOut, null);
@@ -341,9 +337,7 @@ public sealed partial class GenericRuntime
         {
             ffnIn = GateInput(layer, "ffn", ffnIn, fm);
         }
-        var ffnOut = layer.Ffn is { Routed: { Latent: null, SharedExpert: null } plain }
-            ? PackedExpertsRow(l, plain, RowNorm(ffnIn, layer.PreFfnNorm))
-            : RowFfn(l, layer, RowNorm(ffnIn, layer.PreFfnNorm));
+        var ffnOut = PackedExpertsRow(l, layer.Ffn!.Routed!, RowNorm(ffnIn, layer.PreFfnNorm));
         if (layer.FfnOutputConv is { } ffnConv)
         {
             ffnOut = ResidualConv(ffnConv, slot.FfnHistory, ffnOut, null);

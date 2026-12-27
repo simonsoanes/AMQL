@@ -237,28 +237,6 @@ public sealed class BlockResidualSurface
     public required IReadOnlyList<string?> MixerQueries { get; init; }
     public required IReadOnlyList<string> FfnQueries { get; init; }
     public required string OutputQuery { get; init; }
-
-    /// <summary>What a score <c>query · s_i</c> is multiplied by; null is 1/√hidden.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public double? ScoreScale { get; init; }
-
-    /// <summary>The mix is of the states themselves, <c>Σ_i w_i state_i</c>; the
-    /// normalised states only score.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool RawValues { get; init; }
-
-    /// <summary>Per site, a gain [hidden] of <see cref="QueryObject"/> the states
-    /// are scored through (<c>query · (s_i ⊙ gain)</c>: the scoring norm's weight);
-    /// null lists, or a null entry, score without one. One entry per layer, as
-    /// <see cref="MixerQueries"/> and <see cref="FfnQueries"/>.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public IReadOnlyList<string?>? MixerQueryGains { get; init; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public IReadOnlyList<string?>? FfnQueryGains { get; init; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? OutputQueryGain { get; init; }
 }
 
 /// <summary>
@@ -919,16 +897,6 @@ public sealed class ExecutionSurface
     /// <summary>The hashed n-gram embedding on selected layers.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public NgramEmbeddingSurface? NgramEmbedding { get; init; }
-
-    /// <summary>Delta-rule linear attention with a per-channel bounded decay, on
-    /// the linear layers (see <see cref="ChannelDeltaSurface"/>).</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public ChannelDeltaSurface? ChannelDelta { get; init; }
-
-    /// <summary>Softmax attention with low-rank normed projections and a shared
-    /// key part, on the <c>mla</c> layers (see <see cref="LatentAttentionSurface"/>).</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public LatentAttentionSurface? LatentAttention { get; init; }
 
     /// <summary>The delta rule with several writes per token, on the layers whose
     /// operator is <c>delta_steps</c> (see <see cref="DeltaStepsSurface"/>).</summary>
