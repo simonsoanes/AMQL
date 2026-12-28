@@ -570,7 +570,7 @@ same 1,536 anchors), measured by the trainer's eval:
   required.
 
 The runs are in `D:\Temp\drafter-gen\runs\r2-plain` and `r3-mtp-const`, with consoles
-beside them. Each took 106 and 73 minutes.
+beside them. They took 106 and 73 minutes.
 
 **Not measured.** Run-to-run noise (one seed each). The 1,536 anchors put a step of 0.02–0.03
 in kept drafts within noise. `BlockTapSource`, `BlockDrafterRun`, `drafter score` and
