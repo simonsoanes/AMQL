@@ -45,6 +45,25 @@ internal static partial class Program
             }));
             return 0;
         }
+        if (HasOption(args, "--block-plain"))
+        {
+            // A block drafter of its own shape, nothing copied from the model's layers (to train).
+            int Opt(string name, int fallback) => OptionValue(args, name) is { } v
+                ? int.TryParse(v, out int n) ? n : throw new CliException($"{name} takes a whole number, not '{v}'")
+                : fallback;
+            int? OptOrNull(string name) => OptionValue(args, name) is null ? null : Opt(name, 0);
+            var d = new BlockPlainOptions();
+            Report(Attach.BlockDrafterPlain(containerDir, new BlockPlainOptions
+            {
+                Layers = Opt("--layers", d.Layers), Heads = Opt("--heads", d.Heads), KvHeads = Opt("--kv-heads", d.KvHeads),
+                HeadDim = OptOrNull("--head-dim"), Intermediate = OptOrNull("--intermediate"), OutputGate = HasOption(args, "--gated"),
+                Block = Opt("--block", d.Block), Window = Opt("--window", d.Window), TopK = Opt("--top-k", d.TopK),
+                MaskToken = OptOrNull("--mask-token"), Seed = Opt("--seed", d.Seed),
+                TargetLayers = OptionValue(args, "--taps")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(t => int.TryParse(t, out int n) ? n : throw new CliException($"--taps takes target layer numbers, not '{t}'")).ToList(),
+            }));
+            return 0;
+        }
         if (drafter is null && vision is null && adapters is null && mtp is null)
         {
             throw new CliException("attach requires '--drafter <checkpoint>', '--block-from-mtp', '--mtp <checkpoint>', '--vision <checkpoint>' or '--adapter <dir>,…'");
