@@ -36,7 +36,7 @@ internal static partial class Program
 
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--eval-every 250000] [--save-every 1000]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--eval-every 250000] [--save-every 1000]
     //   [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
     //   (the global --gpu-memory caps the process: the model, the trainer and the steps together)
     private static int DrafterTrain(string[] args)
@@ -164,6 +164,7 @@ internal static partial class Program
                 heldOut.Add(s.With(anchorsHeld));
             }
         }
+        source.AnchorShare = DoubleOption(args, "--anchor-share", 0.25);
         Log($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
 
         // The stream: conversations from the data (local files or a Hub dataset, read a row group at a time, in a

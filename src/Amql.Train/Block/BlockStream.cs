@@ -27,8 +27,8 @@ public sealed class BlockSequence
     public long Bytes => Tokens.LongLength * 4 + Taps.LongLength * 2 + (Predicted?.LongLength ?? 0) * 4;
 
     /// <summary>Anchors from <paramref name="from"/> to the last position with a block's tokens after it,
-    /// shuffled; each is drawn once.</summary>
-    public BlockSequence WithAnchors(int from, int block, Random rng)
+    /// shuffled, <paramref name="share"/> of them kept (at least one); each is drawn once.</summary>
+    public BlockSequence WithAnchors(int from, int block, Random rng, double share = 1.0)
     {
         int first = Math.Max(1, from), last = Tokens.Length - block;
         for (int s = first; s <= last; s++)
@@ -39,6 +39,11 @@ public sealed class BlockSequence
         {
             int j = rng.Next(i + 1);
             (Unused[i], Unused[j]) = (Unused[j], Unused[i]);
+        }
+        if (share < 1.0 && Unused.Count > 1)
+        {
+            int keep = Math.Max(1, (int)Math.Ceiling(Unused.Count * share));
+            Unused.RemoveRange(keep, Unused.Count - keep);
         }
         return this;
     }

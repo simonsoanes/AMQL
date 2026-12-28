@@ -38,6 +38,16 @@ public class BlockStreamTests
     }
 
     [Fact]
+    public void A_Share_Keeps_That_Many_Distinct_Anchors_In_Range()
+    {
+        var s = Seq(104).WithAnchors(1, 4, new Random(5), 0.25); // 100 positions
+        var ex = s.Take(1000, TapWidth);
+        Assert.Equal(25, ex.Anchors.Length);
+        Assert.Equal(25, ex.Anchors.Distinct().Count());
+        Assert.All(ex.Anchors, a => Assert.InRange(a, 1, 100));
+    }
+
+    [Fact]
     public void Draw_Takes_The_Oldest_First_At_Most_Per_Sequence_And_Drops_Used_Sequences()
     {
         var stream = new BlockStream(1L << 30, TapWidth);

@@ -23,6 +23,10 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
 
     public int TapWidth => _width;
 
+    /// <summary>The share of a sequence's positions kept as anchors (a random sample): training then sees more
+    /// tokens for the same steps.</summary>
+    public double AnchorShare { get; set; } = 1.0;
+
     /// <summary>The model's greedy reply to <paramref name="prompt"/> (up to <paramref name="maxTokens"/>, ending at a
     /// stop token), tapped; anchors in the reply. Null when the reply is shorter than a block.</summary>
     public BlockSequence? Greedy(int[] prompt, IReadOnlySet<int> stop, int maxTokens, Random rng, CancellationToken cancel = default)
@@ -57,7 +61,7 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         }
         int[] all = [.. prompt, .. reply];
         var (taps, _) = Tapped(all, hidden: false);
-        return new BlockSequence { Tokens = all, Taps = taps, Source = "greedy" }.WithAnchors(prompt.Length, block, rng);
+        return new BlockSequence { Tokens = all, Taps = taps, Source = "greedy" }.WithAnchors(prompt.Length, block, rng, AnchorShare);
     }
 
     /// <summary><paramref name="tokens"/> as they are, tapped, with the model's own choice at every position;
@@ -76,7 +80,7 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         {
             predicted[i] = choice[i - 1];
         }
-        return new BlockSequence { Tokens = tokens, Taps = taps, Predicted = predicted, Source = "text" }.WithAnchors(from, block, rng);
+        return new BlockSequence { Tokens = tokens, Taps = taps, Predicted = predicted, Source = "text" }.WithAnchors(from, block, rng, AnchorShare);
     }
 
     /// <summary>One prefill of <paramref name="tokens"/> with every chunk tapped (and every row's final hidden state).</summary>
