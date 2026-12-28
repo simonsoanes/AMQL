@@ -18,6 +18,13 @@ public sealed class BlockRunOptions
     public double LearningRate { get; init; } = 3e-4;
     public int Warmup { get; init; } = 200;
 
+    /// <summary>The tokens the cosine decay runs over; 0 is <see cref="Tokens"/>. A larger figure stops a run part
+    /// way down another run's schedule, to compare the two at the same point.</summary>
+    public long ScheduleTokens { get; init; }
+
+    /// <summary>Hold the learning rate after warm-up instead of decaying it.</summary>
+    public bool ConstantRate { get; init; }
+
     /// <summary>Make sequences while fewer than this many steps' anchors are waiting.</summary>
     public int AheadSteps { get; init; } = 4;
 
@@ -115,8 +122,9 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             Step++;
             // The cosine follows the share of the token budget made (prompt tokens make no anchors, so steps
             // cannot be counted ahead); the last few steps, after making stops, run at the tenth.
-            double progress = Math.Min(1.0, (double)stream.Tokens / Math.Max(1, o.Tokens));
+            double progress = Math.Min(1.0, (double)stream.Tokens / Math.Max(1, o.ScheduleTokens > 0 ? o.ScheduleTokens : o.Tokens));
             double rate = Step <= o.Warmup ? o.LearningRate * Step / o.Warmup
+                : o.ConstantRate ? o.LearningRate
                 : o.LearningRate * (0.1 + 0.9 * 0.5 * (1 + Math.Cos(Math.PI * progress)));
             trainer.Update((float)rate, o.Clip);
             running = double.IsNaN(running) ? loss : 0.98 * running + 0.02 * loss;
