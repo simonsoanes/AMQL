@@ -39,6 +39,11 @@ public sealed record PipelineStep
     public string? Container { get; init; }
     public string? As { get; init; }
     public bool Best { get; init; }
+
+    /// <summary><c>training</c> (a training run, the default) or <c>drafter</c>: a drafter run (<c>/amql/drafter-runs</c>)
+    /// whose <see cref="Start"/> is its request; it is followed, measured, and promoted only when <see cref="Result"/>
+    /// is <c>promote</c> and the gate passes (<c>none</c>, the default for a drafter, measures and promotes nothing).</summary>
+    public string Kind { get; init; } = "training";
 }
 
 /// <summary>Where one step of a pipeline stands.</summary>
@@ -61,6 +66,22 @@ public sealed class PipelineStepState
 
     public int Step { get; set; }
     public int TotalSteps { get; set; }
+
+    /// <summary>training or drafter.</summary>
+    public string Kind { get; set; } = "training";
+
+    /// <summary>A drafter step: the run's last status as its server gave it (tokens seen, held-out curve, measure, promotion).</summary>
+    public JsonObject? Drafter { get; set; }
+}
+
+/// <summary>What a drafter step asks its server (<c>/amql/drafter-runs</c>); HTTP in the server, a fake in the tests.</summary>
+public interface IDrafterPipelineTarget
+{
+    Task StartDrafterAsync(PipelineStep step, CancellationToken cancel);
+    Task<JsonObject?> DrafterInfoAsync(PipelineStep step, CancellationToken cancel);
+    Task MeasureDrafterAsync(PipelineStep step, CancellationToken cancel);
+    Task<JsonObject> PromoteDrafterAsync(PipelineStep step, CancellationToken cancel);
+    Task StopDrafterAsync(PipelineStep step, CancellationToken cancel);
 }
 
 /// <summary>What a step's server is asked; HTTP in the server, a fake in the tests.</summary>
@@ -99,7 +120,7 @@ public sealed class PipelineSequence
     {
         Name = name;
         _steps = [.. steps];
-        States = steps.Select(s => new PipelineStepState { Id = s.Id, Title = s.Title, Run = s.Run, Url = s.Url }).ToList();
+        States = steps.Select(s => new PipelineStepState { Id = s.Id, Title = s.Title, Run = s.Run, Url = s.Url, Kind = s.Kind }).ToList();
     }
 
     /// <summary>For a pipeline read back from its file: its states alone, nothing to run.</summary>
@@ -180,6 +201,14 @@ public sealed class PipelineSequence
                 var target = targets(step);
                 Set(current, "starting", null);
                 current.Started = DateTimeOffset.UtcNow;
+                if (step.Kind == "drafter")
+                {
+                    if (!await RunDrafterAsync(target, step, current, poll, kill.Token))
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 try
                 {
                     await target.StartAsync(step, kill.Token);
@@ -239,7 +268,7 @@ public sealed class PipelineSequence
         {
             // This server is stopping: the run goes on at its own server (hours of training are not thrown away for a
             // restart here); the pipeline reads as interrupted, and Studio hands what is left over again.
-            if (current is not null && current.State is "starting" or "running" or "baking")
+            if (current is not null && current.State is "starting" or "running" or "baking" or "measuring" or "promoting")
             {
                 Set(current, "interrupted", $"This server stopped while {current.Run} ran; it goes on at its own server.");
             }
@@ -247,12 +276,23 @@ public sealed class PipelineSequence
         }
         catch (OperationCanceledException) when (kill.IsCancellationRequested)
         {
-            if (current is not null && step is not null && current.State is "starting" or "running" or "baking")
+            if (current is not null && step is not null && current.State is "starting" or "running" or "baking" or "measuring" or "promoting")
             {
                 try
                 {
                     using var shortly = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                    await targets(step).StopAsync(step, shortly.Token);
+                    var stopTarget = targets(step);
+                    if (step.Kind == "drafter")
+                    {
+                        if (stopTarget is IDrafterPipelineTarget d)
+                        {
+                            await d.StopDrafterAsync(step, shortly.Token);
+                        }
+                    }
+                    else
+                    {
+                        await stopTarget.StopAsync(step, shortly.Token);
+                    }
                 }
                 catch (Exception e) when (e is PipelineTargetException or OperationCanceledException or HttpRequestException)
                 {
@@ -283,6 +323,159 @@ public sealed class PipelineSequence
             }
             kill.Dispose();
         }
+    }
+
+    /// <summary>
+    /// A drafter step: the run started and followed to its end, then measured, then promoted when the stage asks and
+    /// the gate passed. A measure the gate refuses ends the step (nothing served changed) and the series goes on.
+    /// False when the series ends here.
+    /// </summary>
+    private async Task<bool> RunDrafterAsync(IPipelineTarget target, PipelineStep step, PipelineStepState current, TimeSpan poll, CancellationToken cancel)
+    {
+        if (target is not IDrafterPipelineTarget d)
+        {
+            Fail(current, $"{Host(step)} cannot be asked to run a drafter stage");
+            return false;
+        }
+        try
+        {
+            await d.StartDrafterAsync(step, cancel);
+        }
+        catch (PipelineTargetException e)
+        {
+            Fail(current, $"{Host(step)} did not start drafter run {step.Run}: {e.Message}");
+            return false;
+        }
+        string? end = await FollowDrafterAsync(d, step, current, "running", poll, cancel,
+            state => state is "new" or "starting" or "preparing" or "held-out" or "running" or "pausing");
+        if (end != "finished")
+        {
+            return DrafterEnded(step, current, end);
+        }
+        Set(current, "measuring", $"Measuring {step.Run} on {Host(step)}: agreement with the trainer, a lossless bench, speed.");
+        try
+        {
+            await d.MeasureDrafterAsync(step, cancel);
+        }
+        catch (PipelineTargetException e)
+        {
+            Fail(current, $"{step.Run} trained on {Host(step)}, but its measure did not start: {e.Message}");
+            return false;
+        }
+        end = await FollowDrafterAsync(d, step, current, "measuring", poll, cancel, state => state is "measuring" or "finished");
+        current.Ended = DateTimeOffset.UtcNow;
+        if (end == "rejected")
+        {
+            var failed = (current.Drafter?["measure"]?["figures"] as JsonArray)?.OfType<JsonObject>()
+                .Where(f => f["pass"]?.GetValue<bool?>() == false).Select(f => $"{f["name"]} ({f["detail"]})").ToList() ?? [];
+            Set(current, "done", $"Measured: the gate refused {step.Run}{(failed.Count > 0 ? ": " + string.Join("; ", failed) : "")}. Nothing served changed.");
+            return true;
+        }
+        if (end != "measured")
+        {
+            return DrafterEnded(step, current, end);
+        }
+        if (step.Result != "promote")
+        {
+            Set(current, "done", $"Measured: {step.Run} passed the gate. Not promoted (the stage does not promote).");
+            return true;
+        }
+        Set(current, "promoting", $"Promoting {step.Run} on {Host(step)}…");
+        try
+        {
+            var promoted = await d.PromoteDrafterAsync(step, cancel);
+            current.Model = promoted["container"]?.GetValue<string>() is { } c ? $"{c} version {promoted["to_version"]}" : null;
+            current.Drafter ??= new JsonObject();
+            current.Drafter["promotion"] = promoted.DeepClone();
+        }
+        catch (PipelineTargetException e)
+        {
+            Fail(current, $"{step.Run} passed its gate on {Host(step)}, but was not promoted: {e.Message}");
+            return false;
+        }
+        current.Ended = DateTimeOffset.UtcNow;
+        Set(current, "done", $"Promoted: {current.Model} serves {step.Run}'s drafter on {Host(step)} (this node only).");
+        return true;
+    }
+
+    private bool DrafterEnded(PipelineStep step, PipelineStepState current, string? end)
+    {
+        current.Ended = DateTimeOffset.UtcNow;
+        switch (end)
+        {
+            case "paused":
+                Set(current, "paused", $"Drafter run {step.Run} paused on {Host(step)}: resume it from its stage.");
+                End("paused", $"{Label(current)} paused: the pipeline waits for it.");
+                break;
+            case "stopped":
+                Set(current, "stopped", $"Drafter run {step.Run} was stopped on {Host(step)}.");
+                End("stopped", $"{Label(current)} was stopped.");
+                break;
+            default:
+                Fail(current, current.Message ?? $"Drafter run {step.Run} ended {end ?? "without finishing"} on {Host(step)}.");
+                break;
+        }
+        return false;
+    }
+
+    /// <summary>Follows a drafter run while <paramref name="going"/> holds of its state: answers the state it ends in.</summary>
+    private async Task<string?> FollowDrafterAsync(IDrafterPipelineTarget d, PipelineStep step, PipelineStepState current, string shown, TimeSpan poll,
+        CancellationToken cancel, Func<string, bool> going)
+    {
+        bool lost = false;
+        while (true)
+        {
+            JsonObject? info;
+            try
+            {
+                info = await d.DrafterInfoAsync(step, cancel);
+            }
+            catch (PipelineTargetException e) when (e.Status == 404)
+            {
+                Set(current, "failed", $"{Host(step)} has no drafter run named {step.Run}.");
+                return "failed";
+            }
+            if (info is null)
+            {
+                if (!lost)
+                {
+                    lost = true;
+                    Set(current, current.State, $"{Host(step)} does not answer; the run goes on there, and this keeps asking.");
+                }
+            }
+            else
+            {
+                lost = false;
+                string state = info["state"]?.GetValue<string>() ?? "";
+                current.Step = Int(info["step"]) ?? current.Step;
+                current.Drafter = DrafterSnapshot(info);
+                if (!going(state))
+                {
+                    if (state == "failed")
+                    {
+                        Set(current, "failed", info["message"]?.GetValue<string>() is { Length: > 0 } said
+                            ? $"Drafter run {step.Run} failed on {Host(step)}: {said}" : $"Drafter run {step.Run} failed on {Host(step)}.");
+                    }
+                    return state;
+                }
+                Set(current, shown, null);
+            }
+            await Task.Delay(poll, cancel);
+        }
+    }
+
+    /// <summary>What a drafter step keeps of its run's status: the figures, not the request or the whole curve.</summary>
+    private static JsonObject DrafterSnapshot(JsonObject info)
+    {
+        var o = new JsonObject();
+        foreach (var k in new[] { "state", "tokens_budget", "tokens_seen", "anchors_trained", "progress", "held_out", "speed", "memory", "measure", "promotion", "note" })
+        {
+            if (info[k] is { } v)
+            {
+                o[k] = v.DeepClone();
+            }
+        }
+        return o;
     }
 
     /// <summary>Follows a started run until it is no longer going: answers its last state.</summary>
@@ -408,7 +601,7 @@ public sealed class PipelineSequence
             ? "The server restarted while the pipeline ran: hand the rest over again from Studio."
             : o["message"]?.GetValue<string>();
         p.Updated = o["updated"]?.GetValue<DateTimeOffset>() ?? p.Created;
-        foreach (var s in states.Where(s => s.State is "starting" or "running" or "baking"))
+        foreach (var s in states.Where(s => s.State is "starting" or "running" or "baking" or "measuring" or "promoting"))
         {
             s.State = "interrupted";
         }
@@ -445,20 +638,31 @@ public sealed class PipelineSequence
             {
                 throw new ApiException(400, $"step {list.Count + 1} has no 'start' body", code: "invalid_argument", param: "start");
             }
-            string result = Str(s, "result") ?? "update";
-            if (result is not ("update" or "new" or "none"))
+            string kind = Str(s, "kind") ?? "training";
+            if (kind is not ("training" or "drafter"))
             {
-                throw new ApiException(400, $"step {list.Count + 1}: 'result' is update, new or none", code: "invalid_argument", param: "result");
+                throw new ApiException(400, $"step {list.Count + 1}: 'kind' is training or drafter", code: "invalid_argument", param: "kind");
+            }
+            string result = Str(s, "result") ?? (kind == "drafter" ? "none" : "update");
+            if (kind == "drafter" ? result is not ("promote" or "none") : result is not ("update" or "new" or "none"))
+            {
+                throw new ApiException(400, kind == "drafter" ? $"step {list.Count + 1}: a drafter step's 'result' is promote or none"
+                    : $"step {list.Count + 1}: 'result' is update, new or none", code: "invalid_argument", param: "result");
             }
             string? @as = Str(s, "as");
             if (result == "new" && @as is not { Length: > 0 })
             {
                 throw new ApiException(400, $"step {list.Count + 1} makes a new model but names none in 'as'", code: "invalid_argument", param: "as");
             }
+            var startBody = (JsonObject)JsonNode.Parse(start.GetRawText())!;
+            if (kind == "drafter")
+            {
+                startBody["promote"] = "never";   // the step promotes, after its measure, when its result says so
+            }
             list.Add(new PipelineStep
             {
-                Id = Need("id"), Title = Str(s, "title"), Url = url.TrimEnd('/'), Key = Str(s, "key"), Run = run,
-                Start = (JsonObject)JsonNode.Parse(start.GetRawText())!, Result = result,
+                Id = Need("id"), Title = Str(s, "title"), Url = url.TrimEnd('/'), Key = Str(s, "key"), Run = run, Kind = kind,
+                Start = startBody, Result = result,
                 Container = Str(s, "container"), As = @as, Best = s.TryGetProperty("best", out var b) && b.ValueKind == JsonValueKind.True,
             });
         }
@@ -478,9 +682,42 @@ public sealed class PipelineSequence
 }
 
 /// <summary>A step's server over HTTP, with its key.</summary>
-internal sealed class HttpPipelineTarget(HttpClient http) : IPipelineTarget
+internal sealed class HttpPipelineTarget(HttpClient http) : IPipelineTarget, IDrafterPipelineTarget
 {
     private static string Run(PipelineStep s) => "/amql/training/runs/" + Uri.EscapeDataString(s.Run);
+    private static string DrafterRun(PipelineStep s) => "/amql/drafter-runs/" + Uri.EscapeDataString(s.Run);
+
+    public async Task StartDrafterAsync(PipelineStep step, CancellationToken cancel) =>
+        await SendAsync(step, HttpMethod.Post, DrafterRun(step), step.Start, cancel);
+
+    public async Task<JsonObject?> DrafterInfoAsync(PipelineStep step, CancellationToken cancel)
+    {
+        try
+        {
+            return await SendAsync(step, HttpMethod.Get, DrafterRun(step), null, cancel);
+        }
+        catch (PipelineTargetException e) when (e.Status is 0 or >= 500)
+        {
+            return null;
+        }
+        catch (HttpRequestException)
+        {
+            return null;
+        }
+        catch (TaskCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    public async Task MeasureDrafterAsync(PipelineStep step, CancellationToken cancel) =>
+        await SendAsync(step, HttpMethod.Post, DrafterRun(step) + "/measure", new JsonObject(), cancel);
+
+    public async Task<JsonObject> PromoteDrafterAsync(PipelineStep step, CancellationToken cancel) =>
+        await SendAsync(step, HttpMethod.Post, DrafterRun(step) + "/promote", new JsonObject(), cancel, long_: true);
+
+    public async Task StopDrafterAsync(PipelineStep step, CancellationToken cancel) =>
+        await SendAsync(step, HttpMethod.Post, DrafterRun(step) + "/stop", new JsonObject(), cancel);
 
     public async Task StartAsync(PipelineStep step, CancellationToken cancel) =>
         await SendAsync(step, HttpMethod.Post, Run(step), step.Start, cancel);

@@ -8,8 +8,57 @@ namespace Amql.Tests;
 /// <summary>The server's pipeline sequencer (src/Amql.Server/PipelineRoutes.cs) over a fake server.</summary>
 public sealed class ServerPipelineTests
 {
-    private sealed class FakeTarget : IPipelineTarget
+    private sealed class FakeTarget : IPipelineTarget, IDrafterPipelineTarget
     {
+        /// <summary>A drafter run's states in turn, after its start and then after its measure.</summary>
+        public readonly Queue<string> Drafter = [];
+        public bool MeasurePasses;
+        public bool RefusePromote;
+        public bool Measured;
+
+        public Task StartDrafterAsync(PipelineStep step, CancellationToken cancel)
+        {
+            Calls.Add($"drafter start {step.Run} promote={step.Start["promote"]}");
+            return Task.CompletedTask;
+        }
+
+        public Task<JsonObject?> DrafterInfoAsync(PipelineStep step, CancellationToken cancel)
+        {
+            OnInfo?.Invoke();
+            cancel.ThrowIfCancellationRequested();
+            string state = Measured ? (MeasurePasses ? "measured" : "rejected") : Drafter.Count > 1 ? Drafter.Dequeue() : Drafter.Peek();
+            var info = new JsonObject { ["state"] = state, ["step"] = 7, ["tokens_seen"] = 1234, ["request"] = new JsonObject { ["hfToken"] = "x" } };
+            if (Measured)
+            {
+                info["measure"] = new JsonObject
+                {
+                    ["passed"] = MeasurePasses,
+                    ["figures"] = new JsonArray(new JsonObject { ["name"] = "agreement", ["pass"] = MeasurePasses, ["detail"] = "10003 of 11424 (87.6%)" }),
+                };
+            }
+            return Task.FromResult<JsonObject?>(info);
+        }
+
+        public Task MeasureDrafterAsync(PipelineStep step, CancellationToken cancel)
+        {
+            Calls.Add("drafter measure " + step.Run);
+            Measured = true;
+            return Task.CompletedTask;
+        }
+
+        public Task<JsonObject> PromoteDrafterAsync(PipelineStep step, CancellationToken cancel)
+        {
+            Calls.Add("drafter promote " + step.Run);
+            return RefusePromote ? throw new PipelineTargetException("the served container changed", 409)
+                : Task.FromResult(new JsonObject { ["promoted"] = true, ["container"] = "base", ["to_version"] = 2 });
+        }
+
+        public Task StopDrafterAsync(PipelineStep step, CancellationToken cancel)
+        {
+            Calls.Add("drafter stop " + step.Run);
+            return Task.CompletedTask;
+        }
+
         public readonly List<string> Calls = [];
 
         /// <summary>Per run: the states its GET answers in turn (the last repeats).</summary>
@@ -70,6 +119,106 @@ public sealed class ServerPipelineTests
     };
 
     private static readonly TimeSpan Fast = TimeSpan.FromMilliseconds(1);
+
+    private static PipelineStep DrafterStep(string id, string result = "none") => new()
+    {
+        Id = id, Title = "D " + id, Url = "http://node:8080", Key = "secret-key", Run = "drafter-" + id, Kind = "drafter",
+        Start = new JsonObject { ["model"] = "m", ["promote"] = "never" }, Result = result,
+    };
+
+    [Fact]
+    public async Task A_drafter_step_trains_measures_and_promotes_only_when_it_says_so_and_the_gate_passes()
+    {
+        // Passes, promote asked: trained, measured, promoted, then the next stage.
+        var t = new FakeTarget { MeasurePasses = true };
+        t.Drafter.Enqueue("preparing"); t.Drafter.Enqueue("running"); t.Drafter.Enqueue("finished");
+        t.States["run-b"] = new(["finished"]);
+        var p = new PipelineSequence("p", [DrafterStep("a", "promote"), Step("b")]);
+        await p.RunAsync(_ => t, Fast);
+        Assert.Equal("finished", p.State);
+        Assert.Equal(["drafter start drafter-a promote=never", "drafter measure drafter-a", "drafter promote drafter-a", "start run-b", "bake run-b", "commit base 1"], t.Calls);
+        Assert.Equal("done", p.States[0].State);
+        Assert.Equal("drafter", p.States[0].Kind);
+        Assert.Contains("this node only", p.States[0].Message);
+        Assert.Equal(1234, (int?)p.States[0].Drafter!["tokens_seen"]);
+        Assert.Null(p.States[0].Drafter!["request"]);     // the request (and any token in it) is not kept
+
+        // Passes, the stage does not promote: measured only.
+        t = new FakeTarget { MeasurePasses = true };
+        t.Drafter.Enqueue("finished");
+        p = new PipelineSequence("p", [DrafterStep("a")]);
+        await p.RunAsync(_ => t, Fast);
+        Assert.Equal("finished", p.State);
+        Assert.DoesNotContain(t.Calls, c => c.Contains("promote drafter"));
+        Assert.Contains("Not promoted", p.States[0].Message);
+
+        // The gate refuses: the step is done, nothing promoted, the series goes on.
+        t = new FakeTarget { MeasurePasses = false };
+        t.Drafter.Enqueue("finished");
+        t.States["run-b"] = new(["finished"]);
+        p = new PipelineSequence("p", [DrafterStep("a", "promote"), Step("b")]);
+        await p.RunAsync(_ => t, Fast);
+        Assert.Equal("finished", p.State);
+        Assert.DoesNotContain(t.Calls, c => c.Contains("promote drafter"));
+        Assert.Contains("gate refused", p.States[0].Message);
+        Assert.Contains("87.6%", p.States[0].Message);
+        Assert.Contains("start run-b", t.Calls);
+    }
+
+    [Fact]
+    public async Task A_drafter_step_that_fails_pauses_or_is_refused_promotion_ends_the_series()
+    {
+        var t = new FakeTarget();
+        t.Drafter.Enqueue("failed");
+        var p = new PipelineSequence("p", [DrafterStep("a", "promote"), Step("b")]);
+        await p.RunAsync(_ => t, Fast);
+        Assert.Equal("failed", p.State);
+        Assert.Equal(["drafter start drafter-a promote=never"], t.Calls);
+
+        t = new FakeTarget();
+        t.Drafter.Enqueue("paused");
+        p = new PipelineSequence("p", [DrafterStep("a"), Step("b")]);
+        await p.RunAsync(_ => t, Fast);
+        Assert.Equal("paused", p.State);
+        Assert.Equal("paused", p.States[0].State);
+
+        t = new FakeTarget { MeasurePasses = true, RefusePromote = true };
+        t.Drafter.Enqueue("finished");
+        p = new PipelineSequence("p", [DrafterStep("a", "promote"), Step("b")]);
+        await p.RunAsync(_ => t, Fast);
+        Assert.Equal("failed", p.State);
+        Assert.Contains("was not promoted", p.States[0].Message);
+        Assert.DoesNotContain("start run-b", t.Calls);
+
+        // Stopped from the pipeline: the drafter run is stopped on its server.
+        t = new FakeTarget();
+        t.Drafter.Enqueue("running");
+        p = new PipelineSequence("p", [DrafterStep("a")]);
+        int asked = 0;
+        t.OnInfo = () =>
+        {
+            if (++asked == 2)
+            {
+                p.Stop();
+            }
+        };
+        await p.RunAsync(_ => t, Fast);
+        Assert.Equal("stopped", p.State);
+        Assert.Contains("drafter stop drafter-a", t.Calls);
+    }
+
+    [Fact]
+    public void A_drafter_step_is_parsed_with_its_own_results_and_never_promotes_itself()
+    {
+        string Body(string extra) => $$"""{"steps":[{"id":"a","url":"http://n:1","run":"r","kind":"drafter","start":{"model":"m","promote":"if_gate_passes"}{{extra}}}]}""";
+        var steps = PipelineSequence.ParseSteps(JsonDocument.Parse(Body("")).RootElement);
+        Assert.Equal("drafter", steps[0].Kind);
+        Assert.Equal("none", steps[0].Result);
+        Assert.Equal("never", (string?)steps[0].Start["promote"]);
+        Assert.Equal("promote", PipelineSequence.ParseSteps(JsonDocument.Parse(Body(""","result":"promote" """)).RootElement)[0].Result);
+        Assert.Throws<ApiException>(() => PipelineSequence.ParseSteps(JsonDocument.Parse(Body(""","result":"update" """)).RootElement));
+        Assert.Throws<ApiException>(() => PipelineSequence.ParseSteps(JsonDocument.Parse(Body("").Replace("\"drafter\"", "\"x\"")).RootElement));
+    }
 
     [Fact]
     public async Task Steps_run_in_turn_each_baked_and_committed_before_the_next()

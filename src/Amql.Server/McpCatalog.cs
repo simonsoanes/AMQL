@@ -421,7 +421,7 @@ internal static partial class McpCatalog
         new("training", "GET", "/amql/pipelines", "list_pipelines", "The training pipelines this server orchestrates, and where each stands."),
         new("training", "GET", "/amql/pipelines/{name}", "get_pipeline", "Where a pipeline's stages stand."),
         new("training", "PUT", "/amql/pipelines/{name}", "run_pipeline", "Run training stages one after another from this server: each started, followed, baked and committed before the next.")
-            { Body = ["steps!:array Each {id, title?, url, key?, run, start, result: update|new|none, container?, as?, best?}: the run's data already sent to its server"] },
+            { Body = ["steps!:array Each {id, title?, url, key?, run, kind?: training|drafter, start, result: update|new|none (drafter: promote|none), container?, as?, best?}: a training run's data already sent to its server; a drafter step's start is its drafter-run request, and it promotes only with result promote once the gate passes"] },
         new("training", "POST", "/amql/pipelines/{name}/pause", "pause_pipeline", "End a pipeline after the stage that is going."),
         new("training", "POST", "/amql/pipelines/{name}/stop", "stop_pipeline", "Stop a pipeline and the run that is going.") { Destructive = true },
         new("training", "DELETE", "/amql/pipelines/{name}", "delete_pipeline", "Forget a pipeline that is not going."),
