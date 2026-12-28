@@ -240,6 +240,63 @@ public sealed class BlockDrafterTrainer : IDisposable
         return drafts;
     }
 
+    /// <summary>Each anchor's drafts, as <see cref="Drafts"/>, and each drafted row's margin: its best logit less
+    /// its second (as the head gives them, before any selector).</summary>
+    public (int[] Drafts, float[] Margins) DraftsWithMargins(BlockExample ex)
+    {
+        var drafts = new int[ex.Anchors.Length * (_p.Block - 1)];
+        _margins = new float[drafts.Length];
+        try
+        {
+            Run(ex, false, 1f, new int[ex.Anchors.Length], drafts);
+            return (drafts, _margins);
+        }
+        finally
+        {
+            _margins = null;
+        }
+    }
+
+    private float[]? _margins;
+
+    /// <summary>
+    /// The trainer's drafts and margins for a long example, a group of anchors at a time, each over only the tokens
+    /// its window reaches: [first anchor − window, last anchor + block). The drafter attends no further back and its
+    /// rotary scores depend on positions' differences only, so the drafts are the same as over the whole sequence,
+    /// with the trainer's memory that of a short one.
+    /// </summary>
+    public (int[] Drafts, float[] Margins) CroppedDraftsWithMargins(BlockExample ex)
+    {
+        int window = _p.Window, block = _p.Block;
+        if (ex.Tokens.Length <= 2 * window)
+        {
+            return DraftsWithMargins(ex);
+        }
+        int each = block - 1, width = ex.Taps.Length / ex.Tokens.Length;
+        var drafts = new int[ex.Anchors.Length * each];
+        var margins = new float[drafts.Length];
+        for (int a0 = 0; a0 < ex.Anchors.Length;)
+        {
+            int a1 = a0;
+            while (a1 + 1 < ex.Anchors.Length && ex.Anchors[a1 + 1] - ex.Anchors[a0] < window) a1++;
+            int from = Math.Max(0, ex.Anchors[a0] - window), to = Math.Min(ex.Tokens.Length, ex.Anchors[a1] + block);
+            int hidden = ex.Hidden is { } h ? h.Length / ex.Tokens.Length : 0;
+            var part = new BlockExample
+            {
+                Tokens = ex.Tokens[from..to],
+                Taps = ex.Taps.AsSpan(from * width, (to - from) * width).ToArray(),
+                Anchors = ex.Anchors[a0..(a1 + 1)].Select(x => x - from).ToArray(),
+                Predicted = ex.Predicted?[from..to],
+                Hidden = ex.Hidden is { } hv ? hv.AsSpan(from * hidden, (to - from) * hidden).ToArray() : null,
+            };
+            var (d, m) = DraftsWithMargins(part);
+            Array.Copy(d, 0, drafts, a0 * each, d.Length);
+            Array.Copy(m, 0, margins, a0 * each, m.Length);
+            a0 = a1 + 1;
+        }
+        return (drafts, margins);
+    }
+
     private double Run(BlockExample ex, bool backward, float scale, int[]? kept, int[]? drafts = null)
     {
         int n = ex.Tokens.Length, a = ex.Anchors.Length, block = _p.Block, rows = a * block, window = _p.Window;
@@ -448,6 +505,12 @@ public sealed class BlockDrafterTrainer : IDisposable
                 dy = !backward ? null
                     : soft ? SoftLoss(y.Value, teacher!, weights, true, scale, null, null, null)
                     : HeadLoss(y.Value, targets, weights, true, scale).DHidden;
+            }
+            if (_margins is { } margins)
+            {
+                var (_, top) = TopCandidates(y.Value);
+                int k = _p.TopK;
+                for (int r = 0; r < margins.Length; r++) margins[r] = top[r * k] - top[r * k + 1];
             }
             if (_p.Rank > 0 && (best is not null || SelectorWeight > 0))
             {

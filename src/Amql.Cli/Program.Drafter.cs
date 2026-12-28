@@ -42,7 +42,7 @@ internal static partial class Program
     //   [--selector-weight 1] [--selector-warmup 0.0005] [--selector-ramp 0.0005] [--selector-stop-gradient] (a drafter with a path selector)
     //   [--eval-every 250000] [--save-every 1000] [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
     //   [--write-only] (with --resume: the state's weights into the container, nothing else)
-    //   [--score] (the held-out set through the engine and the trainer, compared: the container must hold the trainer's weights)
+    //   [--score [--score-long 3000,7000]] (the held-out set through the engine and the trainer, compared: the container must hold the trainer's weights)
     //   (the global --gpu-memory caps the process: the model, the trainer and the steps together)
     private static int DrafterTrain(string[] args)
     {
@@ -200,27 +200,79 @@ internal static partial class Program
             // Section 6's check on the held-out anchors: the engine's drafts (the container's drafter must hold this
             // trainer's weights: --write-only first) against the trainer's from the same taps.
             gpu.Trim();
+            // Anchors far into a sequence (the held-out replies are short): greedy replies to the held-out
+            // conversations run together, cut to lengths past the window and past the ring's first move.
+            if (OptionValue(args, "--score-long") is { } longs)
+            {
+                var joined = heldOut.SelectMany(e => e.Tokens).ToArray();
+                var longRng = new Random(54321);
+                foreach (int length in longs.Split(',').Select(int.Parse))
+                {
+                    if (joined.Length < length)
+                    {
+                        throw new CliException($"the held-out conversations run to {joined.Length} tokens, not {length}");
+                    }
+                    if (source.Greedy(joined[..length], stop, Math.Min(maxTokens, 256), longRng) is { } s)
+                    {
+                        heldOut.Add(s.With(s.Take(48, source.TapWidth).Anchors));
+                    }
+                }
+                Log($"long:       {heldOut.Count} examples with the long ones, {heldOut.Sum(e => e.Anchors.Length)} anchors");
+            }
             var engineScore = EngineHeldOut(engine, heldOut, policy.Block - 1);
             Log($"engine:     {engineScore.Summary}");
             int drafts = policy.Block - 1, rowsSame = 0, rowsAll = 0, whole = 0, at = 0;
             var trainerKept = new List<int>();
+            // Where they differ: by the anchor's place against the drafter's window and its ring (a ring of
+            // `capacity` rows moves its last window to the front when full), by row, and by the trainer's margin
+            // (best logit less second) at the row.
+            int window = policy.Window, capacity = GpuEngine.BlockRingCapacity(policy) - policy.Block;
+            string Place(int s0) => s0 < window ? "under the window" : s0 < capacity ? "past the window" : "past a ring move";
+            var byPlace = new SortedDictionary<string, (int Same, int All)>();
+            var byRow = new (int Same, int All)[drafts];
+            var firstMargins = new List<(float Margin, bool Same)>();
             foreach (var ex in heldOut)
             {
-                var mine = trainer.Drafts(ex);
+                var (mine, margins) = trainer.CroppedDraftsWithMargins(ex);
                 for (int a = 0; a < ex.Anchors.Length; a++, at++)
                 {
                     var got = engineScore.Drafts[at];
+                    int s0 = ex.Anchors[a];
                     int same = Enumerable.Range(0, drafts).Count(j => j < got.Length && got[j] == mine[a * drafts + j]);
                     rowsSame += same;
                     rowsAll += drafts;
                     whole += same == drafts ? 1 : 0;
-                    int s0 = ex.Anchors[a], k = 0;
+                    var place = byPlace.GetValueOrDefault(Place(s0));
+                    byPlace[Place(s0)] = (place.Same + same, place.All + drafts);
+                    for (int j = 0; j < drafts; j++)
+                    {
+                        bool eq = j < got.Length && got[j] == mine[a * drafts + j];
+                        byRow[j] = (byRow[j].Same + (eq ? 1 : 0), byRow[j].All + 1);
+                        // Row 1 depends on nothing drafted before it: its margin says whether a difference is a near-tie.
+                        if (j == 0) firstMargins.Add((margins[a * drafts], eq));
+                    }
+                    int k = 0;
                     while (k < drafts && mine[a * drafts + k] == ex.Tokens[s0 + 1 + k]) k++;
                     trainerKept.Add(k);
                 }
             }
             Log($"trainer:    {KeptSummary(trainerKept, drafts)}");
             Log($"check:      {rowsSame} of {rowsAll} drafts the same ({100.0 * rowsSame / Math.Max(1, rowsAll):F1}%), {whole} of {at} blocks whole");
+            Log($"by place:   window {window}, ring {capacity}: " +
+                string.Join("; ", byPlace.Select(kv => $"{kv.Key} {kv.Value.Same}/{kv.Value.All} ({100.0 * kv.Value.Same / kv.Value.All:F1}%)")));
+            Log($"by row:     {string.Join(" ", byRow.Select(r => $"{100.0 * r.Same / Math.Max(1, r.All):F1}"))} % the same");
+            float[] edges = [0.05f, 0.1f, 0.25f, 0.5f, 1f, 2f, float.PositiveInfinity];
+            Log("row 1 by trainer margin: " + string.Join("; ", edges.Select((e, i) =>
+            {
+                float lo = i == 0 ? 0 : edges[i - 1];
+                var bin = firstMargins.Where(m => m.Margin >= lo && m.Margin < e).ToList();
+                return $"[{lo:G3}, {e:G3}) {bin.Count(m => m.Same)}/{bin.Count}";
+            })));
+            var diffMargins = firstMargins.Where(m => !m.Same).Select(m => m.Margin).OrderBy(m => m).ToList();
+            if (diffMargins.Count > 0)
+            {
+                Log($"row 1 differences: {diffMargins.Count}, trainer margin median {diffMargins[diffMargins.Count / 2]:F3}, max {diffMargins[^1]:F3}");
+            }
             return 0;
         }
 

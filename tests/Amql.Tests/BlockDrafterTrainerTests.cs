@@ -785,4 +785,25 @@ public class BlockDrafterTrainerTests
             }
         }
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Cropped_Drafts_And_Margins_Match_The_Whole_Sequence(bool predicted)
+    {
+        // The window is 5 and the sequence 13 long, so the crop takes effect and its groups split the anchors.
+        var s = Make(gated: true, seed: 9, predicted: predicted);
+        using var b = new CpuBackend(threads: 2);
+        using var t = Trainer(b, s);
+        var plain = t.Drafts(s.Ex);
+        var (whole, margins) = t.DraftsWithMargins(s.Ex);
+        var (cropped, croppedMargins) = t.CroppedDraftsWithMargins(s.Ex);
+        Assert.Equal(plain, whole);
+        Assert.Equal(whole, cropped);
+        Assert.All(margins, m => Assert.True(m >= 0));
+        for (int i = 0; i < margins.Length; i++)
+        {
+            Assert.True(Math.Abs(margins[i] - croppedMargins[i]) < 1e-4, $"row {i}: margin {margins[i]} whole, {croppedMargins[i]} cropped");
+        }
+    }
 }

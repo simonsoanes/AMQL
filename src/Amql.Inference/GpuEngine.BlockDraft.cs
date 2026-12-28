@@ -107,7 +107,7 @@ public sealed partial class GpuEngine
             {
                 invFreq[i] = (float)(1.0 / Math.Pow(p.RopeTheta, 2.0 * i / rotary));
             }
-            int capacity = 3 * p.Window + p.Block;
+            int capacity = BlockRingCapacity(p);
             var tokens = Enumerable.Repeat(p.MaskToken, p.Block).ToArray();
             var d = new BlockDrafterDevice
             {
@@ -257,6 +257,9 @@ public sealed partial class GpuEngine
     /// <summary>Makes room in the sequence's drafter caches for <paramref name="rows"/> rows at
     /// <paramref name="from"/>: what the window still reaches moves to the front when they would
     /// run past the end. The rows before a position the caches no longer reach are dropped.</summary>
+    /// <summary>Rows a block drafter's ring holds before it first moves its last window to the front.</summary>
+    public static int BlockRingCapacity(BlockDraftPolicy p) => 3 * p.Window + p.Block;
+
     private void BlockRoom(GpuSequence seq, int from, int rows)
     {
         var d = _block!;
