@@ -23,6 +23,9 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
 
     public int TapWidth => _width;
 
+    /// <summary>Rows a block (the anchor and its drafts).</summary>
+    public int Block => block;
+
     /// <summary>The share of a sequence's positions kept as anchors (a random sample): training then sees more
     /// tokens for the same steps.</summary>
     public double AnchorShare { get; set; } = 1.0;
@@ -31,40 +34,83 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
     /// distributional losses: a greedy reply's prefill then computes it too.</summary>
     public bool KeepHidden { get; set; }
 
+    /// <summary>Runs the engine's work: a server makes each call a guest turn between its requests' iterations (the
+    /// engine is the one it serves from), so a reply is made a few steps at a time. Null runs it in place. A step's
+    /// logits are read inside the turn that made them: the engine's host buffers are the batch's again after it.</summary>
+    public Action<Action>? Turn { get; set; }
+
+    /// <summary>Steps of a greedy reply in one <see cref="Turn"/>.</summary>
+    public int StepsATurn { get; set; } = 16;
+
+    private void Run(Action work)
+    {
+        if (Turn is { } turn)
+        {
+            turn(work);
+        }
+        else
+        {
+            work();
+        }
+    }
+
+    private static int ArgMax(float[] logits)
+    {
+        int best = 0;
+        for (int v = 1; v < logits.Length; v++)
+        {
+            if (logits[v] > logits[best]) best = v;
+        }
+        return best;
+    }
+
     /// <summary>The model's greedy reply to <paramref name="prompt"/> (up to <paramref name="maxTokens"/>, ending at a
     /// stop token), tapped; anchors in the reply. Null when the reply is shorter than a block.</summary>
     public BlockSequence? Greedy(int[] prompt, IReadOnlySet<int> stop, int maxTokens, Random rng, CancellationToken cancel = default)
     {
         var reply = new List<int>();
-        var seq = engine.NewSequence();
+        GpuSequence? seq = null;
         try
         {
-            var logits = engine.Prefill(seq, prompt);
-            for (int i = 0; i < maxTokens && !cancel.IsCancellationRequested; i++)
+            int next = 0;
+            Run(() =>
             {
-                int best = 0;
-                for (int v = 1; v < logits.Length; v++)
+                seq = engine.NewSequence();
+                next = ArgMax(engine.Prefill(seq, prompt));
+            });
+            bool ended = false;
+            while (!ended && reply.Count < maxTokens && !cancel.IsCancellationRequested)
+            {
+                Run(() =>
                 {
-                    if (logits[v] > logits[best]) best = v;
-                }
-                reply.Add(best);
-                if (stop.Contains(best))
-                {
-                    break;
-                }
-                logits = engine.Step([seq], [best])[0];
+                    for (int i = 0; i < StepsATurn && reply.Count < maxTokens; i++)
+                    {
+                        reply.Add(next);
+                        if (stop.Contains(next) || reply.Count >= maxTokens)
+                        {
+                            ended = true;
+                            return;
+                        }
+                        next = ArgMax(engine.Step([seq!], [next])[0]);
+                    }
+                });
             }
         }
         finally
         {
-            engine.Release(seq);
+            if (seq is not null)
+            {
+                Run(() => engine.Release(seq));
+            }
         }
-        if (reply.Count <= block)
+        if (reply.Count <= block || cancel.IsCancellationRequested)
         {
             return null;
         }
         int[] all = [.. prompt, .. reply];
-        var (taps, hidden) = Tapped(all, hidden: KeepHidden);
+        (ushort[] Taps, float[]? Hidden) tapped = default;
+        Run(() => tapped = Tapped(all, hidden: KeepHidden));
+        var (taps, hidden) = tapped;
         return new BlockSequence { Tokens = all, Taps = taps, Hidden = KeepHidden ? Bf16(hidden!) : null, Source = "greedy" }
             .WithAnchors(prompt.Length, block, rng, AnchorShare);
     }
@@ -77,9 +123,12 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         {
             return null;
         }
-        var (taps, hidden) = Tapped(tokens, hidden: true);
-        // Row i of the hidden states predicts token i + 1.
-        var choice = predict(hidden!, tokens.Length);
+        (ushort[] Taps, float[]? Hidden) tapped = default;
+        Run(() => tapped = Tapped(tokens, hidden: true));
+        var (taps, hidden) = tapped;
+        // Row i of the hidden states predicts token i + 1 (the trainer's head, on its own device: a turn too).
+        int[] choice = [];
+        Run(() => choice = predict(hidden!, tokens.Length));
         var predicted = new int[tokens.Length];
         for (int i = 1; i < tokens.Length; i++)
         {
