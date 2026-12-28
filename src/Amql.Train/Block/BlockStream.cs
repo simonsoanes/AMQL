@@ -18,13 +18,17 @@ public sealed class BlockSequence
     /// <summary>See <see cref="BlockExample.Predicted"/>; null for a greedy reply.</summary>
     public int[]? Predicted { get; init; }
 
+    /// <summary>[tokens, hidden] as BF16: the model's final-normed hidden state at each position, for the
+    /// distributional losses (<see cref="BlockExample.Hidden"/>); null when the source was not asked to keep it.</summary>
+    public ushort[]? Hidden { get; init; }
+
     /// <summary>Where the source came from ("greedy", "text"), for the log.</summary>
     public required string Source { get; init; }
 
     /// <summary>Anchor positions not yet drawn, in a random order.</summary>
     internal List<int> Unused { get; } = [];
 
-    public long Bytes => Tokens.LongLength * 4 + Taps.LongLength * 2 + (Predicted?.LongLength ?? 0) * 4;
+    public long Bytes => Tokens.LongLength * 4 + Taps.LongLength * 2 + (Predicted?.LongLength ?? 0) * 4 + (Hidden?.LongLength ?? 0) * 2;
 
     /// <summary>Anchors from <paramref name="from"/> to the last position with a block's tokens after it,
     /// shuffled, <paramref name="share"/> of them kept (at least one); each is drawn once.</summary>
@@ -54,16 +58,17 @@ public sealed class BlockSequence
         int n = Math.Min(count, Unused.Count);
         var anchors = Unused.GetRange(Unused.Count - n, n).OrderBy(x => x).ToArray();
         Unused.RemoveRange(Unused.Count - n, n);
-        return new BlockExample { Tokens = Tokens, Taps = Widen(), Anchors = anchors, Predicted = Predicted };
+        return new BlockExample { Tokens = Tokens, Taps = Widen(Taps), Anchors = anchors, Predicted = Predicted, Hidden = Hidden is null ? null : Widen(Hidden) };
     }
 
     /// <summary>The same sequence with the given anchors (held-out sets keep theirs).</summary>
-    public BlockExample With(int[] anchors) => new() { Tokens = Tokens, Taps = Widen(), Anchors = anchors, Predicted = Predicted };
+    public BlockExample With(int[] anchors) =>
+        new() { Tokens = Tokens, Taps = Widen(Taps), Anchors = anchors, Predicted = Predicted, Hidden = Hidden is null ? null : Widen(Hidden) };
 
-    private float[] Widen()
+    private static float[] Widen(ushort[] values)
     {
-        var bytes = new byte[Taps.LongLength * 2];
-        Buffer.BlockCopy(Taps, 0, bytes, 0, bytes.Length);
+        var bytes = new byte[values.LongLength * 2];
+        Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
         return BitPattern.WidenToF32(Dtype.BF16, bytes);
     }
 }

@@ -27,6 +27,10 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
     /// tokens for the same steps.</summary>
     public double AnchorShare { get; set; } = 1.0;
 
+    /// <summary>Keep the model's final-normed hidden state at every position (BF16) on each sequence, for the
+    /// distributional losses: a greedy reply's prefill then computes it too.</summary>
+    public bool KeepHidden { get; set; }
+
     /// <summary>The model's greedy reply to <paramref name="prompt"/> (up to <paramref name="maxTokens"/>, ending at a
     /// stop token), tapped; anchors in the reply. Null when the reply is shorter than a block.</summary>
     public BlockSequence? Greedy(int[] prompt, IReadOnlySet<int> stop, int maxTokens, Random rng, CancellationToken cancel = default)
@@ -60,8 +64,9 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
             return null;
         }
         int[] all = [.. prompt, .. reply];
-        var (taps, _) = Tapped(all, hidden: false);
-        return new BlockSequence { Tokens = all, Taps = taps, Source = "greedy" }.WithAnchors(prompt.Length, block, rng, AnchorShare);
+        var (taps, hidden) = Tapped(all, hidden: KeepHidden);
+        return new BlockSequence { Tokens = all, Taps = taps, Hidden = KeepHidden ? Bf16(hidden!) : null, Source = "greedy" }
+            .WithAnchors(prompt.Length, block, rng, AnchorShare);
     }
 
     /// <summary><paramref name="tokens"/> as they are, tapped, with the model's own choice at every position;
@@ -80,7 +85,18 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         {
             predicted[i] = choice[i - 1];
         }
-        return new BlockSequence { Tokens = tokens, Taps = taps, Predicted = predicted, Source = "text" }.WithAnchors(from, block, rng, AnchorShare);
+        return new BlockSequence { Tokens = tokens, Taps = taps, Predicted = predicted, Hidden = KeepHidden ? Bf16(hidden!) : null, Source = "text" }
+            .WithAnchors(from, block, rng, AnchorShare);
+    }
+
+    private static ushort[] Bf16(float[] values)
+    {
+        var bf = new ushort[values.LongLength];
+        for (long i = 0; i < values.LongLength; i++)
+        {
+            bf[i] = BitPattern.EncodeBf16(values[i]);
+        }
+        return bf;
     }
 
     /// <summary>One prefill of <paramref name="tokens"/> with every chunk tapped (and every row's final hidden state).</summary>

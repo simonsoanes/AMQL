@@ -38,6 +38,7 @@ internal static partial class Program
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
     //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--weighting decay|dpace|dpace-cumulative|dpace-continuation] [--dpace-alpha 0.5] [--token-loss ce|kl|tv|lk|lk-alpha|renyi] [--lk-eta 3]
     //   [--eval-every 250000] [--save-every 1000] [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
     //   [--write-only] (with --resume: the state's weights into the container, nothing else)
     //   [--score] (the held-out set through the engine and the trainer, compared: the container must hold the trainer's weights)
@@ -62,6 +63,24 @@ internal static partial class Program
         int maxTokens = IntOption(args, "--max-tokens", 768), maxPositions = IntOption(args, "--max-positions", 4096), heldCount = IntOption(args, "--held", 32);
         double trainGb = DoubleOption(args, "--train-memory-gb", 8), headroomGb = DoubleOption(args, "--headroom-gb", 1.5);
         var rng = new Random(IntOption(args, "--seed", 1));
+        var weighting = (OptionValue(args, "--weighting") ?? "decay").ToLowerInvariant() switch
+        {
+            "decay" => BlockWeighting.Decay,
+            "dpace" => BlockWeighting.Dpace,
+            "dpace-cumulative" => BlockWeighting.DpaceCumulative,
+            "dpace-continuation" => BlockWeighting.DpaceContinuation,
+            var other => throw new CliException($"unknown --weighting '{other}': decay, dpace, dpace-cumulative or dpace-continuation"),
+        };
+        var tokenLoss = (OptionValue(args, "--token-loss") ?? "ce").ToLowerInvariant() switch
+        {
+            "ce" => BlockTokenLoss.CrossEntropy,
+            "kl" => BlockTokenLoss.Kl,
+            "tv" => BlockTokenLoss.Tv,
+            "lk" => BlockTokenLoss.Lk,
+            "lk-alpha" => BlockTokenLoss.LkAlpha,
+            "renyi" => BlockTokenLoss.Renyi,
+            var other => throw new CliException($"unknown --token-loss '{other}': ce, kl, tv, lk, lk-alpha or renyi"),
+        };
         Directory.CreateDirectory(outDir);
         void Log(string line)
         {
@@ -115,7 +134,11 @@ internal static partial class Program
         {
             var head = store.ResolveWidened(output.Projection).Values.AsSpan(0, checked(vocab * hidden)).ToArray();
             trainer = new BlockDrafterTrainer(gpu, policy, hidden, policy.TapLayers.Count, weights, head, vocab, output.Multiplier,
-                output.LogitSoftcapping, EmbedRows, layers, maxPositions + policy.Block, bf16Head: true) { KvFormat = kvFormat };
+                output.LogitSoftcapping, EmbedRows, layers, maxPositions + policy.Block, bf16Head: true)
+            {
+                KvFormat = kvFormat, Weighting = weighting, WeightAlpha = DoubleOption(args, "--dpace-alpha", 0.5),
+                TokenLoss = tokenLoss, LkEta = DoubleOption(args, "--lk-eta", 3.0),
+            };
         }
         using var _t = trainer;
         weights.Clear();
@@ -161,8 +184,10 @@ internal static partial class Program
         }
 
         var source = new BlockTapSource(engine, policy.Block, (h, rows) => trainer.Predict(h, rows));
+        // The distributional losses score rows against the model's distribution: every sequence keeps its hidden rows.
+        source.KeepHidden = tokenLoss != BlockTokenLoss.CrossEntropy;
         Log($"drafter:    {layers} layers, window {policy.Window}, block {policy.Block}, taps {string.Join(", ", policy.TapLayers)}, KV {kvFormat}, " +
-            $"{trainer.Parameters.Sum(p => p.Var.Value.Length):N0} weights");
+            $"{trainer.Parameters.Sum(p => p.Var.Value.Length):N0} weights; rows weighed by {weighting}, scored by {tokenLoss}");
 
         // The held-out set: greedy replies to prompts that never enter the stream.
         var (heldPrompts, heldOut) = DrafterHeldOut(source, heldPath, heldCount, Prompt, stop, maxTokens);

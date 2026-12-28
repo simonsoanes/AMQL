@@ -94,6 +94,18 @@ public class BlockStreamTests
         Assert.Equal([1f, -2f, 0f, 0.5f], ex.Taps.AsSpan(0, 4).ToArray());
     }
 
+    [Fact]
+    public void Hidden_Rows_Widen_From_BF16_And_Count_In_The_Bytes()
+    {
+        var plain = new BlockSequence { Tokens = [1, 2], Taps = new ushort[12], Source = "text" };
+        var kept = new BlockSequence { Tokens = [1, 2], Taps = new ushort[12], Hidden = [0x3F80, 0x4000, 0xBF80, 0], Source = "text" };
+        Assert.Null(plain.With([1]).Hidden);
+        Assert.Equal([1f, 2f, -1f, 0f], kept.With([1]).Hidden);
+        Assert.Equal(plain.Bytes + 8, kept.Bytes);
+        kept.WithAnchors(1, 1, new Random(1));
+        Assert.Equal([1f, 2f, -1f, 0f], kept.Take(1, 6).Hidden);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
