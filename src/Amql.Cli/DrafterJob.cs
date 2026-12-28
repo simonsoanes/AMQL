@@ -171,6 +171,24 @@ public static class DrafterJob
         SelectorWarmup = o.SelectorWarmup, SelectorRamp = o.SelectorRamp, EvalEvery = o.EvalEvery, SaveEvery = o.SaveEvery,
     };
 
+    /// <summary>A row weighting by name (decay, dpace, dpace-cumulative, dpace-continuation); throws <see cref="ArgumentException"/>.</summary>
+    public static BlockWeighting Weighting(string name) => Named(() => Program.DrafterWeighting(name));
+
+    /// <summary>A token loss by name (ce, kl, tv, lk, lk-alpha, renyi); throws <see cref="ArgumentException"/>.</summary>
+    public static BlockTokenLoss TokenLoss(string name) => Named(() => Program.DrafterTokenLoss(name));
+
+    private static T Named<T>(Func<T> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (CliException e)
+        {
+            throw new ArgumentException(e.Message);
+        }
+    }
+
     /// <summary>The chat prompt of a first user turn in <paramref name="dir"/>'s template.</summary>
     public static Func<string, int[]> Prompter(string dir) => Program.DrafterPrompter(dir).Prompt;
 

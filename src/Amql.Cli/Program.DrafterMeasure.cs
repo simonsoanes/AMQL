@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Inference;
+using Amql.Merge;
 using Amql.Train;
 using Amql.Train.Block;
 using Amql.Vindex3;
@@ -17,7 +18,7 @@ namespace Amql.Cli;
 internal static partial class Program
 {
     // drafter measure <candidate container> --state <trainer state dir> --held-out <prompts.txt> --out <measure.json>
-    //   [--served <container>] [--held 32] [--max-tokens 768] [--max-positions 4096] [--bench-tokens 256]
+    //   [--write] (the state's weights into the candidate first) [--served <container>] [--held 32] [--max-tokens 768] [--max-positions 4096] [--bench-tokens 256]
     //   [--agreement 0.97] [--over-service 0.03] [--over-plain 0.10]
     private static int DrafterMeasure(string[] args)
     {
@@ -42,6 +43,15 @@ internal static partial class Program
         var gpu = CudaBackend.TryCreate(out string? why) ?? throw new CliException($"drafter measure runs on the GPU ({why})");
         using var _g = gpu;
         gpu.CapBytes = ComputeBudget.GpuMemoryBytes is > 0 and var cap ? cap : null;
+        if (HasOption(args, "--write"))
+        {
+            // The state's weights into the candidate first (a segment, the index and the graph replaced, never written in place).
+            using var writer = DrafterJob.OpenTrainer(dir, gpu, o);
+            writer.Trainer.LoadState(state);
+            var written = Attach.BlockDrafterWeights(dir, writer.Trainer.Weights(), null);
+            Console.WriteLine($"written:    step {writer.Trainer.Steps}: {string.Join("; ", written.Notes)}");
+        }
+        gpu.Trim();
         DrafterAgreement agreement;
         DrafterBench candidate;
         using (var parts = DrafterJob.OpenTrainer(dir, gpu, o))
