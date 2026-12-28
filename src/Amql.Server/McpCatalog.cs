@@ -388,6 +388,36 @@ internal static partial class McpCatalog
         new("training", "GET", "/amql/training/runs/{name}/files", "list_training_files", "A run's result files."),
         new("training", "GET", "/amql/training/runs/{name}/files/{**path}", "get_training_file", "Read a result file of a run.") { Ranged = true },
         new("training", "DELETE", "/amql/training/runs/{name}", "delete_training_run", "Delete a run, its checkpoints and its files."),
+        // ── drafter runs (docs/block-drafter-generation.md section 7) ──
+        new("training", "GET", "/amql/drafter-runs", "list_drafter_runs", "The block drafter runs: each one's state, tokens seen and last held-out score."),
+        new("training", "POST", "/amql/drafter-runs/{name}", "start_drafter_run", "Train a block drafter for a loaded model from sequences it makes on the engine it serves from, between its requests. Nothing served changes until a promotion.")
+        {
+            BodyRequired = true,
+            Body =
+            [
+                "model!:string The loaded model", "data:strings hf://datasets/owner/name or files in the training folder (default: the Tulu 3 mixture)",
+                "skip_sources:strings Records whose source holds one of these are left out", "held_out:string A file of prompts, a line each (default: the data's first user turns)",
+                "start:mtp|plain|current What the drafter starts from (mtp)", "layers:int Drafter layers (3)", "window:int Context window (2048)", "selector_rank:int A path selector of this rank (0: none)",
+                "tokens:number Tokens to make (5000000)", "anchor_share:number Share of positions kept as anchors (0.25)", "greedy_share:number Share of the model's own replies (0.25)",
+                "lr:number Learning rate (3e-4)", "warmup:int Warm-up steps (200)", "constant_lr:bool Hold the rate after warm-up",
+                "weighting:decay|dpace|dpace-cumulative|dpace-continuation Row weights", "token_loss:ce|kl|tv|lk|lk-alpha|renyi Row loss",
+                "selector_weight:number The selector's share of the loss (1)", "selector_warmup:number Share of the run before it starts (0.0005)",
+                "selector_ramp:number Share of the run it ramps over (0.0005)", "selector_stop_gradient:bool Keep its loss to its own tensors",
+                "anchors:int Anchors a step (default: what fits, at most 512)", "max_positions:int Longest sequence (4096)", "max_tokens:int Longest greedy reply (768)", "held:int Held-out prompts (32)",
+                "eval_every:number Tokens between held-out scores (250000)", "save_every:int Steps between saves (1000)", "train_memory_gb:number The trainer's device share (8)",
+                "promote:never|if_gate_passes Whether it promotes itself once measured (never)", "resume_after_restart:bool Carry on after a server restart (false)", HfToken,
+            ],
+        },
+        new("training", "GET", "/amql/drafter-runs/{name}", "get_drafter_run", "A drafter run's state, held-out curve (drafts kept a block, per-row and given the row before), speeds, memory, measure and promotion."),
+        new("training", "GET", "/amql/drafter-runs/{name}/log", "get_drafter_run_log", "A drafter run's log.") { Query = ["from:int Byte to read from"] },
+        new("training", "GET", "/amql/drafter-runs/{name}/output", "get_drafter_run_output", "A drafter run's (or its measure's) console lines.") { Query = ["from:int Line to read from"] },
+        new("training", "POST", "/amql/drafter-runs/{name}/pause", "pause_drafter_run", "Pause a drafter run at its next step, saving its state."),
+        new("training", "POST", "/amql/drafter-runs/{name}/resume", "resume_drafter_run", "Go on with a paused, stopped or interrupted drafter run from its last save.") { Body = [HfToken] },
+        new("training", "POST", "/amql/drafter-runs/{name}/stop", "stop_drafter_run", "Stop a drafter run (or its measure) at once, saving nothing more.") { Destructive = true },
+        new("training", "POST", "/amql/drafter-runs/{name}/measure", "measure_drafter_run", "Run the gate on a drafter run's saved state: engine-against-trainer agreement, a lossless bench, speed against the drafter in service or plain decode."),
+        new("training", "POST", "/amql/drafter-runs/{name}/promote", "promote_drafter_run", "Serve a drafter run's drafter: refused unless its last measure passed. Makes a new version of the model's container (the one before kept) on this node only.") { Destructive = true },
+        new("training", "DELETE", "/amql/drafter-runs/{name}", "delete_drafter_run", "Delete a drafter run and its folder (its container is links: the served files stay)."),
+        new("training", "POST", "/amql/models/{id}/drafter/rollback", "rollback_drafter", "Put a model back on the container version a drafter promotion replaced.") { Destructive = true },
         new("training", "GET", "/amql/pipelines", "list_pipelines", "The training pipelines this server orchestrates, and where each stands."),
         new("training", "GET", "/amql/pipelines/{name}", "get_pipeline", "Where a pipeline's stages stand."),
         new("training", "PUT", "/amql/pipelines/{name}", "run_pipeline", "Run training stages one after another from this server: each started, followed, baked and committed before the next.")
