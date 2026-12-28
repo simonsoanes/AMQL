@@ -5,7 +5,7 @@ import { h, Server, askKey, problem } from './lib.js';
 const groups = [
   ['Servers', [['dashboard', 'Dashboard'], ['monitor', 'Monitor'], ['cluster', 'Cluster'], ['server', 'Server']]],
   ['Models', [['models', 'Models'], ['store', 'Store'], ['micro', 'Micromodels'], ['playground', 'Playground']]],
-  ['Training', [['runs', 'Runs'], ['train', 'Train'], ['validate', 'Validate'], ['pipelines', 'Pipelines'], ['builds', 'Builds']]],
+  ['Training', [['runs', 'Runs'], ['train', 'Train'], ['validate', 'Validate'], ['drafter', 'Drafter'], ['pipelines', 'Pipelines'], ['builds', 'Builds']]],
 ];
 const inner = [['model', 'Model'], ['container', 'Container'], ['run', 'Run']];
 const pages = [...groups.flatMap(g => g[1]), ...inner];

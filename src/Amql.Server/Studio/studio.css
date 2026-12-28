@@ -83,3 +83,4 @@ a.button { display:inline-block; text-decoration:none; color:var(--text); backgr
 .card .card { margin:10px 0 0; } button[aria-pressed=true] { border-color:var(--accent); font-weight:600; } details > summary { cursor:pointer; }
 ol.files { margin:0 0 8px; padding-left:22px; } ol.files li { padding:3px 0; } ol.files li > span:first-child { margin-right:8px; } ol.files li .row { display:inline-flex; vertical-align:middle; }
 .form > textarea { width:100%; font-family:ui-monospace, Consolas, monospace; font-size:12px; }
+.flush { margin:0; } .chart-title { font-size:12px; color:var(--muted); margin:0 0 4px; }

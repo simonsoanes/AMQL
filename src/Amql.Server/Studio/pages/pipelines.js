@@ -1,9 +1,11 @@
 // Pipelines (docs/remote-training.md "Pipelines"): a series of training runs that a server starts one after another,
-// baking and committing each result, with this page closed. The runs' data is sent first (Train, Send the data only);
+// baking and committing each result, with this page closed. A step may be a drafter run instead (kind "drafter"): it is
+// started, followed and measured, and promoted only when the step asks and the gate passes. The runs' data is sent first (Train, Send the data only);
 // a step names its server, its run there, how to start it and what to make of it. The keys of the servers the steps
 // train on go in the request and stay in the orchestrating server's memory; this page keeps none of them.
 import { h, poll, update, table, num, ago, message, confirm, problem, dialog } from '../lib.js';
-import { runState, runLink, nameProblem, runAt, nodesFields, keepNodes } from '../training.js';
+import { runState, runLink, nameProblem, runAt, nodesFields, keepNodes, newName } from '../training.js';
+import { at as drafterAt, busy as drafterBusy, drafterState, requestFields, loadedModels, noteView, gateView, promotionView, figuresLine, speedText } from '../drafter.js';
 
 const at = n => '/amql/pipelines/' + encodeURIComponent(n);
 
@@ -55,10 +57,24 @@ export default async function (root, { server, servers, signal }) {
         !going(p.state) ? button('Delete…', async () => { if (await confirm(`Forget the pipeline ${p.name} on ${server.label}? Its runs and models are kept.`, 'Delete')) { const r = await act('Deleting…', 'DELETE', at(p.name), 'Deleted.'); if (r !== undefined) forgetPipeline(server, p.name); } }, 'danger') : '')),
       p.message ? h('p', { class: p.state === 'failed' ? 'bad small' : 'muted small' }, p.message) : '',
       table(['Step', 'Run', 'Server', 'State', 'Progress', 'Made', 'Ended'], (p.steps ?? []).map(s => {
-        const here = sameServer(server, s.url);
-        return [h('span', { class: 'wrap' }, s.title || s.id), here ? h('a', { class: 'wrap', href: runLink('training', s.run) }, s.run) : h('span', { class: 'wrap' }, s.run), h('span', { class: 'wrap' }, host(s.url)),
-          h('div', null, runState(s.state), s.message ? h('div', { class: 'muted small wrap' }, s.message) : ''), s.totalSteps ? `step ${num(s.step)} of ${num(s.totalSteps)}` : s.step ? `step ${num(s.step)}` : '–', s.model ?? '–', s.ended ? ago(s.ended) : '–'];
-      }), 'No steps.'), h('p', { class: 'muted small' }, `Started ${ago(p.created)}, last changed ${ago(p.updated)}.`));
+        const here = sameServer(server, s.url), drafter = s.kind === 'drafter', d = s.drafter;
+        return [h('span', { class: 'wrap' }, s.title || s.id, drafter ? h('span', { class: 'muted small' }, ' (drafter)') : ''),
+          here ? h('a', { class: 'wrap', href: drafter ? '#drafter?name=' + encodeURIComponent(s.run) : runLink('training', s.run) }, s.run) : h('span', { class: 'wrap' }, s.run), h('span', { class: 'wrap' }, host(s.url)),
+          h('div', null, runState(s.state), s.message ? h('div', { class: 'muted small wrap' }, s.message) : ''),
+          drafter ? (d ? `${num(d.tokens_seen)} of ${num(d.tokens_budget)} tokens` : '–') : s.totalSteps ? `step ${num(s.step)} of ${num(s.totalSteps)}` : s.step ? `step ${num(s.step)}` : '–', s.model ?? '–', s.ended ? ago(s.ended) : '–'];
+      }), 'No steps.'), drafterSteps(p.steps ?? []), h('p', { class: 'muted small' }, `Started ${ago(p.created)}, last changed ${ago(p.updated)}.`));
+  }
+  // A drafter step's figures as its server last gave them: the run's state, tokens and held-out scores, the two sides'
+  // speeds, the measure's gate table and the promotion, with the server's note on the known agreement problem.
+  function drafterSteps(steps) {
+    const ds = steps.filter(s => s.kind === 'drafter');
+    if (!ds.length) return '';
+    return [noteView(ds.find(s => s.drafter?.note)?.drafter.note), ds.map(s => {
+      const d = s.drafter;
+      return h('div', { class: 'card inner' }, h('div', { class: 'head' }, h('h3', { class: 'wrap' }, `${s.title || s.id}: drafter run ${s.run}`), d ? drafterState(d.state) : runState(s.state)),
+        d ? [h('p', { class: 'small' }, figuresLine(d)), h('p', { class: 'muted small' }, speedText(d.speed)), gateView(d.measure),
+          d.promotion?.promoted || d.measure ? promotionView(d.promotion, s.run) : ''] : h('p', { class: 'muted small' }, 'Not started yet.'));
+    })];
   }
   // The steps whose runs never started, handed over again as a new pipeline, with the keys and secrets put back or asked
   // for again. A step whose run started and did not finish is resumed from its run's page, as the desktop resumes it
@@ -76,6 +92,16 @@ export default async function (root, { server, servers, signal }) {
       const there = servers.find(x => sameServer(x, k.url));
       if (!there) return said.say(`${named(k)} trains on ${host(k.url)}, which is not in the Server list: add it with --studio-origins, or build the rest below.`, true);
       if (!there.key && there.config?.needs_key) return said.say(`${named(k)} trains on ${there.label}, which needs its key: set it from the Server list first.`, true);
+      if (k.kind === 'drafter') {
+        // A drafter step's run is made by the step's own start: one its server does not have was never started.
+        let d;
+        try { d = await there.get(drafterAt(k.run), { signal }); } catch (e) { if (signal.aborted) return; if (e.status !== 404) return said.say(`${named(k)}: its drafter run ${k.run} on ${there.label} could not be read: ${e.message}`, true); }
+        if (!d) { rest.push({ k, there }); continue; }
+        if (drafterBusy(d.state)) return said.say(`${named(k)}: its drafter run ${k.run} is still going (${d.state}): wait for it to end.`, true);
+        if (['paused', 'interrupted', 'stopped', 'failed'].includes(d.state)) return said.say(`${named(k)}: its drafter run ${k.run} has started and not finished (${d.state}): resume it from the Drafter page, then run the rest again.`, true);
+        skipped.push(`${named(k)} (drafter run ${k.run} is ${d.state}: measure or promote it from the Drafter page)`);
+        continue;
+      }
       let run;
       try { run = await there.get(runAt('training', k.run), { signal }); } catch (e) { if (signal.aborted) return; return said.say(`${named(k)}: its run ${k.run} on ${there.label} could not be read: ${e.message}`, true); }
       if (run.state === 'new') { rest.push({ k, there }); continue; }
@@ -140,6 +166,8 @@ function build(server, servers, signal) {
 
   function step() {
     const self = {};
+    // What the step runs: a training run whose data was sent, or a drafter run its start makes on the step's server.
+    const kind = h('select', { 'aria-label': 'Kind' }, h('option', { value: 'training' }, 'Training run'), h('option', { value: 'drafter' }, 'Drafter run'));
     const title = h('input', { autocomplete: 'off', placeholder: 'Pre-train', 'aria-label': 'Title' });
     const where = h('select', { 'aria-label': 'Server' }, servers.map((s, i) => h('option', { value: i }, s.base ? s.label : `${s.label} (this page's)`)));
     where.value = String(Math.max(0, servers.indexOf(server)));
@@ -148,7 +176,13 @@ function build(server, servers, signal) {
     const as = h('input', { autocomplete: 'off', placeholder: 'name of the new model', 'aria-label': 'New model', disabled: true }), best = h('input', { type: 'checkbox', 'aria-label': 'Bake the best held-out weights' }), note = h('span', { class: 'muted small' });
     // What the desktop's stage sends in its start beside the arguments: nodes, the dataset token, the validation
     // classifier's server and key, and the persona sent with the run's data.
-    const uid = 'pl-s' + (++stepIds), nodes = nodesFields(uid), useToken = h('input', { type: 'checkbox', 'aria-label': 'Read datasets with the dataset token kept for its server' });
+    const uid = 'pl-s' + (++stepIds), drafter = requestFields(uid + '-d'), drafterRun = h('input', { autocomplete: 'off', 'aria-label': 'Drafter run' });
+    const promote = h('input', { type: 'checkbox', 'aria-label': 'Promote if the gate passes' });
+    let drafterNamed = false;
+    drafterRun.addEventListener('input', () => { drafterNamed = true; });
+    const drafterName = () => { if (!drafterNamed) drafterRun.value = newName(drafter.model.value, 'drafter'); };
+    drafter.model.addEventListener('change', drafterName);
+    const nodes = nodesFields(uid), useToken = h('input', { type: 'checkbox', 'aria-label': 'Read datasets with the dataset token kept for its server' });
     const classifyServer = h('input', { autocomplete: 'off', placeholder: 'the rules file\'s own', 'aria-label': 'Classifier server' }), classifyKey = h('input', { type: 'password', autocomplete: 'off', 'aria-label': 'Classifier key' });
     const holdPersona = h('input', { type: 'checkbox', 'aria-label': 'Hold the persona sent with the run' }), tokenNote = h('span', { class: 'muted small' });
     result.addEventListener('change', () => { as.disabled = result.value !== 'new'; });
@@ -160,8 +194,9 @@ function build(server, servers, signal) {
       const s = servers[Number(where.value)], mine = ++loading;   // a later choice of server wins over an earlier answer
       run.replaceChildren(h('option', { value: '' }, 'Reading…')); container.replaceChildren();
       try {
-        const [t, c] = await Promise.all([s.get('/amql/training', { signal }), s.get('/amql/containers', { signal }).catch(() => ({ data: [] }))]);
+        const [t, c, loaded] = await Promise.all([s.get('/amql/training', { signal }), s.get('/amql/containers', { signal }).catch(() => ({ data: [] })), loadedModels(s, signal).catch(() => [])]);
         if (mine !== loading) return;
+        drafter.models(loaded); drafterName();
         const ready = (t.runs ?? []).filter(r => r.state === 'new');
         run.replaceChildren(...(ready.length ? ready.map(r => h('option', { value: r.name }, r.name)) : [h('option', { value: '' }, 'No run with its data sent and not started')]));
         const models = c.data.filter(x => x.kind !== 'micromodel');
@@ -178,6 +213,14 @@ function build(server, servers, signal) {
     self.focus = () => title.focus();
     self.value = i => {
       const s = servers[Number(where.value)];
+      if (kind.value === 'drafter') {
+        const n = drafterRun.value.trim(), bad = nameProblem(n);
+        if (bad) throw new Error(`Step ${i + 1}: ${bad}`);
+        let start;
+        try { start = drafter.body(); } catch (e) { throw new Error(`Step ${i + 1}: ${e.message}`); }
+        // The server makes the run's own promote "never": the step promotes, after a passing measure, when it asks to.
+        return { id: 's' + (i + 1), title: title.value.trim() || undefined, url: addressOf(s), key: s.key ?? undefined, run: n, kind: 'drafter', start, result: promote.checked ? 'promote' : 'none' };
+      }
       if (!run.value) throw new Error(`Step ${i + 1}: choose a run whose data has been sent (Train, Send the data only).`);
       const start = { container: container.value || (rows[i - 1]?.madeName() || ''), arguments: (args.value.match(/"[^"]*"|\S+/g) ?? []).map(t => t.replace(/^"|"$/g, '')) };
       if (!start.container) throw new Error(`Step ${i + 1}: choose the container it trains.`);
@@ -189,16 +232,24 @@ function build(server, servers, signal) {
       return { id: 's' + (i + 1), title: title.value.trim() || undefined, url: addressOf(s), key: s.key ?? undefined, run: run.value, start, container: start.container, result: result.value, as: result.value === 'new' ? as.value.trim() : undefined, best: best.checked || undefined };
     };
     // What this step leaves for the next: a new model's name, else the model it trained (from the steps before, where it names none).
-    self.madeName = () => result.value === 'new' ? as.value.trim() : container.value || rows[rows.indexOf(self) - 1]?.madeName() || '';
+    self.madeName = () => kind.value === 'drafter' ? rows[rows.indexOf(self) - 1]?.madeName() || '' : result.value === 'new' ? as.value.trim() : container.value || rows[rows.indexOf(self) - 1]?.madeName() || '';
+    const drafterPart = h('div', { hidden: true }, h('div', { class: 'form' }, h('label', null, 'Drafter run'), drafterRun, h('div', { class: 'help' }, 'A new run\'s name: the step\'s start makes it on its server.')),
+      h('div', { class: 'gap-top' }, drafter.el),
+      h('div', { class: 'form gap-top' }, h('label', null, 'Then'), h('label', { class: 'small' }, promote, ' Promote if the gate passes'),
+        h('div', { class: 'help' }, 'Off: the run is measured and its drafter stays in its run folder on that server; installing it is a separate step from the Drafter page. On: a passing measure promotes it into the model on that server only.')));
+    const trainingPart = h('div');
+    kind.addEventListener('change', () => { const d = kind.value === 'drafter'; drafterPart.hidden = !d; trainingPart.hidden = d; });
     self.el = h('div', { class: 'card inner' }, h('div', { class: 'head' }, number, h('div', { class: 'row' }, up, down, remove)),
-      h('div', { class: 'form' }, h('label', null, 'Title'), title, h('label', null, 'Server'), where, h('label', null, 'Run'), run, h('label', null, 'Container'), container,
+      h('div', { class: 'form' }, h('label', null, 'Kind'), kind, h('label', null, 'Title'), title, h('label', null, 'Server'), where), drafterPart, trainingPart);
+    trainingPart.append(
+      h('div', { class: 'form' }, h('label', null, 'Run'), run, h('label', null, 'Container'), container,
         h('label', null, 'Arguments'), args, h('div', { class: 'help' }, 'The options of the Train page, from the server\'s allow-list.'), h('label', null, 'Then'), result, h('label', null, 'New model'), as,
         h('label', null, 'Bake the best held-out weights'), best), note,
       h('details', { class: 'gap-top' }, h('summary', null, 'Nodes, dataset token, classifier, persona'), nodes.el,
         h('div', { class: 'form gap-top' }, h('label', null, 'Dataset token'), h('div', null, h('label', { class: 'small' }, useToken, ' Read its datasets with the token kept for its server'), tokenNote),
           h('label', null, 'Classifier server'), classifyServer, h('label', null, 'Classifier key'), classifyKey, h('div', { class: 'help' }, 'For validation rules sent with the run; the key goes in the request only.'),
           h('label', null, 'Persona'), h('label', { class: 'small' }, holdPersona, ' Hold the persona sent with the run\'s data'))));
-    self.clearSecrets = () => { classifyKey.value = ''; };
+    self.clearSecrets = () => { classifyKey.value = ''; drafter.clearSecrets(); };
     return self;
   }
 
