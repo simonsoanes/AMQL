@@ -319,7 +319,7 @@ run from where it was left: all stages one after another (**Run all**), or one a
 stage's **Run this stage**).
 
 **New pipeline** starts from that template (the scoring stage is off until switched on); **Empty pipeline**
-starts with none, and **Add a stage** adds a tokenizer, classify, validate or training stage anywhere. A stage's
+starts with none, and **Add a stage** adds a tokenizer, classify, validate, training or drafter stage anywhere. A stage's
 options name what it takes from earlier stages: **Model from** (a tokenizer's or a training stage's model) and
 **Data from** (what a classify stage marked to train on), put into its form as it starts.
 
@@ -705,6 +705,46 @@ the files as the server stored them, `data[-N].E`). The folder's `remote.json` (
 **Earlier validations** and lets **Follow** pick it up again after a restart; a validation on a server goes on
 when the app closes. A weight patch cannot be sent. The text UI has the same *Run on* choice, the server's lists
 and *Add a Hugging Face dataset…* in the files list.
+
+## Drafter
+
+Trains a block drafter for a model a server has loaded. The server's `/amql/drafter-runs` routes do the work; see
+[block-drafter-generation.md](block-drafter-generation.md), section 7.1. The page opens from the **Tools** page (the
+**Drafter** button, or **Drafter runs…** in its menu) and is also a pipeline stage's settings page.
+
+- **Server and model**: a loaded model on this computer's server or a remote one. The run reads the model as it serves,
+  between its requests, and changes nothing the model serves.
+- **Data**: a Hugging Face dataset (`hf://datasets/owner/name`), by default
+  `hf://datasets/allenai/tulu-3-sft-mixture`, with its refusal and other-language parts left out, so nothing has to be
+  downloaded. Or files already in the server's training folder. A Hugging Face token is sent with the request only and
+  never saved.
+- **Token budget**, **Start** (the model's one-token drafter, a fresh one, or the block drafter it serves) and a
+  held-out file of prompts (optional). **Advanced** has the selector rank, layers, window, anchor share, row weighting,
+  token loss and learning rate.
+
+The results card shows:
+- the state, and the tokens seen of the budget;
+- anchors trained, the held-out loss and drafts kept a block, with the per-row rates given the row before;
+- the trainer's anchors a second and the data-making tokens a second, shown apart;
+- the trainer's memory;
+- after **Measure**, the gate: each figure with its value, its bar and pass or fail.
+
+The page always shows the server's note: the engine and the trainer agree on 87.6% of drafts today, below the gate's
+97%, so a measure fails and promotion is refused until the cause is found.
+
+A run never promotes itself. Its drafter stays in its folder on the server, and the card says where. **Promote** (only
+after a passing measure) is its own confirmed step. It makes a new model-store version of the served container and
+reloads the model: its requests wait for the reload, its kept conversations are not carried over, and only this node
+changes. A reload that fails puts the version before back, and the card says so. **Roll back drafter** goes back to the
+version a promotion replaced.
+
+In a pipeline, a drafter stage takes its model from an earlier stage (no data from earlier stages) and gives none to later
+ones. It ends once its run is trained and measured. **Promote if the gate passes** is off by default, and off in pipelines
+saved before it existed; ticked, it asks first. A drafter stage runs from Studio, or on the orchestrating server as a
+`kind: "drafter"` step.
+
+Not seen yet: the page's windows were built and unit-tested but not opened, and no run has gone against a live server.
+The web Studio has the same page (**Training → Drafter**) and stage.
 
 ## Classify
 

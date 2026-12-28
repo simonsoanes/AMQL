@@ -38,7 +38,11 @@ What it has, by group in the navigation:
   when it ends), **Validate** (files or datasets, classes, rules, a baseline; the report
   by class or file and the worst rows), **Pipelines** (follow, pause, stop, delete, build and start, each step with its own
   devices, dataset token, classifier key and persona; run the rest of a stopped one again; other servers' keys go in the
-  request only) and **Builds** (Entail and LoRA adapter builds, optimise, and the persona commands a server runs).
+  request only; a step may be a drafter run, below), **Drafter** (block drafter runs on a loaded model, with a Hugging Face
+  dataset that defaults to the Tulu 3 mixture so nothing is downloaded; the held-out curve, per-row rates, each side's
+  speed, memory and the measure's gate table; Pause, Resume, Stop, Measure, a confirmed Promote and Roll back drafter; see
+  [block-drafter-generation.md](block-drafter-generation.md) 7.1) and **Builds** (Entail and LoRA adapter builds,
+  optimise, and the persona commands a server runs).
 - **Explorer**, for a served model and for a container in the store: the index, components and their layers, objects,
   edges, the adapters the container carries, every adapter the model has with a box to switch it on or off (those it runs, those
   that are off, those a finished build made for it, and its dynamic ones), an object's tensors, and a window of a tensor's
