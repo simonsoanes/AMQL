@@ -74,7 +74,15 @@ public class BlockDrafterTrainerTests
         };
         var embed = Enumerable.Range(0, Vocab * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
         var head = Enumerable.Range(0, Vocab * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
-        return new Setup(p, Weights(p, r), embed, head, ex);
+        var weights = Weights(p, r);
+        // The model's hidden rows, for the distributional losses (drawn last, so the rest is as before).
+        var model = new Random(seed + 1000);
+        ex = new BlockExample
+        {
+            Tokens = ex.Tokens, Taps = ex.Taps, Anchors = ex.Anchors, Predicted = ex.Predicted,
+            Hidden = Enumerable.Range(0, n * Hidden).Select(_ => (float)(model.NextDouble() * 2 - 1)).ToArray(),
+        };
+        return new Setup(p, weights, embed, head, ex);
     }
 
     internal static Setup Setup_(bool gated, int seed) => Make(gated, seed);
@@ -83,6 +91,11 @@ public class BlockDrafterTrainerTests
     private static BlockDrafterTrainer Trainer(IBackend b, Setup s, Dictionary<string, float[]>? w = null, KvRounding kv = KvRounding.F32) =>
         new(b, s.Policy, Hidden, Taps, w ?? s.W, s.Head, Vocab, 1.5, null,
             ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64) { Decay = 3.0, KvFormat = kv };
+
+    private static BlockDrafterTrainer Trainer(IBackend b, Setup s, BlockWeighting weighting, BlockTokenLoss loss, Dictionary<string, float[]>? w = null) =>
+        new(b, s.Policy, Hidden, Taps, w ?? s.W, s.Head, Vocab, 1.5, null,
+            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
+        { Decay = 3.0, Weighting = weighting, TokenLoss = loss, WeightAlpha = 0.5, LkEta = 3.0 };
 
     // ── the reference ──
 
@@ -163,7 +176,8 @@ public class BlockDrafterTrainerTests
         return kv == KvRounding.F32 ? x : y.Select(v => (double)v).ToArray();
     }
 
-    private static double ReferenceLoss(Setup s, double decay, KvRounding kv = KvRounding.F32)
+    private static double ReferenceLoss(Setup s, double decay, KvRounding kv = KvRounding.F32,
+        BlockWeighting weighting = BlockWeighting.Decay, BlockTokenLoss tokenLoss = BlockTokenLoss.CrossEntropy, double alpha = 0.5)
     {
         var p = s.Policy;
         var w = s.W;
@@ -267,13 +281,59 @@ public class BlockDrafterTrainerTests
                 var addM = Conv(down, w[pre + "mlp_conv.base_kernel"], dm, 1, groups);
                 for (int j = 0; j < block; j++) for (int c = 0; c < Hidden; c++) x[j][c] += addM[j][c];
             }
+            // Each row's loss and its chance of being kept: against the model's choice, or its distribution there
+            // (the model's hidden row before the row's position, through the head).
+            var rowLoss = new double[validRows + 1];
+            var acc = new double[validRows + 1];
             for (int j = 1; j <= validRows; j++)
             {
                 var y = RmsNorm(x[j], w["norm.weight"], eps);
                 var logits = MatVec(s.Head, Vocab, Hidden, y).Select(v => v * 1.5).ToArray();
                 double max = logits.Max(), lse = max + Math.Log(logits.Sum(v => Math.Exp(v - max)));
-                double weight = Math.Exp(-(j - 1) / decay);
-                total += weight * (lse - logits[Target(s0 + j)]);
+                var q = logits.Select(v => Math.Exp(v - lse)).ToArray();
+                if (tokenLoss == BlockTokenLoss.CrossEntropy)
+                {
+                    rowLoss[j] = lse - logits[Target(s0 + j)];
+                    acc[j] = q[Target(s0 + j)];
+                    continue;
+                }
+                var hRow = s.Ex.Hidden!.AsSpan((s0 + j - 1) * Hidden, Hidden).ToArray().Select(v => (double)v).ToArray();
+                var tl = MatVec(s.Head, Vocab, Hidden, hRow).Select(v => v * 1.5).ToArray();
+                double tmax = tl.Max(), tz = tl.Sum(v => Math.Exp(v - tmax));
+                var pm = tl.Select(v => Math.Exp(v - tmax) / tz).ToArray();
+                double a = 0, tv = 0, kl = 0, bc = 0;
+                for (int v = 0; v < Vocab; v++)
+                {
+                    a += Math.Min(pm[v], q[v]);
+                    tv += 0.5 * Math.Abs(pm[v] - q[v]);
+                    kl += pm[v] * Math.Log(pm[v] / q[v]);
+                    bc += Math.Sqrt(pm[v] * q[v]);
+                }
+                double lambda = Math.Exp(-3.0 * a);
+                acc[j] = a;
+                rowLoss[j] = tokenLoss switch
+                {
+                    BlockTokenLoss.Kl => kl,
+                    BlockTokenLoss.Tv => tv,
+                    BlockTokenLoss.Lk => lambda * kl + (1 - lambda) * tv,
+                    BlockTokenLoss.LkAlpha => -Math.Log(a),
+                    _ => -2 * Math.Log(bc),
+                };
+            }
+            // Row weights: the fixed decay, or D-PACE's Σ_{m ≥ j} Π_{i ≤ m} q̃_i and its two factors.
+            double Smooth(int i) => (1 - alpha) * acc[i] + alpha;
+            double Prefix(int m) => Enumerable.Range(1, m).Aggregate(1.0, (pr, i) => pr * Smooth(i));
+            for (int j = 1; j <= validRows; j++)
+            {
+                double suffix = Enumerable.Range(j, validRows - j + 1).Sum(Prefix);
+                double weight = weighting switch
+                {
+                    BlockWeighting.Decay => Math.Exp(-(j - 1) / decay),
+                    BlockWeighting.Dpace => suffix,
+                    BlockWeighting.DpaceCumulative => Prefix(j),
+                    _ => suffix / Prefix(j),
+                };
+                total += weight * rowLoss[j];
                 weightSum += weight;
             }
         }
@@ -422,5 +482,94 @@ public class BlockDrafterTrainerTests
             }
         }
         Assert.True(checkedCount > 60);
+    }
+
+    [Theory]
+    [InlineData(BlockWeighting.Dpace, BlockTokenLoss.CrossEntropy, false)]
+    [InlineData(BlockWeighting.Dpace, BlockTokenLoss.CrossEntropy, true)]
+    [InlineData(BlockWeighting.DpaceCumulative, BlockTokenLoss.CrossEntropy, true)]
+    [InlineData(BlockWeighting.DpaceContinuation, BlockTokenLoss.Kl, false)]
+    [InlineData(BlockWeighting.Decay, BlockTokenLoss.Kl, true)]
+    [InlineData(BlockWeighting.Decay, BlockTokenLoss.Tv, false)]
+    [InlineData(BlockWeighting.Dpace, BlockTokenLoss.Lk, false)]
+    [InlineData(BlockWeighting.Decay, BlockTokenLoss.LkAlpha, true)]
+    [InlineData(BlockWeighting.Dpace, BlockTokenLoss.Renyi, true)]
+    public void Weighting_And_Token_Loss_Match_The_Reference(BlockWeighting weighting, BlockTokenLoss loss, bool predicted)
+    {
+        var s = Make(gated: true, seed: 7, predicted: predicted);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = Trainer(b, s, weighting, loss);
+        double got = trainer.Run(s.Ex, backward: false);
+        double want = ReferenceLoss(s, 3.0, weighting: weighting, tokenLoss: loss);
+        double plain = ReferenceLoss(s, 3.0);
+        Assert.True(Math.Abs(want - plain) > 1e-4, $"{weighting}/{loss} gave the plain loss {plain}: nothing is being tested");
+        Assert.True(Math.Abs(got - want) < 1e-4 * Math.Max(1, Math.Abs(want)), $"{weighting}/{loss}: trainer {got}, reference {want}");
+    }
+
+    [Theory]
+    [InlineData(BlockWeighting.Dpace, BlockTokenLoss.CrossEntropy, true)]
+    [InlineData(BlockWeighting.Decay, BlockTokenLoss.Kl, false)]
+    [InlineData(BlockWeighting.Dpace, BlockTokenLoss.Renyi, true)]
+    [InlineData(BlockWeighting.Decay, BlockTokenLoss.LkAlpha, false)]
+    public void Gradient_With_Its_Weights_Held_Matches_Central_Differences(BlockWeighting weighting, BlockTokenLoss loss, bool predicted)
+    {
+        // D-PACE's weights are constants to the gradient, so the differences hold them at this point's values.
+        var s = Make(gated: true, seed: 11, predicted: predicted);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = Trainer(b, s, weighting, loss);
+        trainer.Run(s.Ex, backward: true);
+        var held = trainer.LastRowWeights!;
+        var grads = trainer.Parameters.ToDictionary(p => p.Name, p => p.Var.Grad!.ToArray());
+        var r = new Random(3);
+        const float h = 1e-2f;
+        int checkedCount = 0;
+        foreach (var (name, values) in s.W)
+        {
+            foreach (int i in Enumerable.Range(0, 3).Select(_ => r.Next(values.Length)).Distinct())
+            {
+                double At(float delta)
+                {
+                    var w = s.W.ToDictionary(kv => kv.Key, kv => (float[])kv.Value.Clone());
+                    w[name][i] += delta;
+                    using var t = Trainer(b, s, weighting, loss, w);
+                    t.FixedRowWeights = held;
+                    return t.Run(s.Ex, backward: false);
+                }
+                double numeric = (At(h) - At(-h)) / (2 * h);
+                double analytic = grads[name][i];
+                Assert.True(Math.Abs(numeric - analytic) < 2e-3 + 2e-2 * Math.Abs(numeric),
+                    $"{weighting}/{loss} {name}[{i}]: analytic {analytic}, central difference {numeric}");
+                checkedCount++;
+            }
+        }
+        Assert.True(checkedCount > 50);
+    }
+
+    [Theory]
+    [InlineData(BlockWeighting.Dpace, BlockTokenLoss.CrossEntropy)]
+    [InlineData(BlockWeighting.Dpace, BlockTokenLoss.Renyi)]
+    public void Weighting_And_Token_Loss_Cuda_Matches_Cpu(BlockWeighting weighting, BlockTokenLoss loss)
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;
+        }
+        var s = Make(gated: true, seed: 5, predicted: true);
+        using var cpu = new CpuBackend(threads: 2);
+        using var onCpu = Trainer(cpu, s, weighting, loss);
+        using var onGpu = Trainer(gpu, s, weighting, loss);
+        double a = onCpu.Run(s.Ex, backward: true), c = onGpu.Run(s.Ex, backward: true);
+        Assert.True(Math.Abs(a - c) < 1e-4 * Math.Max(1, Math.Abs(a)), $"CPU {a}, CUDA {c}");
+        foreach (var (pc, pg) in onCpu.Parameters.Zip(onGpu.Parameters))
+        {
+            var gc = pc.Var.Grad!.ToArray();
+            var gg = pg.Var.Grad!.ToArray();
+            double scale = Math.Max(1e-3, gc.Max(v => Math.Abs((double)v)));
+            for (int i = 0; i < gc.Length; i++)
+            {
+                Assert.True(Math.Abs(gc[i] - gg[i]) < 2e-3 * scale, $"{pc.Name}[{i}]: CPU {gc[i]}, CUDA {gg[i]}");
+            }
+        }
     }
 }

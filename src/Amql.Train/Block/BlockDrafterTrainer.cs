@@ -1,3 +1,4 @@
+using Amql.Inference;
 using Amql.Vindex3;
 
 namespace Amql.Train.Block;
@@ -23,6 +24,14 @@ public sealed class BlockExample
     /// before it the model's own greedy path, which is what a verify would have kept.
     /// </summary>
     public int[]? Predicted { get; init; }
+
+    /// <summary>
+    /// [tokens, hidden]: the model's final-normed hidden state at each position (row i, through the model's head,
+    /// is its distribution for position i + 1), or null. The distributional losses (<see cref="BlockTokenLoss"/>
+    /// other than cross-entropy) need it: row j of an anchor at s is scored against the model's distribution from
+    /// row s + j − 1.
+    /// </summary>
+    public float[]? Hidden { get; init; }
 }
 
 /// <summary>
@@ -59,6 +68,28 @@ public sealed class BlockDrafterTrainer : IDisposable
 
     /// <summary>Row j's weight (j ≥ 1) is exp(−(j − 1)/<see cref="Decay"/>); infinity weighs all alike.</summary>
     public double Decay { get; init; } = 7.0;
+
+    /// <summary>How a block's rows are weighed (<see cref="BlockWeighting"/>): <see cref="Decay"/>'s fixed decay, or
+    /// D-PACE's weights from each row's chance of being kept (the drafter's probability of the model's choice, or
+    /// 1 − TV against the model's distribution), recomputed every step and constant to the gradient.</summary>
+    public BlockWeighting Weighting { get; init; } = BlockWeighting.Decay;
+
+    /// <summary>D-PACE's smoothing α: a row's chance q enters its weight as (1 − α) q + α.</summary>
+    public double WeightAlpha { get; init; } = 0.5;
+
+    /// <summary>What each row is scored by (<see cref="BlockTokenLoss"/>). All but cross-entropy need
+    /// <see cref="BlockExample.Hidden"/>.</summary>
+    public BlockTokenLoss TokenLoss { get; init; } = BlockTokenLoss.CrossEntropy;
+
+    /// <summary>LK-λ's η: λ = exp(−η α).</summary>
+    public double LkEta { get; init; } = 3.0;
+
+    /// <summary>Tests: each drafted row's weight before the validity mask and the normalisation, in place of
+    /// <see cref="Weighting"/>'s (row r = anchor r / (block − 1), row r % (block − 1) + 1).</summary>
+    internal float[]? FixedRowWeights { get; set; }
+
+    /// <summary>Tests: the last run's row weights before the validity mask and the normalisation.</summary>
+    internal float[]? LastRowWeights { get; private set; }
 
     /// <summary>How the engine stores the drafter's keys and values (its KV format): they are rounded
     /// so here, after the key norm and rotation, as the engine rounds them when it writes its cache.</summary>
@@ -319,34 +350,84 @@ public sealed class BlockDrafterTrainer : IDisposable
             }
 
             // The rows after each block's first, through the final norm and the head.
-            int drafted = a * (block - 1);
+            int each = block - 1, drafted = a * each;
             var pick = new int[drafted];
             var targets = new int[drafted];
-            var weights = new float[drafted];
             var valid = new bool[drafted];
-            double total = 0;
+            var teacherAt = new int[drafted];
             for (int i = 0; i < a; i++)
             {
                 // Row j counts only while the model agreed with the text at every row before it.
                 bool agreed = true;
                 for (int j = 1; j < block; j++)
                 {
-                    int r = i * (block - 1) + (j - 1), at = ex.Anchors[i] + j;
+                    int r = i * each + (j - 1), at = ex.Anchors[i] + j;
                     pick[r] = i * block + j;
                     targets[r] = ex.Predicted is { } choice ? choice[at] : ex.Tokens[at];
+                    teacherAt[r] = at - 1;
                     valid[r] = agreed;
-                    weights[r] = agreed ? (float)Math.Exp(-(j - 1) / Decay) : 0f;
-                    total += weights[r];
                     agreed &= targets[r] == ex.Tokens[at];
                 }
             }
-            for (int r = 0; r < drafted; r++)
-            {
-                weights[r] = (float)(weights[r] / total);
-            }
             var y = Rms(Ops.Rows(tape, x, Idx(pick)), "norm.weight", _h);
             var best = kept is null ? null : new int[drafted];
-            var (loss, dy) = HeadLoss(y.Value, targets, weights, backward, scale, best);
+            bool soft = TokenLoss != BlockTokenLoss.CrossEntropy;
+            using var teacher = soft ? TeacherRows(ex, teacherAt) : null;
+
+            // Each row's own loss and chance of being kept first when the weights depend on them; then the weights.
+            bool twoPass = soft || Weighting != BlockWeighting.Decay || FixedRowWeights is not null;
+            var rowLoss = new double[drafted];
+            var accepted = new double[drafted];
+            if (twoPass)
+            {
+                if (soft)
+                {
+                    SoftLoss(y.Value, teacher!, null, false, 1f, rowLoss, accepted, best);
+                }
+                else
+                {
+                    HeadLoss(y.Value, targets, Enumerable.Repeat(1f, drafted).ToArray(), false, 1f, best, rowLoss);
+                    for (int r = 0; r < drafted; r++)
+                    {
+                        accepted[r] = Math.Exp(-rowLoss[r]);
+                    }
+                }
+            }
+            var weights = new float[drafted];
+            double total = 0;
+            for (int i = 0; i < a; i++)
+            {
+                var w = BlockLosses.PositionWeights(Weighting, accepted.AsSpan(i * each, each), valid.AsSpan(i * each, each), WeightAlpha, Decay);
+                for (int k = 0; k < each; k++)
+                {
+                    int r = i * each + k;
+                    double raw = FixedRowWeights is { } fixedW ? (valid[r] ? fixedW[r] : 0) : w[k];
+                    weights[r] = (float)raw;
+                    total += raw;
+                }
+            }
+            LastRowWeights = (float[])weights.Clone();
+            for (int r = 0; r < drafted; r++)
+            {
+                weights[r] = total > 0 ? (float)(weights[r] / total) : 0f;
+            }
+            double loss;
+            Tensor? dy;
+            if (!twoPass)
+            {
+                (loss, dy) = HeadLoss(y.Value, targets, weights, backward, scale, best);
+            }
+            else
+            {
+                loss = 0;
+                for (int r = 0; r < drafted; r++)
+                {
+                    loss += weights[r] * rowLoss[r];
+                }
+                dy = !backward ? null
+                    : soft ? SoftLoss(y.Value, teacher!, weights, true, scale, null, null, null)
+                    : HeadLoss(y.Value, targets, weights, true, scale).DHidden;
+            }
             if (best is not null)
             {
                 if (drafts is not null)
@@ -356,7 +437,7 @@ public sealed class BlockDrafterTrainer : IDisposable
                 for (int i = 0; i < a; i++)
                 {
                     int k = 0;
-                    while (k < block - 1 && valid[i * (block - 1) + k] && best[i * (block - 1) + k] == targets[i * (block - 1) + k])
+                    while (k < each && valid[i * each + k] && best[i * each + k] == targets[i * each + k])
                     {
                         k++;
                     }
@@ -381,7 +462,8 @@ public sealed class BlockDrafterTrainer : IDisposable
 
     /// <summary>Σ weight × cross-entropy through the frozen head, a few rows at a time; with
     /// <paramref name="grad"/> the gradient on the rows (times <paramref name="scale"/>).</summary>
-    private (double Loss, Tensor? DHidden) HeadLoss(Tensor hidden, int[] targets, float[] weights, bool grad, float scale, int[]? best = null)
+    private (double Loss, Tensor? DHidden) HeadLoss(Tensor hidden, int[] targets, float[] weights, bool grad, float scale, int[]? best = null,
+        double[]? rowLoss = null)
     {
         int n = hidden.Rows, d = hidden.Cols;
         int chunk = Math.Max(1, (int)Math.Min(n, (64L << 20) / _vocab));
@@ -419,6 +501,10 @@ public sealed class BlockDrafterTrainer : IDisposable
             for (int i = 0; i < cn; i++)
             {
                 total += (double)nll[i] * weights[r0 + i];
+                if (rowLoss is not null)
+                {
+                    rowLoss[r0 + i] = nll[i];
+                }
             }
             if (grad)
             {
@@ -433,6 +519,110 @@ public sealed class BlockDrafterTrainer : IDisposable
             capped?.Dispose();
         }
         return (total, dHidden);
+    }
+
+    /// <summary>The model's hidden rows each drafted row is scored against, on the backend.</summary>
+    private Tensor TeacherRows(BlockExample ex, int[] at)
+    {
+        var hidden = ex.Hidden ?? throw new ArgumentException($"{TokenLoss} scores rows against the model's distribution: the example needs its Hidden rows");
+        if (hidden.LongLength != (long)ex.Tokens.Length * _h)
+        {
+            throw new ArgumentException($"the example's hidden rows are {hidden.LongLength} values, not {ex.Tokens.Length} x {_h}");
+        }
+        var rows = new float[(long)at.Length * _h];
+        for (int r = 0; r < at.Length; r++)
+        {
+            Array.Copy(hidden, (long)at[r] * _h, rows, (long)r * _h, _h);
+        }
+        var t = _b.Alloc(at.Length, _h);
+        _b.Upload(t, rows);
+        return t;
+    }
+
+    /// <summary>Logits of <paramref name="cn"/> hidden rows from <paramref name="r0"/>, as the model's head gives
+    /// them (multiplier, then softcap); the uncapped values too when there is a softcap (for its backward).</summary>
+    private (Tensor Logits, Tensor? Capped) HeadLogits(Tensor hidden, int r0, int cn)
+    {
+        int d = hidden.Cols;
+        var logits = _b.Alloc(cn, _vocab);
+        _b.Gemm(false, true, cn, _vocab, d, _headMultiplier, hidden, (long)r0 * d, d, _head, 0, d, 0f, logits, 0, _vocab);
+        if (_softcap is not { } cap)
+        {
+            return (logits, null);
+        }
+        var capped = _b.Alloc(cn, _vocab);
+        _b.Softcap(cap, logits, capped);
+        _b.Copy(capped, logits);
+        return (logits, capped);
+    }
+
+    /// <summary>
+    /// Σ weight × each row's distributional loss (<see cref="TokenLoss"/>) against the model's distribution from
+    /// <paramref name="teacher"/>'s rows, a few rows at a time, each row worked out in double precision on the host
+    /// (<see cref="BlockLosses.Row"/>). Without <paramref name="weights"/> each row counts once; with
+    /// <paramref name="grad"/> (and weights) the gradient on the drafter's rows, times <paramref name="scale"/>.
+    /// </summary>
+    private Tensor? SoftLoss(Tensor hidden, Tensor teacher, float[]? weights, bool grad, float scale, double[]? rowLoss, double[]? accepted, int[]? best)
+    {
+        int n = hidden.Rows, d = hidden.Cols;
+        int chunk = Math.Max(1, (int)Math.Min(n, (64L << 20) / _vocab));
+        Tensor? dHidden = grad ? _b.Zeros(n, d) : null;
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, ComputeBudget.Cores) };
+        for (int r0 = 0; r0 < n; r0 += chunk)
+        {
+            int cn = Math.Min(chunk, n - r0);
+            var (logits, capped) = HeadLogits(hidden, r0, cn);
+            var (model, modelCapped) = HeadLogits(teacher, r0, cn);
+            modelCapped?.Dispose();
+            try
+            {
+                if (best is not null)
+                {
+                    using var arg = _b.Alloc(cn, 1);
+                    _b.RowArgmax(logits, arg);
+                    var host = arg.ToArray();
+                    for (int i = 0; i < cn; i++)
+                    {
+                        best[r0 + i] = (int)host[i];
+                    }
+                }
+                var z = logits.ToArray();
+                var t = model.ToArray();
+                var g = grad ? new float[z.Length] : null;
+                int start = r0;
+                Parallel.For(0, cn, options, i =>
+                {
+                    float w = weights is null ? 1f : weights[start + i];
+                    if (grad && w == 0f)
+                    {
+                        return;   // its gradient stays zero
+                    }
+                    var span = new ReadOnlySpan<float>(z, i * _vocab, _vocab);
+                    double l = BlockLosses.Row(TokenLoss, span, new ReadOnlySpan<float>(t, i * _vocab, _vocab),
+                        grad ? new Span<float>(g, i * _vocab, _vocab) : Span<float>.Empty, w * scale, LkEta, out double acc);
+                    if (rowLoss is not null) rowLoss[start + i] = l;
+                    if (accepted is not null) accepted[start + i] = acc;
+                });
+                if (grad)
+                {
+                    _b.Upload(logits, g);
+                    if (capped is not null)
+                    {
+                        using var dRaw = _b.Zeros(cn, _vocab);
+                        _b.SoftcapBackward(_softcap!.Value, capped, logits, dRaw);
+                        _b.Copy(dRaw, logits);
+                    }
+                    _b.Gemm(false, false, cn, d, _vocab, _headMultiplier, logits, 0, _vocab, _head, 0, d, 1f, dHidden!, (long)r0 * d, d);
+                }
+            }
+            finally
+            {
+                logits.Dispose();
+                capped?.Dispose();
+                model.Dispose();
+            }
+        }
+        return dHidden;
     }
 
     /// <summary>
