@@ -545,7 +545,32 @@ If RadixArk used something like it, their drafter saw two to three orders of mag
 anchors than r1's 5M tokens. That is a guess from a different model's recipe, not a
 measurement. It is the plainest explanation for the 0.39, and nothing here rules it out.
 
-**The two 1M-token runs** (own-shape `plain` start; MTP start at a constant learning rate) are running; their results follow here.
+**The two 1M-token runs.** Both used r1's stream, seed and held-out set (21,561 tokens, the
+same 1,536 anchors), measured by the trainer's eval:
+
+| Tokens | r1 (MTP start, cosine over 5M) | r2 (own-shape `plain` start, cosine over 5M) | r3 (MTP start, constant rate) |
+|---|---|---|---|
+| 250K | 0.32 (loss 6.44) | 0.18 (7.10) | 0.29 (6.80) |
+| 500K | 0.41 (6.10) | 0.23 (6.86) | 0.42 (6.18) |
+| 750K | 0.52 (5.80) | 0.30 (6.58) | 0.52 (6.05) |
+| 1M | 0.60 (5.63) | 0.34 (6.38) [24 6 2 1 0 0 0] | 0.57 (5.84) [36 14 5 2 1 0 0] |
+
+- **The own-shape start is worse, not better.** It is 5 layers, 16×128 heads and an MLP of
+  6,144 (about RadixArk's shape), from random projections. At 1M it keeps 0.34, against 0.60
+  for r1, and its loss is 0.75 higher. The MTP start's head start is worth more at this
+  scale than the shape. A shape that is closer to RadixArk's does not close the gap in 1M
+  tokens.
+- **A constant rate changes nothing that can be seen.** At 1M, r1's cosine over 5M is still
+  at 0.91 of the peak rate, so r1 and r3 ran at nearly the same rate. Their 0.60 and 0.57 are
+  within the noise of one seed. This run cannot say whether the cosine's later decay cost r1
+  anything past 1M.
+- **Neither explains the 0.39.** Both point to the amount of training, not the starting
+  point or the schedule, as the thing left to test. Testing it means a run far longer than
+  5M tokens, which is a decision for Simon. Steps 4–6 have not started, as the review
+  required.
+
+The runs are in `D:\Temp\drafter-gen\runs\r2-plain` and `r3-mtp-const`, with consoles
+beside them. Each took 106 and 73 minutes.
 
 **Not measured.** Run-to-run noise (one seed each). The 1,536 anchors put a step of 0.02–0.03
 in kept drafts within noise. `BlockTapSource`, `BlockDrafterRun`, `drafter score` and
