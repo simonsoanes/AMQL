@@ -1861,6 +1861,11 @@ public sealed class TextGenerator : IDisposable
         return run.Result!;
     }
 
+    /// <summary>Reads a prompt and keeps its state for the request that follows, saying nothing
+    /// (BatchScheduler.Prepared.cs); null where the model is not served in batches, since only the batch keeps prompts.</summary>
+    public PreparedPrompt? ReadAhead(int[] prompt, GenerationParams p, bool open, CancellationToken cancel) =>
+        _batch?.ReadAhead(this, prompt, p, open, cancel);
+
     /// <summary>The contrast as this prompt runs it, or none (and why, in the log): it needs the
     /// batch, where the second sequence steps beside the reply's.</summary>
     private GenerationParams ContrastFor(int[] prompt, GenerationParams p)
@@ -1989,7 +1994,7 @@ internal sealed partial class GenerationRun
     private readonly CancellationToken _cancel;
 
     /// <summary>Whether the request was given up.</summary>
-    public bool Cancelled => _cancel.IsCancellationRequested;
+    public bool Cancelled => _cancel.IsCancellationRequested || Volatile.Read(ref _gaveWay) != 0;
 
     /// <summary>Set when it is.</summary>
     public CancellationToken Cancel => _cancel;
@@ -2884,6 +2889,51 @@ public static class PromptMark
         return late > at ? late : 0;
     }
 
+    /// <summary>Tokens left off the end of a message that is still being written: its last word may be read as other tokens
+    /// once more of it is there.</summary>
+    private const int Unsettled = 4;
+
+    /// <summary>For a prompt read ahead: where its newest messages begin (after the last finished reply, or the system block
+    /// of a new conversation; 0: not known), and how much of it to read. That is up to the reply's own turn, or with
+    /// <paramref name="open"/> to a little before the end of the newest message, which is still being written.</summary>
+    public static (int Boundary, int End) Ahead(int[] prompt, int? turnStart, int? userRole, int? replyStart, bool open)
+    {
+        if (turnStart is not { } start)
+        {
+            return (0, open ? 0 : prompt.Length - 1);
+        }
+        int last = Math.Max(Array.LastIndexOf(prompt, start), replyStart is { } reply ? Array.LastIndexOf(prompt, reply) : -1);
+        if (last <= 0)
+        {
+            return (0, open ? 0 : prompt.Length - 1);
+        }
+        int boundary = 0;
+        if (last + 1 < prompt.Length)
+        {
+            int role = prompt[last + 1], next = last;
+            for (int i = last - 1; i > 0; i--)
+            {
+                if (prompt[i] != start && prompt[i] != prompt[last])
+                {
+                    continue;
+                }
+                if (prompt[i] == prompt[last] && prompt[i + 1] == role)
+                {
+                    boundary = next < last ? next : 0;
+                    break;
+                }
+                next = i;
+            }
+        }
+        if (boundary == 0)
+        {
+            boundary = PrefixBoundary.At(prompt, turnStart, userRole);
+        }
+        // The message's closing tokens and the line after them come off too.
+        int end = open ? Math.Max(boundary, last - 2 - Unsettled) : last;
+        return (boundary < end ? boundary : 0, end);
+    }
+
     /// <summary>The most first positions auto keeps exact.</summary>
     public const int AutoExactMost = 16384;
 
@@ -3390,7 +3440,12 @@ internal sealed partial class BatchScheduler : IDisposable
         run.Trace?.Queued();
         using var demand = job.Demand = Opened(run);
         job.Queued = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (run.ReadsAhead)
+        {
+            _readAhead[job] = 0;
+        }
         _waiting.Add(job);
+        MakeWay(job);   // BatchScheduler.Prepared.cs
         using (run.Cancel.Register(() => ClientGone(job)))   // BatchScheduler.Waiting.cs
         {
             try
@@ -3399,6 +3454,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             finally
             {
+                _readAhead.TryRemove(job, out _);
                 LogRequest(job);
             }
         }
@@ -4029,9 +4085,15 @@ internal sealed partial class BatchScheduler : IDisposable
         job.AdmittedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         job.TrainingAtAdmission = _trainingTicks;
         _engine.PromptFourBit = FourBitOf(_g.Settings);
-        if (job.Run.Cancelled)
+        bool noRoom = job.Run.ReadsAhead && !job.Run.Cancelled && !RoomToReadAhead(job);
+        if (noRoom)
+        {
+            PreparedNoRoom++;
+        }
+        if (job.Run.Cancelled || noRoom)
         {
             // The client went while the request waited to be admitted: its prompt is not read.
+            GiveBackPaged(job);   // BatchScheduler.Prepared.cs
             if (job.Paged is { } taken && _engine.IsDistributed)
             {
                 // A state it took from disk is gone with it (as on one engine), and so are its pages on the nodes.
@@ -4182,7 +4244,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             job.Adapters = job.Held.Select(a => a.Root.Sibling()).ToArray();
             double[]? prior = null;
-            if (job.Adapters.Any(a => a.Manifest.NeedsPrior) && _priorPrompt?.Invoke(prompt) is { } blank)
+            if (!job.Run.ReadsAhead && job.Adapters.Any(a => a.Manifest.NeedsPrior) && _priorPrompt?.Invoke(prompt) is { } blank)
             {
                 // On a sequence of its own, so the reply's sequence keeps what it reused.
                 prior = Softmax(Device(() =>
@@ -4208,7 +4270,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     : $"{keptCount} kept, the closest agrees for {closest} tokens and is marked at {closestMark}"));
             }
             seqNow.Images = Spans(job.Run, reused);
-            var (mark, late) = MarksFor(prompt, reused, wanted: job.Prefix is { Capture: true } capture ? capture.Boundary : 0);
+            var (mark, late) = job.Run.ReadsAhead ? (MarkAhead(job.Run, reused), 0) : MarksFor(prompt, reused, wanted: job.Prefix is { Capture: true } capture ? capture.Boundary : 0);
             return new Admission(job, prompt, mark, late, reused, fromDisk && !fromPeer, plannedLength, prior, a0);
         }
         catch (Exception e)
@@ -4228,6 +4290,11 @@ internal sealed partial class BatchScheduler : IDisposable
         bool fromDisk = a.FromDisk;
         long plannedLength = a.Planned, a0 = a.Started;
         double[]? prior = a.Prior;
+        if (job.Run.ReadsAhead)
+        {
+            EndAhead(job, prompt, reused);   // BatchScheduler.Prepared.cs
+            return;
+        }
         var firstHidden = FirstHidden(job);   // before anything else runs on the device
         seqNow.Images = null;
         _held[seqNow] = prompt;
@@ -4354,10 +4421,10 @@ internal sealed partial class BatchScheduler : IDisposable
 
     /// <summary>The rows of the next slice of a long prompt: a whole one, or with replies running about half a second's
     /// (<see cref="ReplyShare.Slice"/>), so that they go on often.</summary>
-    private int SliceBeside(List<Job> active)
+    private int SliceBeside(List<Job> active, bool ahead = false)
     {
         _replyShare.Share = _g.Settings.Whole("reply_share") is { } percent ? percent / 100.0 : ReplyShareUsual;
-        return _replyShare.Slice(ReadSlice, _engine.PromptChunkRows, _readRowsPerSecond, active.Count);
+        return _replyShare.Slice(ReadSlice, _engine.PromptChunkRows, _readRowsPerSecond, ahead ? Math.Max(1, active.Count) : active.Count);   // one read ahead stops soon for a reply
     }
 
     /// <summary>Reads the prompt up to <paramref name="to"/>, in slices while
@@ -4374,7 +4441,7 @@ internal sealed partial class BatchScheduler : IDisposable
             // Slices end where the chunks of one read of the whole would, and cut no image.
             // While speech or a transcript is being made on the device, in short turns (UrgentSlice): each turn is
             // as long as that work may wait for the device.
-            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? UrgentSlice() : SliceBeside(active);
+            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? UrgentSlice() : SliceBeside(active, job.Run.ReadsAhead);
             if (ReadSplit(job, seq, prompt, to, active))   // BatchScheduler.Split.cs
             {
                 continue;

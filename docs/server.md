@@ -1560,7 +1560,7 @@ special tokens, as `apply_chat_template` does.
   message; the Responses API's `instructions` is a system message placed first.
 - **Sampling**: `temperature` (0 = greedy; default 1), `top_p`, `top_k` (an extension; 0 = off), `seed`, `stop`
   (up to 4 strings, never streamed past), `max_tokens` / `max_completion_tokens` / `max_output_tokens` (default
-  `--max-tokens`, bounded by the context). `--temperature`, `--top-p` and `--top-k` set the defaults for requests
+  `--max-tokens`, bounded by the context; 0 [reads the prompt and says nothing](#reading-a-prompt-ahead)). `--temperature`, `--top-p` and `--top-k` set the defaults for requests
   that leave them out. Generation stops at the tokens named by `generation_config.json`'s `eos_token_id`, the
   tokenizer's `eos_token`, and the tokens the template ends a turn with, after words and after calls. Other sampling fields (penalties, `min_p`) are
   ignored.
@@ -1857,6 +1857,30 @@ user's own message only, since the notes name tools too ("tool:edit_file (graph 
 with text, as the start of the reply: the prompt is the conversation's generation prompt followed by that text,
 and the model carries on from it. The reply holds only the continuation. With `logprobs`, it shows what a model
 would write at any point of a reply, which is how the call habits above were measured.
+
+### Reading a prompt ahead
+
+A token limit of **0** (`max_tokens`, `max_completion_tokens` or `max_output_tokens`) reads the prompt, keeps its state
+and says nothing. The conversation's next request goes on from there, so a client that knows what it is about to ask,
+because somebody is typing it, can have most of it read by the time it is sent.
+
+- **The answer** is an ordinary one that reached its limit: no text, `finish_reason: "length"` on chat completions, and
+  `status: "incomplete"` with `max_output_tokens` as the reason on Responses. With `stream` it is the opening and closing
+  events only. Responses keeps nothing that `previous_response_id` could name. `usage.amql` adds `prepared` (read to its
+  end), `prepared_tokens` (how far the state now goes) and `prefilled_tokens` (read by this request);
+  `X-AMQL-Prepared-Tokens` is on the headers too, and tells a client that the server knows this kind of request.
+- **`"amql": {"open": true}`** says the newest message is still being written. Reading then stops a few tokens before its
+  end, because its last word may be read as other tokens once more of it is there.
+- **An edit costs only what follows it.** A mark stays at the start of the newest messages, so a message that is changed
+  or replaced is read again from there and not from the system block.
+- **It gives way.** Nobody waits for it, so a request for a reply ends one that waits at once and one that is being read
+  at the end of its slice; what was read is kept, and `prepared` is false. A state it took from disk goes back.
+- **Memory.** The next step of a conversation that is kept, here or on disk (at least half of its prompt), may take what
+  its message is about to need. Anything else must fit beside everything that is kept, or is not read.
+- It is a 400 with a vote, a context contrast or a structured output, and on a model that is not served in batches
+  (`--cpu`, `--no-batch`), which keeps no prompts.
+
+Any client with a key can ask for it, so a shared server is as loaded by it as by the prompts themselves.
 
 ### The thinking budget
 

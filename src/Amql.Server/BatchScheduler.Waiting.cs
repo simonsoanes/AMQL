@@ -75,6 +75,7 @@ internal sealed partial class BatchScheduler
             return;   // admitted: the batch thread sees it at the next slice or step
         }
         Interlocked.Increment(ref GoneWaiting);
+        GiveBackPaged(job);   // BatchScheduler.Prepared.cs
         if (job.Paged is { } paged && _engine.IsDistributed)
         {
             _dropped.Enqueue(paged.State);   // its pages on the nodes, dropped by the batch thread

@@ -985,6 +985,7 @@ public static partial class ServerApp
         }
         var messages = msgs.EnumerateArray().Select((m, i) => ChatMessageFrom(m, $"messages[{i}]")).ToList();
         int maxTokens = IntField(body, "max_completion_tokens") ?? IntField(body, "max_tokens") ?? MaxTokens(model, settings);
+        bool ahead = ReadsAhead(body, maxTokens, format);   // ServerApp.Prepared.cs
 
         // logprobs: accepts both { "logprobs": true } and { "logprobs": true, "top_logprobs": K }.
         int? logprobsTopK = null;
@@ -1004,12 +1005,17 @@ public static partial class ServerApp
         }
 
         var tools = ChatTools(body, model);
-        var turn = Turn(model, body, settings, messages, tools, maxTokens, ChatEffort(body), format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
+        var turn = Turn(model, body, settings, messages, tools, ahead ? 1 : maxTokens, ChatEffort(body), format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
         if (turn.Route is { } routed)
         {
             ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
         }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
+        if (ahead)
+        {
+            await PreparedChat(ctx, model, body, turn);
+            return;
+        }
         var (done, opened) = await HandedOver(ctx, models, model, body, turn, seat);
         if (done)
         {
@@ -1240,15 +1246,21 @@ public static partial class ServerApp
             : history.Prepend(new ChatMessage("system", string.Join("\n\n", systems))).ToList();
 
         int maxTokens = IntField(body, "max_output_tokens") ?? MaxTokens(model, settings);
+        bool ahead = ReadsAhead(body, maxTokens, format);   // ServerApp.Prepared.cs
         var tools = ResponseTools(body);
         string? effort = body.TryGetProperty("reasoning", out var reasoningOpt) && reasoningOpt.ValueKind == JsonValueKind.Object
             && reasoningOpt.TryGetProperty("effort", out var eff) && eff.ValueKind == JsonValueKind.String ? eff.GetString() : null;
-        var turn = Turn(model, body, settings, conversation, tools, maxTokens, effort, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
+        var turn = Turn(model, body, settings, conversation, tools, ahead ? 1 : maxTokens, effort, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
         if (turn.Route is { } routed)
         {
             ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
         }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
+        if (ahead)
+        {
+            await PreparedResponse(ctx, model, body, turn);
+            return;
+        }
         bool keep = !(body.TryGetProperty("store", out var st) && st.ValueKind == JsonValueKind.False);
         // Not one that goes on from a response kept here, which a peer does not know. What a peer writes is kept here too.
         var (done, opened) = previous is not null ? default : await HandedOver(ctx, models, model, body, turn, seat, !keep ? null : r =>
