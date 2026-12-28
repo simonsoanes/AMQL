@@ -363,6 +363,81 @@ grow, the limit is not data and the design needs another look before the server 
 The figure to reach on Qwen4 is RadixArk's 4.2 tokens a step and 423 tok/s on the code
 prompt (5090).
 
+### Step 3 measured (2026-12-28)
+
+**Built.** `amql-cli drafter train` (CLI first; the server source is step 5) runs 4.1 and
+the first two sources of 4.2 in one process on the 5090. A producer makes sequences on the
+engine and a trainer consumes them from a host buffer (`BlockStream`, BF16 taps, 4 GB, oldest
+out; each sequence drawn a limited number of times). `BlockTapSource` makes them: a greedy
+reply to a dataset prompt, or a dataset reply through the chat template in one prefill. The
+model's top token at every position comes from the captured final residual, scored by the
+trainer's own head (the second option of 4.2). `BlockDrafterRun` is the loop: warm-up, then
+cosine on the tokens made against the token budget, a held-out score every 250K tokens, and
+the trainer's state saved every 1,000 steps (`--resume`).
+Three changes came out of running it:
+
+- **The engine is told the trainer's share.** The engine sizes its dense cache and how many
+  expert stacks stay on the device from its working reserve. The run raises that reserve by
+  the trainer's share (`--train-memory-gb`, default 8), so 71 of 80 expert stacks went to
+  pinned host memory. Before that the engine filled the 22 GB cap and the first step had no
+  room. The trainer's backend is then capped at what is left less a headroom, and its cached
+  blocks are trimmed before each sequence is made. Without that, they grew into the room
+  the engine's next sequence needed.
+- **Anchors are a share of positions** (`--anchor-share`, default 0.25). Each sequence
+  keeps a random quarter of its positions as anchors. The held-out set keeps every position.
+  With every position, training was the slow side, at about 17 hours for 5M tokens. With a
+  quarter, making the sequences is the slow side, so every token is still seen once.
+- **Held-out prompts** are 32 first user turns from the dataset, left out of the stream. They
+  are not the first attempt's prompts.
+
+**The run.** Qwen4 on the 5090, `--gpu-memory 22`, starting from the MTP conversion
+(3 layers, 16 gated heads of 256, MLP 4,608, window 2,048, block 8). Data: the default Tulu
+mixture streamed from the Hub, 18 row groups read; a quarter of the tokens came from greedy
+replies and the rest from dataset text. 5,000,180 tokens and 689,764 anchors were trained
+in 17,140 steps (about 40 anchors a step) over 6 h 37 min, about 12,600 tokens a minute.
+Device memory: the trainer had 4.13 GB, as planned, and the engine held 15.2 GB of its cap.
+Held-out scores (32 greedy replies, 48 anchors each):
+
+| Tokens seen | Held-out loss | Drafts kept a block | Rows 1…7 kept (%) |
+|---|---|---|---|
+| 0 | 11.82 | 0.00 | 0 0 0 0 0 0 0 |
+| 250K | 6.44 | 0.32 | 25 5 1 0 0 0 0 |
+| 500K | 6.10 | 0.41 | 31 8 2 1 0 0 0 |
+| 1M | 5.63 | 0.60 | 38 14 6 2 1 0 0 |
+| 2M | 5.14 | 0.83 | 45 20 10 5 2 1 0 |
+| 3M | 4.73 | 0.95 | 48 24 13 6 3 1 0 |
+| 4M | 4.48 | 1.08 | 51 27 15 8 4 2 1 |
+| 5M | 4.30 | 1.24 | 56 31 19 10 5 3 1 |
+
+**What it says.**
+
+- Kept drafts rise by about 0.2 for each doubling of tokens, from 1M to 5M, with no sign of
+  levelling off, although the learning rate had decayed to its floor by the end. So more data
+  does help: the first attempt's limit (277K tokens, memorised) was real.
+- By the measure section 8 sets, the step is not passed. At 5M tokens the drafter keeps 1.24
+  drafts a block, which is not well past the first attempt's 1.33. That 1.33 was measured on
+  other prompts, so the two figures are close, not exactly comparable. RadixArk's 4.2 tokens
+  a step is 3.2 drafts kept. Carrying the rate on (an extrapolation, not a measurement), that
+  would take about eight more doublings, over a billion tokens, which this way of making
+  data cannot reach on one device. The design needs another look before the server work.
+- Training loss in the log (weighted, a mix of text and greedy) ended at 2.3–3.3 against
+  4.30 held out. No sequence is drawn more than a few times, so this is unlikely to be
+  memorisation. More likely the agreement weights leave the easier rows of dataset text.
+  That is a guess: held-out loss on dataset text was not measured.
+- Things to look at, none tried:
+  - The drafter's size: 3 gated layers with MLP 4,608, against RadixArk's 5 layers with a
+    dense MLP of 6,144 and heads of 128 (3.3).
+  - The soft target of 4.4, which is the next thing to try if held-out loss stalls.
+  - A larger share of greedy replies.
+  - A higher learning rate, or a schedule that does not decay over the budget.
+
+**Not measured.** Engine speed with this drafter (it was not attached, so there is no tok/s
+and no engine-against-trainer check). The first attempt's drafter and RadixArk's on this
+held-out set. Run-to-run noise (one seed). The 32 prompts give 1,536 anchors, so a step of
+0.02–0.03 in kept drafts is within noise. `BlockTapSource` and `BlockDrafterRun` have no
+unit tests; only this run exercises them. The trainer's state is kept in
+`D:\Temp\drafter-gen\runs\r1\state` (2.3 GB).
+
 ## 9. Open decisions for Simon
 
 - Whether serving traffic may ever be a training source (4.2). The design has it off and
