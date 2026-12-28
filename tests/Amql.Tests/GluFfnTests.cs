@@ -16,6 +16,7 @@ public class GluFfnTests
     [DllImport(Lib)] private static extern int amqe_upload(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
     [DllImport(Lib)] private static extern int amqe_download(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
     [DllImport(Lib)] private static extern long amqe_ffn_strip(long kb);
+    [DllImport(Lib)] private static extern int amqe_dense_w4a4_rows(int rows);
 
     [DllImport(Lib)]
     private static extern int amqe_glu_ffn(IntPtr e, IntPtr up, IntPtr down, int inter, int k, int n,
@@ -120,5 +121,47 @@ public class GluFfnTests
         Assert.True(size > 1f);
         // A product of other dimensions may add in another order: the last bits of f32, and of one BF16 rounding.
         Assert.True(want.Zip(got, (a, b) => MathF.Abs(a - b)).Max() < 2e-3f * size);
+    }
+
+    /// <summary>The 4-bit inputs a thread asks for (amql_moe.cu) change its own products over enough rows, and no others.</summary>
+    [Fact]
+    public void Four_Bit_Inputs_Are_The_Asking_Threads_Alone()
+    {
+        if (!Amql.Inference.CudaShim.Enabled || !Amql.Inference.GpuEngine.FourBitPromptsRun)
+        {
+            return;
+        }
+        const int k = 256, n = 384, rows = 40, nvfp4 = 2;
+        using var d = new Device();
+        var random = new Random(9);
+        float[] Values(int count, float scale) => Enumerable.Range(0, count).Select(_ => (float)(random.NextDouble() * 2 - 1) * scale).ToArray();
+        var m = Amql.Safetensors.Nvfp4.Quantize(Values(n * k, 0.2f), n, k);
+        IntPtr w = d.Up(m.Elements), scales = d.Up(m.Scales.Select(Amql.Safetensors.BitPattern.EncodeF8E4M3).ToArray());
+        IntPtr rowScale = d.Up(Enumerable.Repeat(m.Global, n).ToArray());
+        IntPtr x = d.Up(Values(rows * k, 2f)), y = d.Up(new float[rows * n]), raw = d.Up(new float[rows * n]);
+        float[] Product(int count)
+        {
+            Assert.Equal(0, amqe_linear(d.E, w, nvfp4, n, k, x, k, count, y, n, 0, 0, n, 1f, 0, 0, raw, 0, 0, 0, 0, 0, scales, rowScale));
+            return d.Down<float>(y, count * n);
+        }
+        float[] sixteen = Product(rows), few = Product(12);
+        Assert.Equal(0, amqe_dense_w4a4_rows(20));
+        try
+        {
+            float[] four = Product(rows);
+            Assert.NotEqual(sixteen, four);
+            Assert.True(sixteen.Zip(four, (a, b) => (double)(a - b) * (a - b)).Sum() < 0.03 * sixteen.Sum(a => (double)a * a));
+            Assert.Equal(few, Product(12));
+            float[] other = [];
+            var thread = new Thread(() => other = Product(rows));
+            thread.Start();
+            thread.Join();
+            Assert.Equal(sixteen, other);
+        }
+        finally
+        {
+            Assert.Equal(20, amqe_dense_w4a4_rows(0));
+        }
+        Assert.Equal(sixteen, Product(rows));
     }
 }

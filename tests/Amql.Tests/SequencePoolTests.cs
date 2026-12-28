@@ -11,6 +11,9 @@ namespace Amql.Tests;
 [Collection("gpu")]
 public class SequencePoolTests(ITestOutputHelper output)
 {
+    [System.Runtime.InteropServices.DllImport("amql_cuda")]
+    private static extern int amqe_dense_w4a4_rows(int rows);
+
     [Theory]
     [InlineData("qwen3")]
     [InlineData("qwen3_5-gdn")]
@@ -99,5 +102,84 @@ public class SequencePoolTests(ITestOutputHelper output)
             Same(all[i], some[i]);
         }
         Assert.Throws<InvalidOperationException>(() => engine.ScoreOnly(tokens));
+    }
+
+    [Theory]
+    [InlineData("qwen3")]
+    [InlineData("qwen3_5-gdn")]
+    public void Short_Passes_Run_On_Four_Bit_Copies_And_Leave_The_Others_Alone(string family)
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled || !GpuEngine.FourBitPromptsRun)
+        {
+            output.WriteLine("skipped: no CUDA device with 4-bit products");
+            return;
+        }
+        using var dir = new TempDir();
+        string path = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", family), path, family,
+            new ArchMapper.EncodeOptions { IncludeVision = false });
+        var (ids, _) = ArchZooTests.Golden(family);
+        int[] Text(int salt, int length) => Enumerable.Range(0, length).Select(i => ids[(i * 7 + i / 50 + salt) % ids.Length]).ToArray();
+        int[] state = Text(1, 200), question = Text(2, 40), other = Text(3, 24);
+
+        (float[] Long, float[] Short, float[] Split, float[][] Together, long Passes, int Matrices) Read(int? most, bool reading = true)
+        {
+            ModelSettings.Change(path, [new("four_bit_reads", most)]);
+            using var container = Vindex3Container.Open(path);
+            using var store = container.CreateOperandStore();
+            var plan = Planner.Plan(container, "target", store);
+            using var session = new DecodeSession(reading ? plan.ForReading() : plan, store);
+            session.Prefill(new[] { ids[0] });
+            var engine = session.DeviceEngine()!;
+            Assert.Equal(reading ? most ?? 0 : 0, engine.FourBitReads);
+            Assert.Equal(engine.FourBitReads > 0, engine.FourBitReadBytes > 0);
+            long before = engine.FourBitReadPasses;
+            var seq = engine.NewSequence();
+            engine.PrefillSlice(seq, state, false);
+            Assert.Equal(before, engine.FourBitReadPasses);
+            float[] split = engine.PrefillSlice(engine.Fork(seq), question, true);
+            float[][] together = engine.PrefillMany([engine.Fork(seq), engine.Fork(seq)], [question, other]);
+            long passes = engine.FourBitReadPasses - before;
+            // After short passes, a long one gives what it gave without them.
+            float[] whole = engine.PrefillSlice(engine.NewSequence(), Text(3, 300), true);
+            float[] alone = engine.PrefillSlice(engine.NewSequence(), question, true);
+            return (whole, alone, split, together, passes, engine.Fp4Matrices);
+        }
+
+        var plain = Read(null);
+        (float[] Long, float[] Short, float[] Split, float[][] Together, long Passes, int Matrices) few, writes;
+        GpuEngine.FourBitReadsAnyShape = true;   // the test models are 64 and 96 wide
+        try
+        {
+            few = Read(100);
+            writes = Read(100, reading: false);
+        }
+        finally
+        {
+            GpuEngine.FourBitReadsAnyShape = false;
+        }
+        Assert.Equal((0, 2, 0), (plain.Passes, few.Passes, writes.Passes));
+        Assert.Equal(plain.Matrices, few.Matrices);
+        Assert.Equal(plain.Long, few.Long);
+        Assert.Equal(plain.Split, writes.Split);
+        Assert.NotEqual(plain.Split, few.Split);
+        Assert.NotEqual(plain.Together[1], few.Together[1]);
+        // The copies are what an engine with every projection at 4 bits holds.
+        var saved = GpuEngine.WeightFormat;
+        GpuEngine.WeightFormat = GpuWeightFormat.Nvfp4;
+        Assert.Equal(0, amqe_dense_w4a4_rows(9));   // with 4-bit inputs too, where a matrix takes them
+        try
+        {
+            var four = Read(null);
+            Assert.True(four.Matrices > plain.Matrices);
+            Assert.Equal(four.Short, few.Short);
+        }
+        finally
+        {
+            GpuEngine.WeightFormat = saved;
+            amqe_dense_w4a4_rows(0);
+        }
+        Assert.NotEqual(plain.Short, few.Short);
     }
 }

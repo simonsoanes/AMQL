@@ -227,6 +227,50 @@ Repeated states with roughly 700 input tokens took 111.3 to 42.7 ms on DGX-01 an
 112.4 to 112.0 ms. Concurrent load varied, especially during the longer requests.
 Recheck thresholds near a decision boundary with representative inputs.
 
+## Short passes at 4 bits
+
+A pass over a few rows spends its time reading the weights: about 40 ms for KnowLine's BF16 projections on a DGX
+Spark, whatever the rows. That is what is left of a request whose state is cached, and most of a short one. With the
+model setting `four_bit_reads` (tokens; off unless set) the engine holds a second copy of the projections in NVFP4, made
+from the BF16 weights as the model loads, and runs passes of up to that many rows on it with 4-bit inputs. Longer
+passes keep the BF16 weights. Both write the same caches and recurrent states, so a long state read at 16 bits is
+followed by its questions at 4 (`GpuEngine.FourBitReads.cs`).
+
+```
+amql-cli settings containers/knowline-4b four_bit_reads=300
+```
+
+KnowLine on DGX-02 beside the live models, 2026-12-28, both forms in one side server, requests alternating, medians:
+
+| | BF16 | `four_bit_reads` 300 |
+|---|---:|---:|
+| Cached state, 739 tokens | 44.0 ms | 24.1 ms |
+| Cached state, 2,052 tokens | 44.6 ms | 26.1 ms |
+| A state's second request, 739 tokens | 149 ms | 129 ms |
+| New state, 115 tokens | 47.5 ms | 26.9 ms |
+| New state, 167 tokens | 51.4 ms | 38.7 ms |
+| New state, 232 tokens | 57.6 ms | 45.5 ms |
+| New state, 310 tokens and more | the same | the same |
+| Five questions, 739 tokens each | 212 ms | 167 ms |
+| 8 at once, 650 tokens each | 9.5/s | 9.3/s |
+
+A pass of 4-bit weights and inputs over 310 rows took 61 ms against 65, and over 414 rows 81 against 74, so about 300 is
+the limit there. Other devices need their own.
+
+Accuracy against BF16 on the questions above, asked in full:
+
+| | typed-decisions (2,000) | decision-bench (949) |
+|---|---:|---:|
+| `four_bit_reads` 300 | -0.3 points (95% -1.2 to 0.4), 3.3% of answers differ | -0.4 (-0.9 to -0.1), 0.4% differ |
+| every pass at 4 bits | -1.6 (-2.8 to -0.3), 8.2% differ | -1.2 (-2.5 to 0.2), 4.8% differ |
+
+At 300, no answer changed where both forms gave theirs 0.6 or more. Most decision-bench prompts are longer than 300
+tokens, so a workload of short new requests is nearer the second row.
+
+- The copy takes 28% of the BF16 projections' memory. Loading took 21 s longer on an RTX 5090 PC.
+- Only a model that reads and never writes (a decision model) on one GPU with the FP4 instruction takes it. Projections
+  stored in 8 bits or fewer, or of a shape the 4-bit product does not take, are not copied.
+
 ## Fidelity to Ollama's tev1
 
 The `tev1` layout writes the prompt Ollama's does, plus the line breaks after the empty thought that Ollama

@@ -199,6 +199,12 @@ public sealed class ModelSettings
             "Override automatic GPU memory sizing for prompt passes. Larger chunks use more GPU memory. Choose a multiple of 64.",
             SettingKind.Integer, "automatic")
             { Min = 512, Max = 16384, Unit = "tokens", NeedsReload = true },
+        new("four_bit_reads", Prompts, "Read short decisions at 4 bits",
+            "For a decision model stored in 16 bits. A pass of up to this many tokens runs on a 4-bit copy of the weights, made as " +
+            "the model loads, which is faster where memory is the limit (a DGX Spark: about 300). Longer passes keep the 16-bit " +
+            "weights. The copy needs more memory, and some unsure answers change. 0 keeps every pass at 16 bits.",
+            SettingKind.Integer, "off")
+            { Min = 0, Max = 16384, Unit = "tokens", NeedsReload = true },
         new("prompt_precision", Prompts, "Prompt arithmetic",
             "How a long prompt is multiplied through a model stored in NVFP4. Rounding the inputs to 4 bits as well is faster and " +
             "costs a little accuracy. Replies are always written with 16 bits.",

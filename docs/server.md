@@ -2637,7 +2637,7 @@ Use `draft_together: "copy"` to keep concurrent replies on the previous block-dr
 **Reading prompts.** `prompt_precision` says how a prompt's chunks of 1,024 rows or more go through the weights of an NVFP4
 model: `standard` (16-bit inputs), `experts` or `all` (inputs rounded to 4 bits too, in the experts or everywhere).
 Faster, and it changes the arithmetic; [measured](nvfp4-moe-perf.md#as-a-model-setting-2026-12-24). Replies are written the same way whatever it says.
-`split_prompts` reads [long prompts on two servers](#long-prompts-on-two-servers). `reply_share` (percent, 50 unless set)
+`four_bit_reads` runs a decision model's [short passes at 4 bits](decision-models-tev1.md#short-passes-at-4-bits). `split_prompts` reads [long prompts on two servers](#long-prompts-on-two-servers). `reply_share` (percent, 50 unless set)
 is the share of the time [running replies keep](#concurrency) while a long prompt is read; 0 gives them 250 ms after each slice.
 
 **Replies.** `share_replies` (on unless set) has a [free peer write a reply](#replies-on-a-free-server) when this server is busy.

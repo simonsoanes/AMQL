@@ -3031,8 +3031,10 @@ static bool w4a4_takes(Engine* e, int guType, int dType, const void* gateUp, con
 // copy. Opt-in like the experts: AMQE_DENSE_W4A4=1, from AMQE_DENSE_W4A4_FROM rows (1,024).
 
 static int gDenseW4a4 = -1;   // -1: AMQE_DENSE_W4A4 decides (off unless 1)
+static thread_local int tDenseW4a4Rows = 0;   // > 0: this thread's passes, whatever the process says
 static int dense_w4a4_from(bool shard = false)
 {
+    if (tDenseW4a4Rows > 0) return tDenseW4a4Rows;
     if (gDenseW4a4 < 0) { const char* v = getenv("AMQE_DENSE_W4A4"); gDenseW4a4 = v && v[0] == '1' ? 1 : 0; }
     if (!shard && gDenseW4a4 != 1) return 0;
     static int from = -1;
@@ -3048,6 +3050,17 @@ AMQE_EXPORT int amqe_dense_w4a4(int on)
     const int was = dense_w4a4_from() > 0 ? 1 : 0;
     if (!w4a4_built()) return -1;
     if (on == 0 || on == 1) gDenseW4a4 = on;
+    return was;
+}
+
+/// Passes the calling thread makes from here on run dense NVFP4 projections of `rows` rows or
+/// more with NVFP4 activations, whatever the process and other threads do; 0 ends that.
+/// Returns what it was, or -1, with nothing changed, when this build or device has no FP4 instruction.
+AMQE_EXPORT int amqe_dense_w4a4_rows(int rows)
+{ AMQL_BIND_DEVICE();
+    if (!w4a4_built()) return -1;
+    const int was = tDenseW4a4Rows;
+    tDenseW4a4Rows = rows > 0 ? rows : 0;
     return was;
 }
 

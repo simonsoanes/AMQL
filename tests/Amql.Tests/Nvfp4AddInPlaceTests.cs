@@ -157,4 +157,21 @@ public sealed class Nvfp4AddInPlaceTests
         Assert.Throws<SafetensorsException>(() => Nvfp4.AddInPlace(e, s.AsSpan(1).ToArray(), g, Rows, Cols, new float[Rows * Cols]));
         Assert.Throws<SafetensorsException>(() => Nvfp4.AddInPlace(e, s, 0f, Rows, Cols, new float[Rows * Cols]));
     }
+
+    [Theory]
+    [InlineData(1, 16)]
+    [InlineData(64, 48)]
+    [InlineData(65, 32)]
+    [InlineData(1000, 256)]
+    public void Several_Threads_Quantise_To_The_Same_Bits(int rows, int cols)
+    {
+        var random = new Random(rows);
+        var values = Enumerable.Range(0, rows * cols).Select(i => (float)(random.NextDouble() - 0.5) * (i % 7 == 0 ? 0.01f : 1f)).ToArray();
+        values[^1] = -0.9f;   // the peak, in the last part
+        var one = Nvfp4.Quantize(values, rows, cols);
+        var many = Nvfp4.QuantizeParallel(values, rows, cols, new ParallelOptions { MaxDegreeOfParallelism = 4 });
+        Assert.Equal((one.Global, one.ScaleCols), (many.Global, many.ScaleCols));
+        Assert.Equal(one.Scales, many.Scales);
+        Assert.Equal(one.Elements, many.Elements);
+    }
 }

@@ -221,6 +221,7 @@ public static partial class Planner
             NgramFormat = settings.Choice("ngram_format") ?? TunedNgramFormat(container.Index),
             DrafterChoice = settings.Choice("drafter"),
             PromptChunkRows = settings.Whole("prompt_chunk"),
+            FourBitReads = settings.Whole("four_bit_reads"),
             Embedding = BuildEmbedding(store, embedObj, surface, component.HiddenSize),
             Layers = layers,
             FinalNorm = finalNormOp,

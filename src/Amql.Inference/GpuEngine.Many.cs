@@ -213,6 +213,7 @@ public sealed partial class GpuEngine
         SeeWhole(start, segRows);
         try
         {
+            using var few = FewRows(rows);
             Forward(seqs, rows, head, unread: !head);
             for (int s = 0; _tapping && s < count; s++)
             {

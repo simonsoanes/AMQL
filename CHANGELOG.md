@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **gpu, server:** a decision model can run its short passes on 4-bit copies of its weights: the model setting `four_bit_reads`, in tokens, off unless set ([docs](docs/decision-models-tev1.md#short-passes-at-4-bits)). KnowLine-4B on a DGX Spark with 300: a question about a cached state 44 to 24 ms, a new 115-token request 47 to 27 ms, longer ones unchanged; accuracy 0.3 and 0.4 points lower on two sets. NVFP4 conversion at load runs on several threads, with the same result.
+
 ### Changed
 - **server, gpu:** decisions are faster, with the same answers ([docs](docs/decision-models-tev1.md#requests-together)). Requests that wait are read together instead of one at a time, a request's buffers are kept for the next one instead of allocated and freed, no draft layer runs over the prompts, and a pass holds 2,048 tokens instead of 512. KnowLine-4B on an RTX 5090: five questions 133 to 70 ms, 20 to 29 requests/s. A decision goes ahead of the language models waiting for the GPU, which get at least a quarter of each turn's time between two: beside an unbroken stream of decisions a reply went at 71 tokens/s, 21 before. Decision requests now show their prompt tokens, wait and speed in the server's status and Studio.
 - **gpu, server:** prompts take 7 to 12% less time on a DGX Spark for KnowLine-4B, with the same answers ([docs](docs/decision-models-tev1.md#on-a-dgx-spark)). A decision scores its option labels instead of the whole vocabulary (5.5 ms a prompt). Gated BF16 feed-forward layers no longer write their middle values to memory as f32 and read them back: they are worked through in strips that stay in the L2 cache (`AMQE_FFN_STRIP_KB`, 0 for the old way) on a device that shares the CPU's memory, whole on any other (1 to 2% on an RTX 5090). That part helps any such model's prompts.

@@ -610,6 +610,13 @@ public sealed class ComponentOpPlan
     /// <summary>Container-specific GPU prompt capacity, or null for the engine default.</summary>
     public int? PromptChunkRows { get; init; }
 
+    /// <summary>For a model that only reads prompts (<see cref="ReadsOnly"/>): passes of up to this many rows run on
+    /// 4-bit copies of the projections (GpuEngine.FourBitReads.cs). Null or 0: none do.</summary>
+    public int? FourBitReads { get; init; }
+
+    /// <summary>Set by <see cref="ForReading"/>: nothing is generated with this plan.</summary>
+    public bool ReadsOnly { get; private init; }
+
     /// <summary>The container's drafter over this component's caches, when it has one.</summary>
     public DrafterPlan? Drafter { get; init; }
 
@@ -669,6 +676,7 @@ public sealed class ComponentOpPlan
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
         Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = "none",
+        ReadsOnly = true, FourBitReads = FourBitReads,
         PromptChunkRows = PromptChunkRows ?? (Layers.Any(l => l.Ffn?.Routed is not null) ? null : ReadingChunkRows),
         DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual, StateLoop = StateLoop,
     };

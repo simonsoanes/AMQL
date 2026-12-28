@@ -83,7 +83,7 @@ public sealed partial class GpuEngine : IDisposable
     private readonly List<IntPtr> _allocations = new();
     private readonly Dictionary<(string, string), DeviceMatrix> _matrixCache = new();
     private readonly Dictionary<(string, string), IntPtr> _vectorCache = new();
-    private readonly LayerDevice[] _layers;
+    private LayerDevice[] _layers;   // a short pass swaps in its 4-bit copies (GpuEngine.FourBitReads.cs)
     private readonly int _hidden;
     private readonly int _vocab;
 
@@ -356,6 +356,7 @@ public sealed partial class GpuEngine : IDisposable
                     _drafter = DrafterDevice.TryUpload(this, weights, shard.Full.Drafter);
                 }
             }
+            BuildFourBitReads(weights);   // GpuEngine.FourBitReads.cs
             PlaceExpertStacks();
             FinishDeferredReads();
             PlaceNgramTables();
@@ -2448,6 +2449,7 @@ public sealed partial class GpuEngine : IDisposable
                 // Before the prompt's end, and at it when only the state is wanted, the last residual has no reader.
                 bool ends = start + rows == ids.Length;
                 SeeWhole([0], [rows]);
+                using var few = FewRows(rows);
                 Forward(new[] { seq }, rows, head: produceLogits && ends, hidden: drafting, images: seq.Images is not null,
                     unread: !ends || (!produceLogits && !_keepHidden));
                 if (!produceLogits && _keepHidden && start + rows == ids.Length)
@@ -4948,7 +4950,7 @@ public sealed partial class GpuEngine : IDisposable
             var mx = Mxfp4.Quantize(values, rows, cols);
             return new Fp4Source(mx.Packed, mx.BlockScales, Enumerable.Repeat(1f, rows).ToArray(), MXFP4);
         }
-        return FromScaled(Nvfp4.Quantize(values, rows, cols), rows);
+        return FromScaled(Nvfp4.QuantizeParallel(values, rows, cols, new ParallelOptions { MaxDegreeOfParallelism = ComputeBudget.Cores }), rows);
     }
 
     /// <summary>A stored or freshly quantised FP4 matrix in the engine's
@@ -5032,6 +5034,10 @@ public sealed partial class GpuEngine : IDisposable
         public required LayerPlan Plan { get; init; }
         public (IntPtr W, IntPtr B, float Off, float Eps, int Kind)? PreAttn, PostAttn, PreFfn, PostFfn;
         public DeviceMatrix? Qkv, O, In, Out, Up, Down;
+
+        /// <summary>The same layer, for other forms of its projections to be put in.</summary>
+        public LayerDevice WithMatrices() => (LayerDevice)MemberwiseClone();
+
         public IntPtr QkvBias, OBias, UpBias, DownBias;
         public IntPtr QNormW, KNormW;
         public float QNormOff, QNormEps, KNormOff, KNormEps;

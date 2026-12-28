@@ -159,6 +159,11 @@ public sealed class ModelSettingsTests(ServerClusterTests.ChatModel chat) : ICla
         Assert.Throws<FormatException>(() => ModelSettings.Change(path, [Set("prompt_chunk", 513)]));
         ModelSettings.Change(path, [Set("prompt_chunk", null)]);
         Assert.Null(Plan().PromptChunkRows);
+        Assert.Null(Plan().ForReading().FourBitReads);
+        ModelSettings.Change(path, [Set("four_bit_reads", 300)]);
+        Assert.Equal((300, true), (Plan().ForReading().FourBitReads, Plan().ForReading().ReadsOnly));
+        Assert.False(Plan().ReadsOnly);
+        ModelSettings.Change(path, [Set("four_bit_reads", null)]);
         ModelSettings.Change(path, [Set("drafter", "none"), Set("kv_format", "f32")]);
         Assert.Equal(("none", "f32"), (Plan().DrafterChoice, Plan().KvFormat));
 

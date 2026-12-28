@@ -242,7 +242,46 @@ public static class Nvfp4
         int blocksPerRow = cols / BlockElements;
         var scales = new float[(long)rows * blocksPerRow];
         var packed = new byte[(long)rows * cols / 2];
-        for (int r = 0; r < rows; r++)
+        QuantizeRows(values, 0, rows, cols, global, scales, packed);
+        return new ScaledMatrix(Dtype.FP4, packed, rows, cols, scales, rows, blocksPerRow, global);
+    }
+
+    /// <summary><see cref="Quantize"/> on several threads: the same matrix, bit for bit.</summary>
+    public static ScaledMatrix QuantizeParallel(float[] values, int rows, int cols, ParallelOptions options)
+    {
+        const int part = 64;   // rows
+        if (rows <= part || cols % BlockElements != 0 || values.LongLength != (long)rows * cols)
+        {
+            return Quantize(values, rows, cols);
+        }
+        int parts = (rows + part - 1) / part;
+        var most = new float[parts];
+        Parallel.For(0, parts, options, p =>
+        {
+            float peak = 0f;
+            foreach (float v in values.AsSpan(p * part * cols, (Math.Min(rows, (p + 1) * part) - p * part) * cols))
+            {
+                peak = MathF.Max(peak, MathF.Abs(v));
+            }
+            most[p] = peak;
+        });
+        float amax = 0f;
+        foreach (float v in most)
+        {
+            amax = MathF.Max(amax, v);
+        }
+        float global = amax > 0 ? amax / (BitPattern.Fp4MaxValue * 448f) : 1f;
+        int blocksPerRow = cols / BlockElements;
+        var scales = new float[(long)rows * blocksPerRow];
+        var packed = new byte[(long)rows * cols / 2];
+        Parallel.For(0, parts, options, p => QuantizeRows(values, p * part, Math.Min(rows, (p + 1) * part), cols, global, scales, packed));
+        return new ScaledMatrix(Dtype.FP4, packed, rows, cols, scales, rows, blocksPerRow, global);
+    }
+
+    private static void QuantizeRows(ReadOnlySpan<float> values, int from, int to, int cols, float global, float[] scales, byte[] packed)
+    {
+        int blocksPerRow = cols / BlockElements;
+        for (int r = from; r < to; r++)
         {
             for (int b = 0; b < blocksPerRow; b++)
             {
@@ -263,7 +302,6 @@ public static class Nvfp4
                 }
             }
         }
-        return new ScaledMatrix(Dtype.FP4, packed, rows, cols, scales, rows, blocksPerRow, global);
     }
 
     /// <summary>The FP4 magnitude nearest <paramref name="a"/> (≥ 0, in steps), ties to the smaller one, as
