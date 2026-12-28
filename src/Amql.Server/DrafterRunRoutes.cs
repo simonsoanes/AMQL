@@ -273,7 +273,7 @@ internal static class DrafterRunRoutes
             throw new ApiException(409, $"drafter run '{name}' is going", code: "training_busy");
         }
         var request = DrafterRequest.Read(dir);
-        if (BlockRunProgress.Read(Path.Combine(dir, StateFolder)) is { Finished: true })
+        if (Progress(dir) is { Finished: true })
         {
             throw new ApiException(409, $"drafter run '{name}' has finished: there is nothing to resume", code: "run_finished");
         }
@@ -341,7 +341,7 @@ internal static class DrafterRunRoutes
         {
             throw new ApiException(409, $"drafter run '{name}' is going: a measure reads its saved state", code: "training_busy");
         }
-        if (BlockRunProgress.Read(Path.Combine(dir, StateFolder)) is null)
+        if (Progress(dir) is null)
         {
             throw new ApiException(409, $"drafter run '{name}' has saved no state yet", code: "no_state");
         }
@@ -479,11 +479,42 @@ internal static class DrafterRunRoutes
 
     // ── status ──
 
+    /// <summary>
+    /// A run file's text, read so that the run can still replace it by a rename while it is open (on Windows a plain
+    /// read blocks the rename, and the run's save would fail); null when it is not there or is being replaced.
+    /// </summary>
+    internal static string? SharedText(string path)
+    {
+        try
+        {
+            using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var r = new StreamReader(s);
+            return r.ReadToEnd();
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>A run's saved progress, read as <see cref="SharedText"/> reads (null while it is being replaced).</summary>
+    internal static BlockRunProgress? Progress(string dir)
+    {
+        try
+        {
+            return SharedText(Path.Combine(dir, StateFolder, BlockRunProgress.File)) is { } text ? JsonSerializer.Deserialize<BlockRunProgress>(text) : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     internal static JsonObject? ReadObject(string path)
     {
         try
         {
-            return File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path)) as JsonObject : null;
+            return SharedText(path) is { } text ? JsonNode.Parse(text) as JsonObject : null;
         }
         catch (JsonException)
         {
@@ -515,13 +546,13 @@ internal static class DrafterRunRoutes
             return s;
         }
         // Going when the server stopped, or a measure that ended with no figures.
-        return BlockRunProgress.Read(Path.Combine(dir, StateFolder)) is not null || File.Exists(Path.Combine(dir, "log.txt")) ? "interrupted" : "new";
+        return Progress(dir) is not null || File.Exists(Path.Combine(dir, "log.txt")) ? "interrupted" : "new";
     }
 
     internal static JsonObject Info(TrainingRoutes.RunSupervisor runs, string name, string dir, bool brief = false)
     {
         var request = DrafterRequest.Read(dir);
-        var progress = BlockRunProgress.Read(Path.Combine(dir, StateFolder));
+        var progress = Progress(dir);
         Live.TryGetValue(name, out var live);
         var evals = ReadEvals(dir);
         var last = evals.LastOrDefault();

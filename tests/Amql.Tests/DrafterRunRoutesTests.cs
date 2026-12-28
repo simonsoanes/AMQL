@@ -40,6 +40,11 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
     // Holds the fake device's turns until set.
     private static readonly ManualResetEventSlim Go = new(true);
 
+    // Turns after which the fake device holds itself (Go reset by the device, so no step runs past it); 0: never.
+    private static int HoldAfter;
+    private static int Turns;
+    private static readonly ManualResetEventSlim Holding = new(false);
+
     public async Task InitializeAsync()
     {
         _deviceBefore = DrafterRunRoutes.Device;
@@ -116,6 +121,11 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         {
             DeviceTurn = work =>
             {
+                if (HoldAfter > 0 && Interlocked.Increment(ref Turns) == HoldAfter)
+                {
+                    Go.Reset();
+                    Holding.Set();
+                }
                 Go.Wait(TimeSpan.FromSeconds(60));
                 work();
             },
@@ -189,15 +199,18 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Conflict, busy);
 
         // A few steps, then held at a turn while the pause is asked for: it ends at that step's end, the state written.
+        Turns = 0;
+        Holding.Reset();
+        HoldAfter = 5;
         Go.Set();
-        await WaitFor("r1", i => (int)i["step"]! >= 3);
-        Go.Reset();
+        Assert.True(Holding.Wait(TimeSpan.FromSeconds(60)));
+        HoldAfter = 0;
         var (paused, _) = await Send(HttpMethod.Post, "/amql/drafter-runs/r1/pause");
         Assert.Equal(HttpStatusCode.OK, paused);
         Go.Set();
         info = await WaitFor("r1", i => State(i) == "paused");
         int step = (int)info["step"]!;
-        Assert.True(step >= 3, info.ToJsonString());
+        Assert.True(step >= 1, info.ToJsonString());
         Assert.True((long)info["tokens_seen"]! is > 0 and < 20_000);
         Assert.Equal(step, BlockRunProgress.Read(Path.Combine(RunDir("r1"), "state"))!.Step);
         var (measureWhilePaused, _) = await Send(HttpMethod.Post, "/amql/drafter-runs/r1/promote");

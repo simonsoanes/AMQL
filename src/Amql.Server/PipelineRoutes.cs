@@ -468,7 +468,7 @@ public sealed class PipelineSequence
     private static JsonObject DrafterSnapshot(JsonObject info)
     {
         var o = new JsonObject();
-        foreach (var k in new[] { "state", "tokens_budget", "tokens_seen", "anchors_trained", "progress", "held_out", "speed", "memory", "measure", "promotion", "note" })
+        foreach (var k in new[] { "state", "folder", "tokens_budget", "tokens_seen", "anchors_trained", "progress", "held_out", "speed", "memory", "measure", "promotion", "note" })
         {
             if (info[k] is { } v)
             {
