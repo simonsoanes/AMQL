@@ -354,6 +354,11 @@ internal static partial class Program
         Log($"training:   {tokens:N0} tokens, {100 * greedyShare:F0}% greedy replies, the rest the data's replies; {files.Count} files, " +
             $"{sampler.RowsKnown:N0} rows{(skips.Count > 0 ? $", sources holding {string.Join(", ", skips)} left out" : "")}");
         var run = new BlockDrafterRun(trainer, stream, Produce, heldOut, options, outDir, Log);
+        if (HasOption(args, "--resume") && BlockRunProgress.Read(run.StateFolder) is { Finished: false } progress)
+        {
+            run.Restore(progress);
+            Log($"resumed:    {progress.Tokens:N0} tokens made and {progress.Anchors:N0} anchors trained before");
+        }
         run.Run(rng);
         Log($"data:       {sampler.GroupsRead} row groups read, {skipped:N0} records left out");
         Log($"done:       {stream.Tokens:N0} tokens made, {stream.Drawn:N0} anchors trained in {run.Step} steps, {stream.Dropped:N0} anchors dropped undrawn");

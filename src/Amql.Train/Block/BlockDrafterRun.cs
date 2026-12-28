@@ -52,9 +52,53 @@ public sealed class BlockRunOptions
         : SelectorCoefficient;
 }
 
-/// <summary>One scoring of the held-out set.</summary>
+/// <summary>One scoring of the held-out set. <see cref="RowHeld"/>[j] is the share of blocks whose first j + 1 drafts
+/// were all kept; <see cref="RowConditional"/>[j] the share of those that kept draft j + 1 among the blocks that kept
+/// the first j (row 1's is its plain rate): whether later rows follow once earlier ones are right.
+/// <see cref="TrainerAnchorsPerSecond"/> and <see cref="MakingTokensPerSecond"/> are each over the time spent on that
+/// side alone, since the run's start or resume.</summary>
 public sealed record BlockEval(long Tokens, long Anchors, int Step, double Loss, double KeptABlock, double[] RowHeld, double Seconds,
-    Dictionary<string, long> TokensBySource);
+    Dictionary<string, long> TokensBySource)
+{
+    public double[] RowConditional { get; init; } = [];
+    public double TrainerAnchorsPerSecond { get; init; }
+    public double MakingTokensPerSecond { get; init; }
+}
+
+/// <summary>Where a run stood at its last save, beside the trainer's state (<c>progress.json</c>): enough to carry on
+/// the token schedule, the held-out scoring and the counts after a pause or a restart.</summary>
+public sealed record BlockRunProgress(int Step, long Sequences, long Tokens, long Anchors, long Dropped, long NextEval,
+    Dictionary<string, long> TokensBySource, double Seconds, bool Finished)
+{
+    public const string File = "progress.json";
+
+    public static BlockRunProgress? Read(string folder)
+    {
+        string path = Path.Combine(folder, File);
+        return System.IO.File.Exists(path) ? JsonSerializer.Deserialize<BlockRunProgress>(System.IO.File.ReadAllText(path)) : null;
+    }
+
+    public void Write(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        string path = Path.Combine(folder, File);
+        System.IO.File.WriteAllText(path + ".new", JsonSerializer.Serialize(this));
+        System.IO.File.Move(path + ".new", path, overwrite: true);
+    }
+}
+
+/// <summary>How <see cref="BlockDrafterRun.Run"/> ended.</summary>
+public enum BlockRunEnd
+{
+    /// <summary>The token budget made and used up; the last state and a final score written.</summary>
+    Finished,
+
+    /// <summary>Paused: the state and progress written at a step boundary, to resume from.</summary>
+    Paused,
+
+    /// <summary>Stopped: nothing written past the last save.</summary>
+    Stopped,
+}
 
 /// <summary>
 /// Trains a block drafter from sequences made as it goes (docs/block-drafter-generation.md 4.1): the
@@ -62,14 +106,59 @@ public sealed record BlockEval(long Tokens, long Anchors, int Step, double Loss,
 /// draws its anchors, each once. The learning rate warms up, then follows a cosine to a tenth over the
 /// token budget. The held-out set (greedy replies never in the stream) is
 /// scored at the start, every <see cref="BlockRunOptions.EvalEvery"/> tokens and at the end, against the
-/// tokens made so far: the curve the design's step 3 asks for.
+/// tokens made so far: the curve the design's step 3 asks for. The state is written to <c>state/</c> with
+/// <see cref="BlockRunProgress"/> beside it, so a run resumes where its last save left it (<see cref="Restore"/>).
 /// </summary>
 public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream stream, Func<Random, BlockSequence?> produce,
     IReadOnlyList<BlockExample> heldOut, BlockRunOptions o, string folder, Action<string>? log = null)
 {
+    private long _nextEval = o.EvalEvery;
+    private double _before;   // seconds of earlier sittings (a resumed run)
+    private bool _resumed;
+    private readonly Stopwatch _making = new(), _training = new();
+    private long _madeHere, _trainedHere;
+
     public List<BlockEval> Evals { get; } = [];
 
     public int Step { get; private set; }
+
+    /// <summary>Runs the trainer's device work (a step, a held-out example); a server makes each a guest turn of the
+    /// engine it serves from, so requests go first. Null runs it in place.</summary>
+    public Action<Action>? DeviceTurn { get; init; }
+
+    /// <summary>Tokens made and anchors trained in this sitting, and the seconds each side took alone.</summary>
+    public (long Tokens, double Seconds) Making => (_madeHere, _making.Elapsed.TotalSeconds);
+    public (long Anchors, double Seconds) Training => (_trainedHere, _training.Elapsed.TotalSeconds);
+
+    public string StateFolder => Path.Combine(folder, "state");
+
+    private void Turn(Action work)
+    {
+        if (DeviceTurn is { } turn)
+        {
+            turn(work);
+        }
+        else
+        {
+            work();
+        }
+    }
+
+    /// <summary>Carries on from a save: the trainer's state is loaded by the caller (<see cref="BlockDrafterTrainer.LoadState"/>),
+    /// this restores the step, the counts and where the next held-out score falls.</summary>
+    public void Restore(BlockRunProgress p)
+    {
+        Step = p.Step;
+        stream.Restore(p.Sequences, p.Tokens, p.Anchors, p.Dropped, p.TokensBySource);
+        _nextEval = p.NextEval;
+        _before = p.Seconds;
+        _resumed = true;
+        string evals = Path.Combine(folder, "evals.jsonl");
+        if (File.Exists(evals))
+        {
+            Evals.AddRange(File.ReadAllLines(evals).Where(l => l.Length > 0).Select(l => JsonSerializer.Deserialize<BlockEval>(l)!));
+        }
+    }
 
     public BlockEval Evaluate(double seconds)
     {
@@ -79,47 +168,104 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         var held = new long[block];
         foreach (var ex in heldOut)
         {
-            var (l, k) = trainer.Evaluate(ex);
-            loss += l;
-            kept += k.Sum();
-            blocks += k.Length;
-            foreach (int x in k)
+            Turn(() =>
             {
-                held[x]++;
-            }
+                var (l, k) = trainer.Evaluate(ex);
+                loss += l;
+                kept += k.Sum();
+                blocks += k.Length;
+                foreach (int x in k)
+                {
+                    held[x]++;
+                }
+            });
         }
-        // Row j held: the share of blocks whose first j drafts were all kept.
-        var rows = Enumerable.Range(1, block - 1).Select(j => (double)held.Skip(j).Sum() / Math.Max(1, blocks)).ToArray();
+        var (rows, conditional) = Rates(held, block);
         var e = new BlockEval(stream.Tokens, stream.Drawn, Step, loss / Math.Max(1, heldOut.Count), (double)kept / Math.Max(1, blocks), rows, seconds,
-            new Dictionary<string, long>(stream.TokensBySource));
+            new Dictionary<string, long>(stream.TokensBySource))
+        {
+            RowConditional = conditional,
+            TrainerAnchorsPerSecond = _training.Elapsed.TotalSeconds > 0 ? _trainedHere / _training.Elapsed.TotalSeconds : 0,
+            MakingTokensPerSecond = _making.Elapsed.TotalSeconds > 0 ? _madeHere / _making.Elapsed.TotalSeconds : 0,
+        };
         Evals.Add(e);
         File.AppendAllText(Path.Combine(folder, "evals.jsonl"), JsonSerializer.Serialize(e) + "\n");
         log?.Invoke($"eval: {e.Tokens:N0} tokens made, {e.Anchors:N0} anchors trained, step {e.Step}: loss {e.Loss:F3}, " +
-                    $"{e.KeptABlock:F2} drafts kept a block [{string.Join(" ", rows.Select(r => $"{100 * r:F0}"))}]");
+                    $"{e.KeptABlock:F2} drafts kept a block [{string.Join(" ", rows.Select(r => $"{100 * r:F0}"))}], " +
+                    $"given the row before [{string.Join(" ", conditional.Select(r => $"{100 * r:F0}"))}]");
         return e;
     }
 
-    public void Run(Random rng, CancellationToken cancel = default)
+    /// <summary>From a count of blocks by drafts kept (<paramref name="held"/>[k]: blocks that kept exactly k), the
+    /// share of blocks whose first j drafts were all kept (j = 1 … block − 1), and each row's rate given the row
+    /// before it was kept (0 where no block reached it).</summary>
+    public static (double[] Held, double[] Conditional) Rates(IReadOnlyList<long> held, int block)
+    {
+        long blocks = held.Sum();
+        var reached = Enumerable.Range(0, block).Select(j => held.Skip(j).Sum()).ToArray();   // blocks that kept at least j
+        var rows = Enumerable.Range(1, block - 1).Select(j => (double)reached[j] / Math.Max(1, blocks)).ToArray();
+        var conditional = Enumerable.Range(1, block - 1).Select(j => reached[j - 1] > 0 ? (double)reached[j] / reached[j - 1] : 0).ToArray();
+        return (rows, conditional);
+    }
+
+    private void Save(bool finished, double seconds)
+    {
+        trainer.SaveState(StateFolder);
+        new BlockRunProgress(Step, stream.Sequences, stream.Tokens, stream.Drawn, stream.Dropped, _nextEval,
+            new Dictionary<string, long>(stream.TokensBySource), seconds, finished).Write(StateFolder);
+    }
+
+    /// <summary>Trains until the budget is used up, <paramref name="pause"/> (the state written at a step boundary) or
+    /// <paramref name="stop"/> (nothing more written).</summary>
+    public BlockRunEnd Run(Random rng, CancellationToken pause = default, CancellationToken stop = default)
     {
         Directory.CreateDirectory(folder);
         var watch = Stopwatch.StartNew();
-        long nextEval = o.EvalEvery;
+        double Seconds() => _before + watch.Elapsed.TotalSeconds;
         double running = double.NaN;
         bool producing = true;
-        Evaluate(0);
-        while (!cancel.IsCancellationRequested)
+        if (!_resumed)
         {
-            while (producing && stream.Waiting < (long)o.AheadSteps * o.Anchors && !cancel.IsCancellationRequested)
+            Evaluate(0);
+        }
+        while (true)
+        {
+            if (stop.IsCancellationRequested)
+            {
+                return BlockRunEnd.Stopped;
+            }
+            if (pause.IsCancellationRequested)
+            {
+                Save(finished: false, Seconds());
+                return BlockRunEnd.Paused;
+            }
+            while (producing && stream.Waiting < (long)o.AheadSteps * o.Anchors && !pause.IsCancellationRequested && !stop.IsCancellationRequested)
             {
                 if (stream.Tokens >= o.Tokens)
                 {
                     producing = false;
                     break;
                 }
-                if (produce(rng) is { } s)
+                _making.Start();
+                var s = produce(rng);
+                _making.Stop();
+                if (s is not null)
                 {
                     stream.Add(s);
+                    _madeHere += s.Tokens.Length;
                 }
+                else if (stop.IsCancellationRequested || pause.IsCancellationRequested)
+                {
+                    break;
+                }
+                else
+                {
+                    producing = false;   // the data has run out
+                }
+            }
+            if (stop.IsCancellationRequested || pause.IsCancellationRequested)
+            {
+                continue;
             }
             var examples = stream.Draw(o.Anchors, o.PerSequence);
             int anchors = examples.Sum(e => e.Anchors.Length);
@@ -130,37 +276,44 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             double progress = Math.Min(1.0, (double)stream.Tokens / Math.Max(1, o.ScheduleTokens > 0 ? o.ScheduleTokens : o.Tokens));
             trainer.SelectorWeight = o.SelectorWeightAt(progress);
             double loss = 0;
-            foreach (var ex in examples)
-            {
-                // Each example's loss is its own mean; a step's is the anchors' mean.
-                float share = (float)ex.Anchors.Length / anchors;
-                loss += share * trainer.Run(ex, backward: true, scale: share);
-            }
-            Step++;
-            // The cosine follows the share of the token budget made (prompt tokens make no anchors, so steps
-            // cannot be counted ahead); the last few steps, after making stops, run at the tenth.
-            progress = Math.Min(1.0, (double)stream.Tokens / Math.Max(1, o.ScheduleTokens > 0 ? o.ScheduleTokens : o.Tokens));
-            double rate = Step <= o.Warmup ? o.LearningRate * Step / o.Warmup
+            int step = Step + 1;
+            double rate = step <= o.Warmup ? o.LearningRate * step / Math.Max(1, o.Warmup)
                 : o.ConstantRate ? o.LearningRate
                 : o.LearningRate * (0.1 + 0.9 * 0.5 * (1 + Math.Cos(Math.PI * progress)));
-            trainer.Update((float)rate, o.Clip);
+            _training.Start();
+            Turn(() =>
+            {
+                foreach (var ex in examples)
+                {
+                    // Each example's loss is its own mean; a step's is the anchors' mean.
+                    float share = (float)ex.Anchors.Length / anchors;
+                    loss += share * trainer.Run(ex, backward: true, scale: share);
+                }
+                // The cosine follows the share of the token budget made (prompt tokens make no anchors, so steps
+                // cannot be counted ahead); the last few steps, after making stops, run at the tenth.
+                trainer.Update((float)rate, o.Clip);
+            });
+            _training.Stop();
+            _trainedHere += anchors;
+            Step = step;
             running = double.IsNaN(running) ? loss : 0.98 * running + 0.02 * loss;
             if (Step % 50 == 0)
             {
                 log?.Invoke($"step {Step}: loss {running:F3}, lr {rate:E2}, {stream.Tokens:N0} tokens made ({string.Join(", ", stream.TokensBySource.Select(kv => $"{kv.Key} {kv.Value:N0}"))}), " +
-                            $"{stream.Drawn:N0} anchors trained, {stream.Waiting:N0} waiting, {stream.Bytes / 1e9:F2} GB held, {watch.Elapsed.TotalMinutes:F1} min");
+                            $"{stream.Drawn:N0} anchors trained, {stream.Waiting:N0} waiting, {stream.Bytes / 1e9:F2} GB held, {Seconds() / 60:F1} min");
             }
-            if (stream.Tokens >= nextEval)
+            if (stream.Tokens >= _nextEval)
             {
-                Evaluate(watch.Elapsed.TotalSeconds);
-                nextEval += o.EvalEvery;
+                Evaluate(Seconds());
+                _nextEval += o.EvalEvery;
             }
             if (o.SaveEvery > 0 && Step % o.SaveEvery == 0)
             {
-                trainer.SaveState(Path.Combine(folder, "state"));
+                Save(finished: false, Seconds());
             }
         }
-        Evaluate(watch.Elapsed.TotalSeconds);
-        trainer.SaveState(Path.Combine(folder, "state"));
+        Evaluate(Seconds());
+        Save(finished: true, Seconds());
+        return BlockRunEnd.Finished;
     }
 }

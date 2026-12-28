@@ -99,6 +99,21 @@ public sealed class BlockStream(long limitBytes, int tapWidth)
     /// <summary>Tokens added by source.</summary>
     public Dictionary<string, long> TokensBySource { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>Carries on the counts of a run resumed from its saved progress (<see cref="BlockRunProgress"/>): what
+    /// the stream held then is gone, but the tokens made and anchors drawn go on from there.</summary>
+    public void Restore(long sequences, long tokens, long drawn, long dropped, IReadOnlyDictionary<string, long> bySource)
+    {
+        Sequences = sequences;
+        Tokens = tokens;
+        Drawn = drawn;
+        Dropped = dropped;
+        TokensBySource.Clear();
+        foreach (var (k, v) in bySource)
+        {
+            TokensBySource[k] = v;
+        }
+    }
+
     public void Add(BlockSequence s)
     {
         _held.AddLast(s);
