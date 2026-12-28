@@ -35,6 +35,13 @@
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
                         <TextBlock x:Name="ProjectText" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,0,8,0"
                                    ToolTip="Form values and run history are saved in this project"/>
+                        <Button Click="OnOpenDrafter" Margin="0,0,8,0" Padding="10,4"
+                                ToolTip="Drafter runs: train a block drafter for a model a server has loaded, measure it against the gate, promote it">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{StaticResource Icon}" Text="&#xE945;" Margin="0,0,6,0"/>
+                                <TextBlock Text="Drafter"/>
+                            </StackPanel>
+                        </Button>
                         <Button x:Name="ProjectButton" Click="OnProjectMenu" ToolTip="Project: new, open, save as, defaults">
                             <TextBlock Style="{StaticResource Icon}" Text="&#xE712;"/>
                             <Button.ContextMenu>
@@ -47,6 +54,8 @@
                                     <MenuItem Header="Fill the form from project defaults" Click="OnApplyDefaults"/>
                                     <Separator/>
                                     <MenuItem Header="Find amql-cli again" Click="OnRedetectCli"/>
+                                    <Separator/>
+                                    <MenuItem Header="_Drafter runs…" Click="OnOpenDrafter"/>
                                 </ContextMenu>
                             </Button.ContextMenu>
                         </Button>

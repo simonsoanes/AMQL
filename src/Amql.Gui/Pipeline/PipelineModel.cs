@@ -9,7 +9,7 @@ using Amql.Gui.Training;
 namespace Amql.Gui.Pipeline;
 
 // A training pipeline (docs/amql-studio.md, "Pipeline"): the stages a model goes through, each with the settings of the
-// page that runs it (Tokenizer, Classify, Validate, Train), the runs each stage made and what they left. No UI and no
+// page that runs it (Tokenizer, Classify, Validate, Train, Drafter), the runs each stage made and what they left. No UI and no
 // process here: both front ends use it, the tests compile it, and the run folders it reads are the pages' own.
 
 /// <summary>What a stage does: the page whose settings it holds and whose session runs it.</summary>
@@ -26,6 +26,10 @@ public enum PipelineStageKind
 
     /// <summary>A training run: pre-training, fine-tuning, distillation; here or on a remote server.</summary>
     Train,
+
+    /// <summary>A block drafter trained on a server against a model it has loaded, then measured against the gate;
+    /// promoted into service only when the stage asks for it and the gate passed.</summary>
+    Drafter,
 }
 
 /// <summary>Where a stage stands: the state of its latest run.</summary>
@@ -113,11 +117,17 @@ public sealed class PipelineStage
     /// <summary>For a new tokenizer with a model named: put it into the model when the run finishes (Put it in the model).</summary>
     public bool ApplyTokenizer { get; set; } = true;
 
+    /// <summary>For a drafter stage: promote the drafter into service once its measure passes the gate (Promote if the
+    /// gate passes). Off by default, and off for a pipeline saved before it existed: the stage measures only, and
+    /// putting a drafter into service stays a separate, explicit step.</summary>
+    public bool PromoteDrafter { get; set; }
+
     // The page's settings: the one of the stage's kind is set, the others null.
     public TrainingPageSettings? Train { get; set; }
     public TokenizerPageSettings? Tokenizer { get; set; }
     public ClassifyPageSettings? Classify { get; set; }
     public ValidatePageSettings? Validate { get; set; }
+    public DrafterPageSettings? Drafter { get; set; }
 
     /// <summary>Every run the stage made, oldest first; the last is the one that counts.</summary>
     public List<PipelineStageRun> Runs { get; set; } = new();
@@ -148,6 +158,9 @@ public sealed class PipelineStage
             case PipelineStageKind.Validate:
                 Validate ??= new ValidatePageSettings();
                 break;
+            case PipelineStageKind.Drafter:
+                Drafter ??= new DrafterPageSettings();
+                break;
         }
     }
 
@@ -158,12 +171,15 @@ public sealed class PipelineStage
         PipelineStageKind.Train => Train?.Form.Container ?? "",
         PipelineStageKind.Tokenizer => Tokenizer?.Form.Container ?? "",
         PipelineStageKind.Validate => Validate?.Form.Container ?? "",
+        PipelineStageKind.Drafter => Drafter?.Form.Model ?? "",
         _ => "",
     };
 
-    /// <summary>Where the stage runs, in words: a remote server's label for a training run there, else this computer.</summary>
+    /// <summary>Where the stage runs, in words: a remote server's label for a training run there, else this computer
+    /// (its own server, for a drafter stage).</summary>
     public string RunsOn(Func<string, string?> serverLabel) =>
-        Target is { Length: > 0 } target ? serverLabel(target) ?? "a remote server (no longer in the list)" : "This computer";
+        Target is { Length: > 0 } target ? serverLabel(target) ?? "a remote server (no longer in the list)"
+        : Kind == PipelineStageKind.Drafter ? "This computer's server" : "This computer";
 
     /// <summary>The remote server the stage's form runs on (training and validation can run on one); empty for this computer.</summary>
     [JsonIgnore]
@@ -171,6 +187,7 @@ public sealed class PipelineStage
     {
         PipelineStageKind.Train => Train?.Form.Target.Trim() ?? "",
         PipelineStageKind.Validate => Validate?.Form.Target.Trim() ?? "",
+        PipelineStageKind.Drafter => Drafter?.Form.Target.Trim() ?? "",
         _ => "",
     };
 }
@@ -334,6 +351,7 @@ public static class PipelineText
         PipelineStageKind.Tokenizer => "Tokenizer",
         PipelineStageKind.Classify => "Classify",
         PipelineStageKind.Validate => "Validate",
+        PipelineStageKind.Drafter => "Drafter",
         _ => "Train",
     };
 
@@ -343,6 +361,7 @@ public static class PipelineText
         PipelineStageKind.Tokenizer => "Tokenizer page",
         PipelineStageKind.Classify => "Classify page",
         PipelineStageKind.Validate => "Validate page",
+        PipelineStageKind.Drafter => "Drafter page",
         _ => "Train page",
     };
 

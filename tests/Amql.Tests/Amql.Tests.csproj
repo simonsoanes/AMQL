@@ -118,6 +118,8 @@
   <ItemGroup>
     <Compile Include="..\..\src\Amql.Gui\Pipeline\PipelineModel.cs" Link="Studio\PipelineModel.cs" />
     <Compile Include="..\..\src\Amql.Gui\Pipeline\PipelinePlan.cs" Link="Studio\PipelinePlan.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Training\DrafterModel.cs" Link="Studio\DrafterModel.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Drafter.cs" Link="Studio\ServerClient.Drafter.cs" />
   </ItemGroup>
 
   <!-- Its cluster management likewise: the server client (without the app's controller,

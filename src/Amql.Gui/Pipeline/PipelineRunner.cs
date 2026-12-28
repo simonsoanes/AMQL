@@ -36,6 +36,7 @@ public sealed partial class PipelineRunner
     private static TokenizerSession Tokenizer => TokenizerTools.Session;
     private static ClassifySession Classify => ClassifySession.Instance;
     private static ValidationSession Validation => ValidationSession.Instance;
+    private static DrafterSession Drafter => DrafterSession.Instance;
 
     /// <summary>Whether Studio drives this pipeline (rather than a server it was handed to).</summary>
     public bool StudioOrchestrates => Pipeline is { } p && !PipelineOrchestrators.IsServer(p.Orchestrator);
@@ -51,6 +52,7 @@ public sealed partial class PipelineRunner
         Tokenizer.Changed += () => OnSession(PipelineStageKind.Tokenizer);
         Classify.Changed += () => OnSession(PipelineStageKind.Classify);
         Validation.Changed += () => OnSession(PipelineStageKind.Validate);
+        Drafter.Changed += () => OnSession(PipelineStageKind.Drafter);
     }
 
     private void Raise() => Changed?.Invoke();
@@ -154,7 +156,7 @@ public sealed partial class PipelineRunner
             if (stage.Latest is { } run && !IsOnScreen(stage, run.Directory) && !(run.Orchestrated is not null && doc.ServerPipeline is not null))
             {
                 bool was = stage.Completed;
-                PipelinePlan.Apply(run, PipelinePlan.Settle(run, Remembered(stage, run, PipelineReadings.Read(stage, run.Directory))), DateTime.Now);
+                PipelinePlan.Apply(run, PipelinePlan.Settle(run, Remembered(stage, run, PipelineReadings.Read(stage, run.Directory)), stage.Kind), DateTime.Now);
                 advance |= !was && stage.Completed;
             }
         }
@@ -182,6 +184,7 @@ public sealed partial class PipelineRunner
         PipelineStageKind.Train => Training.RunDirectory,
         PipelineStageKind.Tokenizer => Tokenizer.RunDirectory,
         PipelineStageKind.Classify => Classify.RunDirectory,
+        PipelineStageKind.Drafter => Drafter.Directory,
         _ => Validation.Directory,
     };
 
@@ -190,6 +193,7 @@ public sealed partial class PipelineRunner
     {
         PipelineStageKind.Train => Training.RemoteServerName,
         PipelineStageKind.Validate => Validation.RemoteServerName,
+        PipelineStageKind.Drafter => Drafter.ServerName,
         _ => null,
     };
 
@@ -198,6 +202,7 @@ public sealed partial class PipelineRunner
         PipelineStageKind.Train => Training.IsActive,
         PipelineStageKind.Tokenizer => Tokenizer.IsActive,
         PipelineStageKind.Classify => Classify.IsActive,
+        PipelineStageKind.Drafter => Drafter.IsActive,
         _ => Validation.IsActive,
     };
 
@@ -225,6 +230,12 @@ public sealed partial class PipelineRunner
                     case PipelineStageKind.Classify:
                         Classify.Attach(run.Directory);
                         break;
+                    case PipelineStageKind.Drafter:
+                        if (run.Orchestrated is null)
+                        {
+                            Drafter.Show(run.Directory);        // a run the pipeline's server has is followed through it
+                        }
+                        break;
                     default:
                         Validation.Show(run.Directory);
                         break;
@@ -245,7 +256,7 @@ public sealed partial class PipelineRunner
             return;
         }
         bool active = SessionActive(kind);
-        if (kind == PipelineStageKind.Train && (_handingOver
+        if (kind is PipelineStageKind.Train or PipelineStageKind.Drafter && (_handingOver
             || doc.ServerPipeline is not null && !active && stage.Latest is { Orchestrated: not null } handed && PipelinePlan.SameFolder(handed.Directory, dir)))
         {
             return;     // a run the pipeline's server has: how it ended comes from that server (FollowServer)
@@ -337,6 +348,11 @@ public sealed partial class PipelineRunner
                     _ => null,
                 };
                 message = Classify.State is ClassifyState.Failed or ClassifyState.Stopped ? Classify.Message : null;
+                break;
+            case PipelineStageKind.Drafter:
+                // The folder holds what the session last saw: its reading is the run's state. Only the session's own
+                // trouble (a folder it could not write, a loop that stopped) is added.
+                message = Drafter.Message;
                 break;
             default:
                 status = Validation.State switch
@@ -508,12 +524,14 @@ public sealed partial class PipelineRunner
                 Tokenizer.Start(stage.Tokenizer.Form.Clone());
             }),
             PipelineStageKind.Classify => Try(() => StartClassify(stage)),
+            PipelineStageKind.Drafter => await Drafter.StartAsync(stage.Drafter!.Form.Clone(), stage.Drafter.Form.RunDirectory, stage.PromoteDrafter),
             _ => Try(() => Validation.Start(stage.Validate!.Form.Clone())),
         };
         if (problem is null)
         {
             PipelinePlan.Started(stage, PipelinePlan.FormRunDirectory(stage), DateTime.Now,
-                stage.Target.Length > 0 ? RemoteServers.Find(stage.Target)?.Label ?? stage.Target : null);
+                stage.Target.Length > 0 ? RemoteServers.Find(stage.Target)?.Label ?? stage.Target
+                : stage.Kind == PipelineStageKind.Drafter ? "This computer's server" : null);
             Save();
             Say(null);
         }
@@ -580,8 +598,23 @@ public sealed partial class PipelineRunner
             case PipelineStageKind.Classify:
                 Classify.Resume(directory, ClassifyTools.ServerOfRun(directory).Key);
                 break;
+            case PipelineStageKind.Drafter:
+                Drafter.Show(directory);
+                _ = ResumeDrafterAsync(stage);
+                break;
             default:
                 throw new InvalidOperationException("A validation does not resume: run the stage again.");
+        }
+    }
+
+    /// <summary>A paused or interrupted drafter run resumes on its server (with the token given on its page, if any).</summary>
+    private static async Task ResumeDrafterAsync(PipelineStage stage)
+    {
+        if (await Drafter.ResumeAsync(stage.Drafter?.Form.HfToken) is { } problem && stage.Latest is { } run)
+        {
+            run.Message = problem;
+            Instance.Save();
+            Instance.Raise();
         }
     }
 
@@ -727,6 +760,9 @@ public sealed partial class PipelineRunner
                     break;
                 case PipelineStageKind.Classify:
                     Classify.Pause();
+                    break;
+                case PipelineStageKind.Drafter:
+                    _ = Drafter.PauseAsync();
                     break;
                 default:
                     Validation.Stop();

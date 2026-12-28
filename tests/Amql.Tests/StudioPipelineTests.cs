@@ -1,5 +1,7 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Amql.Gui.Pipeline;
+using Amql.Gui.Services;
 using Amql.Gui.Tokenizing;
 using Amql.Gui.Training;
 using Amql.Train;
@@ -490,5 +492,360 @@ public sealed class StudioPipelineTests : IDisposable
         var doc = NewPipeline();
         var (pre, fine) = (doc.Stages[3], doc.Stages[4]);
         Assert.NotEqual(Path.GetFileName(PipelinePlan.PrepareRun(doc, pre, Now)), Path.GetFileName(PipelinePlan.PrepareRun(doc, fine, Now)));
+    }
+    // ── the drafter stage ───────────────────────────────────────────────────
+
+    private PipelineDocument DrafterPipeline(out PipelineStage pre, out PipelineStage drafter)
+    {
+        var doc = new PipelineDocument { Name = "Drafters" };
+        doc.Folder = PipelineStore.NewFolder(_dir, "Drafters");
+        pre = doc.Add(PipelineStageKind.Train, "Pre-train");
+        drafter = doc.Add(PipelineStageKind.Drafter);
+        drafter.ModelFrom = pre.Id;
+        return doc;
+    }
+
+    /// <summary>A run's status as the server writes it (snake_case), parsed so its numbers read as the server's do.</summary>
+    private static JsonObject Info(string state, string? figures = null, string? promotion = null) => JsonNode.Parse($$"""
+        {"name":"r","state":"{{state}}","model":"m","tokens_budget":5000000,"tokens_seen":1250000,"anchors_trained":4096,"step":80,
+         "progress":0.25,"held_out":{"tokens":1000000,"anchors":4000,"step":70,"loss":2.3456,"kept_a_block":0.412,
+           "rows_kept":[0.9,0.7],"rows_given_previous":[0.9,0.78],"seconds":12.5},
+         "note":"Known: 87.6% ...","folder":"/train/.drafter-runs/r",
+         "speed":{"trainer_anchors_per_second":310.5,"making_tokens_per_second":2200.25,"note":"apart"},
+         "memory":{"train_gb":7.5}
+         {{(figures is null ? "" : $",\"measure\":{{\"passed\":{(figures.Contains("\"pass\":false") ? "false" : "true")},\"figures\":[{figures}]}}")}}
+         {{(promotion is null ? "" : ",\"promotion\":" + promotion)}}}
+        """)!.AsObject();
+
+    private const string FailingAgreement =
+        """{"name":"agreement","value":0.876,"bar":0.97,"pass":false,"detail":"0.876 under 0.97"},{"name":"row-1 margins","value":0.4,"bar":null,"pass":null,"detail":"shown"}""";
+
+    private const string PassingAgreement = """{"name":"agreement","value":0.98,"bar":0.97,"pass":true,"detail":"ok"}""";
+
+    [Fact]
+    public void Drafter_SaveAndLoad_KeepsItsSettingsNeverTheToken_PromoteOffByDefault()
+    {
+        var doc = DrafterPipeline(out _, out var stage);
+        Assert.Equal("Drafter", PipelineText.KindTitle(PipelineStageKind.Drafter));
+        Assert.Equal("Drafter page", PipelineText.KindPage(PipelineStageKind.Drafter));
+        Assert.NotNull(stage.Drafter);
+        Assert.False(stage.PromoteDrafter);
+        Assert.Equal(DrafterSettings.DefaultDataset, stage.Drafter!.Form.Dataset);
+        var f = stage.Drafter.Form;
+        f.Target = "server-1";
+        f.Model = "chat-35b";
+        f.Tokens = 2_000_000;
+        f.Start = "current";
+        f.Weighting = "dpace";
+        f.LearningRate = 1e-4;
+        f.HeldOut = "prompts.txt";
+        f.HfToken = "hf_secret_value";
+        stage.PromoteDrafter = true;
+        PipelineStore.Save(doc);
+        Assert.DoesNotContain("hf_secret_value", File.ReadAllText(Path.Combine(doc.Folder, PipelineStore.FileName)));
+
+        var back = PipelineStore.Load(doc.Folder).Stages[1];
+        Assert.Equal(PipelineStageKind.Drafter, back.Kind);
+        var b = back.Drafter!.Form;
+        Assert.Equal(("server-1", "chat-35b", 2_000_000L, "current", "dpace", 1e-4, "prompts.txt"), (b.Target, b.Model, b.Tokens, b.Start, b.Weighting, b.LearningRate, b.HeldOut));
+        Assert.Null(b.HfToken);
+        Assert.True(back.PromoteDrafter);
+        Assert.Equal("server-1", back.Target);
+        Assert.Equal("chat-35b", back.FormModel);
+
+        // A pipeline saved before the setting existed reads it as off.
+        string old = System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(Path.Combine(doc.Folder, PipelineStore.FileName)), "\"promoteDrafter\": (true|false),", "");
+        Assert.DoesNotContain("promoteDrafter", old);
+        Assert.False(PipelineStore.Parse(old, doc.Folder).Stages[1].PromoteDrafter);
+        // A stage written by hand with no settings gets them.
+        var bare = PipelineStore.Parse("""{"stages":[{"id":"d","kind":"drafter"}]}""", doc.Folder).Stages[0];
+        Assert.Equal(DrafterSettings.DefaultDataset, bare.Drafter!.Form.Dataset);
+    }
+
+    [Fact]
+    public void Drafter_Plan_TakesTheModelOfTheStageBeforeNotItsData_AndRunsInTheStagesFolder()
+    {
+        var doc = DrafterPipeline(out var pre, out var drafter);
+        Assert.True(PipelinePlan.TakesModel(PipelineStageKind.Drafter));
+        Assert.False(PipelinePlan.TakesData(PipelineStageKind.Drafter));
+        Assert.Equal([pre], PipelinePlan.ModelSources(doc, drafter));
+        Assert.Contains(PipelinePlan.Blockers(doc, drafter), b => b.Contains("Pre-train"));
+        drafter.DataFrom = "nonsense";
+        Assert.DoesNotContain(PipelinePlan.Blockers(doc, drafter), b => b.Contains("data"));     // a drafter takes no data from a stage
+        var run = PipelinePlan.Started(pre, Path.Combine(doc.Folder, "pre-run"), Now);
+        run.Status = PipelineStageStatus.Completed;
+        run.OutputModel = @"D:\models\chat-pre";
+        Assert.Empty(PipelinePlan.Blockers(doc, drafter));
+        PipelinePlan.ApplyInputs(doc, drafter);
+        Assert.Equal("chat-pre", drafter.Drafter!.Form.Model);       // the id the server serves it as
+        string dir = PipelinePlan.PrepareRun(doc, drafter, Now);
+        Assert.Equal(PipelineStore.StageFolder(doc, drafter), Path.GetDirectoryName(dir));
+        Assert.Equal(dir, PipelinePlan.FormRunDirectory(drafter));
+        string name = DrafterRuns.RunName(dir);
+        Assert.True(name.Length <= 64 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'));
+        // Handed over only in a pipeline a server orchestrates.
+        Assert.False(PipelinePlan.HandsOver(doc, drafter));
+        doc.Orchestrator = PipelineOrchestrators.LocalServer;
+        Assert.True(PipelinePlan.HandsOver(doc, drafter));
+    }
+
+    [Fact]
+    public void Drafter_Request_IsWhatTheServerTakes_DefaultDatasetLeftToIt_NoPromote_TokenOnlyWhenGiven()
+    {
+        var f = new DrafterSettings { Model = "m", Tokens = 1_000_000, Layers = 4 };
+        var body = f.RequestBody();
+        Assert.Null(body["data"]);                   // the server's default, with its refusal and multilingual parts skipped
+        Assert.Null(body["promote"]);                // a run never promotes itself
+        Assert.Null(body["hfToken"]);
+        Assert.Equal("mtp", (string?)body["start"]);
+        // The server's own parser takes it (unknown fields would be refused).
+        string root = Path.Combine(_dir, "train-root");
+        Directory.CreateDirectory(root);
+        var parsed = Amql.Server.DrafterRequest.Parse(JsonDocument.Parse(body.ToJsonString()).RootElement, root);
+        Assert.Equal(("m", 4, 1_000_000L), (parsed.Model, parsed.Layers, parsed.Options.Tokens));
+        Assert.Equal(Amql.Cli.DrafterJob.DefaultSkips, parsed.Options.Skips);
+
+        f.Dataset = "hf://datasets/owner/other";
+        f.HfToken = "hf_x";
+        body = f.RequestBody();
+        Assert.Equal("hf://datasets/owner/other", (string?)body["data"]![0]);
+        Assert.Equal("hf_x", (string?)body["hfToken"]);
+        Assert.Equal("hf://datasets/owner/other", Amql.Server.DrafterRequest.Parse(JsonDocument.Parse(body.ToJsonString()).RootElement, root).Options.Data.Single());
+
+        f.UseDataset = false;
+        Assert.Contains(f.Problems(), p => p.Contains("file"));
+        f.DataFiles = ["chat.jsonl"];
+        Assert.Empty(f.Problems());
+        Assert.Equal("chat.jsonl", (string?)f.RequestBody()["data"]![0]);
+        Assert.NotEmpty(new DrafterSettings().Problems());          // no model
+    }
+
+    [Fact]
+    public void Drafter_HandedOverStep_IsKindDrafter_PromotesOnlyWhenTheStageAsks()
+    {
+        var doc = DrafterPipeline(out _, out var stage);
+        stage.Drafter!.Form.Model = "m";
+        var request = stage.Drafter.Form.RequestBody();
+        var off = DrafterFlow.Step(stage.Id, stage.Title, "http://dgx-01:8080/", "key-1", "drafter-run", request, stage.PromoteDrafter);
+        Assert.Equal(("drafter", "none", "http://dgx-01:8080", "key-1"), ((string?)off["kind"], (string?)off["result"], (string?)off["url"], (string?)off["key"]));
+        Assert.Null(off["start"]!["promote"]);
+        stage.PromoteDrafter = true;
+        var on = DrafterFlow.Step(stage.Id + "-again", stage.Title, "http://dgx-01:8080", null, "drafter-run", stage.Drafter.Form.RequestBody(), stage.PromoteDrafter);
+        Assert.Equal("promote", (string?)on["result"]);
+        Assert.Null(on["key"]);
+        // The server's pipeline takes both.
+        var steps = Amql.Server.PipelineSequence.ParseSteps(JsonDocument.Parse(new JsonObject { ["steps"] = new JsonArray(off, on) }.ToJsonString()).RootElement);
+        Assert.Equal(["none", "promote"], steps.Select(s => s.Result));
+        Assert.All(steps, s => Assert.Equal("drafter", s.Kind));
+        _ = doc;
+    }
+
+    [Fact]
+    public void Drafter_Flow_MeasuresWhenFinished_PromotesOnlyWhenAskedAndPassed()
+    {
+        foreach (var going in new[] { "new", "starting", "preparing", "held-out", "running", "pausing", "measuring" })
+        {
+            Assert.Equal(DrafterAction.Wait, DrafterFlow.Next(going, true, true));
+        }
+        Assert.Equal(DrafterAction.Measure, DrafterFlow.Next("finished", true, false));
+        Assert.Equal(DrafterAction.Done, DrafterFlow.Next("finished", false, false));
+        Assert.Equal(DrafterAction.Done, DrafterFlow.Next("measured", true, false));       // passed, but not asked to promote
+        Assert.Equal(DrafterAction.Promote, DrafterFlow.Next("measured", true, true));
+        Assert.Equal(DrafterAction.Done, DrafterFlow.Next("rejected", true, true));        // the gate refused it: done, not failed
+        Assert.Equal(DrafterAction.Done, DrafterFlow.Next("promoted", true, true));
+        Assert.Equal(DrafterAction.Paused, DrafterFlow.Next("paused", true, true));
+        Assert.Equal(DrafterAction.Paused, DrafterFlow.Next("interrupted", true, true));
+        Assert.Equal(DrafterAction.Stopped, DrafterFlow.Next("stopped", true, true));
+        Assert.Equal(DrafterAction.Failed, DrafterFlow.Next("failed", true, true));
+    }
+
+    /// <summary>A server that answers a run's states in turn, and records what it was asked.</summary>
+    private sealed class FakeDrafterServer(params JsonObject[] states) : IDrafterServer
+    {
+        private int _at;
+        public List<string> Calls { get; } = new();
+        public ApiResult<JsonObject>? PromoteAnswer { get; set; }
+
+        private static ApiResult<JsonObject> Ok(JsonObject o) => new(o, 200, null, null, false);
+
+        public Task<ApiResult<JsonObject>> StartDrafterRunAsync(string run, JsonObject request, CancellationToken cancel = default)
+        {
+            Calls.Add("start " + run);
+            return Task.FromResult(Ok(states[0]));
+        }
+
+        public Task<ApiResult<JsonObject>> GetDrafterRunAsync(string run, CancellationToken cancel = default)
+        {
+            Calls.Add("get");
+            return Task.FromResult(Ok((JsonObject)states[Math.Min(_at++, states.Length - 1)].DeepClone()));
+        }
+
+        public Task<ApiResult<JsonObject>> MeasureDrafterRunAsync(string run, CancellationToken cancel = default)
+        {
+            Calls.Add("measure");
+            return Task.FromResult(Ok(Info("measuring")));
+        }
+
+        public Task<ApiResult<JsonObject>> PromoteDrafterRunAsync(string run, CancellationToken cancel = default)
+        {
+            Calls.Add("promote");
+            return Task.FromResult(PromoteAnswer ?? Ok(JsonNode.Parse("""{"promoted":true,"container":"chat","from_version":3,"to_version":4,"peers":"not offered: this changes this node only"}""")!.AsObject()));
+        }
+    }
+
+    private static async Task<List<DrafterAction>> Drive(FakeDrafterServer server, DrafterRunRecord record, int looks)
+    {
+        var actions = new List<DrafterAction>();
+        for (int i = 0; i < looks; i++)
+        {
+            actions.Add(await DrafterDriver.LookAsync(server, record));
+        }
+        return actions;
+    }
+
+    [Fact]
+    public async Task Drafter_Driver_MeasuresThenStops_WhenNotAskedToPromote()
+    {
+        var server = new FakeDrafterServer(Info("running"), Info("finished"), Info("measuring"), Info("measured", PassingAgreement));
+        var record = new DrafterRunRecord { Run = "r", PromoteIfGatePasses = false };
+        var actions = await Drive(server, record, 4);
+        Assert.Equal([DrafterAction.Wait, DrafterAction.Measure, DrafterAction.Wait, DrafterAction.Done], actions);
+        Assert.DoesNotContain("promote", server.Calls);
+        Assert.Equal(1, server.Calls.Count(c => c == "measure"));
+        var reading = PipelineReadings.Drafter(record);
+        Assert.Equal(PipelineStageStatus.Completed, reading.Status);
+        Assert.Contains("/train/.drafter-runs/r", reading.Message);         // where the drafter is
+        Assert.Contains("separate, explicit step", reading.Message);
+    }
+
+    [Fact]
+    public async Task Drafter_Driver_PromotesAfterAPassingMeasure_WhenAsked()
+    {
+        var server = new FakeDrafterServer(Info("finished"), Info("measured", PassingAgreement));
+        var record = new DrafterRunRecord { Run = "r", PromoteIfGatePasses = true };
+        Assert.Equal([DrafterAction.Measure, DrafterAction.Promote], await Drive(server, record, 2));
+        Assert.Equal(1, server.Calls.Count(c => c == "promote"));
+        var info = record.Status!;
+        Assert.Equal("promoted", info.State);
+        Assert.True(info.Promotion!.Promoted);
+        Assert.Contains("this node only", DrafterFlow.Describe(info.Promotion));
+        var reading = PipelineReadings.Drafter(record);
+        Assert.Equal(PipelineStageStatus.Completed, reading.Status);
+        Assert.StartsWith("Promoted", reading.Summary);
+        Assert.DoesNotContain("separate, explicit step", reading.Message ?? "");
+    }
+
+    [Fact]
+    public async Task Drafter_Driver_AGateRefusalIsDone_NamesTheFailingFigures_NeverPromotes()
+    {
+        var server = new FakeDrafterServer(Info("finished"), Info("rejected", FailingAgreement));
+        var record = new DrafterRunRecord { Run = "r", PromoteIfGatePasses = true };
+        Assert.Equal([DrafterAction.Measure, DrafterAction.Done], await Drive(server, record, 2));
+        Assert.DoesNotContain("promote", server.Calls);
+        var reading = PipelineReadings.Drafter(record);
+        Assert.Equal(PipelineStageStatus.Completed, reading.Status);
+        Assert.Contains("agreement (0.876 under 0.97)", reading.Message);
+        Assert.DoesNotContain("row-1", reading.Message);                     // a figure with no bar is not a failure
+        Assert.Contains(reading.Stats, s => s.Name == "Gate" && s.Value.Contains("agreement"));
+        var measure = record.Status!.Measure!;
+        Assert.False(measure.Passed);
+        Assert.Equal((0.876, 0.97), (measure.Figures[0].ValueNumber, measure.Figures[0].BarNumber));
+        Assert.Null(measure.Figures[1].Pass);
+    }
+
+    [Fact]
+    public async Task Drafter_Driver_APromotionRefusedIsAskedOnce_AndARolledBackReloadIsSaid()
+    {
+        var rolledBack = Info("measured", PassingAgreement, """{"promoted":false,"rolled_back":true,"error":"reload failed: out of memory"}""");
+        var server = new FakeDrafterServer(Info("measured", PassingAgreement), rolledBack)
+        {
+            PromoteAnswer = new ApiResult<JsonObject>(null, 422, "the reload failed; rolled back", "promotion_rolled_back", false),
+        };
+        var record = new DrafterRunRecord { Run = "r", PromoteIfGatePasses = true };
+        Assert.Equal([DrafterAction.Promote, DrafterAction.Done], await Drive(server, record, 2));
+        Assert.Equal(1, server.Calls.Count(c => c == "promote"));
+        Assert.False(record.PromoteIfGatePasses);
+        var reading = PipelineReadings.Drafter(record);
+        Assert.Equal(PipelineStageStatus.Completed, reading.Status);
+        Assert.Contains("rolled back", reading.Message);
+        Assert.Contains("not promoted", reading.Message);
+    }
+
+    [Fact]
+    public async Task Drafter_Driver_AHandedOverRunIsOnlyRead()
+    {
+        var server = new FakeDrafterServer(Info("finished"), Info("measured", PassingAgreement));
+        var record = new DrafterRunRecord { Run = "r", PromoteIfGatePasses = true, Orchestrated = "DGX-01" };
+        Assert.Equal([DrafterAction.Wait, DrafterAction.Wait], await Drive(server, record, 2));
+        Assert.DoesNotContain("measure", server.Calls);
+        Assert.DoesNotContain("promote", server.Calls);
+        // Its server measures and promotes it: what is left is not Studio's to wait for.
+        Assert.Equal(PipelineStageStatus.Completed, PipelineReadings.Drafter(record).Status);
+    }
+
+    [Fact]
+    public void Drafter_RunFolder_KeepsWhatWasSeen_ReadsAsTheStagesRun()
+    {
+        string dir = Path.Combine(_dir, "drafter-run");
+        var record = new DrafterRunRecord { Run = "drafter-run", ServerLabel = "DGX-01", Model = "m", Started = Now, Info = Info("running") };
+        DrafterRuns.Write(dir, record);
+        Assert.True(DrafterRuns.IsRun(dir));
+        var stage = new PipelineStage { Kind = PipelineStageKind.Drafter };
+        stage.EnsureSettings();
+        var reading = PipelineReadings.Read(stage, dir);
+        Assert.Equal(PipelineStageStatus.Running, reading.Status);
+        Assert.Equal("1,250,000 of 5,000,000", reading.Stats.Single(s => s.Name == "Tokens").Value);
+        Assert.Equal("2.3456", reading.Stats.Single(s => s.Name == "Held-out loss").Value);
+        Assert.Equal("41.2%", reading.Stats.Single(s => s.Name == "Drafts kept a block").Value);
+        var info = DrafterRuns.Read(dir)!.Status!;
+        Assert.Equal([0.9, 0.78], info.HeldOut!.RowsGivenPrevious);
+        Assert.Equal((310.5, 2200.25), (info.TrainerAnchorsPerSecond, info.MakingTokensPerSecond));
+        Assert.Equal(("train_gb", "7.5"), info.Memory.Single());
+        Assert.StartsWith("Known", info.Note);
+        Assert.Equal(PipelineStageStatus.NotStarted, PipelineReadings.Read(stage, Path.Combine(_dir, "none")).Status);
+        record.Info = Info("failed");
+        record.Info["message"] = "out of memory";
+        DrafterRuns.Write(dir, record);
+        reading = PipelineReadings.Read(stage, dir);
+        Assert.Equal(PipelineStageStatus.Failed, reading.Status);
+        Assert.Contains("out of memory", reading.Message);
+        record.Info = Info("paused");
+        DrafterRuns.Write(dir, record);
+        Assert.Equal(PipelineStageStatus.Paused, PipelineReadings.Read(stage, dir).Status);
+    }
+
+    [Fact]
+    public void Drafter_ServerStep_ReadsAsTheStagesRun()
+    {
+        var run = new PipelineStageRun { Server = "DGX-01" };
+        PipelineReading Read(string state, JsonObject? info = null, string? message = null) => PipelinePlan.ServerStep(
+            new ServerPipelineStep("stage-2", "r", state, message, null, null, null, 0, 0, "drafter", info), run, "this computer's server");
+        Assert.Equal(PipelineStageStatus.NotStarted, Read("waiting").Status);
+        Assert.Equal(PipelineStageStatus.Running, Read("running", Info("running")).Status);
+        Assert.Equal(PipelineStageStatus.Running, Read("measuring").Status);
+        Assert.Equal(PipelineStageStatus.Running, Read("promoting").Status);
+        var refused = Read("done", Info("rejected", FailingAgreement), "Measured: the gate refused r: agreement (0.876 under 0.97). Nothing served changed.");
+        Assert.Equal(PipelineStageStatus.Completed, refused.Status);
+        Assert.Contains("agreement", refused.Message);
+        Assert.Contains("/train/.drafter-runs/r", refused.Message);
+        Assert.Null(refused.OutputModel);                                    // a drafter stage leaves no model for later stages
+        Assert.Contains(refused.Stats, s => s.Name == "Tokens");
+        var promoted = Read("done", Info("measured", PassingAgreement, """{"promoted":true,"container":"chat","from_version":1,"to_version":2}"""));
+        Assert.StartsWith("Promoted", promoted.Summary);
+        Assert.DoesNotContain("separate, explicit step", promoted.Message ?? "");
+        // A step the server gave no kind is a training step, as before.
+        var step = PipelineJson.Pipeline(JsonNode.Parse("""{"name":"p","state":"running","steps":[{"id":"a","run":"r","state":"running"},{"id":"b","run":"d","state":"running","kind":"drafter","drafter":{"state":"running"}}]}""")!.AsObject()).Steps;
+        Assert.Equal(["training", "drafter"], step.Select(s => s.Kind));
+        Assert.Equal("running", (string?)step[1].Drafter!["state"]);
+    }
+
+    [Fact]
+    public void Drafter_PromoteWarning_SaysTheReloadTheConversationsAndThisNodeOnly()
+    {
+        string text = DrafterFlow.PromoteWarning("r", "chat", "DGX-01");
+        Assert.Contains("reloads", text);
+        Assert.Contains("wait", text);
+        Assert.Contains("conversations are not carried over", text);
+        Assert.Contains("Only this node changes", text);
     }
 }

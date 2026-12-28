@@ -166,6 +166,18 @@ public partial class MainWindow : Window
         Tools.SelectCommandByName(command);
     }
 
+    private Pages.DrafterPage? _drafter;
+
+    /// <summary>Opens the Drafter page on its own (from the Tools page): it is not in the rail, so no rail entry is selected.</summary>
+    public void OpenDrafter()
+    {
+        _drafter ??= new Pages.DrafterPage();
+        _navigating = true;
+        NavList.SelectedItem = null;
+        _navigating = false;
+        PageHost.Content = _drafter;
+    }
+
     /// <summary>Opens the Train page with these settings in its form (from the Tokenizer page: pre-training, or a re-training stage).</summary>
     public void OpenTrain(Training.TrainingSettings settings)
     {

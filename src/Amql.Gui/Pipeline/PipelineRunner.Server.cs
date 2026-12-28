@@ -53,7 +53,7 @@ public sealed partial class PipelineRunner
         {
             return Fail(first, problem);
         }
-        if (Training.IsActive)
+        if (first.Kind == PipelineStageKind.Train && Training.IsActive)
         {
             return Fail(first, "The Train page has a run going (outside this pipeline, or another one's). Let it finish, pause it or stop it first.");
         }
@@ -87,6 +87,22 @@ public sealed partial class PipelineRunner
                     return Fail(stage, string.Join(Environment.NewLine, blockers));
                 }
                 break;      // the series ends before it; it runs once the ones before it have
+            }
+            if (stage.Kind == PipelineStageKind.Drafter)
+            {
+                var (drafterStep, refused) = DrafterStep(stage, orchestratorName);
+                if (drafterStep is null)
+                {
+                    if (handed.Count == 0)
+                    {
+                        return Fail(stage, refused);
+                    }
+                    break;
+                }
+                handed.Add(stage);
+                steps.Add(drafterStep);
+                Save();
+                continue;
             }
             if (RemoteServers.Find(stage.Train!.Form.Target.Trim()) is not { } server)
             {
@@ -155,6 +171,57 @@ public sealed partial class PipelineRunner
         Apply(doc, put.Value!);
         FollowServer();
         return null;
+    }
+
+    /// <summary>
+    /// A drafter stage as a step of the pipeline's server: its request as the start body (the Hugging Face token given on
+    /// its page goes in, held in that server's memory only), promoted after a passing measure only when the stage asks
+    /// for it. Its folder here records the run as handed over. No step, and the reason, when it cannot go.
+    /// </summary>
+    private (JsonObject? Step, string? Problem) DrafterStep(PipelineStage stage, string orchestratorName)
+    {
+        Prepare(stage);
+        var form = stage.Drafter!.Form;
+        string? problem = form.Problems() is { Count: > 0 } p ? string.Join(" ", p) : null;
+        string url = "", label = "This computer's server";
+        string? key = null;
+        if (problem is null && form.IsLocal)
+        {
+            url = ServerController.Instance.BaseUrl;
+            key = ServerController.Instance.ApiKey;
+        }
+        else if (problem is null && RemoteServers.Find(form.Target.Trim()) is { } server)
+        {
+            (url, key, label) = (server.Settings.Url, server.Key, server.Label);
+        }
+        else
+        {
+            problem ??= "the server chosen is no longer in the list of remote servers.";
+        }
+        if (problem is not null)
+        {
+            return (null, problem);
+        }
+        string dir = PipelinePlan.FormRunDirectory(stage);
+        string run = DrafterRuns.RunName(dir);
+        try
+        {
+            DrafterRuns.Write(dir, new DrafterRunRecord
+            {
+                Target = form.Target.Trim(), ServerLabel = label, Run = run, Model = form.Model.Trim(), Started = DateTime.Now,
+                PromoteIfGatePasses = stage.PromoteDrafter, Orchestrated = orchestratorName,
+            });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return (null, $"its folder {dir} could not be written: {e.Message}");
+        }
+        var handed = PipelinePlan.Started(stage, dir, DateTime.Now, label);
+        handed.Orchestrated = orchestratorName;
+        handed.Status = PipelineStageStatus.NotStarted;
+        handed.Summary = "Handed over";
+        handed.Message = $"Waits its turn in the pipeline on {orchestratorName}.";
+        return (DrafterFlow.Step(stage.Id, stage.Title, url, key, run, form.RequestBody(), stage.PromoteDrafter), null);
     }
 
     /// <summary>Stages whose data was sent but whose pipeline did not reach its server: their runs read as failed.</summary>
@@ -267,6 +334,12 @@ public sealed partial class PipelineRunner
             bool shown = IsOnScreen(stage, run.Directory) && Training.IsActive;
             var reading = PipelinePlan.ServerStep(step, run, orchestrator);
             run.Baked |= step.State == "done";
+            if (stage.Kind == PipelineStageKind.Drafter)
+            {
+                KeepDrafterStatus(run.Directory, step);
+                PipelinePlan.Apply(run, reading, DateTime.Now);
+                continue;
+            }
             if (!shown || reading.Status != PipelineStageStatus.Running)
             {
                 PipelinePlan.Apply(run, reading, DateTime.Now);
@@ -309,6 +382,25 @@ public sealed partial class PipelineRunner
             StopRunAll(Message);
         }
         return false;
+    }
+
+    /// <summary>A drafter step's last status into its folder here, so its page shows it (and it reads so once the
+    /// pipeline has ended there).</summary>
+    private static void KeepDrafterStatus(string dir, ServerPipelineStep step)
+    {
+        if (step.Drafter is not { } info || DrafterRuns.Read(dir) is not { } record)
+        {
+            return;
+        }
+        record.Info = info;
+        record.Problem = step.State is "failed" or "stopped" or "interrupted" ? step.Message : null;
+        try
+        {
+            DrafterRuns.Write(dir, record);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>The pipeline is no longer handed over: the stages are Studio's again.</summary>

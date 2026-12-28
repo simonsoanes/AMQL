@@ -441,6 +441,7 @@ public sealed class PipelinePage : UserControl
         PipelineOrchestrators.IsServer(doc.Orchestrator)
             ? $"Training stages that run on a remote server are handed to {PipelineText.Orchestrator(doc.Orchestrator, id => RemoteServers.Find(id)?.Label)} " +
               "together (their data is sent first): it starts each when the one before it completes, and puts its result into the store, with Studio closed. " +
+              "Drafter stages are handed over too: that server trains, measures and (when the stage asks) promotes them. " +
               "The other stages (tokenizer, classify, validate, and training on this computer) run from Studio while it is open."
             : "Studio starts each stage when the one before it completes, while it is open; opened again, it follows a stage left running and carries on. " +
               "Each training stage runs where its page's Run on says: this computer or a remote server.";
@@ -536,6 +537,7 @@ public sealed class PipelinePage : UserControl
         PipelineStageKind.Tokenizer => "\uE8D2",
         PipelineStageKind.Classify => "\uE71C",
         PipelineStageKind.Validate => "\uE9D9",
+        PipelineStageKind.Drafter => "\uE945",
         _ => "\uE7BE",
     };
 
@@ -597,6 +599,19 @@ public sealed class PipelinePage : UserControl
             if (stage.Status == PipelineStageStatus.Running && run.Stats.FirstOrDefault(s => s.Name == "Steps") is { } steps)
             {
                 stack.Children.Add(new TextBlock { Text = "Step " + steps.Value, Style = Res<Style>("Caption"), TextAlignment = TextAlignment.Center });
+            }
+            if (stage.Kind == PipelineStageKind.Drafter && run.Stats.FirstOrDefault(s => s.Name == "Tokens") is { } tokens)
+            {
+                stack.Children.Add(new TextBlock { Text = "Tokens " + tokens.Value, Style = Res<Style>("Caption"), TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap });
+            }
+            if (stage.Kind == PipelineStageKind.Drafter && stage.Completed && !run.Summary.StartsWith("Promoted", StringComparison.Ordinal))
+            {
+                // Not promoted: where the drafter is, and that putting it into service is a step of its own.
+                stack.Children.Add(new TextBlock
+                {
+                    Text = $"Not promoted: it stays in .drafter-runs/{PipelineReadings.DrafterRunName(run)} on {run.Server ?? "its server"}. Promoting it is a separate step on the Drafter page.",
+                    Style = Res<Style>("Caption"), TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, FontSize = 11, Margin = new Thickness(0, 6, 0, 0),
+                });
             }
         }
         var links = new List<string>();
@@ -683,7 +698,7 @@ public sealed class PipelinePage : UserControl
                     {
                         stage.ModelFrom = model.Id;
                     }
-                    if (PipelinePlan.DataSources(doc, stage).LastOrDefault() is { } data)
+                    if (PipelinePlan.TakesData(kind) && PipelinePlan.DataSources(doc, stage).LastOrDefault() is { } data)
                     {
                         stage.DataFrom = data.Id;
                     }
@@ -875,11 +890,38 @@ public sealed class PipelinePage : UserControl
                 ApplyInputsToPage(stage);
             }));
         }
-        Field("Data from", SourceBox(stage.DataFrom, PipelinePlan.DataSources(doc, stage), "Its own (the form's)", id =>
+        if (PipelinePlan.TakesData(stage.Kind))
         {
-            stage.DataFrom = id;
-            ApplyInputsToPage(stage);
-        }));
+            Field("Data from", SourceBox(stage.DataFrom, PipelinePlan.DataSources(doc, stage), "Its own (the form's)", id =>
+            {
+                stage.DataFrom = id;
+                ApplyInputsToPage(stage);
+            }));
+        }
+        if (stage.Kind == PipelineStageKind.Drafter)
+        {
+            var promote = new CheckBox
+            {
+                Content = "Promote if the gate passes", IsChecked = stage.PromoteDrafter, VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Off (the default): the stage trains and measures the drafter, and nothing served changes; promoting stays a separate, " +
+                          "explicit step on the Drafter page. On: once its measure passes the gate, the drafter is promoted — a new store version " +
+                          "of the served container on that node only, and a reload of the model",
+            };
+            promote.Click += (_, _) =>
+            {
+                if (promote.IsChecked == true && MessageBox.Show(Window.GetWindow(this),
+                        $"Promote {stage.Title}'s drafter into service once its measure passes the gate?{Environment.NewLine}{Environment.NewLine}" +
+                        "It makes a new store version of the served container on that node only, and reloads the model there (an outage of a reload). " +
+                        "Roll back drafter on the Drafter page undoes it.",
+                        "Promote if the gate passes", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+                {
+                    promote.IsChecked = false;
+                }
+                stage.PromoteDrafter = promote.IsChecked == true;
+                Runner.Save();
+            };
+            wrap.Children.Add(new Border { Child = promote, Margin = new Thickness(0, 0, 18, 4) });
+        }
         if (stage.Kind == PipelineStageKind.Tokenizer)
         {
             var apply = new CheckBox { Content = "Put it in the model when made", IsChecked = stage.ApplyTokenizer, VerticalAlignment = VerticalAlignment.Center,
@@ -990,6 +1032,7 @@ public sealed class PipelinePage : UserControl
             PipelineStageKind.Train => new TrainPage(binding),
             PipelineStageKind.Tokenizer => new TokenizerPage(_main, binding),
             PipelineStageKind.Classify => new ClassifyPage(_main, binding),
+            PipelineStageKind.Drafter => new DrafterPage(binding),
             _ => new ValidatePage(_main, binding),
         };
         _stagePages[stage.Id] = (page, inputs, binding);
@@ -1001,6 +1044,7 @@ public sealed class PipelinePage : UserControl
         PipelineStageKind.Train => stage.Train!.Form.DataFiles,
         PipelineStageKind.Tokenizer => stage.Tokenizer!.Form.DataFiles,
         PipelineStageKind.Classify => stage.Classify!.DataFiles,
+        PipelineStageKind.Drafter => [],
         _ => stage.Validate!.Form.DataFiles,
     };
 
@@ -1098,6 +1142,9 @@ public sealed class PipelinePage : UserControl
                     break;
                 case PipelineStageKind.Validate when !Training.ValidationSession.Instance.IsActive:
                     Training.ValidationSession.Instance.Show(run.Directory);
+                    break;
+                case PipelineStageKind.Drafter when !Training.DrafterSession.Instance.IsActive:
+                    Training.DrafterSession.Instance.Show(run.Directory);
                     break;
                 default:
                     Tell($"The {PipelineText.KindPage(stage.Kind)} is showing a run that is going: it can show this one once that has finished or is paused.");

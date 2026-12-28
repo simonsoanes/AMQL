@@ -6,8 +6,9 @@ namespace Amql.Gui.Services;
 // /amql/pipelines: a series of training stages a server runs one after another (src/Amql.Server/PipelineRoutes.cs).
 
 /// <summary>One step of a server's pipeline as it answers it.</summary>
+/// <param name="Kind">training, or drafter: a drafter run, whose last status is <paramref name="Drafter"/>.</param>
 public sealed record ServerPipelineStep(string Id, string Run, string State, string? Message, DateTimeOffset? Started, DateTimeOffset? Ended,
-    string? Model, int Step, int TotalSteps);
+    string? Model, int Step, int TotalSteps, string Kind = "training", JsonObject? Drafter = null);
 
 /// <summary>A server's pipeline: its state (running, pausing, paused, finished, failed, stopped, interrupted) and steps.</summary>
 public sealed record ServerPipeline(string Name, string State, string? Message, IReadOnlyList<ServerPipelineStep> Steps)
@@ -56,7 +57,8 @@ public static class PipelineJson
     private static ServerPipelineStep Step(JsonObject o) => new(
         ServerClient.Str(o, "id") ?? "", ServerClient.Str(o, "run") ?? "", ServerClient.Str(o, "state") ?? "", ServerClient.Str(o, "message"),
         Time(o, "started"), Time(o, "ended"), ServerClient.Str(o, "model"),
-        (int)(ClusterJson.Long(o, "step") ?? 0), (int)(ClusterJson.Long(o, "totalSteps") ?? 0));
+        (int)(ClusterJson.Long(o, "step") ?? 0), (int)(ClusterJson.Long(o, "totalSteps") ?? 0),
+        ServerClient.Str(o, "kind") ?? "training", o["drafter"]?.DeepClone() as JsonObject);
 
     private static DateTimeOffset? Time(JsonObject o, string name) =>
         ServerClient.Str(o, name) is { } s && DateTimeOffset.TryParse(s, System.Globalization.CultureInfo.InvariantCulture,

@@ -27,17 +27,20 @@ public static class PipelinePlan
     public static IEnumerable<PipelineStage> DataSources(PipelineDocument doc, PipelineStage stage) =>
         doc.Stages.TakeWhile(s => s != stage).Where(s => s.Kind == PipelineStageKind.Classify);
 
-    /// <summary>A stage takes a model (every kind but classify) and data (every kind).</summary>
+    /// <summary>A stage takes a model (every kind but classify) and data (every kind but a drafter, whose data is a
+    /// Hugging Face dataset or files already in its server's training folder).</summary>
     public static bool TakesModel(PipelineStageKind kind) => kind != PipelineStageKind.Classify;
+
+    public static bool TakesData(PipelineStageKind kind) => kind != PipelineStageKind.Drafter;
 
     // ── a pipeline handed to a server ───────────────────────────────────────
 
     /// <summary>Whether the stage goes to the pipeline's server rather than being started by Studio: a training stage that
-    /// runs on a remote server (not over a model it has loaded), in a pipeline orchestrated from a server. Every other
-    /// stage runs from Studio, as when Studio orchestrates.</summary>
+    /// runs on a remote server (not over a model it has loaded), or a drafter stage, in a pipeline orchestrated from a
+    /// server. Every other stage runs from Studio, as when Studio orchestrates.</summary>
     public static bool HandsOver(PipelineDocument doc, PipelineStage stage) =>
-        PipelineOrchestrators.IsServer(doc.Orchestrator) && stage.Kind == PipelineStageKind.Train && stage.Train is { } t
-        && !t.Form.IsLocal && !t.Form.TrainLoaded;
+        PipelineOrchestrators.IsServer(doc.Orchestrator) && (stage.Kind == PipelineStageKind.Train && stage.Train is { } t
+        && !t.Form.IsLocal && !t.Form.TrainLoaded || stage.Kind == PipelineStageKind.Drafter);
 
     /// <summary>
     /// The stages handed to the server together, from <paramref name="first"/>: with Run all, it and the stages on after
@@ -81,8 +84,18 @@ public static class PipelinePlan
     /// pipeline that its server did not put into the store (it failed to, or stopped following it) is not done, however
     /// it finished; a stage already completed keeps that when its folder can no longer be read.
     /// </summary>
-    public static PipelineReading Settle(PipelineStageRun run, PipelineReading reading)
+    public static PipelineReading Settle(PipelineStageRun run, PipelineReading reading, PipelineStageKind kind = PipelineStageKind.Train)
     {
+        if (kind == PipelineStageKind.Drafter && run.Orchestrated is not null && !run.Baked && reading.Status == PipelineStageStatus.Completed)
+        {
+            // A drafter step has nothing to bake: the server marks it done once it has measured (and promoted, when
+            // asked). Until then it is still going there.
+            return reading with
+            {
+                Status = PipelineStageStatus.Running, OutputModel = null,
+                Message = $"Trained; the pipeline's server ({run.Orchestrated}) has not yet marked the stage done (it measures it, and promotes only when the stage says so).",
+            };
+        }
         if (run.Orchestrated is not null && !run.Baked && reading.Status == PipelineStageStatus.Completed)
         {
             return reading with
@@ -103,9 +116,13 @@ public static class PipelinePlan
     /// <summary>A step of the pipeline's server read as its stage's run.</summary>
     public static PipelineReading ServerStep(ServerPipelineStep step, PipelineStageRun run, string orchestrator)
     {
+        if (step.Kind == "drafter")
+        {
+            return DrafterStep(step, run, orchestrator);
+        }
         var status = step.State switch
         {
-            "starting" or "running" or "baking" => PipelineStageStatus.Running,
+            "starting" or "running" or "baking" or "measuring" or "promoting" => PipelineStageStatus.Running,
             "done" => PipelineStageStatus.Completed,
             "paused" => PipelineStageStatus.Paused,
             "failed" or "stopped" or "interrupted" => PipelineStageStatus.Failed,
@@ -136,6 +153,43 @@ public static class PipelinePlan
             Message = message.Length > 0 ? message : null,
             OutputModel = status == PipelineStageStatus.Completed ? step.Model ?? run.OutputModel : null,
         };
+    }
+
+    /// <summary>A drafter step of the pipeline's server read as its stage's run: its figures from the run's last status,
+    /// the step's own words (a gate refusal is done, with the failing figures named). It leaves no model for later stages.</summary>
+    private static PipelineReading DrafterStep(ServerPipelineStep step, PipelineStageRun run, string orchestrator)
+    {
+        var status = step.State switch
+        {
+            "starting" or "running" or "measuring" or "promoting" => PipelineStageStatus.Running,
+            "done" => PipelineStageStatus.Completed,
+            "paused" => PipelineStageStatus.Paused,
+            "failed" or "stopped" or "interrupted" => PipelineStageStatus.Failed,
+            _ => PipelineStageStatus.NotStarted,
+        };
+        var info = step.Drafter is { } d ? DrafterRunInfo.From(d) : null;
+        var stats = info is null ? run.Stats.ToList() : PipelineReadings.DrafterStats(info);
+        string message = step.State switch
+        {
+            "waiting" => $"Waits its turn in the pipeline on {orchestrator}.",
+            "starting" => $"{orchestrator} is starting it.",
+            "interrupted" => step.Message ?? $"{orchestrator} stopped while it ran: continue to hand it over again.",
+            _ => step.Message ?? "",
+        };
+        if (status == PipelineStageStatus.Completed && info?.Promotion is not { Promoted: true })
+        {
+            message = (message.Length > 0 ? message + " " : "") + DrafterFlow.WhereItIs(step.Run, run.Server ?? orchestrator, info?.Folder);
+        }
+        string summary = step.State switch
+        {
+            "done" when info?.Promotion is { Promoted: true } => "Promoted" + (step.Model is { Length: > 0 } m ? $" · {m}" : ""),
+            "done" when info?.State == "rejected" => "Measured · the gate refused it",
+            "done" => "Measured · the gate passed",
+            "waiting" => "Handed over",
+            { Length: > 0 } state => char.ToUpperInvariant(state[0]) + state[1..],
+            _ => "Handed over",
+        };
+        return new PipelineReading(status, summary, stats) { Message = message.Length > 0 ? message : null };
     }
 
     /// <summary>A pipeline name a server takes (letters, digits, '.', '_', '-'; 64 at most), unique per hand-over.</summary>
@@ -183,7 +237,10 @@ public static class PipelinePlan
             }
         }
         Need(stage.ModelFrom, "model");
-        Need(stage.DataFrom, "data");
+        if (TakesData(stage.Kind))
+        {
+            Need(stage.DataFrom, "data");
+        }
         return problems;
     }
 
@@ -208,9 +265,12 @@ public static class PipelinePlan
                 case PipelineStageKind.Validate:
                     stage.Validate.Form.Container = model;
                     break;
+                case PipelineStageKind.Drafter:
+                    stage.Drafter!.Form.Model = RemoteTraining.ContainerName(model);      // the id the server serves it as
+                    break;
             }
         }
-        if (stage.DataFrom.Length > 0 && doc.Find(stage.DataFrom)?.Latest?.OutputData is { Count: > 0 } data)
+        if (stage.DataFrom.Length > 0 && TakesData(stage.Kind) && doc.Find(stage.DataFrom)?.Latest?.OutputData is { Count: > 0 } data)
         {
             switch (stage.Kind)
             {
@@ -262,6 +322,9 @@ public static class PipelinePlan
             case PipelineStageKind.Validate:
                 stage.Validate!.Folder = folder;
                 return stage.Validate.Form.OutDirectory = Fresh(stage.Validate.Form.OutDirectory);
+            case PipelineStageKind.Drafter:
+                stage.Drafter!.Folder = folder;
+                return stage.Drafter.Form.RunDirectory = Fresh(stage.Drafter.Form.RunDirectory);
             default:
                 stage.Classify!.RunsFolder = folder;
                 string dir = Fresh(stage.Classify.RunName.Length > 0 ? Path.Combine(folder, stage.Classify.RunName) : "");
@@ -276,6 +339,7 @@ public static class PipelinePlan
         PipelineStageKind.Train => stage.Train?.Form.RunDirectory ?? "",
         PipelineStageKind.Tokenizer => stage.Tokenizer?.Form.RunDirectory ?? "",
         PipelineStageKind.Validate => stage.Validate?.Form.OutDirectory ?? "",
+        PipelineStageKind.Drafter => stage.Drafter?.Form.RunDirectory ?? "",
         _ => stage.Classify is { RunName.Length: > 0 } c ? Path.Combine(c.RunsFolder, c.RunName) : "",
     };
 
@@ -358,6 +422,7 @@ public static class PipelineReadings
                 PipelineStageKind.Train => Train(TrainingRuns.Describe(directory, isBeingWritten), stage.Train?.Form),
                 PipelineStageKind.Tokenizer => Tokenizer(TokenizerRuns.Describe(directory, isBeingWritten), stage),
                 PipelineStageKind.Classify => Classify(ClassifyRuns.Describe(directory, isBeingWritten)),
+                PipelineStageKind.Drafter => Drafter(DrafterRuns.Read(directory)),
                 _ => Validate(ValidationFolders.Describe(directory, isBeingWritten)),
             };
         }
@@ -487,6 +552,96 @@ public static class PipelineReadings
                          (c.Outputs.Count > 0 ? " · " + string.Join(", ", c.Outputs.Select(o => $"{o.Key} {o.Value:N0}")) : "");
         string? message = info.State == ClassifyRunState.Stopped ? info.Reason ?? "It stopped on errors: continue the stage to resume it." : null;
         return new PipelineReading(status, summary, stats) { OutputData = data, Message = message };
+    }
+
+    /// <summary>
+    /// A drafter run, from what Studio last saw of it on its server. Its training going or its measure going is running;
+    /// measured, refused by the gate or promoted is done (a refusal says which figures failed, and is not a failure);
+    /// finished but not yet measured is running too (its measure is the next step). It leaves no model for later stages.
+    /// </summary>
+    public static PipelineReading Drafter(DrafterRunRecord? record)
+    {
+        if (record?.Status is not { } info)
+        {
+            return new PipelineReading(record is null ? PipelineStageStatus.NotStarted : PipelineStageStatus.Running,
+                record is null ? "Not started" : "Started", []) { Message = record?.Problem };
+        }
+        // A promotion a server's pipeline made comes in beside the run's last status; a run handed over is measured and
+        // promoted by that server, so what is left to do is not Studio's to wait for.
+        string state = info.Promotion is { Promoted: true } ? "promoted" : info.State;
+        info = info with { State = state };
+        var action = DrafterFlow.Next(state, record.MeasureWhenFinished, record.PromoteIfGatePasses && record.Orchestrated is null);
+        var status = action switch
+        {
+            DrafterAction.Wait or DrafterAction.Measure or DrafterAction.Promote => PipelineStageStatus.Running,
+            DrafterAction.Done => PipelineStageStatus.Completed,
+            DrafterAction.Paused => PipelineStageStatus.Paused,
+            _ => PipelineStageStatus.Failed,
+        };
+        string server = record.ServerLabel.Length > 0 ? record.ServerLabel : "its server";
+        string summary = info.State switch
+        {
+            "promoted" => "Promoted" + (info.Promotion is { Container: { } c } p ? $" · {c} version {p.ToVersion}" : ""),
+            "measured" => "Measured · the gate passed",
+            "rejected" => "Measured · the gate refused it",
+            "finished" => "Trained",
+            { Length: > 0 } s => char.ToUpperInvariant(s[0]) + s[1..],
+            _ => "Started",
+        };
+        string? message = info.State switch
+        {
+            "rejected" => DrafterFlow.GateRefusal(record.Run, info.Measure),
+            "failed" => (info.Message is { Length: > 0 } m ? $"It failed on {server}: {m}" : $"It failed on {server}.") + " Run the stage again.",
+            "stopped" => "It was stopped: run the stage again.",
+            "interrupted" => $"{server} stopped while it ran: continue the stage to resume it.",
+            _ => null,
+        };
+        if (status == PipelineStageStatus.Completed && info.State != "promoted")
+        {
+            message = (message is null ? "" : message + " ") + DrafterFlow.WhereItIs(record.Run, server, info.Folder);
+            if (info.Promotion is { Promoted: false } failed)
+            {
+                message = DrafterFlow.Describe(failed) + " " + message;
+            }
+        }
+        if (record.Problem is { Length: > 0 } problem)
+        {
+            message = message is null ? problem : problem + " " + message;
+        }
+        return new PipelineReading(status, summary, DrafterStats(info)) { Message = message };
+    }
+
+    /// <summary>A drafter run's name on its server: its folder's name here.</summary>
+    public static string DrafterRunName(PipelineStageRun run) => DrafterRuns.RunName(run.Directory);
+
+    /// <summary>A drafter run's figures for its block and results card.</summary>
+    public static List<PipelineStat> DrafterStats(DrafterRunInfo info)
+    {
+        var stats = new List<PipelineStat>();
+        if (info.TokensBudget > 0)
+        {
+            stats.Add(new("Tokens", $"{info.TokensSeen:N0} of {info.TokensBudget:N0}"));
+        }
+        if (info.AnchorsTrained > 0)
+        {
+            stats.Add(new("Anchors", info.AnchorsTrained.ToString("N0", CultureInfo.CurrentCulture)));
+        }
+        if (info.HeldOut is { } h)
+        {
+            if (h.Loss is { } loss)
+            {
+                stats.Add(new("Held-out loss", N(loss, "0.0000")));
+            }
+            if (h.KeptABlock is { } kept)
+            {
+                stats.Add(new("Drafts kept a block", DrafterFlow.Percent(kept)));
+            }
+        }
+        if (info.Measure is { } measure)
+        {
+            stats.Add(new("Gate", measure.Passed ? "Passed" : "Refused: " + string.Join(", ", measure.Figures.Where(f => f.Pass == false).Select(f => f.Name))));
+        }
+        return stats;
     }
 
     /// <summary>A validation: its report's figures. A stopped one keeps the report of the rows it scored, and counts as done.</summary>

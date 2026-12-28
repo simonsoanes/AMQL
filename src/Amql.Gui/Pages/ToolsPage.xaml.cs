@@ -758,6 +758,9 @@ public partial class ToolsPage : UserControl
         ProjectButton.ContextMenu.IsOpen = true;
     }
 
+    /// <summary>The Drafter page on its own, outside any pipeline.</summary>
+    private void OnOpenDrafter(object sender, RoutedEventArgs e) => (Window.GetWindow(this) as MainWindow)?.OpenDrafter();
+
     private void OnRedetectCli(object sender, RoutedEventArgs e)
     {
         ToolLocator.Refresh();
