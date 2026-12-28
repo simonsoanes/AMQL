@@ -39,6 +39,7 @@ internal static partial class Program
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
     //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--weighting decay|dpace|dpace-cumulative|dpace-continuation] [--dpace-alpha 0.5] [--token-loss ce|kl|tv|lk|lk-alpha|renyi] [--lk-eta 3]
+    //   [--selector-weight 1] [--selector-warmup 0.0005] [--selector-ramp 0.0005] [--selector-stop-gradient] (a drafter with a path selector)
     //   [--eval-every 250000] [--save-every 1000] [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
     //   [--write-only] (with --resume: the state's weights into the container, nothing else)
     //   [--score] (the held-out set through the engine and the trainer, compared: the container must hold the trainer's weights)
@@ -137,7 +138,7 @@ internal static partial class Program
                 output.LogitSoftcapping, EmbedRows, layers, maxPositions + policy.Block, bf16Head: true)
             {
                 KvFormat = kvFormat, Weighting = weighting, WeightAlpha = DoubleOption(args, "--dpace-alpha", 0.5),
-                TokenLoss = tokenLoss, LkEta = DoubleOption(args, "--lk-eta", 3.0),
+                TokenLoss = tokenLoss, LkEta = DoubleOption(args, "--lk-eta", 3.0), SelectorStopGradient = HasOption(args, "--selector-stop-gradient"),
             };
         }
         using var _t = trainer;
@@ -187,7 +188,8 @@ internal static partial class Program
         // The distributional losses score rows against the model's distribution: every sequence keeps its hidden rows.
         source.KeepHidden = tokenLoss != BlockTokenLoss.CrossEntropy;
         Log($"drafter:    {layers} layers, window {policy.Window}, block {policy.Block}, taps {string.Join(", ", policy.TapLayers)}, KV {kvFormat}, " +
-            $"{trainer.Parameters.Sum(p => p.Var.Value.Length):N0} weights; rows weighed by {weighting}, scored by {tokenLoss}");
+            $"{trainer.Parameters.Sum(p => p.Var.Value.Length):N0} weights; rows weighed by {weighting}, scored by {tokenLoss}" +
+            (policy.Rank > 0 ? $"; a path selector of rank {policy.Rank} over the top {policy.TopK}" : ""));
 
         // The held-out set: greedy replies to prompts that never enter the stream.
         var (heldPrompts, heldOut) = DrafterHeldOut(source, heldPath, heldCount, Prompt, stop, maxTokens);
@@ -293,6 +295,8 @@ internal static partial class Program
             Tokens = tokens, Anchors = anchors, PerSequence = IntOption(args, "--per-sequence", 32),
             LearningRate = DoubleOption(args, "--lr", 3e-4), Warmup = IntOption(args, "--warmup", 200),
             ScheduleTokens = (long)DoubleOption(args, "--schedule-tokens", 0), ConstantRate = HasOption(args, "--constant-lr"),
+            SelectorCoefficient = DoubleOption(args, "--selector-weight", 1.0), SelectorWarmup = DoubleOption(args, "--selector-warmup", 0.0005),
+            SelectorRamp = DoubleOption(args, "--selector-ramp", 0.0005),
             EvalEvery = (long)DoubleOption(args, "--eval-every", 250_000), SaveEvery = IntOption(args, "--save-every", 1000),
         };
         Log($"training:   {tokens:N0} tokens, {100 * greedyShare:F0}% greedy replies, the rest the data's replies; {files.Count} files, " +

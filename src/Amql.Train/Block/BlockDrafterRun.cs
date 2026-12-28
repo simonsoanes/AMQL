@@ -35,6 +35,21 @@ public sealed class BlockRunOptions
     public int SaveEvery { get; init; } = 1000;
 
     public float Clip { get; init; } = 1f;
+
+    /// <summary>The path selector's share of the loss once ramped (a drafter with a pair table).</summary>
+    public double SelectorCoefficient { get; init; } = 1.0;
+
+    /// <summary>The share of the run (of its token schedule) before the selector's loss starts, then the share it
+    /// takes to ramp linearly to <see cref="SelectorCoefficient"/> (SpecForge's selector warm-up and ramp).</summary>
+    public double SelectorWarmup { get; init; }
+
+    public double SelectorRamp { get; init; }
+
+    /// <summary>The selector's share at <paramref name="progress"/> (0 to 1) of the run.</summary>
+    public double SelectorWeightAt(double progress) =>
+        progress < SelectorWarmup ? 0
+        : SelectorRamp > 0 && progress < SelectorWarmup + SelectorRamp ? SelectorCoefficient * (progress - SelectorWarmup) / SelectorRamp
+        : SelectorCoefficient;
 }
 
 /// <summary>One scoring of the held-out set.</summary>
@@ -112,6 +127,8 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             {
                 break;
             }
+            double progress = Math.Min(1.0, (double)stream.Tokens / Math.Max(1, o.ScheduleTokens > 0 ? o.ScheduleTokens : o.Tokens));
+            trainer.SelectorWeight = o.SelectorWeightAt(progress);
             double loss = 0;
             foreach (var ex in examples)
             {
@@ -122,7 +139,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             Step++;
             // The cosine follows the share of the token budget made (prompt tokens make no anchors, so steps
             // cannot be counted ahead); the last few steps, after making stops, run at the tenth.
-            double progress = Math.Min(1.0, (double)stream.Tokens / Math.Max(1, o.ScheduleTokens > 0 ? o.ScheduleTokens : o.Tokens));
+            progress = Math.Min(1.0, (double)stream.Tokens / Math.Max(1, o.ScheduleTokens > 0 ? o.ScheduleTokens : o.Tokens));
             double rate = Step <= o.Warmup ? o.LearningRate * Step / o.Warmup
                 : o.ConstantRate ? o.LearningRate
                 : o.LearningRate * (0.1 + 0.9 * 0.5 * (1 + Math.Cos(Math.PI * progress)));

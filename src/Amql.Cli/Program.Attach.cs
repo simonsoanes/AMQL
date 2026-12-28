@@ -11,8 +11,10 @@ internal static partial class Program
 {
     /// <summary><c>attach &lt;container&gt; [--drafter &lt;checkpoint&gt;] [--vision &lt;checkpoint&gt;] [--adapter &lt;dir&gt;,…] [--format nvfp4|mxfp4|none]</c>:
     /// adds the part to the container as it stands. The format is the container's own unless given.
-    /// <c>--block-from-mtp [--layers N] [--taps t,…] [--experts N] [--block N] [--window N]</c> makes a block
-    /// drafter from the model's own MTP layer instead (untrained; BF16 unless a format is given).
+    /// <c>--block-from-mtp [--layers N] [--taps t,…] [--experts N] [--block N] [--window N] [--selector-rank R]</c> makes a block
+    /// drafter from the model's own MTP layer instead (untrained; BF16 unless a format is given);
+    /// <c>--block-plain [--layers N] [--heads N] [--kv-heads N] [--head-dim N] [--intermediate N] [--gated] [--selector-rank R]</c>
+    /// one of its own shape from random projections.
     /// Adapters are copied in, to run beside the model wherever it is served.</summary>
     private static int AttachPart(string[] args)
     {
@@ -38,6 +40,7 @@ internal static partial class Program
             {
                 Layers = Opt("--layers", defaults.Layers), Block = Opt("--block", defaults.Block), Window = Opt("--window", defaults.Window),
                 Experts = Opt("--experts", defaults.Experts), TopK = Opt("--top-k", defaults.TopK),
+                SelectorRank = Opt("--selector-rank", 0),
                 MaskToken = OptionValue(args, "--mask-token") is null ? null : Opt("--mask-token", 0),
                 TargetLayers = OptionValue(args, "--taps")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .Select(t => int.TryParse(t, out int n) ? n : throw new CliException($"--taps takes target layer numbers, not '{t}'")).ToList(),
@@ -58,7 +61,7 @@ internal static partial class Program
                 Layers = Opt("--layers", d.Layers), Heads = Opt("--heads", d.Heads), KvHeads = Opt("--kv-heads", d.KvHeads),
                 HeadDim = OptOrNull("--head-dim"), Intermediate = OptOrNull("--intermediate"), OutputGate = HasOption(args, "--gated"),
                 Block = Opt("--block", d.Block), Window = Opt("--window", d.Window), TopK = Opt("--top-k", d.TopK),
-                MaskToken = OptOrNull("--mask-token"), Seed = Opt("--seed", d.Seed),
+                MaskToken = OptOrNull("--mask-token"), Seed = Opt("--seed", d.Seed), SelectorRank = Opt("--selector-rank", 0),
                 TargetLayers = OptionValue(args, "--taps")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .Select(t => int.TryParse(t, out int n) ? n : throw new CliException($"--taps takes target layer numbers, not '{t}'")).ToList(),
             }));

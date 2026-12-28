@@ -29,6 +29,9 @@ public sealed class BlockFromMtpOptions
 
     /// <summary>Rounds the projections to 4 bits; null keeps them BF16 (to train from).</summary>
     public Fp4Format? Format { get; init; }
+
+    /// <summary>A path selector of this rank (DFlash 2's pair-score lattice), freshly made; 0 for none.</summary>
+    public int SelectorRank { get; init; }
 }
 
 public static partial class Attach
@@ -151,6 +154,10 @@ public static partial class Attach
         Mat("fc.weight", fc, hidden, targets.Count * hidden);
         Vec("hidden_norm.weight", Ones(hidden));
         Vec("norm.weight", plan.FinalNorm is { } final ? Norm(final, hidden) : Ones(hidden));
+        if (o.SelectorRank > 0)
+        {
+            tensors.AddRange(SelectorTensors(o.SelectorRank, hidden, plan.Output?.VocabSize ?? throw new MergeException("the model has no output head"), 1));
+        }
 
         var policy = new BlockDraftPolicy
         {
@@ -158,7 +165,7 @@ public static partial class Attach
             Heads = a.NumQHeads, KvHeads = a.NumKvHeads, HeadDim = a.HeadDim, Intermediate = inter,
             RopeTheta = theta, RotaryDim = rotary == a.HeadDim ? null : rotary, RopeInterleaved = interleaved,
             OutputGate = a.OutputGate, ScoreScale = Math.Abs(a.ScoreScale - 1.0 / Math.Sqrt(a.HeadDim)) < 1e-9 ? null : a.ScoreScale,
-            NormEps = a.QNorm.Eps, ConvGroup = o.ConvGroup, TopK = o.TopK, Rank = 0,
+            NormEps = a.QNorm.Eps, ConvGroup = o.ConvGroup, TopK = o.TopK, Rank = o.SelectorRank,
         };
         var component = new Component
         {
@@ -307,6 +314,30 @@ public static partial class Attach
         return (both[..(width * hidden)], both[(width * hidden)..], down);
     }
 
+    /// <summary>
+    /// A fresh path selector as SpecForge makes one: the projection H [rank, hidden] uniform in ±1/√hidden (a
+    /// linear layer's default), the predecessor codebook A [vocab, rank] normal with deviation 0.02 and the successor
+    /// codebook B [vocab, rank] zero, so it starts as the drafter's own top-k (the transition term is zero) and B
+    /// learns first. BF16, as the engine reads the codebooks.
+    /// </summary>
+    internal static IEnumerable<NamedTensorData> SelectorTensors(int rank, int hidden, int vocab, int seed)
+    {
+        var rng = new Random(seed);
+        double bound = 1.0 / Math.Sqrt(hidden);
+        var h = new float[(long)rank * hidden];
+        for (long i = 0; i < h.LongLength; i++) h[i] = (float)(bound * (2 * rng.NextDouble() - 1));
+        var a = new float[(long)vocab * rank];
+        for (long i = 0; i < a.LongLength; i += 2)
+        {
+            double u1 = 1.0 - rng.NextDouble(), u2 = rng.NextDouble(), r = Math.Sqrt(-2.0 * Math.Log(u1)) * 0.02;
+            a[i] = (float)(r * Math.Cos(2 * Math.PI * u2));
+            if (i + 1 < a.LongLength) a[i + 1] = (float)(r * Math.Sin(2 * Math.PI * u2));
+        }
+        yield return Bf16("candidate_selector.hidden_projection.weight", h, rank, hidden);
+        yield return Bf16("candidate_selector.predecessor_codebook", a, vocab, rank);
+        yield return Bf16("candidate_selector.successor_codebook", new float[(long)vocab * rank], vocab, rank);
+    }
+
     /// <summary>The tokenizer's mask token, else its padding token.</summary>
     private static int? MaskTokenOf(string containerDir)
     {
@@ -386,6 +417,7 @@ public static partial class Attach
             else
             {
                 int cols = name == "fc.weight" ? policy.TapLayers.Count * hidden
+                    : name.EndsWith("_codebook", StringComparison.Ordinal) ? policy.Rank
                     : name.EndsWith("o_proj.weight", StringComparison.Ordinal) ? policy.Heads * policy.HeadDim
                     : name.EndsWith("down_proj.weight", StringComparison.Ordinal) ? policy.Intermediate
                     : hidden;

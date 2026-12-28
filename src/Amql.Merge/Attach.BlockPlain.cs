@@ -30,6 +30,9 @@ public sealed class BlockPlainOptions
     public int TopK { get; init; } = 16;
     public int? MaskToken { get; init; }
     public int Seed { get; init; } = 1;
+
+    /// <summary>A path selector of this rank (DFlash 2's pair-score lattice), freshly made; 0 for none.</summary>
+    public int SelectorRank { get; init; }
 }
 
 public static partial class Attach
@@ -131,13 +134,17 @@ public static partial class Attach
             finalNorm = store.ResolveWidened(final.Weight).Values.Select(x => x + final.WeightOffset).ToArray();
         }
         Vec("norm.weight", finalNorm);
+        if (o.SelectorRank > 0)
+        {
+            tensors.AddRange(SelectorTensors(o.SelectorRank, hidden, plan.Output?.VocabSize ?? throw new MergeException("the model has no output head"), o.Seed));
+        }
 
         var policy = new BlockDraftPolicy
         {
             Block = o.Block, MaskToken = mask, TapLayers = targets.Select(t => t + 1).ToList(), Window = o.Window,
             Heads = o.Heads, KvHeads = o.KvHeads, HeadDim = headDim, Intermediate = inter,
             RopeTheta = theta, RotaryDim = null, RopeInterleaved = false, OutputGate = o.OutputGate, ScoreScale = null,
-            NormEps = eps, ConvGroup = o.ConvGroup, TopK = o.TopK, Rank = 0,
+            NormEps = eps, ConvGroup = o.ConvGroup, TopK = o.TopK, Rank = o.SelectorRank,
         };
         var component = new Component
         {
@@ -152,7 +159,8 @@ public static partial class Attach
         store.Dispose();
         return Write(containerDir, container, [component], [(obj, tensors)],
             [$"{o.Layers}-layer block drafter of its own shape, blocks of {o.Block}, tapping layers {string.Join(", ", policy.TapLayers)}, " +
-             $"{o.Heads}x{headDim} heads ({o.KvHeads} KV){(o.OutputGate ? " gated" : "")}, full rotary at {theta:G}, MLP {inter} wide: {tensors.Count} tensors",
+             $"{o.Heads}x{headDim} heads ({o.KvHeads} KV){(o.OutputGate ? " gated" : "")}, full rotary at {theta:G}, MLP {inter} wide" +
+             (o.SelectorRank > 0 ? $", a path selector of rank {o.SelectorRank} over the top {o.TopK}" : "") + $": {tensors.Count} tensors",
              "untrained: random projections; it drafts nothing useful until trained"]);
     }
 }

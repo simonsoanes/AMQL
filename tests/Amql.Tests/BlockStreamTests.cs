@@ -155,4 +155,16 @@ public class BlockStreamTests
             }
         }
     }
+
+    [Fact]
+    public void The_Selector_Waits_Then_Ramps_To_Its_Coefficient()
+    {
+        var o = new BlockRunOptions { SelectorCoefficient = 2.0, SelectorWarmup = 0.1, SelectorRamp = 0.2 };
+        Assert.Equal(0, o.SelectorWeightAt(0.05));
+        Assert.Equal(0, o.SelectorWeightAt(0.1), 12);
+        Assert.Equal(1.0, o.SelectorWeightAt(0.2), 12);
+        Assert.Equal(2.0, o.SelectorWeightAt(0.3), 12);
+        Assert.Equal(2.0, o.SelectorWeightAt(1.0), 12);
+        Assert.Equal(1.0, new BlockRunOptions().SelectorWeightAt(0));
+    }
 }
