@@ -403,8 +403,24 @@ internal static class DrafterRunRoutes
                 code: "promotion_refused");
         string candidate = Path.Combine(dir, ContainerFolder);
         var changed = new[] { "index.json", "system_graph.json", $"segments/{BlockDrafterPlan.Stack}.bin" };
-        var result = await ModelStoreRoutes.AddVersionAsync(ctx, registry, settings, version.Name, version.Dir,
-            final => LinkedCopy.Copy(candidate, final), changed, KeepPrevious);
+        JsonObject result;
+        try
+        {
+            result = await ModelStoreRoutes.AddVersionAsync(ctx, registry, settings, version.Name, version.Dir,
+                final => LinkedCopy.Copy(candidate, final), changed, KeepPrevious);
+        }
+        catch (ApiException e) when (e.Code == "update_failed")
+        {
+            // The reload of the new version failed: the store put the version before back and reloaded the model
+            // from it (the message says whether that reload worked). Recorded, and refused.
+            File.WriteAllText(Path.Combine(dir, PromotionFile), new JsonObject
+            {
+                ["promoted"] = false, ["rolled_back"] = true, ["run"] = name, ["model"] = request.Model, ["container"] = version.Name,
+                ["serving_version"] = version.Version, ["error"] = e.Message, ["at"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+            }.ToJsonString(Indented));
+            ServerApp.Log($"drafter-runs: '{name}' not promoted: {e.Message}");
+            throw new ApiException(422, $"drafter run '{name}' was not promoted: {e.Message}", code: "promotion_rolled_back");
+        }
         var record = new JsonObject
         {
             ["promoted"] = true,
@@ -416,6 +432,8 @@ internal static class DrafterRunRoutes
             ["at"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
             ["update"] = result,
             ["peers"] = "not offered: this changes this node only (peers are not built for drafters)",
+            ["reload"] = $"{request.Model} was reloaded from version {result["version"]}: requests waited for it for {result["outage_ms"]} ms. " +
+                         "Its kept conversations were not carried over (a saved state is tied to the container's files): each one's next turn reads its prompt again.",
         };
         File.WriteAllText(Path.Combine(dir, PromotionFile), record.ToJsonString(Indented));
         lock (PromotionsLock)
@@ -513,6 +531,7 @@ internal static class DrafterRunRoutes
             ["name"] = name,
             ["state"] = State(runs, name, dir),
             ["model"] = request.Model,
+            ["folder"] = dir,
             ["start"] = request.Start,
             ["tokens_budget"] = request.Options.Tokens,
             ["tokens_seen"] = tokens,

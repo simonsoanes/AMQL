@@ -35,7 +35,7 @@ internal static partial class ModelStoreRoutes
     /// <summary>
     /// Makes the next version of <paramref name="name"/> with <paramref name="fill"/> (given the new, empty folder's
     /// path; it must leave a container there), then puts every model served from the container on it, as an update
-    /// does. The version served before is kept until <paramref name="keepPrevious"/> from now. Refused (409) unless
+    /// does, always by a reload (never the in-place weight swap). The version served before is kept until <paramref name="keepPrevious"/> from now. Refused (409) unless
     /// <paramref name="expected"/> is still the container's current version. Answers the new version's number and
     /// folder with what the update did.
     /// </summary>
@@ -100,7 +100,7 @@ internal static partial class ModelStoreRoutes
                 {
                     Directory.Delete(final, recursive: true);
                     return Task.CompletedTask;
-                });
+                }, reloadOnly: true);
                 result["reloaded"] = applied.Reloaded;
                 result["swapped"] = applied.Swapped;
                 result["outage_ms"] = Math.Round(applied.HeldMs, 1);
@@ -125,6 +125,6 @@ internal static partial class ModelStoreRoutes
         using var number = JsonDocument.Parse(n.ToString(System.Globalization.CultureInfo.InvariantCulture));
         using var body = JsonDocument.Parse("{}");
         CurrentDir(Store(settings), name).NotMicromodel(name);
-        return RevertAsync(ctx, registry, Store(settings), name, update: true, number.RootElement.Clone(), [], body.RootElement.Clone());
+        return RevertAsync(ctx, registry, Store(settings), name, update: true, number.RootElement.Clone(), [], body.RootElement.Clone(), reloadOnly: true);
     }
 }

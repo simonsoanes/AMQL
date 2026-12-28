@@ -35,7 +35,7 @@ internal static partial class ModelStoreRoutes
     /// </para>
     /// </summary>
     private static async Task<Applied> ApplyAsync(HttpContext ctx, ModelRegistry registry, string name, string final,
-        List<ServedModel> users, Func<ServedModel, ConfiguredModel> next, Func<Task> giveBack)
+        List<ServedModel> users, Func<ServedModel, ConfiguredModel> next, Func<Task> giveBack, bool reloadOnly = false)
     {
         var swapped = new JsonArray();
         var reloaded = new JsonArray();
@@ -79,7 +79,9 @@ internal static partial class ModelStoreRoutes
                 continue;
             }
             var target = next(u);
-            string? notHot = !OnlyWeightsDiffer(u.Spec.Path, final) ? "more than the weights changed" : u.Host?.WeightSwapRefusal;
+            // reloadOnly: a drafter's promotion and its rollback, whose tensors the in-place swap has not been tried on.
+            string? notHot = reloadOnly ? "a drafter change is put in by a reload"
+                : !OnlyWeightsDiffer(u.Spec.Path, final) ? "more than the weights changed" : u.Host?.WeightSwapRefusal;
             List<string>? dropLoras = null;
             if (notHot is null && (dropLoras = LorasLeaving(u.Host!, u.Spec, target, final)) is null)
             {
@@ -380,7 +382,7 @@ internal static partial class ModelStoreRoutes
     /// <c>adapters</c> (names, in order) that is each model's whole list after the revert.
     /// </summary>
     private static async Task<IResult> RevertAsync(HttpContext ctx, ModelRegistry registry, string store, string name, bool update,
-        JsonElement revertTo, List<string> drop, JsonElement body)
+        JsonElement revertTo, List<string> drop, JsonElement body, bool reloadOnly = false)
     {
         if (!update || revertTo.ValueKind != JsonValueKind.Number || !revertTo.TryGetInt32(out int n))
         {
@@ -415,7 +417,7 @@ internal static partial class ModelStoreRoutes
             }
             // Every model's settings after the revert, worked out (and refused) before anything moves.
             var targets = users.ToDictionary(u => u, u => Reverted(u, store, name, final, drop, names));
-            var applied = await ApplyAsync(ctx, registry, name, final, users, u => targets[u], () => Task.CompletedTask);
+            var applied = await ApplyAsync(ctx, registry, name, final, users, u => targets[u], () => Task.CompletedTask, reloadOnly);
             ServerApp.Log($"store: {string.Join(", ", users.Select(u => u.Id))} reverted to {final}");
             Sweep(registry, store, name, keep: final);
             var (bytes, count) = Measure(final);

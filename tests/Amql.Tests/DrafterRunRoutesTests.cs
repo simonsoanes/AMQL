@@ -270,6 +270,42 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         Assert.False(Directory.Exists(Path.Combine(RunDir("cpu"), DrafterRunRoutes.ContainerFolder)));
     }
 
+    [Fact]
+    public async Task A_Promotion_Whose_Reload_Fails_Puts_The_Version_Before_Back_And_Says_So()
+    {
+        // The run's container is missing one of the model's own segments: it is copied in, and does not load.
+        DrafterRunRoutes.Device = c =>
+        {
+            LinkedCopyTests.Prepare(Container, c.Container);
+            string lost = Directory.EnumerateFiles(Path.Combine(c.Container, "segments"))
+                .First(f => !Path.GetFileName(f).StartsWith(Amql.Inference.BlockDrafterPlan.Stack, StringComparison.Ordinal));
+            File.Delete(lost);
+            new BlockRunProgress(1, 1, 2000, 10, 0, 0, new Dictionary<string, long>(), 1, Finished: true).Write(c.State);
+            return BlockRunEnd.Finished;
+        };
+        DrafterRunRoutes.MeasureLauncher = (_, _, c) => WriteMeasure(c.Dir, passed: true, 990, 1000);
+        var before = Hashes(Container);
+        Assert.Equal(HttpStatusCode.Created, (await Send(HttpMethod.Post, "/amql/drafter-runs/f1", new JsonObject { ["model"] = "m", ["start"] = "plain" })).Status);
+        await WaitFor("f1", i => State(i) == "finished");
+        Assert.Equal(HttpStatusCode.Accepted, (await Send(HttpMethod.Post, "/amql/drafter-runs/f1/measure")).Status);
+        await WaitFor("f1", i => State(i) == "measured");
+
+        var (status, error) = await Send(HttpMethod.Post, "/amql/drafter-runs/f1/promote");
+        Assert.True(status == (HttpStatusCode)422, error?.ToJsonString());
+        Assert.Equal("promotion_rolled_back", (string?)error!["error"]!["code"]);
+        Assert.Contains("previous files were put back", (string?)error["error"]!["message"]);
+        var model = _registry.Find("m")!;
+        Assert.Equal(ModelState.Loaded, model.State);
+        Assert.Equal(Path.GetFullPath(Container), Path.GetFullPath(model.Spec.Path));
+        Assert.Equal(before, Hashes(Container));
+        Assert.False(Directory.Exists(Path.Combine(Store, "base@2")));
+        var info = (await Send(HttpMethod.Get, "/amql/drafter-runs/f1")).Body!;
+        Assert.False((bool?)info["promotion"]!["promoted"]);
+        Assert.True((bool?)info["promotion"]!["rolled_back"]);
+        var (rolled, _) = await Send(HttpMethod.Post, "/amql/models/m/drafter/rollback");
+        Assert.Equal(HttpStatusCode.Conflict, rolled);
+    }
+
     private static Dictionary<string, string> Hashes(string dir) =>
         Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).ToDictionary(f => Path.GetRelativePath(dir, f),
             f => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f))));
@@ -337,6 +373,11 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         Assert.Equal(1, (int?)record["from_version"]);
         Assert.Equal(2, (int?)record["to_version"]);
         Assert.Contains("this node only", (string?)record["peers"]);
+        // Put in by a reload, never the in-place weight swap; said in the reply, with what became of kept conversations.
+        Assert.Contains("reloaded", (string?)record["reload"]);
+        Assert.Contains("kept conversations were not carried over", (string?)record["reload"]);
+        Assert.Empty(record["update"]!["swapped"]!.AsArray());
+        Assert.Contains("m", record["update"]!["reloaded"]!.AsArray().Select(n => (string?)n));
         string version2 = Path.Combine(Store, "base@2");
         var model = _registry.Find("m")!;
         Assert.Equal(Path.GetFullPath(version2), Path.GetFullPath(model.Spec.Path));
@@ -346,6 +387,8 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         Assert.False(File.Exists(Path.Combine(Container, "segments", $"{Amql.Inference.BlockDrafterPlan.Stack}.bin")));
         Assert.True(File.Exists(Path.Combine(Container, "index.json")));
         Assert.Equal("promoted", State((await Send(HttpMethod.Get, "/amql/drafter-runs/p1")).Body));
+        // Why kept conversations are not carried over: a saved state is keyed by the container's files.
+        Assert.NotEqual(KvPageStore.Fingerprint(Container, "g"), KvPageStore.Fingerprint(version2, "g"));
 
         var (rolled, back) = await Send(HttpMethod.Post, "/amql/models/m/drafter/rollback");
         Assert.True(rolled == HttpStatusCode.OK, back?.ToJsonString());
