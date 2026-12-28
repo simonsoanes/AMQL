@@ -153,7 +153,8 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         }
         await Refused(new JsonObject(), HttpStatusCode.BadRequest, "model");
         await Refused(new JsonObject { ["model"] = "m", ["start"] = "best" }, HttpStatusCode.BadRequest, "start");
-        await Refused(new JsonObject { ["model"] = "m", ["promote"] = "always" }, HttpStatusCode.BadRequest, "promote");
+        // A run never promotes itself: there is no such setting.
+        await Refused(new JsonObject { ["model"] = "m", ["promote"] = "if_gate_passes" }, HttpStatusCode.BadRequest, "promote");
         await Refused(new JsonObject { ["model"] = "m", ["speed"] = 2 }, HttpStatusCode.BadRequest, "speed");
         await Refused(new JsonObject { ["model"] = "m", ["data"] = "../outside.jsonl" }, HttpStatusCode.BadRequest, "data");
         await Refused(new JsonObject { ["model"] = "m", ["data"] = "hf://models/x" }, HttpStatusCode.BadRequest, "data");
@@ -177,7 +178,8 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
             ["model"] = "m", ["tokens"] = 20_000, ["eval_every"] = 5000, ["save_every"] = 50, ["hfToken"] = "hf_secret_never_kept",
         });
         Assert.Equal(HttpStatusCode.Created, created);
-        Assert.Equal("never", (string?)info!["promote"]);
+        Assert.Null(info!["promote"]);
+        Assert.Null(info["request"]!["promote"]);
         Assert.Contains("87.6%", (string?)info["note"]);
         Assert.DoesNotContain("hf_secret", File.ReadAllText(Path.Combine(RunDir("r1"), DrafterRunRoutes.RequestFile)));
         // Defaults filled in: the public data set, its refusal and multilingual parts left out.
@@ -266,6 +268,50 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         Assert.Contains("cannot be read for a drafter while it serves", (string?)info["message"]);
         // Nothing made: no container of its own, no state.
         Assert.False(Directory.Exists(Path.Combine(RunDir("cpu"), DrafterRunRoutes.ContainerFolder)));
+    }
+
+    private static Dictionary<string, string> Hashes(string dir) =>
+        Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).ToDictionary(f => Path.GetRelativePath(dir, f),
+            f => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f))));
+
+    [Fact]
+    public async Task A_Whole_Run_Without_A_Promote_Leaves_The_Served_Model_And_Its_Drafter_As_They_Were()
+    {
+        // A served container with a block drafter of its own; the run's copy links its segments.
+        string drafted = Path.Combine(Store, "drafted");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), drafted, "qwen-lm-tiny");
+        Attach.BlockDrafterPlain(drafted, new BlockPlainOptions
+        {
+            Layers = 1, Heads = 2, KvHeads = 1, TargetLayers = [0, 1], Block = 4, Window = 32, TopK = 4, MaskToken = 0,
+        });
+        var put = await Send(HttpMethod.Put, "/v1/models/d", new JsonObject { ["path"] = drafted, ["load"] = true });
+        Assert.True(put.Status == HttpStatusCode.OK || put.Status == HttpStatusCode.Created, put.Body?.ToJsonString());
+        var before = Hashes(drafted);
+        Assert.Contains(before.Keys, k => k.Contains(Amql.Inference.BlockDrafterPlan.Stack));
+        var host = _registry.Find("d")!.Host!;
+        int weights = host.WeightsVersion;
+
+        // The device as the served one makes its container (linked, a fresh drafter attached in the copy), then trains.
+        DrafterRunRoutes.Device = c =>
+        {
+            LinkedCopyTests.Prepare(drafted, c.Container);
+            return CpuDevice(c);
+        };
+        DrafterRunRoutes.MeasureLauncher = (_, _, c) => WriteMeasure(c.Dir, passed: true, 990, 1000);
+        Go.Set();
+        var (created, _) = await Send(HttpMethod.Post, "/amql/drafter-runs/w1", new JsonObject { ["model"] = "d", ["tokens"] = 4000, ["eval_every"] = 2000 });
+        Assert.Equal(HttpStatusCode.Created, created);
+        await WaitFor("w1", i => State(i) == "finished");
+        Assert.Equal(HttpStatusCode.Accepted, (await Send(HttpMethod.Post, "/amql/drafter-runs/w1/measure")).Status);
+        await WaitFor("w1", i => State(i) == "measured");
+
+        Assert.Equal(before, Hashes(drafted));
+        Assert.Same(host, _registry.Find("d")!.Host);
+        Assert.Equal(weights, host.WeightsVersion);
+        Assert.Equal(Path.GetFullPath(drafted), Path.GetFullPath(_registry.Find("d")!.Spec.Path));
+        Assert.False(Directory.Exists(Path.Combine(Store, "drafted@2")));
+        // Its drafter is in its own folder, nowhere else.
+        Assert.True(File.Exists(Path.Combine(RunDir("w1"), DrafterRunRoutes.ContainerFolder, "index.json")));
     }
 
     [Fact]

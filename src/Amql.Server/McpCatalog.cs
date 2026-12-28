@@ -405,7 +405,7 @@ internal static partial class McpCatalog
                 "selector_ramp:number Share of the run it ramps over (0.0005)", "selector_stop_gradient:bool Keep its loss to its own tensors",
                 "anchors:int Anchors a step (default: what fits, at most 512)", "max_positions:int Longest sequence (4096)", "max_tokens:int Longest greedy reply (768)", "held:int Held-out prompts (32)",
                 "eval_every:number Tokens between held-out scores (250000)", "save_every:int Steps between saves (1000)", "train_memory_gb:number The trainer's device share (8)",
-                "promote:never|if_gate_passes Whether it promotes itself once measured (never)", "resume_after_restart:bool Carry on after a server restart (false)", HfToken,
+                "resume_after_restart:bool Carry on after a server restart (false)", HfToken,
             ],
         },
         new("training", "GET", "/amql/drafter-runs/{name}", "get_drafter_run", "A drafter run's state, held-out curve (drafts kept a block, per-row and given the row before), speeds, memory, measure and promotion."),

@@ -19,18 +19,18 @@ namespace Amql.Server;
 /// <c>dpace_alpha</c>, <c>token_loss</c>, <c>lk_eta</c>, <c>selector_weight</c>, <c>selector_warmup</c>,
 /// <c>selector_ramp</c>, <c>selector_stop_gradient</c>, <c>anchors</c>, <c>per_sequence</c>, <c>max_tokens</c>,
 /// <c>max_positions</c>, <c>held</c>, <c>eval_every</c>, <c>save_every</c>, <c>buffer_gb</c>, <c>train_memory_gb</c>,
-/// <c>headroom_gb</c>, <c>seed</c>), <c>promote</c> (<c>never</c>, the default, or <c>if_gate_passes</c>) and
-/// <c>resume_after_restart</c> (default false).
+/// <c>headroom_gb</c>, <c>seed</c>) and <c>resume_after_restart</c> (default false). There is no promote field: a
+/// run never promotes itself; only a <c>promote</c> call does.
 /// </summary>
 internal sealed record DrafterRequest(string Model, string Start, int Layers, int Window, int SelectorRank, string? HeldOut,
-    DrafterJobOptions Options, string Promote, bool ResumeAfterRestart)
+    DrafterJobOptions Options, bool ResumeAfterRestart)
 {
     private static readonly HashSet<string> Known = new(StringComparer.Ordinal)
     {
         "model", "data", "skip_sources", "held_out", "start", "layers", "window", "selector_rank", "tokens", "anchor_share", "greedy_share",
         "lr", "warmup", "constant_lr", "schedule_tokens", "weighting", "dpace_alpha", "token_loss", "lk_eta", "selector_weight", "selector_warmup",
         "selector_ramp", "selector_stop_gradient", "anchors", "per_sequence", "max_tokens", "max_positions", "held", "eval_every", "save_every",
-        "buffer_gb", "train_memory_gb", "headroom_gb", "seed", "promote", "resume_after_restart", "hfToken",
+        "buffer_gb", "train_memory_gb", "headroom_gb", "seed", "resume_after_restart", "hfToken",
     };
 
     private static ApiException Bad(string param, string message) => new(400, message, code: "invalid_argument", param: param);
@@ -115,11 +115,6 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         {
             throw Bad("start", "'start' is \"mtp\" (from the model's one-token drafter), \"plain\" (fresh) or \"current\" (the block drafter it serves)");
         }
-        string promote = Text(o, "promote") ?? "never";
-        if (promote is not ("never" or "if_gate_passes"))
-        {
-            throw Bad("promote", "'promote' is \"never\" or \"if_gate_passes\"");
-        }
         var data = List(o, "data")?.Select(d => Source(d, trainRoot, "data")).ToList();
         var skips = List(o, "skip_sources");
         if (data is null or { Count: 0 })
@@ -173,7 +168,7 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
             Seed = Whole(o, "seed", 1, 0, int.MaxValue),
         };
         return new DrafterRequest(model, start, Whole(o, "layers", 3, 1, 64), Whole(o, "window", 2048, 16, 1 << 17),
-            Whole(o, "selector_rank", 0, 0, 4096), held, options, promote, Flag(o, "resume_after_restart"));
+            Whole(o, "selector_rank", 0, 0, 4096), held, options, Flag(o, "resume_after_restart"));
     }
 
     public JsonObject ToJson() => new()
@@ -220,7 +215,6 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         ["train_memory_gb"] = Options.TrainMemoryGb,
         ["headroom_gb"] = Options.HeadroomGb,
         ["seed"] = Options.Seed,
-        ["promote"] = Promote,
         ["resume_after_restart"] = ResumeAfterRestart,
     };
 
@@ -232,7 +226,7 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         var data = o.GetProperty("data").EnumerateArray().Select(x => x.GetString()!).ToList();
         // Paths were made full and checked at the POST: read as they are, under any training folder.
         string root = Path.GetPathRoot(Path.GetFullPath(dir))!;
-        var parsed = Parse(Without(o, "data", "held_out"), root);
+        var parsed = Parse(Without(o, "data", "held_out", "promote"), root);
         return parsed with
         {
             HeldOut = o.TryGetProperty("held_out", out var h) && h.ValueKind == JsonValueKind.String ? h.GetString() : null,

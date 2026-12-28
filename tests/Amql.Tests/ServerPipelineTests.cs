@@ -18,7 +18,7 @@ public sealed class ServerPipelineTests
 
         public Task StartDrafterAsync(PipelineStep step, CancellationToken cancel)
         {
-            Calls.Add($"drafter start {step.Run} promote={step.Start["promote"]}");
+            Calls.Add($"drafter start {step.Run} promote={step.Start["promote"]?.ToString() ?? "absent"}");
             return Task.CompletedTask;
         }
 
@@ -123,7 +123,7 @@ public sealed class ServerPipelineTests
     private static PipelineStep DrafterStep(string id, string result = "none") => new()
     {
         Id = id, Title = "D " + id, Url = "http://node:8080", Key = "secret-key", Run = "drafter-" + id, Kind = "drafter",
-        Start = new JsonObject { ["model"] = "m", ["promote"] = "never" }, Result = result,
+        Start = new JsonObject { ["model"] = "m" }, Result = result,
     };
 
     [Fact]
@@ -136,7 +136,7 @@ public sealed class ServerPipelineTests
         var p = new PipelineSequence("p", [DrafterStep("a", "promote"), Step("b")]);
         await p.RunAsync(_ => t, Fast);
         Assert.Equal("finished", p.State);
-        Assert.Equal(["drafter start drafter-a promote=never", "drafter measure drafter-a", "drafter promote drafter-a", "start run-b", "bake run-b", "commit base 1"], t.Calls);
+        Assert.Equal(["drafter start drafter-a promote=absent", "drafter measure drafter-a", "drafter promote drafter-a", "start run-b", "bake run-b", "commit base 1"], t.Calls);
         Assert.Equal("done", p.States[0].State);
         Assert.Equal("drafter", p.States[0].Kind);
         Assert.Contains("this node only", p.States[0].Message);
@@ -173,7 +173,7 @@ public sealed class ServerPipelineTests
         var p = new PipelineSequence("p", [DrafterStep("a", "promote"), Step("b")]);
         await p.RunAsync(_ => t, Fast);
         Assert.Equal("failed", p.State);
-        Assert.Equal(["drafter start drafter-a promote=never"], t.Calls);
+        Assert.Equal(["drafter start drafter-a promote=absent"], t.Calls);
 
         t = new FakeTarget();
         t.Drafter.Enqueue("paused");
@@ -208,13 +208,13 @@ public sealed class ServerPipelineTests
     }
 
     [Fact]
-    public void A_drafter_step_is_parsed_with_its_own_results_and_never_promotes_itself()
+    public void A_drafter_step_is_parsed_with_its_own_results_and_its_run_never_promotes_itself()
     {
         string Body(string extra) => $$"""{"steps":[{"id":"a","url":"http://n:1","run":"r","kind":"drafter","start":{"model":"m","promote":"if_gate_passes"}{{extra}}}]}""";
         var steps = PipelineSequence.ParseSteps(JsonDocument.Parse(Body("")).RootElement);
         Assert.Equal("drafter", steps[0].Kind);
         Assert.Equal("none", steps[0].Result);
-        Assert.Equal("never", (string?)steps[0].Start["promote"]);
+        Assert.Null(steps[0].Start["promote"]);     // a run never promotes itself; the step does, when its result says so
         Assert.Equal("promote", PipelineSequence.ParseSteps(JsonDocument.Parse(Body(""","result":"promote" """)).RootElement)[0].Result);
         Assert.Throws<ApiException>(() => PipelineSequence.ParseSteps(JsonDocument.Parse(Body(""","result":"update" """)).RootElement));
         Assert.Throws<ApiException>(() => PipelineSequence.ParseSteps(JsonDocument.Parse(Body("").Replace("\"drafter\"", "\"x\"")).RootElement));

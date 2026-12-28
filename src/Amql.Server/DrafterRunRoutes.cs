@@ -260,21 +260,6 @@ internal static class DrafterRunRoutes
                     {
                         ["state"] = state, ["message"] = error, ["at"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
                     }.ToJsonString(Indented));
-                    if (state == "finished" && request.Promote == "if_gate_passes")
-                    {
-                        // Asked to promote itself: measured first, promoted only if the gate passes.
-                        _ = Task.Run(() =>
-                        {
-                            try
-                            {
-                                StartMeasure(registry, settings, runs, name, dir);
-                            }
-                            catch (Exception e)
-                            {
-                                ServerApp.Log($"drafter-runs: '{name}' finished but its measure did not start: {e.Message}");
-                            }
-                        });
-                    }
                 }
             };
         });
@@ -365,33 +350,6 @@ internal static class DrafterRunRoutes
         File.Delete(Path.Combine(dir, MeasureFile));
         var context = new DrafterRunContext(registry, settings, name, dir, request, new DrafterRunLive(name), _ => { });
         (MeasureLauncher ?? ServedDrafterDevice.LaunchMeasure)(runs, MeasureKey(name), context);
-        if (request.Promote == "if_gate_passes")
-        {
-            _ = Task.Run(() => PromoteWhenMeasured(registry, settings, runs, name, dir));
-        }
-    }
-
-    private static async Task PromoteWhenMeasured(ModelRegistry registry, ServerSettings settings, TrainingRoutes.RunSupervisor runs, string name, string dir)
-    {
-        while (runs.IsGoing(MeasureKey(name)))
-        {
-            await Task.Delay(TimeSpan.FromSeconds(5));
-        }
-        if (ReadObject(Path.Combine(dir, MeasureFile)) is not { } m || (bool?)m["passed"] != true)
-        {
-            ServerApp.Log($"drafter-runs: '{name}' was not promoted: its measure did not pass");
-            return;
-        }
-        try
-        {
-            var ctx = new DefaultHttpContext();
-            await Promote(ctx, registry, settings, runs, name, dir);
-        }
-        catch (Exception e)
-        {
-            ServerApp.Log($"drafter-runs: '{name}' passed its gate but was not promoted: {e.Message}");
-            File.WriteAllText(Path.Combine(dir, PromotionFile), new JsonObject { ["promoted"] = false, ["error"] = e.Message }.ToJsonString(Indented));
-        }
     }
 
     /// <summary>The last measure passed, and was made after the state it measured was last written.</summary>
@@ -556,7 +514,6 @@ internal static class DrafterRunRoutes
             ["state"] = State(runs, name, dir),
             ["model"] = request.Model,
             ["start"] = request.Start,
-            ["promote"] = request.Promote,
             ["tokens_budget"] = request.Options.Tokens,
             ["tokens_seen"] = tokens,
             ["anchors_trained"] = live?.Stream?.Drawn ?? progress?.Anchors ?? 0,

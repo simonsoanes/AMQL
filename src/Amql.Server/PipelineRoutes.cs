@@ -657,7 +657,7 @@ public sealed class PipelineSequence
             var startBody = (JsonObject)JsonNode.Parse(start.GetRawText())!;
             if (kind == "drafter")
             {
-                startBody["promote"] = "never";   // the step promotes, after its measure, when its result says so
+                startBody.Remove("promote");   // a run never promotes itself: the step does, after its measure, when its result says so
             }
             list.Add(new PipelineStep
             {
