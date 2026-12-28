@@ -40,7 +40,8 @@ public sealed record BlockDrafterMemory(long FixedBytes, long PerAnchorBytes, lo
         long g = hidden / p.ConvGroup, taps = (long)tapLayers * hidden, block = p.Block;
         // Parameters: value, gradient and two moments each.
         long perLayer = 2 * h + qp * h + 2 * kv * h + h * qd + 2 * p.HeadDim + 3 * inter * h + 2 * (4 * h + 4 * g * h);
-        long parameters = h * taps + 2 * h + layers * perLayer;
+        // A path selector: its projection and two codebooks over the vocabulary.
+        long parameters = h * taps + 2 * h + layers * perLayer + (p.Rank > 0 ? (long)p.Rank * h + 2L * vocab * p.Rank : 0);
         // The head (f32, or BF16 in half) and the rotary table (two values a position and column). The head's loss runs over
         // the drafted rows in chunks of up to 64 M logits (BlockDrafterTrainer.HeadLoss): the logits, and with
         // a softcap a capped copy and the gradient before it.

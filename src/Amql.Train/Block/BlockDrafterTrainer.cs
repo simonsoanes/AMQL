@@ -84,6 +84,20 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <summary>LK-λ's η: λ = exp(−η α).</summary>
     public double LkEta { get; init; } = 3.0;
 
+    /// <summary>
+    /// The path selector's share of the loss (a drafter with a pair table, <see cref="BlockDraftPolicy.Rank"/> &gt; 0):
+    /// each valid row whose model choice is among the drafter's top <see cref="BlockDraftPolicy.TopK"/> adds this
+    /// times its weight times the cross-entropy over those candidates of S(a, b) = U(b) + ⟨A(a) ⊙ H(h), B(b)⟩,
+    /// a the model's choice before the row (the anchor's token for row 1), U the drafter's own logits and h its
+    /// final-normed row. Zero leaves the selector out (its tensors are then not updated). Set between steps (a
+    /// warm-up and ramp).
+    /// </summary>
+    public double SelectorWeight { get; set; } = 1.0;
+
+    /// <summary>The selector's loss reaches its own tensors only. Otherwise (SpecForge's default, coupled) it also
+    /// reaches the drafter through h and through the unary scores U.</summary>
+    public bool SelectorStopGradient { get; init; }
+
     /// <summary>Tests: each drafted row's weight before the validity mask and the normalisation, in place of
     /// <see cref="Weighting"/>'s (row r = anchor r / (block − 1), row r % (block − 1) + 1).</summary>
     internal float[]? FixedRowWeights { get; set; }
@@ -118,10 +132,6 @@ public sealed class BlockDrafterTrainer : IDisposable
         _headMultiplier = (float)(headMultiplier ?? 1.0);
         _softcap = softcap;
         _embedRows = embedRows;
-        if (policy.Rank != 0)
-        {
-            throw new ArgumentException("training a block drafter with a pair table is not supported (rank 0 only)");
-        }
         _head = backend.Alloc(vocab, hidden);
         backend.Upload(_head, head);
         if (bf16Head && backend is CudaBackend gpu)
@@ -165,8 +175,19 @@ public sealed class BlockDrafterTrainer : IDisposable
                 Add(p + conv + ".kernel_projection.weight", weights, 4 * _groups, hidden);
             }
         }
+        if (policy.Rank > 0)
+        {
+            // The path selector (DFlash 2's pair-score lattice): S(a, b) = U(b) + ⟨A(a) ⊙ H(h), B(b)⟩.
+            Add(SelectorProjection, weights, policy.Rank, hidden);
+            Add(SelectorPredecessors, weights, vocab, policy.Rank);
+            Add(SelectorSuccessors, weights, vocab, policy.Rank);
+        }
         _layers = layers;
     }
+
+    internal const string SelectorProjection = "candidate_selector.hidden_projection.weight";
+    internal const string SelectorPredecessors = "candidate_selector.predecessor_codebook";
+    internal const string SelectorSuccessors = "candidate_selector.successor_codebook";
 
     private readonly int _layers;
 
@@ -428,6 +449,19 @@ public sealed class BlockDrafterTrainer : IDisposable
                     : soft ? SoftLoss(y.Value, teacher!, weights, true, scale, null, null, null)
                     : HeadLoss(y.Value, targets, weights, true, scale).DHidden;
             }
+            if (_p.Rank > 0 && (best is not null || SelectorWeight > 0))
+            {
+                // The drafts then follow the selector's path, as the engine walks it (amqe_candidate_walk).
+                var (cand, unary) = TopCandidates(y.Value);
+                if (best is not null)
+                {
+                    WalkSelector(y.Value, cand, unary, ex, each, best);
+                }
+                if (SelectorWeight > 0)
+                {
+                    loss += SelectorWeight * SelectorLoss(y.Value, cand, unary, ex, targets, valid, weights, each, backward, scale, dy);
+                }
+            }
             if (best is not null)
             {
                 if (drafts is not null)
@@ -519,6 +553,225 @@ public sealed class BlockDrafterTrainer : IDisposable
             capped?.Dispose();
         }
         return (total, dHidden);
+    }
+
+    /// <summary>Each row's top <see cref="BlockDraftPolicy.TopK"/> tokens by the drafter's logits (as the head gives
+    /// them), best first, and those logits: [rows × k] each.</summary>
+    private (int[] Ids, float[] Values) TopCandidates(Tensor hidden)
+    {
+        int n = hidden.Rows, k = _p.TopK;
+        var ids = new int[n * k];
+        var values = new float[n * k];
+        int chunk = Math.Max(1, (int)Math.Min(n, (64L << 20) / _vocab));
+        for (int r0 = 0; r0 < n; r0 += chunk)
+        {
+            int cn = Math.Min(chunk, n - r0);
+            var (logits, capped) = HeadLogits(hidden, r0, cn);
+            var z = logits.ToArray();
+            logits.Dispose();
+            capped?.Dispose();
+            int start = r0;
+            Parallel.For(0, cn, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, ComputeBudget.Cores) }, i =>
+            {
+                var topV = new float[k];
+                var topI = new int[k];
+                Array.Fill(topV, float.NegativeInfinity);
+                Array.Fill(topI, -1);
+                for (int v = 0; v < _vocab; v++)
+                {
+                    float x = z[(long)i * _vocab + v];
+                    if (x <= topV[k - 1]) continue;
+                    int at = k - 1;
+                    while (at > 0 && x > topV[at - 1])
+                    {
+                        topV[at] = topV[at - 1];
+                        topI[at] = topI[at - 1];
+                        at--;
+                    }
+                    topV[at] = x;
+                    topI[at] = v;
+                }
+                Array.Copy(topV, 0, values, (start + i) * k, k);
+                Array.Copy(topI, 0, ids, (start + i) * k, k);
+            });
+        }
+        return (ids, values);
+    }
+
+    /// <summary>⟨A(pred) ⊙ H(rows of hy), B(candidates)⟩ for each of <paramref name="pred"/>'s rows and its k candidates.</summary>
+    private Var Transitions(Tape t, Var hy, int[] pred, int[] candidates, List<IDisposable> own)
+    {
+        int k = _p.TopK, m = pred.Length;
+        IndexTensor Idx(int[] v)
+        {
+            var x = _b.Indices(v);
+            own.Add(x);
+            return x;
+        }
+        var rep = new int[m * k];
+        for (int i = 0; i < m * k; i++) rep[i] = i / k;
+        var ctx = Ops.Mul(t, Ops.Rows(t, W(SelectorPredecessors), Idx(pred)), hy);
+        var ones = _b.Alloc(1, _p.Rank);
+        _b.Fill(ones, 1f);
+        return Ops.Linear(t, Ops.Mul(t, Ops.Rows(t, ctx, Idx(rep)), Ops.Rows(t, W(SelectorSuccessors), Idx(candidates))), t.Leaf(ones, false));
+    }
+
+    /// <summary>The selector's greedy walk over each block's candidates (the engine's): row j picks the candidate
+    /// with the best S(a, b), a the token row j − 1 picked (the anchor's token for row 1).</summary>
+    private void WalkSelector(Tensor y, int[] cand, float[] unary, BlockExample ex, int each, int[] best)
+    {
+        int k = _p.TopK, a = best.Length / each;
+        var own = new List<IDisposable>();
+        try
+        {
+            using var t = new Tape(_b) { Recording = false };
+            var hy = Ops.Linear(t, t.Input(y, false), W(SelectorProjection));
+            var prev = Enumerable.Range(0, a).Select(i => ex.Tokens[ex.Anchors[i]]).ToArray();
+            for (int j = 0; j < each; j++)
+            {
+                var rows = Enumerable.Range(0, a).Select(i => i * each + j).ToArray();
+                var candidates = rows.SelectMany(r => cand.AsSpan(r * k, k).ToArray()).ToArray();
+                var rowIdx = _b.Indices(rows);
+                own.Add(rowIdx);
+                var trans = Transitions(t, Ops.Rows(t, hy, rowIdx), prev, candidates, own).Value.ToArray();
+                for (int i = 0; i < a; i++)
+                {
+                    int r = rows[i], pick = 0;
+                    double top = double.NegativeInfinity;
+                    for (int c = 0; c < k; c++)
+                    {
+                        double score = unary[r * k + c] + trans[i * k + c];
+                        if (cand[r * k + c] >= 0 && score > top) { top = score; pick = c; }
+                    }
+                    best[r] = cand[r * k + pick];
+                    prev[i] = best[r];
+                }
+            }
+        }
+        finally
+        {
+            foreach (var d in own) d.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Σ weight × the selector's cross-entropy over each row's candidates (<see cref="SelectorWeight"/>), along the
+    /// model's own path; with <paramref name="backward"/> its gradient, times <see cref="SelectorWeight"/> and
+    /// <paramref name="scale"/>, into the selector's tensors and (unless <see cref="SelectorStopGradient"/>) into
+    /// <paramref name="dy"/>, the gradient on the drafter's final rows.
+    /// </summary>
+    private double SelectorLoss(Tensor y, int[] cand, float[] unary, BlockExample ex, int[] targets, bool[] valid, float[] weights, int each,
+        bool backward, float scale, Tensor? dy)
+    {
+        int k = _p.TopK;
+        var use = new List<int>();
+        var gold = new List<int>();
+        for (int r = 0; r < targets.Length; r++)
+        {
+            int at = Array.IndexOf(cand, targets[r], r * k, k);
+            if (valid[r] && weights[r] > 0 && at >= 0)
+            {
+                use.Add(r);
+                gold.Add(at - r * k);
+            }
+        }
+        if (use.Count == 0)
+        {
+            return 0;
+        }
+        int m = use.Count;
+        var pred = use.Select(r => r % each == 0 ? ex.Tokens[ex.Anchors[r / each]] : targets[r - 1]).ToArray();
+        var candidates = use.SelectMany(r => cand.AsSpan(r * k, k).ToArray()).ToArray();
+        var own = new List<IDisposable>();
+        try
+        {
+            using var t = new Tape(_b) { Recording = backward };
+            var yIn = t.Input(y, backward && !SelectorStopGradient);
+            var rowIdx = _b.Indices(use.ToArray());
+            own.Add(rowIdx);
+            var hy = Ops.Linear(t, Ops.Rows(t, yIn, rowIdx), W(SelectorProjection));
+            var trans = Transitions(t, hy, pred, candidates, own);
+            var tv = trans.Value.ToArray();
+            double loss = 0;
+            var dS = new float[m * k];
+            var scores = new double[k];
+            for (int i = 0; i < m; i++)
+            {
+                int r = use[i];
+                double max = double.NegativeInfinity;
+                for (int c = 0; c < k; c++)
+                {
+                    scores[c] = unary[r * k + c] + tv[i * k + c];
+                    max = Math.Max(max, scores[c]);
+                }
+                double z = 0;
+                for (int c = 0; c < k; c++) z += Math.Exp(scores[c] - max);
+                double lse = max + Math.Log(z);
+                loss += weights[r] * (lse - scores[gold[i]]);
+                for (int c = 0; c < k; c++)
+                {
+                    dS[i * k + c] = (float)(SelectorWeight * weights[r] * scale * (Math.Exp(scores[c] - lse) - (c == gold[i] ? 1 : 0)));
+                }
+            }
+            if (backward)
+            {
+                using var dT = _b.Alloc(m * k, 1);
+                _b.Upload(dT, dS);
+                t.Backward(trans, rootGrad: dT);
+                if (!SelectorStopGradient && dy is not null)
+                {
+                    if (yIn.Grad is { } dIn)
+                    {
+                        _b.Axpby(1f, dIn, 1f, dy);
+                    }
+                    // Through U = the head's logits: dS on each candidate's logit, back through the head.
+                    LogitGradientInto(y, use, candidates, dS, dy);
+                }
+            }
+            return loss;
+        }
+        finally
+        {
+            foreach (var d in own) d.Dispose();
+        }
+    }
+
+    /// <summary>Adds to <paramref name="dy"/> the gradient on the rows of <paramref name="hidden"/> of a gradient on a
+    /// few logits of some rows (row <paramref name="rows"/>[i] has <paramref name="grads"/>[i·k + c] on token
+    /// <paramref name="ids"/>[i·k + c]), back through the head (its softcap and multiplier).</summary>
+    private void LogitGradientInto(Tensor hidden, List<int> rows, int[] ids, float[] grads, Tensor dy)
+    {
+        int n = hidden.Rows, d = hidden.Cols, k = _p.TopK;
+        int chunk = Math.Max(1, (int)Math.Min(n, (64L << 20) / _vocab));
+        for (int r0 = 0; r0 < n; r0 += chunk)
+        {
+            int cn = Math.Min(chunk, n - r0);
+            var mine = Enumerable.Range(0, rows.Count).Where(i => rows[i] >= r0 && rows[i] < r0 + cn).ToList();
+            if (mine.Count == 0)
+            {
+                continue;
+            }
+            var g = new float[(long)cn * _vocab];
+            foreach (int i in mine)
+            {
+                for (int c = 0; c < k; c++)
+                {
+                    g[(long)(rows[i] - r0) * _vocab + ids[i * k + c]] += grads[i * k + c];
+                }
+            }
+            using var gt = _b.Alloc(cn, _vocab);
+            _b.Upload(gt, g);
+            if (_softcap is { } cap)
+            {
+                var (logits, capped) = HeadLogits(hidden, r0, cn);
+                using var dRaw = _b.Zeros(cn, _vocab);
+                _b.SoftcapBackward(cap, capped!, gt, dRaw);
+                _b.Copy(dRaw, gt);
+                logits.Dispose();
+                capped!.Dispose();
+            }
+            _b.Gemm(false, false, cn, d, _vocab, _headMultiplier, gt, 0, _vocab, _head, 0, d, 1f, dy, (long)r0 * d, d);
+        }
     }
 
     /// <summary>The model's hidden rows each drafted row is scored against, on the backend.</summary>
@@ -677,7 +930,11 @@ public sealed class BlockDrafterTrainer : IDisposable
         float bias1 = (float)(1 - Math.Pow(beta1, _step)), bias2 = (float)(1 - Math.Pow(beta2, _step));
         foreach (var p in _params)
         {
-            _b.AdamW(p.Var.Value, p.Var.Grad!, p.M, p.V, lr, beta1, beta2, eps, weightDecay, bias1, bias2);
+            // A selector left out of the loss stays as it is (SpecForge's coefficient 0 freezes it).
+            if (SelectorWeight > 0 || !p.Name.StartsWith("candidate_selector.", StringComparison.Ordinal))
+            {
+                _b.AdamW(p.Var.Value, p.Var.Grad!, p.M, p.V, lr, beta1, beta2, eps, weightDecay, bias1, bias2);
+            }
             _b.Fill(p.Var.Grad!, 0f);
         }
     }

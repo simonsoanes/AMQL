@@ -177,7 +177,8 @@ public class BlockDrafterTrainerTests
     }
 
     private static double ReferenceLoss(Setup s, double decay, KvRounding kv = KvRounding.F32,
-        BlockWeighting weighting = BlockWeighting.Decay, BlockTokenLoss tokenLoss = BlockTokenLoss.CrossEntropy, double alpha = 0.5)
+        BlockWeighting weighting = BlockWeighting.Decay, BlockTokenLoss tokenLoss = BlockTokenLoss.CrossEntropy, double alpha = 0.5,
+        Action<int, int, double[]>? rowProbe = null)
     {
         var p = s.Policy;
         var w = s.W;
@@ -280,6 +281,10 @@ public class BlockDrafterTrainerTests
                 }).ToArray();
                 var addM = Conv(down, w[pre + "mlp_conv.base_kernel"], dm, 1, groups);
                 for (int j = 0; j < block; j++) for (int c = 0; c < Hidden; c++) x[j][c] += addM[j][c];
+            }
+            if (rowProbe is not null)
+            {
+                for (int j = 1; j < block; j++) rowProbe(s0, j, RmsNorm(x[j], w["norm.weight"], eps));
             }
             // Each row's loss and its chance of being kept: against the model's choice, or its distribution there
             // (the model's hidden row before the row's position, through the head).
@@ -561,6 +566,214 @@ public class BlockDrafterTrainerTests
         using var onGpu = Trainer(gpu, s, weighting, loss);
         double a = onCpu.Run(s.Ex, backward: true), c = onGpu.Run(s.Ex, backward: true);
         Assert.True(Math.Abs(a - c) < 1e-4 * Math.Max(1, Math.Abs(a)), $"CPU {a}, CUDA {c}");
+        foreach (var (pc, pg) in onCpu.Parameters.Zip(onGpu.Parameters))
+        {
+            var gc = pc.Var.Grad!.ToArray();
+            var gg = pg.Var.Grad!.ToArray();
+            double scale = Math.Max(1e-3, gc.Max(v => Math.Abs((double)v)));
+            for (int i = 0; i < gc.Length; i++)
+            {
+                Assert.True(Math.Abs(gc[i] - gg[i]) < 2e-3 * scale, $"{pc.Name}[{i}]: CPU {gc[i]}, CUDA {gg[i]}");
+            }
+        }
+    }
+
+    // ── the path selector (DFlash 2's pair-score lattice) ──
+
+    private const int Rank = 3;
+
+    private static Setup WithSelector(Setup s, int seed)
+    {
+        var p = s.Policy;
+        var policy = new BlockDraftPolicy
+        {
+            Block = p.Block, MaskToken = p.MaskToken, TapLayers = p.TapLayers, Window = p.Window, Heads = p.Heads, KvHeads = p.KvHeads,
+            HeadDim = p.HeadDim, Intermediate = p.Intermediate, RopeTheta = p.RopeTheta, RotaryDim = p.RotaryDim, OutputGate = p.OutputGate,
+            NormEps = p.NormEps, ConvGroup = p.ConvGroup, TopK = 4, Rank = Rank,
+        };
+        var r = new Random(seed);
+        float[] R(int n, double scale) => Enumerable.Range(0, n).Select(_ => (float)(scale * (r.NextDouble() * 2 - 1))).ToArray();
+        var w = new Dictionary<string, float[]>(s.W)
+        {
+            [BlockDrafterTrainer.SelectorProjection] = R(Rank * Hidden, 0.8),
+            [BlockDrafterTrainer.SelectorPredecessors] = R(Vocab * Rank, 1.0),
+            [BlockDrafterTrainer.SelectorSuccessors] = R(Vocab * Rank, 1.0),
+        };
+        return s with { Policy = policy, W = w };
+    }
+
+    private static BlockDrafterTrainer SelectorTrainer(IBackend b, Setup s, double weight, bool stop = false, Dictionary<string, float[]>? w = null) =>
+        new(b, s.Policy, Hidden, Taps, w ?? s.W, s.Head, Vocab, 1.5, null,
+            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
+        { Decay = 3.0, SelectorWeight = weight, SelectorStopGradient = stop };
+
+    /// <summary>The block's final-normed rows 1 … block − 1 for the anchor at s0, from the reference forward.</summary>
+    private static double[][] ReferenceRows(Setup s, int s0)
+    {
+        var rows = new double[s.Policy.Block][];
+        ReferenceLoss(s, 3.0, rowProbe: (anchor, j, y) => { if (anchor == s0) rows[j] = y; });
+        return rows;
+    }
+
+    private static double SelectorReference(Setup s, double weight, out int[][] walk)
+    {
+        var p = s.Policy;
+        int k = p.TopK, block = p.Block;
+        var hp = s.W[BlockDrafterTrainer.SelectorProjection];
+        var pa = s.W[BlockDrafterTrainer.SelectorPredecessors];
+        var pb = s.W[BlockDrafterTrainer.SelectorSuccessors];
+        int Target(int at) => s.Ex.Predicted?[at] ?? s.Ex.Tokens[at];
+        double total = 0, weightSum = 0;
+        walk = new int[s.Ex.Anchors.Length][];
+        for (int ai = 0; ai < s.Ex.Anchors.Length; ai++)
+        {
+            int s0 = s.Ex.Anchors[ai];
+            int validRows = 1;
+            while (validRows < block - 1 && Target(s0 + validRows) == s.Ex.Tokens[s0 + validRows]) validRows++;
+            var rows = ReferenceRows(s, s0);
+            double[] Unary(int j) => MatVec(s.Head, Vocab, Hidden, rows[j]).Select(v => v * 1.5).ToArray();
+            int[] Top(double[] u) => Enumerable.Range(0, Vocab).OrderByDescending(v => u[v]).Take(k).ToArray();
+            double Score(int j, int a, int b, double[] u)
+            {
+                var hy = MatVec(hp, Rank, Hidden, rows[j]);
+                double t = 0;
+                for (int c = 0; c < Rank; c++) t += pa[a * Rank + c] * hy[c] * pb[b * Rank + c];
+                return u[b] + t;
+            }
+            for (int j = 1; j <= validRows; j++)
+            {
+                var u = Unary(j);
+                double max = u.Max(), lse = max + Math.Log(u.Sum(v => Math.Exp(v - max)));
+                double rowWeight = Math.Exp(-(j - 1) / 3.0);
+                total += rowWeight * (lse - u[Target(s0 + j)]);
+                weightSum += rowWeight;
+                var cand = Top(u);
+                int gold = Target(s0 + j);
+                if (!cand.Contains(gold)) continue;
+                int a = j == 1 ? s.Ex.Tokens[s0] : Target(s0 + j - 1);
+                var sc = cand.Select(b => Score(j, a, b, u)).ToArray();
+                double sm = sc.Max(), slse = sm + Math.Log(sc.Sum(v => Math.Exp(v - sm)));
+                total += weight * rowWeight * (slse - sc[Array.IndexOf(cand, gold)]);
+            }
+            // The engine's walk: each row picks its best candidate after the token picked before it.
+            walk[ai] = new int[block - 1];
+            int prev = s.Ex.Tokens[s0];
+            for (int j = 1; j < block; j++)
+            {
+                var u = Unary(j);
+                var cand = Top(u);
+                prev = cand.OrderByDescending(b => Score(j, prev, b, u)).First();
+                walk[ai][j - 1] = prev;
+            }
+        }
+        return total / weightSum;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Selector_Loss_And_Walk_Match_The_Reference(bool predicted)
+    {
+        var s = WithSelector(Make(gated: true, seed: 7, predicted: predicted), 21);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = SelectorTrainer(b, s, 0.7);
+        double got = trainer.Run(s.Ex, backward: false);
+        double want = SelectorReference(s, 0.7, out var walk);
+        double without = SelectorReference(s, 0, out _);
+        Assert.True(Math.Abs(want - without) > 1e-4, "the selector added nothing: it is not being tested");
+        Assert.True(Math.Abs(got - want) < 1e-4 * Math.Max(1, Math.Abs(want)), $"trainer {got}, reference {want}");
+        var drafts = trainer.Drafts(s.Ex);
+        Assert.Equal(walk.SelectMany(x => x).ToArray(), drafts);
+        // The walk is not simply each row's best unary token.
+        using var plain = Trainer(b, s with { Policy = Policy(true), W = s.W.Where(kv => !kv.Key.StartsWith("candidate_selector.")).ToDictionary() });
+        Assert.NotEqual(plain.Drafts(s.Ex), drafts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Selector_Gradient_Matches_Central_Differences(bool stop)
+    {
+        var s = WithSelector(Make(gated: true, seed: 11, predicted: true), 23);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = SelectorTrainer(b, s, 0.7, stop);
+        trainer.Run(s.Ex, backward: true);
+        var grads = trainer.Parameters.ToDictionary(p => p.Name, p => p.Var.Grad!.ToArray());
+        var r = new Random(5);
+        const float h = 1e-2f;
+        int checkedCount = 0, selectorNonZero = 0;
+        foreach (var (name, values) in s.W)
+        {
+            bool selector = name.StartsWith("candidate_selector.");
+            foreach (int i in Enumerable.Range(0, selector ? 12 : 3).Select(_ => r.Next(values.Length)).Distinct())
+            {
+                double At(float delta)
+                {
+                    var w = s.W.ToDictionary(kv => kv.Key, kv => (float[])kv.Value.Clone());
+                    w[name][i] += delta;
+                    using var t = SelectorTrainer(b, s, 0.7, stop, w);
+                    return t.Run(s.Ex, backward: false);
+                }
+                double numeric = (At(h) - At(-h)) / (2 * h);
+                double analytic = grads[name][i];
+                if (stop && !selector)
+                {
+                    // The selector's loss reaches its own tensors only: the drafter's gradient is the plain loss's.
+                    continue;
+                }
+                Assert.True(Math.Abs(numeric - analytic) < 2e-3 + 2e-2 * Math.Abs(numeric), $"{name}[{i}]: analytic {analytic}, central difference {numeric}");
+                if (selector && Math.Abs(analytic) > 1e-4) selectorNonZero++;
+                checkedCount++;
+            }
+        }
+        Assert.True(selectorNonZero > 5, $"only {selectorNonZero} selector entries had a gradient");
+        Assert.True(checkedCount > (stop ? 20 : 60));
+        if (stop)
+        {
+            // With the stop the drafter's own tensors get exactly what they get with no selector loss.
+            using var none = SelectorTrainer(b, s, 0.0);
+            none.Run(s.Ex, backward: true);
+            foreach (var p in none.Parameters.Where(p => !p.Name.StartsWith("candidate_selector.")))
+            {
+                var want = p.Var.Grad!.ToArray();
+                var got = grads[p.Name];
+                for (int i = 0; i < want.Length; i++) Assert.True(Math.Abs(want[i] - got[i]) < 1e-6, $"{p.Name}[{i}]: {got[i]} with the stopped selector, {want[i]} without");
+            }
+        }
+    }
+
+    [Fact]
+    public void A_Selector_Left_Out_Of_The_Loss_Is_Not_Updated()
+    {
+        var s = WithSelector(Make(gated: true, seed: 3), 25);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = SelectorTrainer(b, s, 0.0);
+        trainer.Run(s.Ex, backward: true);
+        trainer.Update(1e-2f);
+        var after = trainer.Weights();
+        Assert.Equal(s.W[BlockDrafterTrainer.SelectorSuccessors], after[BlockDrafterTrainer.SelectorSuccessors]);
+        Assert.NotEqual(s.W["fc.weight"], after["fc.weight"]);
+        trainer.SelectorWeight = 1.0;
+        trainer.Run(s.Ex, backward: true);
+        trainer.Update(1e-2f);
+        Assert.NotEqual(s.W[BlockDrafterTrainer.SelectorSuccessors], trainer.Weights()[BlockDrafterTrainer.SelectorSuccessors]);
+    }
+
+    [Fact]
+    public void Selector_Cuda_Matches_Cpu()
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;
+        }
+        var s = WithSelector(Make(gated: true, seed: 5, predicted: true), 27);
+        using var cpu = new CpuBackend(threads: 2);
+        using var onCpu = SelectorTrainer(cpu, s, 0.7);
+        using var onGpu = SelectorTrainer(gpu, s, 0.7);
+        double a = onCpu.Run(s.Ex, backward: true), c = onGpu.Run(s.Ex, backward: true);
+        Assert.True(Math.Abs(a - c) < 1e-4 * Math.Max(1, Math.Abs(a)), $"CPU {a}, CUDA {c}");
+        Assert.Equal(onCpu.Drafts(s.Ex), onGpu.Drafts(s.Ex));
         foreach (var (pc, pg) in onCpu.Parameters.Zip(onGpu.Parameters))
         {
             var gc = pc.Var.Grad!.ToArray();
