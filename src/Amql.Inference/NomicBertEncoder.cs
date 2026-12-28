@@ -24,10 +24,13 @@ public sealed class NomicBertEncoder
         Tensor2D Fc11, Tensor2D Fc12, Tensor2D Fc2, float[] Norm2W, float[] Norm2B,
         float[] InvFreq);
 
-    /// <summary>Device-resident F32 weights for the fused GPU forward (the activation
-    /// stays on the device across all projections — no per-GEMM copy-back).</summary>
+    private static long _nextModel;
+
+    /// <summary>Device-resident weights for the fused GPU forward.</summary>
     private sealed class GpuWeights
     {
+        public bool Fp16;
+        public long GraphId;
         public IntPtr Words, TokenTypes, EmbLnW, EmbLnB;
         public IntPtr[] Wqkv = Array.Empty<IntPtr>(), Wo = Array.Empty<IntPtr>();
         public IntPtr[] N1W = Array.Empty<IntPtr>(), N1B = Array.Empty<IntPtr>();
@@ -42,6 +45,7 @@ public sealed class NomicBertEncoder
     private readonly double _eps;
     private readonly GpuWeights? _gpu;
     private int _reportedFallback;
+    internal bool UsingFp16 => _gpu is { Fp16: true } && _reportedFallback == 0;
     private readonly float _ropeTheta;
 
     [System.Runtime.InteropServices.DllImport("amql_cuda")]
@@ -51,6 +55,24 @@ public sealed class NomicBertEncoder
         IntPtr[] wqkv, IntPtr[] wo, IntPtr[] n1w, IntPtr[] n1b,
         IntPtr[] fc11, IntPtr[] fc12, IntPtr[] fc2, IntPtr[] n2w, IntPtr[] n2b,
         float[] output);
+
+    [System.Runtime.InteropServices.DllImport("amql_cuda")]
+    private static extern int amql_nomic_fast_available();
+
+    [System.Runtime.InteropServices.DllImport("amql_cuda")]
+    private static extern int amql_nomic_forward_ex(int[] ids, int t,
+        int hidden, int heads, int headDim, int inter, int layers, float eps, float ropeTheta, int vocab,
+        IntPtr words, IntPtr tokenTypes, IntPtr embLnW, IntPtr embLnB,
+        IntPtr[] wqkv, IntPtr[] wo, IntPtr[] n1w, IntPtr[] n1b,
+        IntPtr[] fc11, IntPtr[] fc12, IntPtr[] fc2, IntPtr[] n2w, IntPtr[] n2b,
+        float[] output, int fp16, long model);
+
+    private static bool FastAvailable()
+    {
+        if (!CudaShim.Enabled) return false;
+        try { return amql_nomic_fast_available() != 0; }
+        catch (EntryPointNotFoundException) { return false; } // older native library
+    }
 
     public int HiddenSize { get; }
     public int NumHeads { get; }
@@ -118,6 +140,12 @@ public sealed class NomicBertEncoder
             }
             return BitPattern.WidenToF32(r.Dtype, r.Payload);
         }
+        bool fast = FastAvailable();
+        bool fp16 = fast && Environment.GetEnvironmentVariable("AMQL_NOMIC_FP16") != "0";
+        bool graphs = fast && Environment.GetEnvironmentVariable("AMQL_NOMIC_GRAPHS") != "0";
+        const string stack = "target.encoder_stack";
+        IntPtr Projection(Tensor2D t) => fp16 ? t.DeviceWeightF16 : t.DeviceWeightF32;
+
         Tensor2D Mat(string obj, string name, int rows, int cols)
         {
             var r = store.Resolve(obj, name);
@@ -127,7 +155,14 @@ public sealed class NomicBertEncoder
             }
             var f32 = BitPattern.WidenToF32(r.Dtype, r.Payload);
             var t = new Tensor2D(f32, rows, cols);
-            if (CudaShim.Enabled)
+            if (fp16 && obj == stack)
+            {
+                var bytes = new byte[f32.Length * sizeof(ushort)];
+                var halves = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(bytes);
+                for (int i = 0; i < f32.Length; i++) halves[i] = (Half)f32[i];
+                t.DeviceWeightF16 = CudaShim.UploadRawF16($"nomic/{obj}/{name}", bytes, rows, cols);
+            }
+            else if (CudaShim.Enabled)
             {
                 t.DeviceWeightF32 = CudaShim.UploadRawF32($"{obj}/{name}", f32, rows, cols);
             }
@@ -143,7 +178,6 @@ public sealed class NomicBertEncoder
 
         var policies = component.Attention ?? throw new ContainerException("encoder declares no per-layer attention table");
         var layers = new Layer[component.NumLayers];
-        const string stack = "target.encoder_stack";
         float ropeTheta = 10000f;
         for (int l = 0; l < layers.Length; l++)
         {
@@ -177,15 +211,17 @@ public sealed class NomicBertEncoder
             IntPtr Up(float[] v, string key) => CudaShim.UploadRawF32(key, v, 1, v.Length);
             var g = new GpuWeights
             {
+                Fp16 = fp16,
+                GraphId = graphs ? Interlocked.Increment(ref _nextModel) : 0,
                 Words = wordsT.DeviceWeightF32,
                 TokenTypes = tokenTypesT.DeviceWeightF32,
                 EmbLnW = Up(embNormW, "nomic/emb_ln.w"),
                 EmbLnB = Up(embNormB, "nomic/emb_ln.b"),
-                Wqkv = layers.Select(x => x.Wqkv.DeviceWeightF32).ToArray(),
-                Wo = layers.Select(x => x.Wo.DeviceWeightF32).ToArray(),
-                Fc11 = layers.Select(x => x.Fc11.DeviceWeightF32).ToArray(),
-                Fc12 = layers.Select(x => x.Fc12.DeviceWeightF32).ToArray(),
-                Fc2 = layers.Select(x => x.Fc2.DeviceWeightF32).ToArray(),
+                Wqkv = layers.Select(x => Projection(x.Wqkv)).ToArray(),
+                Wo = layers.Select(x => Projection(x.Wo)).ToArray(),
+                Fc11 = layers.Select(x => Projection(x.Fc11)).ToArray(),
+                Fc12 = layers.Select(x => Projection(x.Fc12)).ToArray(),
+                Fc2 = layers.Select(x => Projection(x.Fc2)).ToArray(),
                 N1W = layers.Select((x, l) => Up(x.Norm1W, $"nomic/{l}/n1.w")).ToArray(),
                 N1B = layers.Select((x, l) => Up(x.Norm1B, $"nomic/{l}/n1.b")).ToArray(),
                 N2W = layers.Select((x, l) => Up(x.Norm2W, $"nomic/{l}/n2.w")).ToArray(),
@@ -228,10 +264,15 @@ public sealed class NomicBertEncoder
         if (_gpu is { } g)
         {
             var outBuf = new float[t * h];
-            int rc = amql_nomic_forward(ids.ToArray(), t, h, NumHeads, HeadDim, IntermediateSize, NumLayers,
-                (float)_eps, _ropeTheta, VocabSize,
-                g.Words, g.TokenTypes, g.EmbLnW, g.EmbLnB,
-                g.Wqkv, g.Wo, g.N1W, g.N1B, g.Fc11, g.Fc12, g.Fc2, g.N2W, g.N2B, outBuf);
+            int rc = g.Fp16 || g.GraphId != 0
+                ? amql_nomic_forward_ex(ids.ToArray(), t, h, NumHeads, HeadDim, IntermediateSize, NumLayers,
+                    (float)_eps, _ropeTheta, VocabSize,
+                    g.Words, g.TokenTypes, g.EmbLnW, g.EmbLnB,
+                    g.Wqkv, g.Wo, g.N1W, g.N1B, g.Fc11, g.Fc12, g.Fc2, g.N2W, g.N2B, outBuf, g.Fp16 ? 1 : 0, g.GraphId)
+                : amql_nomic_forward(ids.ToArray(), t, h, NumHeads, HeadDim, IntermediateSize, NumLayers,
+                    (float)_eps, _ropeTheta, VocabSize,
+                    g.Words, g.TokenTypes, g.EmbLnW, g.EmbLnB,
+                    g.Wqkv, g.Wo, g.N1W, g.N1B, g.Fc11, g.Fc12, g.Fc2, g.N2W, g.N2B, outBuf);
             if (rc == 0)
             {
                 return new Tensor2D(outBuf, t, h);

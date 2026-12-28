@@ -3153,14 +3153,85 @@ AMQL_EXPORT int amql_cuda_nvfp4_bench(const void* w, int m, int k, int n, float 
 // The whole encoder forward runs on the device: the activation never returns
 // to the host between projections, so there is no per-GEMM launch/copy-back
 // ping-pong (which made the hybrid CPU/GPU path slower than CPU for short
-// inputs). Weights are F32 device pointers uploaded once by the caller; the
-// projections use cuBLAS Sgemm and the elementwise/attention stages are small
-// custom kernels. One host round-trip per request: ids in, pooled embedding out.
+// inputs). Projections optionally use half weights and inputs with FP32
+// accumulation. Attention, norms and residuals stay in float. One host
+// round-trip per request: ids in, final hidden states out.
+
+// Same capture guard as the decode engine (amql_engine.h).
+void amql_capture_enter();
+void amql_capture_leave();
 
 namespace nomic {
+#ifndef AMQL_HIP
+// The caller serialises forwards on the shared serving stream. Capture only
+// recurring shapes. Copies stay outside the graph so host buffers may change.
+struct Shape {
+    int tokens = 0, uses = 0;
+    cudaGraphExec_t exec = nullptr;
+    uint64_t last = 0;
+};
+static Shape shapes[16];
+static long long owner = 0;
+
+static void invalidate()
+{
+    for (auto& shape : shapes)
+    {
+        if (shape.exec) cudaGraphExecDestroy(shape.exec);
+        shape = {};
+    }
+}
+
+template<class Run>
+static int replay(long long model, int t, cudaStream_t stream, Run run)
+{
+    if (owner != model)
+    {
+        invalidate();
+        owner = model;
+    }
+    // Retain hot exact lengths without padding the bidirectional attention.
+    static uint64_t clock = 0;
+    Shape* slot = shapes;
+    for (auto& candidate : shapes)
+    {
+        if (candidate.tokens == t) { slot = &candidate; break; }
+        if (candidate.last < slot->last) slot = &candidate;
+    }
+    auto& entry = *slot;
+    if (entry.tokens != t)
+    {
+        if (entry.exec) cudaGraphExecDestroy(entry.exec);
+        entry = {t, 0, nullptr};
+    }
+    entry.last = ++clock;
+    if (!entry.exec && entry.uses < 3 && ++entry.uses == 3)
+    {
+        cudaGraph_t graph = nullptr;
+        amql_capture_enter();
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess)
+        {
+            int rc = run();
+            auto status = cudaStreamEndCapture(stream, &graph);
+            if (!rc && status == cudaSuccess && cudaGraphInstantiate(&entry.exec, graph, 0) != cudaSuccess)
+                entry.exec = nullptr;
+        }
+        amql_capture_leave();
+        if (graph) cudaGraphDestroy(graph);
+        if (!entry.exec) cudaGetLastError(); // capture unavailable, continue eagerly
+    }
+    if (!entry.exec) return run();
+    if (cudaGraphLaunch(entry.exec, stream) == cudaSuccess) return 0;
+    cudaGraphExecDestroy(entry.exec);
+    entry.exec = nullptr;
+    cudaGetLastError();
+    return run();
+}
+#endif
 
 struct Buffers
 {
+    void* input = nullptr; size_t inputBytes = 0; // half projection input
     void* ids = nullptr; size_t idsBytes = 0;       // int[t]
     void* x = nullptr; size_t xBytes = 0;           // f32[t, hidden]
     void* qkv = nullptr; size_t qkvBytes = 0;       // f32[t, 3*hidden]
@@ -3417,7 +3488,16 @@ static int sgemm_tb(const float* x, const float* w, float* c, int m, int k, int 
 
 } // namespace nomic
 
-AMQL_EXPORT int amql_nomic_forward(
+AMQL_EXPORT int amql_nomic_fast_available()
+{
+#ifdef AMQL_HIP
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+AMQL_EXPORT int amql_nomic_forward_ex(
     const int* ids, int t,
     int hidden, int heads, int headDim, int inter, int layers, float eps, float ropeTheta, int vocab,
     const float* words, const float* tokenTypes, const float* embLnW, const float* embLnB,
@@ -3425,7 +3505,7 @@ AMQL_EXPORT int amql_nomic_forward(
     const float* const* n1w, const float* const* n1b,
     const float* const* fc11, const float* const* fc12, const float* const* fc2,
     const float* const* n2w, const float* const* n2b,
-    float* out)
+    float* out, int fp16, long long model)
 {
     AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
@@ -3433,15 +3513,21 @@ AMQL_EXPORT int amql_nomic_forward(
     cudaStream_t stream = gCtx.stream;
     using namespace nomic;
     auto reserve = [](void** slot, size_t* bytes, size_t want) -> int {
+#ifndef AMQL_HIP
+        if (*bytes < want) invalidate(); // captured pointers must not outlive scratch
+#endif
         return scratch_reserve(slot, bytes, want);
     };
-    if (reserve(&gBuf.ids, &gBuf.idsBytes, (size_t)t * sizeof(int)) ||
-        reserve(&gBuf.x, &gBuf.xBytes, (size_t)t * hidden * 4) ||
-        reserve(&gBuf.qkv, &gBuf.qkvBytes, (size_t)t * 3 * hidden * 4) ||
-        reserve(&gBuf.attn, &gBuf.attnBytes, (size_t)t * hidden * 4) ||
-        reserve(&gBuf.up, &gBuf.upBytes, (size_t)t * inter * 4) ||
-        reserve(&gBuf.gate, &gBuf.gateBytes, (size_t)t * inter * 4) ||
-        reserve(&gBuf.resid, &gBuf.residBytes, (size_t)t * hidden * 4))
+    // Grow in chunks so a slightly longer request leaves hot graphs intact.
+    size_t rows = model ? ((size_t)t + 255) / 256 * 256 : t;
+    if ((fp16 && reserve(&gBuf.input, &gBuf.inputBytes, rows * std::max(hidden, inter) * 2)) ||
+        reserve(&gBuf.ids, &gBuf.idsBytes, rows * sizeof(int)) ||
+        reserve(&gBuf.x, &gBuf.xBytes, rows * hidden * 4) ||
+        reserve(&gBuf.qkv, &gBuf.qkvBytes, rows * 3 * hidden * 4) ||
+        reserve(&gBuf.attn, &gBuf.attnBytes, rows * hidden * 4) ||
+        reserve(&gBuf.up, &gBuf.upBytes, rows * inter * 4) ||
+        reserve(&gBuf.gate, &gBuf.gateBytes, rows * inter * 4) ||
+        reserve(&gBuf.resid, &gBuf.residBytes, rows * hidden * 4))
     {
         return -3;
     }
@@ -3455,34 +3541,53 @@ AMQL_EXPORT int amql_nomic_forward(
     float* resid = (float*)gBuf.resid;
     int threads = 256;
     long totalXH = (long)t * hidden;
-    // embed + token_type, then emb LayerNorm
-    nomic::embed_add<<<(int)((totalXH + threads - 1) / threads), threads, 0, stream>>>(
-        (const int*)gBuf.ids, words, tokenTypes, x, t, hidden, vocab);
-    nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, nullptr, embLnW, embLnB, hidden, eps, 0);
-    float scale = 1.f / sqrtf((float)headDim);
-    for (int l = 0; l < layers; l++)
-    {
-        if (sgemm_tb(x, wqkv[l], qkv, t, hidden, 3 * hidden)) return -5;
-        long ropeTotal = (long)t * heads * (headDim / 2);
-        nomic::rope<<<(int)((ropeTotal + threads - 1) / threads), threads, 0, stream>>>(
-            qkv, t, hidden, heads, headDim, ropeTheta);
-        dim3 grid(heads, t);
-        size_t shmem = (size_t)t * sizeof(float);
+    auto run = [&]() -> int {
+        auto project = [&](const float* a, const float* w, float* c, int m, int k, int n, bool reuse = false) {
+            if (!fp16) return sgemm_tb(a, w, c, m, k, n);
+            auto input = (__half*)gBuf.input;
+            if (!reuse)
+                cast_f32_to_f16<<<(m*k + 255)/256, 256, 0, stream>>>(a, input, m*k);
+            float alpha = 1.f, beta = 0.f;
+            return cublasGemmEx(gCtx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k,
+                &alpha, w, CUDA_R_16F, k, input, CUDA_R_16F, k, &beta, c, CUDA_R_32F, n,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS ? 0 : -1;
+        };
+        // embed + token_type, then emb LayerNorm
+        nomic::embed_add<<<(int)((totalXH + threads - 1) / threads), threads, 0, stream>>>(
+            (const int*)gBuf.ids, words, tokenTypes, x, t, hidden, vocab);
+        nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, nullptr, embLnW, embLnB, hidden, eps, 0);
+        float scale = 1.f / sqrtf((float)headDim);
+        for (int l = 0; l < layers; l++)
+        {
+            if (project(x, wqkv[l], qkv, t, hidden, 3 * hidden)) return -5;
+            long ropeTotal = (long)t * heads * (headDim / 2);
+            nomic::rope<<<(int)((ropeTotal + threads - 1) / threads), threads, 0, stream>>>(
+                qkv, t, hidden, heads, headDim, ropeTheta);
+            dim3 grid(heads, t);
+            size_t shmem = (size_t)t * sizeof(float);
+    #ifndef AMQL_HIP
+            if (headDim == 64 && t >= 16)
+                nomic::attention64<<<grid, 256, shmem, stream>>>(qkv, attn, t, hidden, scale);
+            else
+    #endif
+                nomic::attention<<<grid, headDim, shmem, stream>>>(qkv, attn, t, hidden, heads, headDim, scale);
+            if (project(attn, wo[l], resid, t, hidden, hidden)) return -6;
+            nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, resid, n1w[l], n1b[l], hidden, eps, 1);
+            if (project(x, fc11[l], up, t, hidden, inter)) return -7;
+            if (project(x, fc12[l], gate, t, hidden, inter, true)) return -8;
+            long totalUI = (long)t * inter;
+            nomic::swiglu<<<(int)((totalUI + threads - 1) / threads), threads, 0, stream>>>(up, gate, totalUI);
+            if (project(up, fc2[l], resid, t, inter, hidden)) return -9;
+            nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, resid, n2w[l], n2b[l], hidden, eps, 1);
+        }
+        return 0;
+    };
 #ifndef AMQL_HIP
-        if (headDim == 64 && t >= 16)
-            nomic::attention64<<<grid, 256, shmem, stream>>>(qkv, attn, t, hidden, scale);
-        else
+    int rc = model ? replay(model, t, stream, run) : run();
+#else
+    int rc = run();
 #endif
-            nomic::attention<<<grid, headDim, shmem, stream>>>(qkv, attn, t, hidden, heads, headDim, scale);
-        if (sgemm_tb(attn, wo[l], resid, t, hidden, hidden)) return -6;
-        nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, resid, n1w[l], n1b[l], hidden, eps, 1);
-        if (sgemm_tb(x, fc11[l], up, t, hidden, inter)) return -7;
-        if (sgemm_tb(x, fc12[l], gate, t, hidden, inter)) return -8;
-        long totalUI = (long)t * inter;
-        nomic::swiglu<<<(int)((totalUI + threads - 1) / threads), threads, 0, stream>>>(up, gate, totalUI);
-        if (sgemm_tb(up, fc2[l], resid, t, inter, hidden)) return -9;
-        nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, resid, n2w[l], n2b[l], hidden, eps, 1);
-    }
+    if (rc) return rc;
     // Return the final hidden states (t × hidden); the caller pools (mean/last/cls
     // + L2) so the pooling rule stays with the embedding container. One device→host
     // copy at the end, not per projection.
@@ -3490,6 +3595,21 @@ AMQL_EXPORT int amql_nomic_forward(
         return -10;
     if (cudaStreamSynchronize(stream) != cudaSuccess) return -11;
     return 0;
+}
+
+// Keep the original ABI for clients with float weights.
+AMQL_EXPORT int amql_nomic_forward(
+    const int* ids, int t,
+    int hidden, int heads, int headDim, int inter, int layers, float eps, float ropeTheta, int vocab,
+    const float* words, const float* tokenTypes, const float* embLnW, const float* embLnB,
+    const float* const* wqkv, const float* const* wo,
+    const float* const* n1w, const float* const* n1b,
+    const float* const* fc11, const float* const* fc12, const float* const* fc2,
+    const float* const* n2w, const float* const* n2b,
+    float* out)
+{
+    return amql_nomic_forward_ex(ids, t, hidden, heads, headDim, inter, layers, eps, ropeTheta,
+        vocab, words, tokenTypes, embLnW, embLnB, wqkv, wo, n1w, n1b, fc11, fc12, fc2, n2w, n2b, out, 0, 0);
 }
 
 #include "amql_image.cuh"

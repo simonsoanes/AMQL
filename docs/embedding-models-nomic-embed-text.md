@@ -448,12 +448,38 @@ WordPiece tokenisation, word and token-type embeddings, an embedding LayerNorm, 
 layer RoPE bidirectional attention, residual and LayerNorm, SwiGLU, residual and LayerNorm.
 The hidden states are mean-pooled and L2-normalised and returned from `POST /v1/embeddings`.
 
-With the CUDA backend, the whole stack runs as one fused device forward
-(`amql_nomic_forward`): the weights are uploaded once as F32, and the activation stays on
-the GPU across every projection, with one round trip a request (ids in, hidden states out).
-Without a GPU, or if the call fails, the managed path runs; its GEMMs use the persistent
-kernel pool, so the first request after an idle spell does not wait for the .NET thread
-pool to grow.
+With CUDA, the encoder uploads its weights once and keeps activations on the GPU
+across every projection. Each request sends token IDs and receives hidden states.
+`amql_nomic_forward_ex` uses FP16 projection weights and inputs with FP32 accumulation.
+Embeddings, attention, residuals and normalisation stay in FP32. The container on
+disk is unchanged. Older native libraries use the original FP32 entry point.
+If the GPU forward fails, the encoder logs a warning and runs the managed path.
+
+The third request of a given token length captures a CUDA Graph. The cache holds
+up to 16 exact lengths and drops graphs when scratch buffers grow or the encoder
+changes. Capture failure falls back to ordinary kernel launches. Set
+`AMQL_NOMIC_FP16=0` or `AMQL_NOMIC_GRAPHS=0` before loading to disable either
+optimisation independently. Set both to zero for the original FP32 path.
+
+Warm RTX 5090 medians in milliseconds over 60 requests per length after eight
+warmups, including mean pooling and L2 normalisation. Inputs were pretokenised.
+These timings exclude HTTP, queueing, tokenisation and graph capture.
+
+| Tokens | FP32 | FP32 + graph | FP16 | FP16 + graph |
+|---:|---:|---:|---:|---:|
+| 32 | 3.78 | 1.25 | 2.66 | 0.67 |
+| 128 | 3.13 | 2.39 | 2.72 | 1.31 |
+| 256 | 4.68 | 4.36 | 2.88 | 2.11 |
+| 512 | 9.03 | 8.86 | 7.01 | 5.52 |
+| 1024 | 22.75 | 22.44 | 18.83 | 17.74 |
+
+Across 64 local examples the minimum cosine similarity to FP32 exceeded 0.999999.
+All 16 queries retained the same top match and top-three set in a small retrieval
+check. To run the GPU regression test, set `AMQL_TEST_NOMIC_MODEL` to the absolute
+container path and run `dotnet test tests/Amql.Tests --filter NomicGpuTests` with
+the rebuilt CUDA library.
+
+Earlier CPU and FP32 server measurements follow.
 
 | | Before | Now |
 |---|---|---|
