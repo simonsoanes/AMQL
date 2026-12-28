@@ -260,8 +260,36 @@ validity weight of 4.2, normalised by the weight that is left. AdamW, warm-up, c
 KV rounding as the engine stores it. Checkpoints at step boundaries with pause and resume.
 Held-out anchors are greedy replies to prompts that never enter the stream.
 
-Not in the first version: a soft target (KL to the model's top-k distribution). It is the
-next thing to try if held-out loss stalls with data still streaming.
+The default is still that loss. Other row weights and row losses from the papers exist as
+options. They are mechanics for later: none has been measured on a run. The code is in
+`src/Amql.Train/Block/BlockLoss.cs`, and `BlockLossTests` holds the formulas and central
+differences for each.
+
+**Row weights (`--weighting`).** `decay` is the default above. `dpace` is D-PACE
+(arXiv 2605.18810), with α set by `--dpace-alpha`, 0.5 by default:
+
+- q̃_j = (1 − α)·q_j + α, where q_j is the drafter's chance of the model's token at row j
+  (exp(−ℓ_j) for cross-entropy). Under a soft loss, q_j is 1 − TV(p, q) at that row, which is
+  D-PAL's acceptance (arXiv 2610.28355).
+- w_j = Σ_{m≥j} Π_{i≤m} q̃_i, held constant (no gradient through w). Rows past the valid
+  ones count as q̃ = 1 in the products and add nothing to the sums.
+- The loss is the weighted mean Σwℓ / Σw.
+- `dpace-cumulative` keeps only Π_{i≤j} q̃_i and `dpace-continuation` keeps only the suffix
+  sum divided by it. These are the paper's two ablations.
+
+**Row losses (`--token-loss`).** `ce` is the default above. The others compare the drafter's
+distribution q with the model's full distribution p at the same position:
+
+- `kl`: KL(p ‖ q).
+- `tv`: TV(p, q).
+- `lk`: LK (arXiv 2602.23881), L = λ·KL + (1 − λ)·TV, with λ = exp(−η·α), α = 1 − TV
+  held constant, and η set by `--lk-eta`, 3 by default.
+- `lk-alpha`: −log α.
+- `renyi`: −2·log Σ√(pq), D-PAL's default.
+
+The soft losses need the model's hidden rows. A run that uses one keeps them on each
+sequence in BF16: one row of the hidden size per token, counted in the stream's bytes. The
+loss rebuilds p from those rows through the model's head.
 
 ### 4.5 Sharing the device
 
@@ -270,19 +298,57 @@ request is in flight and resume at once, as hot LoRA training does. If the model
 change during a run (a LoRA applied or removed, the container updated) the run ends, as hot
 training does.
 
+### 4.6 Path selector (DFlash 2's pair-score lattice)
+
+A drafter can carry DFlash 2's path selector. RadixArk's does; ours had none. It is made by
+`attach --block-plain --selector-rank R` or `attach --block-from-mtp --selector-rank R`. It
+trains beside the layers, not after them as section 5 first planned.
+
+**Score.** Row t has candidates b, the drafter's top k by its own logits. Each candidate's
+score is S_t(a, b) = U_t(b) + ⟨A(a) ⊙ H·h_t, B(b)⟩, where:
+
+- U is the drafter's logit;
+- h_t is the drafter's final-normed row;
+- H is `hidden_projection` [R, hidden];
+- A is `predecessor_codebook` [V, R] and B is `successor_codebook` [V, R];
+- a is the token before the row. That is the anchor's token for row 1. In training it is the
+  model's own choice (teacher forcing); in the engine's walk (`amqe_candidate_walk`) and in
+  the trainer's drafts it is the token the walk picked.
+
+**Fresh selector.** It starts as SpecForge makes one. A is normal with deviation 0.02, B is
+zero, and H is uniform in ±1/√hidden. B at zero makes the transition term zero, so a fresh
+selector drafts exactly the drafter's own top choices. The codebooks are stored in BF16,
+which the engine requires.
+
+**Loss.** For each valid row whose model choice is among the k candidates, the selector adds
+the cross-entropy over those candidates. Rows whose model choice is outside the top k add no
+loss. Each row counts with its weight, as above, times the selector's coefficient.
+
+**Coefficient and schedule.** The coefficient is `--selector-weight`, 1 by default. It is 0
+for the first `--selector-warmup` share of the run, then ramps linearly over
+`--selector-ramp`; both default to 0.0005. These are SpecForge's three settings. While the
+coefficient is 0, the selector's tensors are not updated.
+
+**Gradients.** Coupled by default, as in SpecForge: the selector's loss also reaches the
+drafter through h and through U. `--selector-stop-gradient` keeps it to the selector's own
+tensors.
+
+**Tests.** `BlockDrafterTrainerTests` checks the loss and the walk against a double-precision
+reference, central differences for every tensor (coupled and stopped), and CUDA against the
+CPU. `BlockSelectorEngineTests` writes codebooks back into a small container. The engine's
+walk then drafts the same tokens as the trainer's: 63 of 63, with 49 of them moved off the
+drafter's top token by the selector.
+
+**Not measured.** No run has trained a selector on the 35B. Whether it pays here is unknown.
+RadixArk's codebooks add 2·V·256 parameters. That is why its checkpoint has 395M parameters
+to our 267M.
+
 ## 5. Selector (pair table)
 
-RadixArk's drafter picks a path through each row's top-k with a low-rank pair table; ours
-has none because the trainer refuses rank > 0. After the layers are trained and frozen:
-
-- `successor_codebook` starts at zero, so the selector starts as no change.
-- With the true previous token (teacher forcing), a candidate's score is its logit plus
-  Σ_r pred[prev][r] · h[r] · succ[cand][r]; the loss is cross-entropy over the row's top-k
-  where the target is among them. Only valid rows (4.2) count.
-- It trains the two codebooks and the hidden projection only, on cached top-k logits and
-  rows, so it is cheap.
-
-This stage is kept only if it raises drafts kept a block on the held-out set.
+This is now built into the trainer: see 4.6. The first plan here trained the selector after
+the layers were frozen, on cached top-k logits. There is no option for that order: the
+trainer updates the layers and the selector together, as SpecForge does. As before, a selector is kept only if it raises drafts
+kept a block on the held-out set.
 
 ## 6. Measure and promote
 
@@ -358,10 +424,12 @@ aya (refusals and other languages); `--skip-source` replaces that list.
 | 6 | Selector (5) | drafts kept a block with and without |
 | 7 | Peers (6) | after Simon has seen 5 |
 
-Step 3 is the decisive one: if kept drafts a block do not climb well past 1.33 as tokens
-grow, the limit is not data and the design needs another look before the server work.
-The figure to reach on Qwen4 is RadixArk's 4.2 tokens a step and 423 tok/s on the code
-prompt (5090).
+Step 3 is the decisive one. The bar is the reference drafter on the same held-out set,
+through the engine (`drafter score`). As first written it was "well past 1.33 drafts kept",
+a figure from other prompts, with RadixArk's 4.2 tokens a step on one code prompt as the
+target. Neither was measured on equal terms; the measurement below corrects that. If a
+trained drafter keeps less than 0.8 of the reference's drafts a block, the limit is not
+data alone and the design needs another look before the server work.
 
 ### Step 3 measured (2026-12-28)
 
@@ -409,33 +477,80 @@ Held-out scores (32 greedy replies, 48 anchors each):
 | 4M | 4.48 | 1.08 | 51 27 15 8 4 2 1 |
 | 5M | 4.30 | 1.24 | 56 31 19 10 5 3 1 |
 
-**What it says.**
+**What it says on its own.** Kept drafts rise by about 0.2 for each doubling of tokens, from 1M
+to 5M, with no sign of levelling off, although the learning rate had decayed to its floor by
+the end. So more data does help: the first attempt's limit (277K tokens, memorised) was real.
+Section 8 compared this result against RadixArk's 3.2 drafts kept on the code prompt, and
+against a 1.33 measured on other prompts. Neither is a fair comparison. Its author, reviewing
+the run, pointed out that RadixArk keeps only about 55% of first drafts on prose. So the
+references were measured on the same held-out set before anything was redesigned.
 
-- Kept drafts rise by about 0.2 for each doubling of tokens, from 1M to 5M, with no sign of
-  levelling off, although the learning rate had decayed to its floor by the end. So more data
-  does help: the first attempt's limit (277K tokens, memorised) was real.
-- By the measure section 8 sets, the step is not passed. At 5M tokens the drafter keeps 1.24
-  drafts a block, which is not well past the first attempt's 1.33. That 1.33 was measured on
-  other prompts, so the two figures are close, not exactly comparable. RadixArk's 4.2 tokens
-  a step is 3.2 drafts kept. Carrying the rate on (an extrapolation, not a measurement), that
-  would take about eight more doublings, over a billion tokens, which this way of making
-  data cannot reach on one device. The design needs another look before the server work.
-- Training loss in the log (weighted, a mix of text and greedy) ended at 2.3–3.3 against
-  4.30 held out. No sequence is drawn more than a few times, so this is unlikely to be
-  memorisation. More likely the agreement weights leave the easier rows of dataset text.
-  That is a guess: held-out loss on dataset text was not measured.
-- Things to look at, none tried:
-  - The drafter's size: 3 gated layers with MLP 4,608, against RadixArk's 5 layers with a
-    dense MLP of 6,144 and heads of 128 (3.3).
-  - The soft target of 4.4, which is the next thing to try if held-out loss stalls.
-  - A larger share of greedy replies.
-  - A higher learning rate, or a schedule that does not decay over the budget.
+**The references on the same held-out set** (2026-12-28). `amql-cli drafter score` scores any
+attached drafter through the engine's own `Draft`, so a pair table takes part. It uses the same
+32 prompts and the same anchors (the greedy replies decide them). `drafter train --score`
+also compares the engine's drafts with the trainer's (section 6's check).
 
-**Not measured.** Engine speed with this drafter (it was not attached, so there is no tok/s
-and no engine-against-trainer check). The first attempt's drafter and RadixArk's on this
-held-out set. Run-to-run noise (one seed). The 32 prompts give 1,536 anchors, so a step of
-0.02–0.03 in kept drafts is within noise. `BlockTapSource` and `BlockDrafterRun` have no
-unit tests; only this run exercises them. The trainer's state is kept in
+| Drafter | Drafts kept a block | Rows 1…7 kept (%) | Each row given the one before (%) |
+|---|---|---|---|
+| r1 (5M tokens), engine | 1.25 | 55 32 19 10 5 2 1 | 55 57 61 53 47 50 50 |
+| r1, trainer | 1.24 | 56 31 19 10 5 3 1 | |
+| RadixArk's, engine | 3.22 | 77 60 49 41 36 31 28 | 77 77 82 84 87 87 90 |
+| First attempt's converted drafter | — | | |
+
+- r1 keeps **0.39** of what RadixArk keeps on equal terms, so the gap is real. The doubt was
+  reasonable, but RadixArk does not keep little more than 1.24 on this chat, maths and prose
+  set: it keeps 3.22.
+- The difference is in the later rows. r1 is right about 55% of the time at every row, whatever
+  came before. RadixArk is right 77% of the time on the first row, and more often the further a
+  block has held (90% at row 7). Its later rows follow from its earlier ones; r1's do not.
+- Engine against trainer for r1: 9,427 of 10,752 drafts (87.7%) and 677 of 1,536 whole blocks
+  are the same, and the kept rates agree (1.25 against 1.24). The first attempt's check had 83 of
+  84 the same, over far fewer anchors. r1 was written in BF16, so 4-bit projections are not
+  the cause. The cause was not looked for.
+- The first attempt's converted drafter could not be scored: `D:/Temp/block-data` no longer
+  exists.
+- RadixArk's greedy replies came to 21,156 tokens against r1's 21,561. The engine was laid out
+  differently (r1 was scored with the trainer's memory reserve, so more experts sat in host
+  memory), and a few replies came out differently. Most anchors are the same; not all.
+
+**Speed on the 5090** (`bench --draft 7 --steps 256`, 22 GB cap; every run matched plain decode
+token for token). Plain decode here is about 150 tok/s against 240 in block-drafter.md. The
+cap moved the n-gram table into host memory, so these speeds compare the three drafters with
+each other only, not with that document's figures.
+
+| Prompt | Plain | r1, best fixed | r1, server pacing | RadixArk, best fixed | RadixArk, server pacing |
+|---|---|---|---|---|---|
+| Python date parser (code) | 149.6 | 161.5 (2 drafts, 2.01 a step) | 168.8 (1.92) | 235.1 (3 drafts, 3.37) | 243.5 (4.76) |
+| Lighthouse story (prose) | 150.0 | 134.8 (1 draft, 1.34) | 141.4 (1.31) | 158.2 (1 draft, 1.55) | 161.2 (1.71) |
+
+The prose figures confirm the review's: RadixArk keeps 55–58% of first drafts on the story and
+makes 1.55–1.90 tokens a step. On code r1 pays a little (+13% with pacing). On prose it costs
+6%, which the gate would reject.
+
+**The decision rule.** The review set it: if r1 kept at least 0.8 of RadixArk's drafts a block
+on the held-out set, the method would stand and steps 4–6 would follow; otherwise, two 1M-token
+runs on r1's stream and seed, then stop. At 0.39 it is the second. Section 8's bar is
+corrected below either way: the reference drafter on the same held-out set.
+
+**What the reference was trained with.** RadixArk's model card for the Qwen4 drafter gives
+no training recipe. The nearest public one is SpecForge's DFlash 2 example for
+Qwen3.6-27B:
+
+- 512 anchors a step, up to 100K steps with 4 steps of accumulation (both caps);
+- learning rate 6e-4 with 4% warm-up;
+- ShareGPT-style "perfectblend" conversations up to 8,192 tokens;
+- the target's activations captured online, as here.
+
+If RadixArk used something like it, their drafter saw two to three orders of magnitude more
+anchors than r1's 5M tokens. That is a guess from a different model's recipe, not a
+measurement. It is the plainest explanation for the 0.39, and nothing here rules it out.
+
+**The two 1M-token runs** (own-shape `plain` start; MTP start at a constant learning rate) are running; their results follow here.
+
+**Not measured.** Run-to-run noise (one seed each). The 1,536 anchors put a step of 0.02–0.03
+in kept drafts within noise. `BlockTapSource`, `BlockDrafterRun`, `drafter score` and
+`attach --block-plain` have no unit tests; only these runs exercise them. The cause of the
+12% engine-against-trainer difference. r1's state is kept in
 `D:\Temp\drafter-gen\runs\r1\state` (2.3 GB).
 
 ## 9. Open decisions for Simon
