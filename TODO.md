@@ -125,6 +125,17 @@ docs before clearing `obj/`).
 
 ## Serving
 
+- [ ] **Drafter promotion in one device turn (in-place swap).** Today a drafter promotion
+  (`POST /amql/drafter-runs/{name}/promote`) makes a new store version and reloads the model.
+  The reload is an outage, and kept conversations are not carried over. Wanted: the swap in one
+  device turn, as in docs/block-drafter-generation.md section 6 (design in section 7.2).
+  Not started (2026-12-28), because it is GPU-only code and needs the GPU to test. Done means:
+  - the candidate is copied into the engine's existing block-drafter buffers in one turn;
+  - every sequence's drafter ring is dropped;
+  - four CUDA tests pass: drafts verified as ever after a swap, replies identical to plain
+    decode, a swap during a running reply, and rollback restoring the earlier tensors exactly;
+  - promotion and rollback take this path instead of `reloadOnly`.
+
 - [ ] **Decision models: faster passes on a DGX Spark.** A profile ([docs](docs/decision-models-tev1.md#on-a-dgx-spark))
   leaves 112 ms for 731 tokens: 70 in BF16 products and 28 in the Gated DeltaNet kernels, which are bound by memory
   like the feed-forward layers were. To do: cut those kernels' f32 traffic (Qwen4 runs them too, so measure both), and

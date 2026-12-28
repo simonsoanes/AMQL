@@ -412,6 +412,144 @@ random (`RecordSampler`), because datasets are often stored sorted by origin. Wi
 maths replies), leaving out records whose `source` names wildjailbreak, wildguard, coconot or
 aya (refusals and other languages); `--skip-source` replaces that list.
 
+### 7.1 Built (2026-12-28)
+
+Built out of order, ahead of steps 4–6, because Simon asked for drafter generation to be a
+pipeline stage before the next DGX release. It is the surface only. It changes nothing about
+what is known of training quality (step 3) or the 87.6% agreement.
+
+**Routes** (`src/Amql.Server/DrafterRunRoutes.cs`, request in `DrafterRequest.cs`). Each has
+an MCP catalogue line.
+
+```
+GET    /amql/drafter-runs
+POST   /amql/drafter-runs/{name}            the request below; 201
+GET    /amql/drafter-runs/{name}            status
+GET    /amql/drafter-runs/{name}/log | output
+POST   /amql/drafter-runs/{name}/pause | resume | stop
+POST   /amql/drafter-runs/{name}/measure    the gate of section 6; 202
+POST   /amql/drafter-runs/{name}/promote    refused unless the last measure passed (no "force")
+DELETE /amql/drafter-runs/{name}
+POST   /amql/models/{id}/drafter/rollback
+```
+
+**The request.**
+- Fields, in snake case; an unknown field is refused:
+  - `model`;
+  - `data`, Hub datasets or files under the training folder, with the Tulu default above, and `skip_sources`;
+  - `held_out`;
+  - `start` (`mtp`, `plain` or `current`), `layers`, `window`, `selector_rank`;
+  - `tokens`, `anchor_share`, `greedy_share`;
+  - the rate and schedule;
+  - `weighting` and `token_loss` (section 4.4);
+  - the trainer's memory share;
+  - `resume_after_restart` (false by default).
+- There is no promote setting. A run never promotes itself: only a `promote` call does, or a pipeline step whose result is `promote` (off by default), after a passing measure.
+- An `hfToken` is held in memory for the run only. It is never written.
+
+**A run.**
+- It reads the served engine as a guest: hot-training turns that wait for requests, as training does.
+- Each trainer step and each greedy reply's 16 decode steps is a turn of its own.
+- It writes only to its folder under `<train-runs>/.drafter-runs/{name}`:
+  - `container/`, a copy of the served container with its segments hard-linked and the rest copied, where the start is made;
+  - `state/`, the trainer state and `progress.json`;
+  - `evals.jsonl`, `status.json`, `log.txt` and the `end.json` / `measure.json` / `promotion.json` records.
+- Nothing the model serves changes while it trains.
+- Pause saves at a step boundary. Stop saves nothing more. Resume goes on from the last save.
+- After a restart, a run reads as `interrupted`. It resumes by itself only if its request said so.
+
+**Status** has:
+- the state;
+- tokens seen of the budget, and anchors trained;
+- the held-out curve, with drafts kept a block, per row and given the row before;
+- the trainer's anchors a second and the data-making tokens a second, each over its own time;
+- the trainer's memory;
+- the measure and the promotion;
+- a `note` with the agreement figure below.
+
+**Measure.**
+- It runs `amql-cli drafter measure` as a child process with a device-memory cap. The child:
+  1. writes the trainer state into the run's container;
+  2. loads it;
+  3. measures engine-against-trainer agreement on the held-out prompts;
+  4. benches a fixed set of generic prompts, greedy: plain decode, then the candidate, then the served container's drafter if it has one. Every reply must equal plain decode;
+  5. judges the section 6 bars (`BlockDrafterGate`).
+- Each figure is recorded with its bar and pass or fail.
+
+**Promote.**
+- It is refused if the served container changed since the run started, if the run trained after its measure, or if the model is served from a 4-bit copy rather than its store container.
+- Otherwise it adds a version to the model store through the store's update path. The run's container is hard-linked in, and the model is reloaded.
+  - It is always a reload (`reloadOnly`), never the store's in-place weight swap. That swap would otherwise be tried when only segments differ (`start: current`), and it has never been run on drafter tensors.
+  - While the model reloads, its requests wait.
+  - If the reload fails, the store puts the version before back and reloads the model from it. The promote then answers 422 `promotion_rolled_back`, and the run records `promoted: false, rolled_back: true`.
+  - The version before is kept for 30 days.
+- `rollback` reverts to that version, also by a reload.
+- The reply says that the model reloaded, how long requests waited (`outage_ms`), and that only this node changed. Peers are not offered anything.
+- **Kept conversations are not carried over.** The reload unloads the model. A kept state is saved to disk only where the model has a disk tier (`--kv-disk`, or `--kv-restart`; the DGX nodes have no disk tier). Even then, a saved state is keyed by a fingerprint of the container folder's files (`KvPageStore.Fingerprint`), and the new version's `index.json` differs. So each conversation's next turn reads its prompt again.
+  - After a rollback, the files are version 1's again. States saved from version 1 could then match, but that has not been tried.
+
+**Pipeline.**
+- A pipeline step `kind: "drafter"` (`PipelineRoutes.cs`) starts a run with its request, follows it, measures, and promotes only when its `result` is `promote` and the gate passed.
+- The step's own request is always sent with `promote: "never"`.
+- A gate refusal ends the step as done, naming the failing figures; the pipeline goes on.
+- Studio has the stage and a Drafter page, in WPF and on the web; see `docs/amql-studio.md`.
+
+**Where this differs from section 6.**
+- *Promotion is a reload, not a hot swap* (the swap is 7.2, next). The engine's `BlockDrafterDevice` is fixed when the engine is built, and woven into its CUDA graphs, scratch buffers and layer taps. Swapping it in one device turn is new GPU code that has never run. A store version and a reload reuse a path that is tested and has rollback built in. The cost is the outage of a model reload.
+- *Measure loads a second copy of the model* in a child process. It does not wait for requests, and it is refused when the device lacks room for it. On a node where the served model fills the device it cannot run; that node needs a measure inside the served process, which is not built.
+- *The bench is not run on the served engine.* LoRAs the served model applies are not in the child.
+
+**Known, and stated in Studio.** The engine and the trainer agreed on 87.6% of drafts at
+the last check (10,003 of 11,424), below the 97% bar, and the cause is not found. So today
+every measure fails its agreement figure and promotion is refused. The gate is not loosened
+for it.
+
+**Tested on the CPU.**
+- `DrafterRunRoutesTests`:
+  - the request's checks;
+  - a run through a CPU device that trains the tiny drafter: pause at a step boundary with the state written, resume, finish, the status figures, list, delete;
+  - stop, then resume;
+  - the served-engine device refusing a model served on the CPU;
+  - a failing measure refusing promotion with `gate_not_passed`;
+  - a passing measure promoting a new store version that is served at once, the version before untouched, and rollback to it.
+  - a promotion whose reload fails (a segment missing from the candidate): 422, the version before serving again, its files unchanged, nothing to roll back;
+  - the promote reply's reload and kept-conversation text, and the two versions' fingerprints differing;
+  - a whole run to a passing measure with no promote call, leaving the served container's files (its drafter's included), the host and its weights version as they were.
+- `LinkedCopyTests`: attaching to the copy leaves the original's bytes as they were.
+- `BlockDrafterRunTests`: pause, stop and resume of the run itself; the producer running out of data; the conditional rates; the gate's bars, with today's figure failing.
+- `ServerPipelineTests`: the drafter step promoting, measuring only, the gate refusing, failing, pausing, a refused promotion, stopping, and parsing.
+
+**Not run** (they need the GPU, which was not used for this work):
+- `ServedDrafterDevice` on a CUDA engine: the guest turns while requests are served, the trainer's memory cap, the start made in the copy;
+- `drafter measure` on any model;
+- the greedy replies split into turns in `BlockTapSource`;
+- a promotion's reload of a model with a block drafter on CUDA;
+- the hard links on the DGX nodes' filesystem.
+
+The training folder and the model store must be on one filesystem, or the run refuses to
+start (`link_refused`).
+
+### 7.2 Next: the swap in one device turn (not built)
+
+Section 6 asks for the swap in one device turn. It was left out of 7.1 because it is
+GPU-only code on the serving path, and it could not be tested while the GPU was in use
+(TODO.md, "Serving"). What was found:
+
+- **Where the drafter lives.** `GpuEngine._block` (`BlockDrafterDevice`) is readonly, set when the engine is built, and only the CUDA engine has one. Its buffers are written into the decode graphs, its scratch and the layer taps.
+- **The plan.** Leave the object and its pointers as they are, and put the candidate's bytes into its buffers.
+  - The candidate needs the same structure: layers, widths, taps, block, window, selector rank and weight formats.
+  - Build the candidate's matrices into a shadow (as `PreparePatch` builds the scopes it replays), check that each one has the size and form of the one it replaces, then copy device to device in one turn.
+- **Why the existing patch cannot be reused as it is.** `PreparePatch` / `ApplyPatch` replay only matrix leaves (`Matrix`, `Concat`, `Stack`). They decline a tensor read outside a leaf, and a trained drafter changes several of those: its RMS norms (`Norm`), the conv bases (`Vector`), and the inverse frequencies only if the policy's rope changes. So the swap needs these as leaves too, or a copy of its own for the drafter's few vectors.
+- **Rings.** Each sequence's drafter caches (`BlockK/V`, from `BlockBase`) were made by the old K/V projections. They must be dropped in the same turn, and the ring refilled from new taps before the sequence drafts again. Until then it decodes plainly.
+  - A stale ring would not change output, since every draft is verified, but it would lower speed and confuse the bench.
+  - `WeightsVersion` does not move, because the model's output is unchanged.
+- **Tests, all on CUDA:**
+  1. drafts after a swap are verified as before;
+  2. every reply equals plain decode token for token, before and after;
+  3. a swap during a running reply is safe;
+  4. a rollback swap restores the earlier tensors byte for byte, read back from the device.
+- Then promotion and rollback call it in place of `reloadOnly`, and keep the store version so that a restart serves the same drafter.
+
 ## 8. Order of work and what decides each step
 
 | # | Work | Decided by |
@@ -420,7 +558,7 @@ aya (refusals and other languages); `--skip-source` replaces that list.
 | 2 | Rectangular attention, validity weights, memory plan (4.3, 4.2 loss) | gradient tests; anchors a step on the 5090 |
 | 3 | Streamed taps and the three sources, CLI first (4.1, 4.2) | held-out drafts kept a block against tokens seen, to 5M tokens or more |
 | 4 | Derive candidates and the short tournament (3.2, 3.4) | which start wins, and by how much |
-| 5 | Server run, sharing, gate, promote, rollback, hot swap (4.5, 6, 7) | a run on a throwaway model on the 5090, requests served throughout |
+| 5 | Server run, sharing, gate, promote, rollback, hot swap (4.5, 6, 7) | a run on a throwaway model on the 5090, requests served throughout. Surface built 2026-12-28 (7.1) with promotion by reload, not hot swap; the GPU run not done |
 | 6 | Selector (5) | drafts kept a block with and without |
 | 7 | Peers (6) | after Simon has seen 5 |
 
