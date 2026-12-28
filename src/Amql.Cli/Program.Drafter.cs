@@ -21,11 +21,12 @@ internal static partial class Program
 {
     private static int Drafter(string[] args)
     {
-        string verb = Arg(args, 0) ?? throw new CliException("drafter requires a verb: train");
+        string verb = Arg(args, 0) ?? throw new CliException("drafter requires a verb: train, score");
         return verb switch
         {
             "train" => DrafterTrain(args[1..]),
-            _ => throw new CliException($"unknown drafter verb '{verb}': train"),
+            "score" => DrafterScore(args[1..]),
+            _ => throw new CliException($"unknown drafter verb '{verb}': train, score"),
         };
     }
 
@@ -36,8 +37,10 @@ internal static partial class Program
 
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--eval-every 250000] [--save-every 1000]
-    //   [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--eval-every 250000] [--save-every 1000] [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
+    //   [--write-only] (with --resume: the state's weights into the container, nothing else)
+    //   [--score] (the held-out set through the engine and the trainer, compared: the container must hold the trainer's weights)
     //   (the global --gpu-memory caps the process: the model, the trainer and the steps together)
     private static int DrafterTrain(string[] args)
     {
@@ -121,6 +124,16 @@ internal static partial class Program
             trainer.LoadState(Path.Combine(outDir, "state"));
             Log($"resumed:    step {trainer.Steps}");
         }
+        if (HasOption(args, "--write-only"))
+        {
+            // The trainer's weights (from --resume) into the container, and nothing else: for scoring them on the engine.
+            // The container is closed first: its open store holds the drafter's segment, which the write replaces.
+            store.Dispose();
+            container.Dispose();
+            var written = Attach.BlockDrafterWeights(dir, trainer.Weights(), null);
+            Log($"written:    step {trainer.Steps}: {string.Join("; ", written.Notes)}");
+            return 0;
+        }
         long trainerBytes = gpu.AllocatedBytes;
 
         // The engine, keeping room for the steps beside it: the reserve it is told of keeps expert stacks and the dense
@@ -152,20 +165,37 @@ internal static partial class Program
             $"{trainer.Parameters.Sum(p => p.Var.Value.Length):N0} weights");
 
         // The held-out set: greedy replies to prompts that never enter the stream.
-        var heldPrompts = Lines(heldPath).Select(l => l.Replace("\\n", "\n")).Take(heldCount).ToList();
-        var heldOut = new List<BlockExample>();
-        var heldRng = new Random(12345);
-        foreach (var p in heldPrompts)
-        {
-            if (source.Greedy(Prompt(p), stop, maxTokens, heldRng) is { } s)
-            {
-                // Up to 48 anchors a reply, the same every time.
-                var anchorsHeld = s.Take(48, source.TapWidth).Anchors;
-                heldOut.Add(s.With(anchorsHeld));
-            }
-        }
+        var (heldPrompts, heldOut) = DrafterHeldOut(source, heldPath, heldCount, Prompt, stop, maxTokens);
         source.AnchorShare = DoubleOption(args, "--anchor-share", 0.25);
         Log($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
+        if (HasOption(args, "--score"))
+        {
+            // Section 6's check on the held-out anchors: the engine's drafts (the container's drafter must hold this
+            // trainer's weights: --write-only first) against the trainer's from the same taps.
+            gpu.Trim();
+            var engineScore = EngineHeldOut(engine, heldOut, policy.Block - 1);
+            Log($"engine:     {engineScore.Summary}");
+            int drafts = policy.Block - 1, rowsSame = 0, rowsAll = 0, whole = 0, at = 0;
+            var trainerKept = new List<int>();
+            foreach (var ex in heldOut)
+            {
+                var mine = trainer.Drafts(ex);
+                for (int a = 0; a < ex.Anchors.Length; a++, at++)
+                {
+                    var got = engineScore.Drafts[at];
+                    int same = Enumerable.Range(0, drafts).Count(j => j < got.Length && got[j] == mine[a * drafts + j]);
+                    rowsSame += same;
+                    rowsAll += drafts;
+                    whole += same == drafts ? 1 : 0;
+                    int s0 = ex.Anchors[a], k = 0;
+                    while (k < drafts && mine[a * drafts + k] == ex.Tokens[s0 + 1 + k]) k++;
+                    trainerKept.Add(k);
+                }
+            }
+            Log($"trainer:    {KeptSummary(trainerKept, drafts)}");
+            Log($"check:      {rowsSame} of {rowsAll} drafts the same ({100.0 * rowsSame / Math.Max(1, rowsAll):F1}%), {whole} of {at} blocks whole");
+            return 0;
+        }
 
         // The stream: conversations from the data (local files or a Hub dataset, read a row group at a time, in a
         // random order); a share of them answered by the model.
@@ -237,6 +267,7 @@ internal static partial class Program
         {
             Tokens = tokens, Anchors = anchors, PerSequence = IntOption(args, "--per-sequence", 32),
             LearningRate = DoubleOption(args, "--lr", 3e-4), Warmup = IntOption(args, "--warmup", 200),
+            ScheduleTokens = (long)DoubleOption(args, "--schedule-tokens", 0), ConstantRate = HasOption(args, "--constant-lr"),
             EvalEvery = (long)DoubleOption(args, "--eval-every", 250_000), SaveEvery = IntOption(args, "--save-every", 1000),
         };
         Log($"training:   {tokens:N0} tokens, {100 * greedyShare:F0}% greedy replies, the rest the data's replies; {files.Count} files, " +
@@ -250,6 +281,86 @@ internal static partial class Program
             var report = Attach.BlockDrafterWeights(dir, trainer.Weights(), null);
             Log($"written:    {string.Join("; ", report.Notes)}");
         }
+        return 0;
+    }
+
+    /// <summary>The held-out set: greedy replies to the first <paramref name="count"/> prompts of the file (a line each,
+    /// <c>\n</c> for a newline), up to 48 anchors a reply, the same every time for the same replies.</summary>
+    private static (List<string> Prompts, List<BlockExample> Examples) DrafterHeldOut(BlockTapSource source, string path, int count,
+        Func<string, int[]> prompt, IReadOnlySet<int> stop, int maxTokens)
+    {
+        var prompts = Lines(path).Select(l => l.Replace("\\n", "\n")).Take(count).ToList();
+        var examples = new List<BlockExample>();
+        var rng = new Random(12345);
+        foreach (var p in prompts)
+        {
+            if (source.Greedy(prompt(p), stop, maxTokens, rng) is { } s)
+            {
+                examples.Add(s.With(s.Take(48, source.TapWidth).Anchors));
+            }
+        }
+        return (prompts, examples);
+    }
+
+    /// <summary>The engine's own drafts at each held-out anchor, as a verify would meet them: the sequence prefilled to
+    /// the anchor, then <see cref="GpuEngine.Draft"/> with the anchor's token (a drafter's selector included). The replies
+    /// are greedy, so their tokens are the model's choices; a draft is kept while it and all before it match them.</summary>
+    private static (List<int[]> Drafts, string Summary) EngineHeldOut(GpuEngine engine, List<BlockExample> heldOut, int drafts)
+    {
+        var all = new List<int[]>();
+        var kept = new List<int>();
+        foreach (var ex in heldOut)
+        {
+            foreach (int s in ex.Anchors)
+            {
+                var seq = engine.NewSequence();
+                try
+                {
+                    engine.Prefill(seq, ex.Tokens[..s]);
+                    var d = engine.Draft(seq, ex.Tokens[s], drafts);
+                    all.Add(d);
+                    int k = 0;
+                    while (k < d.Length && k < drafts && s + 1 + k < ex.Tokens.Length && d[k] == ex.Tokens[s + 1 + k]) k++;
+                    kept.Add(k);
+                }
+                finally
+                {
+                    engine.Release(seq);
+                }
+            }
+        }
+        return (all, KeptSummary(kept, drafts));
+    }
+
+    private static string KeptSummary(IReadOnlyList<int> kept, int drafts) =>
+        $"{kept.Count} anchors, {kept.Average():F2} drafts kept a block, rows 1-{drafts} kept " +
+        $"[{string.Join(" ", Enumerable.Range(0, drafts).Select(j => $"{100.0 * kept.Count(k => k > j) / kept.Count:F1}"))}] %";
+
+    // drafter score <container> --held-out <prompts.txt> [--held 32] [--max-tokens 768] [--block 8]
+    //   The container's drafter, whatever its kind, on the held-out set drafter train scores: the same prompts give the
+    //   same greedy replies and anchors, scored through the engine's own drafts.
+    private static int DrafterScore(string[] args)
+    {
+        string dir = Arg(args, 0) ?? throw new CliException("drafter score requires a container directory");
+        string heldPath = OptionValue(args, "--held-out") ?? throw new CliException("drafter score requires --held-out <prompts.txt>");
+        int maxTokens = IntOption(args, "--max-tokens", 768), heldCount = IntOption(args, "--held", 32), block = IntOption(args, "--block", 8);
+        var tokenizer = Tokenizer(dir);
+        var template = ChatTemplate.Load(dir) ?? throw new CliException("the container has no chat template");
+        var stop = ResolveStopTokens(dir, tokenizer);
+        int[] Prompt(string user) => PromptIds(template, tokenizer, [], user, false, null);
+        using var container = Vindex3Container.Open(dir);
+        using var store = container.CreateOperandStore();
+        var (session, engine, _) = DistilEngine(store, container, args);
+        using var _s = session;
+        if (!engine.DraftsInBlocks)
+        {
+            throw new CliException("the container has no block drafter");
+        }
+        var source = new BlockTapSource(engine, block, (_, _) => throw new InvalidOperationException("greedy replies need no model choices"));
+        var (_, heldOut) = DrafterHeldOut(source, heldPath, heldCount, Prompt, stop, maxTokens);
+        Console.WriteLine($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
+        var score = EngineHeldOut(engine, heldOut, block - 1);
+        Console.WriteLine($"engine:     {score.Summary}");
         return 0;
     }
 
