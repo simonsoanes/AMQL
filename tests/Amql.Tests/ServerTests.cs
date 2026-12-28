@@ -363,6 +363,34 @@ public sealed class ServerTests : IClassFixture<ServerTests.Hosts>
     }
 
     [Fact]
+    public async Task Status_Reports_The_Prompt_Speed_Of_Embeddings()
+    {
+        async Task<long> Read() => JsonNode.Parse(await _h.Client.GetStringAsync("/amql/status"))!["totals"]!["prompt_tokens_read"]!.GetValue<long>();
+        long before = await Read();
+        string id = "embed-" + Guid.NewGuid().ToString("N");
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/embeddings")
+        {
+            Content = new StringContent("""{"model":"emb","input":["hello how are you today","hello"]}""", System.Text.Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Add("X-Request-Id", id);
+        var response = await _h.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        int tokens = JsonNode.Parse(await response.Content.ReadAsStringAsync())!["usage"]!["prompt_tokens"]!.GetValue<int>();
+
+        var status = JsonNode.Parse(await _h.Client.GetStringAsync("/amql/status?client_request_id=" + id))!;
+        var listed = Assert.Single(status["recent"]!.AsArray())!;
+        Assert.Equal("emb", listed["model"]!.GetValue<string>());
+        Assert.Equal(tokens, listed["prompt_tokens"]!.GetValue<int>());
+        Assert.Equal(tokens, listed["prompt_read"]!.GetValue<int>());       // both inputs, once each
+        Assert.True(listed["prefill_tps"]!.GetValue<double>() > 0);
+        Assert.Null(listed["decode_tps"]);                                  // nothing is written
+        Assert.True(await Read() >= before + tokens);                       // process-wide: other tests may add to it
+        Assert.True(status["totals"]!["prefill_tps_last_minute"]!.GetValue<double>() > 0);
+        var model = status["models"]!.AsArray().First(m => m!["id"]!.GetValue<string>() == "emb")!;
+        Assert.True(model["mean_prefill_tps"]!.GetValue<double>() > 0);
+    }
+
+    [Fact]
     public async Task Status_Reports_What_The_Server_Did()
     {
         // ServerStats is process-wide, so compare against a snapshot taken first.

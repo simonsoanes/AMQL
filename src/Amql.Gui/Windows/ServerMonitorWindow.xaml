@@ -35,6 +35,13 @@
                         <TextBlock x:Name="SpeedSub" Style="{StaticResource Caption}"/>
                     </StackPanel>
                 </Border>
+                <Border Style="{StaticResource Tile}" ToolTip="Prompt tokens read since the last sample, embeddings and decisions too; under it, the speed while a prompt is being read">
+                    <StackPanel>
+                        <TextBlock Text="Prompt speed" Style="{StaticResource TileLabel}"/>
+                        <TextBlock x:Name="PromptSpeedValue" Text="–" Style="{StaticResource TileValue}"/>
+                        <TextBlock x:Name="PromptSpeedSub" Style="{StaticResource Caption}"/>
+                    </StackPanel>
+                </Border>
                 <Border Style="{StaticResource Tile}">
                     <StackPanel>
                         <TextBlock Text="Requests" Style="{StaticResource TileLabel}"/>
@@ -73,11 +80,17 @@
             </WrapPanel>
 
             <!-- Trends: one measure per chart -->
-            <UniformGrid Columns="2" Margin="0,0,0,2">
+            <UniformGrid Columns="3" Margin="0,0,0,2">
                 <Border Style="{StaticResource Card}" Margin="0,0,10,12">
                     <StackPanel>
-                        <TextBlock Text="Tokens per second, last 5 minutes" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                        <TextBlock Text="Output tokens per second, last 5 minutes" FontWeight="SemiBold" Margin="0,0,0,6"/>
                         <local:Sparkline x:Name="SpeedChart" Height="110"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Card}" Margin="0,0,10,12">
+                    <StackPanel>
+                        <TextBlock Text="Prompt tokens per second, last 5 minutes" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                        <local:Sparkline x:Name="PromptChart" Height="110"/>
                     </StackPanel>
                 </Border>
                 <Border Style="{StaticResource Card}" Margin="0,0,0,12">
@@ -117,6 +130,7 @@
                             <DataGridTextColumn Header="Serves" Binding="{Binding Serves}" Width="2*"/>
                             <DataGridTextColumn Header="State" Binding="{Binding State}" Width="*"/>
                             <DataGridTextColumn Header="Requests" Binding="{Binding Requests}" Width="*"/>
+                            <DataGridTextColumn Header="Tokens in" Binding="{Binding TokensIn}" Width="*"/>
                             <DataGridTextColumn Header="Tokens out" Binding="{Binding TokensOut}" Width="*"/>
                             <DataGridTextColumn Header="Cache hits" Binding="{Binding CacheHits}" Width="*"/>
                             <DataGridTextColumn Header="Cached / request" Binding="{Binding CachedPerRequest}" Width="*"/>

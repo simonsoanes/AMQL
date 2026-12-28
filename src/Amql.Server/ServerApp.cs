@@ -811,10 +811,22 @@ public static partial class ServerApp
         var timer = System.Diagnostics.Stopwatch.StartNew();
         var inputs = EmbeddingInputs(input, embedder);
         double preparation = timer.Elapsed.TotalMilliseconds;
+        int tokens = inputs.Sum(x => x.Length);
+        var trace = ServerStats.Current;
+        if (trace is not null)
+        {
+            trace.PromptTokens += tokens;
+        }
         var vectors = await Locked(model, ctx.RequestAborted, () =>
         {
             double start = timer.Elapsed.TotalMilliseconds;
-            var result = inputs.Select(embedder.Embed).ToList();
+            trace?.ReadStarted(tokens);
+            var result = new List<float[]>(inputs.Count);
+            foreach (int[] ids in inputs)
+            {
+                result.Add(embedder.Embed(ids));
+                trace?.Read(ids.Length);
+            }
             double elapsed = timer.Elapsed.TotalMilliseconds - start;
             ctx.Response.Headers["Server-Timing"] = FormattableString.Invariant(
                 $"prepare;dur={preparation:F3}, queue;dur={start - preparation:F3}, embed;dur={elapsed:F3}");
@@ -828,11 +840,6 @@ public static partial class ServerApp
                 ? JsonValue.Create(Convert.ToBase64String(System.Runtime.InteropServices.MemoryMarshal.AsBytes(vectors[i].AsSpan())))
                 : new JsonArray(vectors[i].Select(v => (JsonNode?)v).ToArray());
             data.Add(new JsonObject { ["object"] = "embedding", ["index"] = i, ["embedding"] = embedding });
-        }
-        int tokens = inputs.Sum(x => x.Length);
-        if (ServerStats.Current is { } trace)
-        {
-            trace.PromptTokens += tokens;
         }
         return Results.Json(new JsonObject
         {

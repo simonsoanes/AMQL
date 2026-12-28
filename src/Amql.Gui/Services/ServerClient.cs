@@ -215,6 +215,18 @@ public sealed class TotalsStatus
     public long Failures { get; set; }
     public int RequestsLastMinute { get; set; }
     public long CompletionTokensLastMinute { get; set; }
+
+    /// <summary>Prompt tokens read since the server started, those in progress too; null from a server too old to report it.</summary>
+    public long? PromptTokensRead { get; set; }
+
+    /// <summary>Prompt tokens a second while prompts were being read, over the last minute's requests.</summary>
+    public double? PrefillTpsLastMinute { get; set; }
+
+    /// <summary>The caption under a prompt speed.</summary>
+    public string PromptSpeedNote() =>
+        PromptTokensRead is null ? "not reported by this server"
+        : PrefillTpsLastMinute is { } p ? $"{p:N0} tok/s while reading"
+        : "nothing read in the last minute";
 }
 
 public sealed class ModelStatus

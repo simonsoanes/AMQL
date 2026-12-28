@@ -225,15 +225,20 @@ a second as Server-Sent Events, until the reader leaves or the server stops.
 a second. It returns:
 
 - `process`: pid, working set, private bytes, managed heap, CPU seconds, and whether the GPU is in use.
-- `totals`: requests and failures since start, and requests and completion tokens over the last minute.
+- `totals`: requests and failures since start, and requests and completion tokens over the last minute,
+  `prompt_tokens_read` (prompt tokens computed since start, embeddings and decisions included, those found in a cache
+  not; it grows while a prompt is read, so two polls give the rate) and `prefill_tps_last_minute` (the last minute's
+  prompt tokens over the time spent reading them).
 - `history`: the last hour, one array of 60 a figure, oldest minute first, the last entry being the minute under way
   (`minute`, UTC): `requests`, `failures` and `completion_tokens` of requests that finished in it, and the means of
   `active` (requests in flight), `gpu_percent` and `cpu_percent`, sampled every 15 seconds (null where nothing was).
 - `models`: for each model, its capabilities, the requests in flight, requests, errors, prompt and completion
-  tokens, mean decode tokens/s, last use, context length, adapters and load notes.
+  tokens, mean decode and prompt tokens/s (`mean_decode_tps`, `mean_prefill_tps`: the last five requests), last use, context length, adapters and load notes.
 - `active` and `recent` (the newest 50 of 200 kept): each request's path, model, status, prompt and
   completion tokens (streamed so far for an active one), seconds, `ttft_seconds` (time to first token, from
-  when generation starts), `decode_tps` (tokens after the first over the time after it) and finish reason.
+  when generation starts), `decode_tps` (tokens after the first over the time after it),
+  `prefill_tps` (prompt tokens read over the time reading them, without the wait for a turn; an embedding request
+  has this and no `decode_tps`) and finish reason.
   A request sent with an `X-Request-Id` header (or `X-Correlation-Id`, `X-Client-Request-Id`; the first one
   present, at most 128 characters) carries it as `client_request_id`, so a client can find its own.
   `GET /amql/status?client_request_id=<id>` keeps both lists to the requests sent under that id, the recent

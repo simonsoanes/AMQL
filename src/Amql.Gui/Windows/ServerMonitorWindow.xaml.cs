@@ -22,7 +22,7 @@ public partial class ServerMonitorWindow : Window
     private readonly ObservableCollection<ModelRow> _modelRows = new();
     private bool _polling;
     private int _tick;
-    private long? _lastTokens;
+    private long? _lastTokens, _lastPromptTokens;
     private DateTime _lastSampleAt;
     private double? _lastCpuSeconds;
     private bool _haveGpu = true;
@@ -39,7 +39,7 @@ public partial class ServerMonitorWindow : Window
         _remote = remote;
         Title = $"{remote.Label} — Server Monitor — AMQL Studio";
         HostTile.Visibility = Visibility.Visible;
-        _lastTokens = null;
+        _lastTokens = _lastPromptTokens = null;
     }
 
     public ServerMonitorWindow()
@@ -48,6 +48,7 @@ public partial class ServerMonitorWindow : Window
         ModelsGrid.ItemsSource = _modelRows;
         WheelScrolling.Attach(PageScroll);
         SpeedChart.FormatValue = v => $"{v:0.#} tok/s";
+        PromptChart.FormatValue = v => $"{v:N0} tok/s";
         LoadChart.FormatValue = v => $"{v:0}%";
         LoadChart.LineBrush = new SolidColorBrush(Color.FromRgb(0x8B, 0x5C, 0xF6));
         _timer.Tick += async (_, _) => await PollAsync();
@@ -71,7 +72,7 @@ public partial class ServerMonitorWindow : Window
     {
         if (_remote is null && e.PropertyName == nameof(ServerController.State) && !ServerController.Instance.IsRunning)
         {
-            _lastTokens = null;
+            _lastTokens = _lastPromptTokens = null;
             _lastCpuSeconds = null;
         }
     }
@@ -136,9 +137,9 @@ public partial class ServerMonitorWindow : Window
         {
             StateText.Text = $"{remote.Label} — no answer";
             SubText.Text = $"{remote.Settings.Url} does not answer /amql/status: it may be down, the key may be wrong, or its build may be older.";
-            ActiveValue.Text = SpeedValue.Text = RequestsValue.Text = MemoryValue.Text = "–";
-            ActiveSub.Text = SpeedSub.Text = RequestsSub.Text = MemorySub.Text = "";
-            _lastTokens = null;
+            ActiveValue.Text = SpeedValue.Text = PromptSpeedValue.Text = RequestsValue.Text = MemoryValue.Text = "–";
+            ActiveSub.Text = SpeedSub.Text = PromptSpeedSub.Text = RequestsSub.Text = MemorySub.Text = "";
+            _lastTokens = _lastPromptTokens = null;
             _lastCpuSeconds = null;
             return;
         }
@@ -200,8 +201,8 @@ public partial class ServerMonitorWindow : Window
                     : "Start the server from the Server page to see what it is doing.";
             if (!server.IsRunning)
             {
-                ActiveValue.Text = SpeedValue.Text = RequestsValue.Text = MemoryValue.Text = "–";
-                ActiveSub.Text = SpeedSub.Text = RequestsSub.Text = MemorySub.Text = "";
+                ActiveValue.Text = SpeedValue.Text = PromptSpeedValue.Text = RequestsValue.Text = MemoryValue.Text = "–";
+                ActiveSub.Text = SpeedSub.Text = PromptSpeedSub.Text = RequestsSub.Text = MemorySub.Text = "";
             }
             return;
         }
@@ -243,6 +244,7 @@ public partial class ServerMonitorWindow : Window
         public string? State { get; private set => Set(ref field, value); }
         public Brush? StateBrush { get; private set => Set(ref field, value); }
         public string? Requests { get; private set => Set(ref field, value); }
+        public string? TokensIn { get; private set => Set(ref field, value); }
         public string? TokensOut { get; private set => Set(ref field, value); }
         public string? CacheHits { get; private set => Set(ref field, value); }
         public string? CachedPerRequest { get; private set => Set(ref field, value); }
@@ -265,6 +267,7 @@ public partial class ServerMonitorWindow : Window
             State = m.Active > 0 ? $"Busy ({m.Active})" : "Idle";
             StateBrush = resolve(m.Active > 0 ? "WarnBrush" : "GoodBrush");
             Requests = m.Requests.ToString("N0") + (m.Errors > 0 ? $" ({m.Errors} failed)" : "");
+            TokensIn = m.PromptTokens.ToString("N0");
             TokensOut = m.CompletionTokens.ToString("N0");
             CacheHits = m.CacheRequests == 0 ? "–" : $"{m.CacheTokenRate:P0} of tokens · {m.CacheHits:N0}/{m.CacheRequests:N0}";
             CachedPerRequest = m.CacheRequests == 0 ? "–" : $"{(double)m.CachedTokens / m.CacheRequests:N0}";
@@ -286,6 +289,12 @@ public partial class ServerMonitorWindow : Window
             rate = Math.Max(0, (tokens - before) / (now - _lastSampleAt).TotalSeconds);
             SpeedChart.Add(rate);
         }
+        double? promptRate = null;
+        if (_lastPromptTokens is { } readBefore && s.Totals.PromptTokensRead is { } read && (now - _lastSampleAt).TotalSeconds > 0.2)
+        {
+            promptRate = Math.Max(0, (read - readBefore) / (now - _lastSampleAt).TotalSeconds);
+            PromptChart.Add(promptRate.Value);
+        }
         double cpuPercent = 0;
         if (_lastCpuSeconds is { } cpuBefore && (now - _lastSampleAt).TotalSeconds > 0.2)
         {
@@ -296,6 +305,7 @@ public partial class ServerMonitorWindow : Window
             }
         }
         _lastTokens = tokens;
+        _lastPromptTokens = s.Totals.PromptTokensRead;
         _lastCpuSeconds = s.Process.CpuSeconds;
         _lastSampleAt = now;
 
@@ -305,6 +315,8 @@ public partial class ServerMonitorWindow : Window
         ActiveSub.Text = generating == 0 ? "idle" : string.Join(", ", s.Active.GroupBy(a => a.Model ?? "?").Select(g => $"{g.Key} ×{g.Count()}"));
         SpeedValue.Text = $"{rate:0} tok/s";
         SpeedSub.Text = $"{s.Totals.CompletionTokensLastMinute / 60.0:0.#} tok/s over the last minute";
+        PromptSpeedValue.Text = promptRate is { } pr ? $"{pr:N0} tok/s" : "–";
+        PromptSpeedSub.Text = s.Totals.PromptSpeedNote();
         RequestsValue.Text = s.Totals.Requests.ToString("N0");
         RequestsSub.Text = $"{s.Totals.RequestsLastMinute} in the last minute" + (s.Totals.Failures > 0 ? $" · {s.Totals.Failures} failed" : "");
         MemoryValue.Text = Format.Bytes(s.Process.WorkingSetBytes);

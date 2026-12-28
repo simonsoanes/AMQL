@@ -20,7 +20,11 @@ public static class ServerStats
     private static readonly ConcurrentDictionary<string, ModelCounters> Models = new(StringComparer.Ordinal);
     private static readonly LinkedList<RequestTrace> Recent = new();
     private static long _nextId;
-    private static long _requests, _failures;
+    private static long _requests, _failures, _promptTokensRead;
+
+    /// <summary>Prompt tokens were computed (not found in a cache), for <c>totals.prompt_tokens_read</c>.</summary>
+    internal static void PromptRead(int tokens) => Interlocked.Add(ref _promptTokensRead, tokens);
+
     private static readonly MinuteHistory History = new();
 
     /// <summary>What the machine and the requests in flight are at now, for the hour's history.</summary>
@@ -192,6 +196,9 @@ public static class ServerStats
                 ["failures"] = Interlocked.Read(ref _failures),
                 ["requests_last_minute"] = lastMinute.Length,
                 ["completion_tokens_last_minute"] = lastMinute.Sum(t => (long)t.CompletionTokens),
+                // Counted as they are read, so a monitor sees a long prompt or a millisecond's embedding between two polls.
+                ["prompt_tokens_read"] = Interlocked.Read(ref _promptTokensRead),
+                ["prefill_tps_last_minute"] = SpeedOf(lastMinute),
             },
             ["history"] = History.ToJson(now),
             ["models"] = modelArray,
@@ -199,6 +206,21 @@ public static class ServerStats
             ["handed"] = new JsonArray(going[false].Where(Asked).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
             ["recent"] = new JsonArray(recent.Where(Asked).Take(50).Select(t => (JsonNode?)t.ToJson(now)).ToArray()),
         };
+    }
+
+    /// <summary>Prompt tokens a second while prompts were being read: the tokens of these requests over their reading time.</summary>
+    private static double? SpeedOf(IEnumerable<RequestTrace> requests)
+    {
+        var (tokens, seconds) = (0L, 0.0);
+        foreach (var t in requests)
+        {
+            if (t.PromptReading is { } r)
+            {
+                tokens += r.Tokens;
+                seconds += r.Seconds;
+            }
+        }
+        return seconds > 0 ? Math.Round(tokens / seconds, 0) : null;
     }
 
     private const int MeanOver = 5;
@@ -341,8 +363,13 @@ public sealed class RequestTrace
     public void Read(int tokens)
     {
         Interlocked.Add(ref _promptRead, tokens);
+        ServerStats.PromptRead(tokens);
         _readEndSeconds = _clock.Elapsed.TotalSeconds;
     }
+
+    /// <summary>The prompt tokens read and the time that took; null where the reading was not timed.</summary>
+    internal (int Tokens, double Seconds)? PromptReading =>
+        _promptRead > 0 && _readEndSeconds - _readStartSeconds is { } s and > 0 ? (_promptRead, s) : null;
 
     /// <summary>Prompt tokens read per second: measured from the slices when the batch read it,
     /// else the whole prompt over the time to first token.</summary>
@@ -353,7 +380,8 @@ public sealed class RequestTrace
             double end = _readEndSeconds is { } re && (_firstTokenSeconds is not null || FinishedUtc is not null)
                 ? re
                 : _clock.Elapsed.TotalSeconds;
-            return end - rs > 0.001 ? Math.Round(_promptRead / (end - rs), 0) : null;
+            // A short embedding takes under a millisecond; the stopwatch resolves it.
+            return end > rs ? Math.Round(_promptRead / (end - rs), 0) : null;
         }
         return _firstTokenSeconds is { } f && _generateStartSeconds is { } g && f - g > 0.001 && PromptTokens > 0
             ? Math.Round(PromptTokens / (f - g), 0)
@@ -380,6 +408,10 @@ public sealed class RequestTrace
     public void GenerateFinished(int promptTokens, int completionTokens, string finish)
     {
         _generateEndSeconds = _clock.Elapsed.TotalSeconds;
+        if (_readStartSeconds is null && CachedTokens is null && HandedTo is null)
+        {
+            ServerStats.PromptRead(promptTokens);   // a path that reads the prompt whole, without saying when
+        }
         PromptTokens += promptTokens;
         CompletionTokens += completionTokens;
         FinishReason = finish;
