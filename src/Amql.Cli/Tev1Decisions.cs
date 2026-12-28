@@ -124,7 +124,8 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
         string model = request.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String
             ? m.GetString()!
             : ModelId;
-        return new PreparedDecision(prompts, read => Respond(model, asked, inputTokens, read.Rows));
+        return new PreparedDecision(prompts, read => Respond(model, asked, inputTokens, read.Rows))
+            { StatePrefix = asked[0].StatePrefix };
     }
 
     private JsonObject Respond(string model, List<DecisionPrompt> asked, long inputTokens, float[]?[] rows)
@@ -162,6 +163,59 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
 
     /// <summary>What every question's prompts share is worth a pass of its own from here on.</summary>
     private const int SharedWorthReading = 64;
+
+    // Accessed only by Read, under the model's device turn. The engine owns
+    // all sequences and frees them at unload. No answers or option maps persist.
+    private sealed record State(int Key, int[] Tokens, GpuSequence Sequence);
+    private readonly List<State> _states = new();
+    private readonly Queue<int> _recent = new();
+    private readonly bool _reuse = Environment.GetEnvironmentVariable("AMQL_DECISION_CACHE") != "0";
+
+    private sealed class Group
+    {
+        public List<(PreparedDecision Request, int Index)> Questions { get; } = new();
+        public int[] First => Questions[0].Request.Prompts[Questions[0].Index];
+        public int Shared;
+        public int? Key;
+        public bool Cached;
+        public GpuSequence? Start;
+    }
+
+    private void PlanGroup(Group group, string? prefix)
+    {
+        var prompts = group.Questions.Select(q => q.Request.Prompts[q.Index]).ToArray();
+        int length = SharedPrefix(prompts);
+        if (length < SharedWorthReading) return;
+        if (prefix is not null && length <= SequencePool.KeptRows)
+        {
+            // Hashes only decide admission and lookup order. Even on collision,
+            // every cached token must match every full prompt before we fork.
+            int key = StringComparer.Ordinal.GetHashCode(prefix);
+            var hit = _states.FirstOrDefault(s => s.Key == key && s.Tokens.Length <= length &&
+                group.First.AsSpan().StartsWith(s.Tokens));
+            if (hit is not null)
+            {
+                group.Shared = hit.Tokens.Length;
+                group.Start = hit.Sequence;
+                group.Cached = true;
+                _states.Remove(hit);
+                _states.Add(hit);
+                return;
+            }
+            bool seen = _recent.Contains(key);
+            _recent.Enqueue(key);
+            if (_recent.Count > 16) _recent.Dequeue();
+            if (!seen && prompts.Length == 1) return;
+            // A tokenizer may merge across the boundary. Only reuse the part
+            // encoded identically in isolation and in the complete prompts.
+            var tokens = _tokenizer.EncodeToIds(prefix).ToArray();
+            length = Math.Min(length, group.First.AsSpan().CommonPrefixLength(tokens));
+            if (length < SharedWorthReading) return;
+            group.Key = key;
+        }
+        else if (prompts.Length == 1) return;
+        group.Shared = length;
+    }
 
     /// <summary>Every prompt read once and nothing generated. On the device engine what a request's prompts share
     /// (the state, above all) is read once for all of them, and everything else goes through together, whichever
@@ -204,36 +258,52 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
         }
         float[][] Pass(List<GpuSequence> seqs, List<int[]> prompts, bool logits) => seqs.Count == 1
             ? [engine.PrefillSlice(seqs[0], prompts[0], logits)]
-            : engine.PrefillMany(seqs, prompts);
+            : engine.PrefillMany(seqs, prompts, produceLogits: logits);
         try
         {
-            // What each request's prompts share. A stack that attends both ways has nothing to share: what
-            // follows a row changes it.
-            var shared = requests.Select(r => r.Prompts.Count == 1 || _session.Runtime.Plan.ReadsWhole ? 0 : SharedPrefix(r.Prompts))
-                .Select(n => n < SharedWorthReading ? 0 : n).ToArray();
-            var starts = new GpuSequence?[requests.Count];
-            foreach (var some in Enumerable.Range(0, requests.Count).Where(r => shared[r] > 0).Chunk(GpuEngine.MaxBatch))
+            bool causal = !_session.Runtime.Plan.ReadsWhole && engine.CanVerify && !engine.IsDistributed;
+            var groups = new List<Group>();
+            foreach (var set in requests.GroupBy(r => causal && _reuse && r.StatePrefix is { } prefix
+                         ? (prefix, (PreparedDecision?)null) : ((string?)null, r)))
             {
-                foreach (int r in some)
-                {
-                    starts[r] = Hold(pool.Take());
-                }
-                Pass(some.Select(r => starts[r]!).ToList(), some.Select(r => requests[r].Prompts[0][..shared[r]]).ToList(), false);
+                var group = new Group();
+                foreach (var request in set)
+                    for (int i = 0; i < request.Prompts.Count; i++)
+                        group.Questions.Add((request, i));
+                if (causal) PlanGroup(group, set.Key.Item1);
+                groups.Add(group);
             }
-            var left = Enumerable.Range(0, requests.Count).Select(r => requests[r].Prompts.Count).ToArray();
-            var all = requests.SelectMany((r, k) => Enumerable.Range(0, r.Prompts.Count).Select(i => (Request: k, Prompt: i)));
+            foreach (var some in groups.Where(g => g.Shared > 0 && g.Start is null).Chunk(GpuEngine.MaxBatch))
+            {
+                foreach (var g in some) g.Start = Hold(pool.Take());
+                Pass(some.Select(g => g.Start!).ToList(), some.Select(g => g.First[..g.Shared]).ToList(), false);
+            }
+            var all = groups.SelectMany(g => g.Questions.Select((q, i) => (Group: g, q.Request, q.Index, Last: i == g.Questions.Count - 1)));
             foreach (var some in all.Chunk(GpuEngine.MaxBatch))
             {
-                var seqs = some.Select(p => Hold(starts[p.Request] is { } start ? pool.Fork(start) : pool.Take())).ToList();
-                var rows = Pass(seqs, some.Select(p => requests[p.Request].Prompts[p.Prompt][shared[p.Request]..]).ToList(), true);
+                // A temporary prefix can serve its last question directly. Cached
+                // sequences never see a question, even when there is just one.
+                var seqs = some.Select(p => p.Group.Start is not { } start ? Hold(pool.Take())
+                    : p.Last && p.Group.Key is null && !p.Group.Cached ? start : Hold(pool.Fork(start))).ToList();
+                var rows = Pass(seqs, some.Select(p => p.Request.Prompts[p.Index][p.Group.Shared..]).ToList(), true);
                 for (int j = 0; j < some.Length; j++)
                 {
-                    requests[some[j].Request].Rows[some[j].Prompt] = rows[j];
-                    if (--left[some[j].Request] == 0 && starts[some[j].Request] is { } done)
-                    {
-                        Give(done);
-                    }
+                    some[j].Request.Rows[some[j].Index] = rows[j];
                     Give(seqs[j]);
+                }
+            }
+            // Publish after all readers have finished. A miss cannot evict
+            // another group's source while that group still needs it.
+            foreach (var g in groups)
+            {
+                if (g.Key is not int key) continue;
+                _states.Add(new State(key, g.First[..g.Shared], g.Start!));
+                held.Remove(g.Start!);
+                if (_states.Count > 2)
+                {
+                    var old = _states[0];
+                    _states.RemoveAt(0);
+                    pool.Give(old.Sequence);
                 }
             }
         }

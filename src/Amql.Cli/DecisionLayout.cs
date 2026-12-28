@@ -6,7 +6,11 @@ namespace Amql.Cli;
 
 /// <summary>One question as the model reads it: the whole prompt, and what each option label stands for
 /// (<see cref="Tev1DecisionEngine.Option.Key"/>), in the order shown.</summary>
-public sealed record DecisionPrompt(string Id, string Type, string Text, List<Tev1DecisionEngine.Option> Options);
+public sealed record DecisionPrompt(string Id, string Type, string Text, List<Tev1DecisionEngine.Option> Options)
+{
+    // The rendered state and fixed instruction only, before any question or option.
+    internal string? StatePrefix { get; init; }
+}
 
 /// <summary>
 /// How a generative decision model was trained to be asked: what a container's <c>decision.json</c> records.
@@ -221,7 +225,8 @@ public sealed class DecisionLayout
             var options = ShownOptions(q.Id, type, q.Question, labels);
             string stem = Flat(q.Question.GetProperty("instructions"));
             string lines = string.Join("\n", options.Select(o => $"{o.Option.Label}. {o.Text}")).TrimEnd();
-            return new DecisionPrompt(q.Id, type, $"{before}Question: {stem}\nOptions:\n{lines}{after}", options.Select(o => o.Option).ToList());
+            return new DecisionPrompt(q.Id, type, $"{before}Question: {stem}\nOptions:\n{lines}{after}", options.Select(o => o.Option).ToList())
+                { StatePrefix = before };
         }).ToList();
     }
 

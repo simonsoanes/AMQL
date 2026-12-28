@@ -48,6 +48,7 @@ public sealed class PreparedDecision
 
     /// <summary>One prompt a question.</summary>
     public IReadOnlyList<int[]> Prompts { get; }
+    internal string? StatePrefix { get; init; }
 
     /// <summary>Told when the read of the request begins, after any wait for its turn.</summary>
     public Action? Reading { get; set; }

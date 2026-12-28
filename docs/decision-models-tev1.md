@@ -198,6 +198,35 @@ BF16 against NVFP4 with 4-bit inputs, both in one side server on an idle node, r
 43 ms against 58 for BF16 at 138 tokens, equal at 437, then slower: 142 against 130 at 736 and 401 against 345 at
 2,036. BF16 stays.
 
+## Reusing KnowLine states
+
+For causal GPU models with the `options` layout, questions about the same rendered state
+can share a prefix across requests in a device turn. The first single question runs as
+usual. On a repeat within the last 16 candidate states, the engine reads the state and
+fixed instruction separately. That second request pays for a separate pass. Subsequent
+questions fork the saved sequence. A group of questions can populate the cache immediately.
+
+The model keeps at most two prefix sequences, in GPU memory, with their token IDs in
+host memory. Eligible common prefixes are 64 to 8,192 tokens. The engine checks the
+actual token IDs against every prompt, including the tokenization boundary. It never
+caches the answer. Each question is scored with its own option order. Entries are
+shared by clients of the loaded model and disappear on eviction or unload. Set
+`AMQL_DECISION_CACHE=0` before loading to disable cross-request reuse. CPU and
+bidirectional models do not take this path.
+
+Run `python3 benchmarks/knowline_cache.py OLD_SERVER NEW_SERVER CONTAINER` on a GPU
+host with room for one additional model. The script runs the two executables in turn,
+on temporary loopback ports, with the same weights. Each timing is the median of
+seven runs after two warm-ups. The 96 synthetic checks test question isolation and
+option ordering on 16 labeled support cases. They are not a general accuracy benchmark.
+
+Both DGX Sparks agreed with the previous build (b996972c) on 96/96 classifications
+and matched all expected labels. Largest absolute probability difference was 0.001083.
+Repeated states with roughly 700 input tokens took 111.3 to 42.7 ms on DGX-01 and
+111.6 to 43.6 ms on DGX-02. New states of that length took 110.5 to 110.2 ms and
+112.4 to 112.0 ms. Concurrent load varied, especially during the longer requests.
+Recheck thresholds near a decision boundary with representative inputs.
+
 ## Fidelity to Ollama's tev1
 
 The `tev1` layout writes the prompt Ollama's does, plus the line breaks after the empty thought that Ollama

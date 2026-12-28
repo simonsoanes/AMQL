@@ -76,6 +76,11 @@ public sealed partial class GpuEngine
     /// <paramref name="read"/> is told after each pass how many of each sequence's tokens it took.
     /// </summary>
     public float[][] PrefillMany(IReadOnlyList<GpuSequence> seqs, IReadOnlyList<int[]> prompts, Action<int, int>? read = null)
+        => PrefillMany(seqs, prompts, true, read);
+
+    /// <summary>Pass false for shared prefixes whose logits will never be read.</summary>
+    public float[][] PrefillMany(IReadOnlyList<GpuSequence> seqs, IReadOnlyList<int[]> prompts, bool produceLogits,
+        Action<int, int>? read = null)
     {
         if (seqs.Count != prompts.Count)
         {
@@ -87,7 +92,7 @@ public sealed partial class GpuEngine
         {
             for (int s = 0; s < seqs.Count; s++)
             {
-                result[s] = Prefill(seqs[s], prompts[s]);
+                result[s] = PrefillCore(seqs[s], prompts[s], produceLogits, null);
                 read?.Invoke(s, prompts[s].Length);
             }
             return result;
@@ -136,13 +141,14 @@ public sealed partial class GpuEngine
             {
                 // One sequence left: its own pass, as a single prefill reads it.
                 int s = members[0];
-                result[s] = Prefill(seqs[s], prompts[s].AsSpan(done[s], take[0]));
+                bool last = done[s] + take[0] == prompts[s].Length;
+                result[s] = PrefillCore(seqs[s], prompts[s].AsSpan(done[s], take[0]), produceLogits && last, null);
                 done[s] += take[0];
                 read?.Invoke(s, take[0]);
                 continue;
             }
             // The head (and the vocabulary-wide download) only when a prompt ends here.
-            bool closes = members.Select((s, j) => done[s] + take[j] == prompts[s].Length).Any(c => c);
+            bool closes = produceLogits && members.Select((s, j) => done[s] + take[j] == prompts[s].Length).Any(c => c);
             var logits = SharedPass(members.Select(s => seqs[s]).ToArray(),
                 members.Select((s, j) => prompts[s].AsSpan(done[s], take[j]).ToArray()).ToArray(), closes);
             for (int j = 0; j < members.Count; j++)
@@ -152,7 +158,7 @@ public sealed partial class GpuEngine
                 read?.Invoke(s, take[j]);
                 if (done[s] == prompts[s].Length)
                 {
-                    result[s] = logits[j];
+                    result[s] = produceLogits ? logits[j] : [];
                 }
             }
         }
