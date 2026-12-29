@@ -25,6 +25,7 @@ public class MoeDevicePlanTests
     [DllImport(Lib)] private static extern int amqe_upload(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
     [DllImport(Lib)] private static extern int amqe_download(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
     [DllImport(Lib)] private static extern int amqe_moe_device_plan(int on);
+    [DllImport(Lib)] private static extern int amqe_set_prefill_f32(IntPtr e, int f32);
 
     [DllImport(Lib)]
     private static extern int amqe_moe_experts(IntPtr e,
@@ -229,6 +230,120 @@ public class MoeDevicePlanTests
         finally
         {
             amqe_moe_device_plan(was);
+            foreach (var p in owned)
+            {
+                amqe_free(p);
+            }
+            amqe_destroy(engine);
+        }
+    }
+
+    /// <summary>
+    /// A prompt kept at f32 (the engine's exact prompts) takes the experts' own kernels, not the tensor cores. A chunk
+    /// longer than one grouping of its experts (2,048 experts: a grouping holds at most a few hundred rows) once failed
+    /// with -101; it now runs as pieces of rows. Each pair's output is held to a double-precision reference.
+    /// </summary>
+    [Fact]
+    public void A_Prompt_At_F32_Longer_Than_One_Grouping_Runs_And_Matches_A_Reference()
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        const int experts = 2048, hidden = 32, inter = 32, topK = 8, rows = 1200;
+        var rng = new Random(20261229);
+        var gu = Fp4Matrix(rng, experts * 2 * inter, hidden, Nvfp4);
+        var dn = Fp4Matrix(rng, experts * hidden, inter, Nvfp4);
+        var x = new float[rows * hidden];
+        for (int i = 0; i < x.Length; i++)
+        {
+            x[i] = (float)(rng.NextDouble() * 2 - 1);
+        }
+        var idx = new int[rows * topK];
+        var wt = new float[rows * topK];
+        for (int r = 0; r < rows; r++)
+        {
+            var picked = new HashSet<int>();
+            for (int k = 0; k < topK; k++)
+            {
+                int e;
+                do
+                {
+                    e = rng.Next(experts);
+                }
+                while (!picked.Add(e));
+                idx[r * topK + k] = e;
+                wt[r * topK + k] = 1f / topK;
+            }
+        }
+        Assert.Equal(0, amqe_create(out IntPtr engine));
+        var owned = new List<IntPtr>();
+        IntPtr Up<T>(T[] data) where T : unmanaged
+        {
+            nuint bytes = (nuint)(data.Length * Marshal.SizeOf<T>());
+            Assert.Equal(0, amqe_alloc(out IntPtr p, bytes));
+            owned.Add(p);
+            var h = GCHandle.Alloc(data, GCHandleType.Pinned);
+            try
+            {
+                Assert.Equal(0, amqe_upload(engine, p, h.AddrOfPinnedObject(), bytes));
+            }
+            finally
+            {
+                h.Free();
+            }
+            return p;
+        }
+        IntPtr Scratch(long bytes)
+        {
+            Assert.Equal(0, amqe_alloc(out IntPtr p, (nuint)bytes));
+            owned.Add(p);
+            return p;
+        }
+        try
+        {
+            Assert.Equal(0, amqe_set_prefill_f32(engine, 1));
+            IntPtr dGu = Up(gu.Packed), dGuS = Up(gu.Scales), dDn = Up(dn.Packed), dDnS = Up(dn.Scales);
+            IntPtr dX = Up(x), dIdx = Up(idx), dWt = Up(wt);
+            int pairs = rows * topK;
+            IntPtr order = Scratch(3L * (pairs + experts) * 4), groups = Scratch(3L * (pairs + experts) * 4);
+            IntPtr glu = Scratch((long)pairs * inter * 4), slots = Scratch((long)pairs * hidden * 4);
+            int rc = amqe_moe_experts(engine, dGu, Nvfp4, dGuS, IntPtr.Zero, dDn, Nvfp4, dDnS, IntPtr.Zero,
+                experts, hidden, inter, topK, Silu, dX, hidden, rows, dIdx, dWt, order, groups, glu, slots, out int mixed);
+            Assert.Equal(0, rc);
+            Assert.Equal(0, mixed);
+            var got = new float[pairs * hidden];
+            var h = GCHandle.Alloc(got, GCHandleType.Pinned);
+            try
+            {
+                Assert.Equal(0, amqe_download(engine, h.AddrOfPinnedObject(), slots, (nuint)(got.Length * 4)));
+            }
+            finally
+            {
+                h.Free();
+            }
+            // Every 7th pair, which reaches every piece: f32 inputs, the GLU as the kernels round it (BF16 at most).
+            for (int p = 0; p < pairs; p += 7)
+            {
+                int e = idx[p], r = p / topK;
+                var xin = x.AsSpan(r * hidden, hidden).ToArray();
+                var act = new float[inter];
+                for (int j = 0; j < inter; j++)
+                {
+                    float g = Dot(gu, e * 2 * inter + j, xin), u = Dot(gu, e * 2 * inter + inter + j, xin);
+                    act[j] = g / (1f + MathF.Exp(-g)) * u;
+                }
+                for (int c = 0; c < hidden; c++)
+                {
+                    float want = Dot(dn, e * hidden + c, act), size = DotAbs(dn, e * hidden + c, act);
+                    float have = got[p * hidden + c];
+                    Assert.True(MathF.Abs(want - have) <= 5e-3f * size + 1e-5f, $"pair {p}, column {c}: {have} vs reference {want} (terms {size})");
+                }
+            }
+        }
+        finally
+        {
             foreach (var p in owned)
             {
                 amqe_free(p);

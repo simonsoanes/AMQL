@@ -3452,6 +3452,30 @@ static int moe_experts(Engine* e,
         return moe_experts_prompt(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
             experts, hidden, inter, act, x, ldx, topK, pairs, order, groups, slots);
     }
+    {
+        // A chunk longer than one grouping on this path (a prompt kept at f32, or one under AMQE_MOE_GEMM_FROM)
+        // runs as pieces of rows, as the tensor-core path above does: a row's experts read nothing of the other
+        // rows, so the pieces give the same slots. The pieces differ by at most one row, so each is more than half
+        // a grouping (at least 16 rows), never a step's few rows that mix their slots here.
+        const int most = moe_group_rows(experts);
+        if (rows > most)
+        {
+            const int pieces = (rows + most - 1) / most;
+            for (int i = 0; i < pieces; i++)
+            {
+                const int r0 = (int)((long long)rows * i / pieces), r1 = (int)((long long)rows * (i + 1) / pieces);
+                const long long p0 = (long long)r0 * topK;
+                int pieceMixed = 0;
+                int rc = moe_experts(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
+                    experts, hidden, inter, topK, act, x + (long long)r0 * ldx, ldx, r1 - r0, idx + p0, wt + p0,
+                    order, groups, glu, slots + p0 * hidden, &pieceMixed, skip);
+                if (rc) return rc;
+                if (pieceMixed) return -100;   // cannot happen with pieces this long; never mix some rows and not others
+            }
+            *mixed = 0;
+            return 0;
+        }
+    }
     int R, rwUp, rwDown;
     moe_shape(rows, hidden, 1, &R, &rwUp);
     moe_shape(rows, inter, 0, &R, &rwDown);
