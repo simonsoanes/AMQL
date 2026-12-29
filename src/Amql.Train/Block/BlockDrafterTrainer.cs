@@ -105,6 +105,22 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <summary>Tests: the last run's row weights before the validity mask and the normalisation.</summary>
     internal float[]? LastRowWeights { get; private set; }
 
+    /// <summary>The last run's own loss at each drafted row (row r = anchor r / (block − 1), row r % (block − 1) + 1),
+    /// whatever its weight, and whether the row counted (the model agreed with the text at every row before it,
+    /// unless <see cref="MaskAfterMismatch"/> is off). For studying a drafter; training reads neither.</summary>
+    public double[]? LastRowLosses { get; private set; }
+
+    /// <inheritdoc cref="LastRowLosses"/>
+    public bool[]? LastRowCounted { get; private set; }
+
+    /// <summary>Whether a row counts only while the model agreed with the text at every row before it (the
+    /// default); off, every row is scored against the model's choice there, given the text before it.</summary>
+    public bool MaskAfterMismatch { get; set; } = true;
+
+    /// <summary>Whether drafts (<see cref="Drafts"/>, <see cref="Evaluate"/>) follow the path selector, as the engine
+    /// walks it, when the drafter has one (the default); off, each row's own best token.</summary>
+    public bool DraftWithSelector { get; set; } = true;
+
     /// <summary>How the engine stores the drafter's keys and values (its KV format): they are rounded
     /// so here, after the key norm and rotation, as the engine rounds them when it writes its cache.</summary>
     public KvRounding KvFormat { get; init; } = KvRounding.F32;
@@ -444,7 +460,7 @@ public sealed class BlockDrafterTrainer : IDisposable
                     targets[r] = ex.Predicted is { } choice ? choice[at] : ex.Tokens[at];
                     teacherAt[r] = at - 1;
                     valid[r] = agreed;
-                    agreed &= targets[r] == ex.Tokens[at];
+                    agreed &= !MaskAfterMismatch || targets[r] == ex.Tokens[at];
                 }
             }
             var y = Rms(Ops.Rows(tape, x, Idx(pick)), "norm.weight", _h);
@@ -493,7 +509,7 @@ public sealed class BlockDrafterTrainer : IDisposable
             Tensor? dy;
             if (!twoPass)
             {
-                (loss, dy) = HeadLoss(y.Value, targets, weights, backward, scale, best);
+                (loss, dy) = HeadLoss(y.Value, targets, weights, backward, scale, best, rowLoss);
             }
             else
             {
@@ -506,6 +522,8 @@ public sealed class BlockDrafterTrainer : IDisposable
                     : soft ? SoftLoss(y.Value, teacher!, weights, true, scale, null, null, null)
                     : HeadLoss(y.Value, targets, weights, true, scale).DHidden;
             }
+            LastRowLosses = rowLoss;
+            LastRowCounted = valid;
             if (_margins is { } margins)
             {
                 var (_, top) = TopCandidates(y.Value);
@@ -516,7 +534,7 @@ public sealed class BlockDrafterTrainer : IDisposable
             {
                 // The drafts then follow the selector's path, as the engine walks it (amqe_candidate_walk).
                 var (cand, unary) = TopCandidates(y.Value);
-                if (best is not null)
+                if (best is not null && DraftWithSelector)
                 {
                     WalkSelector(y.Value, cand, unary, ex, each, best);
                 }

@@ -489,6 +489,64 @@ public class BlockDrafterTrainerTests
         Assert.True(checkedCount > 60);
     }
 
+    [Fact]
+    public void Each_Rows_Own_Loss_Matches_The_Reference_And_Masking_Off_Counts_Every_Row()
+    {
+        // The model's choices differ from the text somewhere, so the mask leaves rows out.
+        var s = Make(gated: true, seed: 7, predicted: true);
+        using var b = new CpuBackend(threads: 2);
+        using var masked = Trainer(b, s);
+        double maskedLoss = masked.Run(s.Ex, backward: false);
+        var losses = masked.LastRowLosses!;
+        var counted = masked.LastRowCounted!;
+        Assert.Contains(false, counted);
+        int each = s.Policy.Block - 1;
+        for (int ai = 0; ai < s.Ex.Anchors.Length; ai++)
+        {
+            int s0 = s.Ex.Anchors[ai];
+            var rows = ReferenceRows(s, s0);
+            for (int j = 1; j < s.Policy.Block; j++)
+            {
+                var logits = MatVec(s.Head, Vocab, Hidden, rows[j]).Select(v => v * 1.5).ToArray();
+                double max = logits.Max(), lse = max + Math.Log(logits.Sum(v => Math.Exp(v - max)));
+                double want = lse - logits[s.Ex.Predicted![s0 + j]];
+                double got = losses[ai * each + j - 1];
+                Assert.True(Math.Abs(got - want) < 1e-4 * Math.Max(1, want), $"anchor {s0} row {j}: trainer {got}, reference {want}");
+            }
+        }
+
+        using var open = new BlockDrafterTrainer(b, s.Policy, Hidden, Taps, s.W, s.Head, Vocab, 1.5, null,
+            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64) { Decay = 3.0 };
+        open.MaskAfterMismatch = false;
+        double openLoss = open.Run(s.Ex, backward: false);
+        Assert.All(open.LastRowCounted!, Assert.True);
+        Assert.Equal(losses, open.LastRowLosses!);
+        Assert.True(Math.Abs(openLoss - maskedLoss) > 1e-4, "masking changed nothing: it is not being tested");
+    }
+
+    [Fact]
+    public void Drafts_Without_The_Selector_Are_Each_Rows_Best_Token()
+    {
+        var s = WithSelector(Make(gated: true, seed: 7), 21);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = SelectorTrainer(b, s, 0.7);
+        var walked = trainer.Drafts(s.Ex);
+        trainer.DraftWithSelector = false;
+        var plain = trainer.Drafts(s.Ex);
+        int each = s.Policy.Block - 1;
+        for (int ai = 0; ai < s.Ex.Anchors.Length; ai++)
+        {
+            var rows = ReferenceRows(s, s.Ex.Anchors[ai]);
+            for (int j = 1; j < s.Policy.Block; j++)
+            {
+                var logits = MatVec(s.Head, Vocab, Hidden, rows[j]);
+                int best = Enumerable.Range(0, Vocab).MaxBy(v => logits[v]);
+                Assert.Equal(best, plain[ai * each + j - 1]);
+            }
+        }
+        Assert.NotEqual(walked, plain);
+    }
+
     [Theory]
     [InlineData(BlockWeighting.Dpace, BlockTokenLoss.CrossEntropy, false)]
     [InlineData(BlockWeighting.Dpace, BlockTokenLoss.CrossEntropy, true)]
