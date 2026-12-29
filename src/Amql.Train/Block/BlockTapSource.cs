@@ -46,6 +46,11 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
     /// logits are read inside the turn that made them: the engine's host buffers are the batch's again after it.</summary>
     public Action<Action>? Turn { get; set; }
 
+    /// <summary>The temperature a reply from <see cref="Greedy"/> is sampled at: 0 (the default) takes the model's best
+    /// token at every step; above it, a token drawn from the model's distribution at that temperature (no top-p or
+    /// top-k), with the caller's random source. A sampled reply's targets are its own tokens.</summary>
+    public double Temperature { get; set; }
+
     /// <summary>Steps of a greedy reply in one <see cref="Turn"/>.</summary>
     public int StepsATurn { get; set; } = 16;
 
@@ -59,6 +64,33 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         {
             work();
         }
+    }
+
+    /// <summary>The token a reply takes after <paramref name="logits"/>: the best at temperature 0, else one drawn
+    /// from softmax(logits / temperature).</summary>
+    internal static int Pick(float[] logits, double temperature, Random rng)
+    {
+        if (temperature <= 0)
+        {
+            return ArgMax(logits);
+        }
+        double max = logits.Max(), sum = 0;
+        var p = new double[logits.Length];
+        for (int v = 0; v < logits.Length; v++)
+        {
+            p[v] = Math.Exp((logits[v] - max) / temperature);
+            sum += p[v];
+        }
+        double u = rng.NextDouble() * sum;
+        for (int v = 0; v < logits.Length; v++)
+        {
+            u -= p[v];
+            if (u <= 0)
+            {
+                return v;
+            }
+        }
+        return ArgMax(logits);
     }
 
     private static int ArgMax(float[] logits)
@@ -124,7 +156,7 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
             Run(() => Probed(() =>
             {
                 seq = engine.NewSequence();
-                next = ArgMax(engine.Prefill(seq, prompt));
+                next = Pick(engine.Prefill(seq, prompt), Temperature, rng);
             }));
             bool ended = false;
             while (!ended && reply.Count < maxTokens && !cancel.IsCancellationRequested)
@@ -143,7 +175,7 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
                             }
                             return;
                         }
-                        next = ArgMax(engine.Step([seq!], [next])[0]);
+                        next = Pick(engine.Step([seq!], [next])[0], Temperature, rng);
                     }
                 }));
             }

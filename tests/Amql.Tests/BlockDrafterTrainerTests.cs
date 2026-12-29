@@ -178,8 +178,9 @@ public class BlockDrafterTrainerTests
 
     private static double ReferenceLoss(Setup s, double decay, KvRounding kv = KvRounding.F32,
         BlockWeighting weighting = BlockWeighting.Decay, BlockTokenLoss tokenLoss = BlockTokenLoss.CrossEntropy, double alpha = 0.5,
-        Action<int, int, double[]>? rowProbe = null)
+        Action<int, int, double[]>? rowProbe = null, bool plain = false)
     {
+        // plain: DFlash without DFlash 2's convolutions (each sublayer reads and adds its rows as they are).
         var p = s.Policy;
         var w = s.W;
         int hd = p.HeadDim, qDim = p.Heads * hd, kvDim = p.KvHeads * hd, groups = Hidden / p.ConvGroup, block = p.Block, n = s.Ex.Tokens.Length;
@@ -219,7 +220,7 @@ public class BlockDrafterTrainerTests
                 }
                 var h1 = x.Select(r => RmsNorm(r, w[pre + "input_layernorm.weight"], eps)).ToArray();
                 var dyn = h1.Select(r => MatVec(w[pre + "attention_conv.kernel_projection.weight"], 4 * groups, Hidden, r)).ToArray();
-                var hc = Conv(h1, w[pre + "attention_conv.base_kernel"], dyn, 0, groups);
+                var hc = plain ? h1 : Conv(h1, w[pre + "attention_conv.base_kernel"], dyn, 0, groups);
                 int qProj = p.OutputGate ? 2 * qDim : qDim;
                 var qs = new double[block][];
                 var gates = new double[block][];
@@ -266,12 +267,12 @@ public class BlockDrafterTrainerTests
                     }
                     attn[j] = MatVec(w[pre + "self_attn.o_proj.weight"], Hidden, qDim, outRow);
                 }
-                var add = Conv(attn, w[pre + "attention_conv.base_kernel"], dyn, 1, groups);
+                var add = plain ? attn : Conv(attn, w[pre + "attention_conv.base_kernel"], dyn, 1, groups);
                 for (int j = 0; j < block; j++) for (int c = 0; c < Hidden; c++) x[j][c] += add[j][c];
 
                 var h2 = x.Select(r => RmsNorm(r, w[pre + "post_attention_layernorm.weight"], eps)).ToArray();
                 var dm = h2.Select(r => MatVec(w[pre + "mlp_conv.kernel_projection.weight"], 4 * groups, Hidden, r)).ToArray();
-                var hm = Conv(h2, w[pre + "mlp_conv.base_kernel"], dm, 0, groups);
+                var hm = plain ? h2 : Conv(h2, w[pre + "mlp_conv.base_kernel"], dm, 0, groups);
                 var down = hm.Select(r =>
                 {
                     var g = MatVec(w[pre + "mlp.gate_proj.weight"], Inter, Hidden, r);
@@ -279,7 +280,7 @@ public class BlockDrafterTrainerTests
                     var a = g.Select((gv, i) => gv / (1 + Math.Exp(-gv)) * up[i]).ToArray();
                     return MatVec(w[pre + "mlp.down_proj.weight"], Hidden, Inter, a);
                 }).ToArray();
-                var addM = Conv(down, w[pre + "mlp_conv.base_kernel"], dm, 1, groups);
+                var addM = plain ? down : Conv(down, w[pre + "mlp_conv.base_kernel"], dm, 1, groups);
                 for (int j = 0; j < block; j++) for (int c = 0; c < Hidden; c++) x[j][c] += addM[j][c];
             }
             if (rowProbe is not null)
@@ -522,6 +523,39 @@ public class BlockDrafterTrainerTests
         Assert.All(open.LastRowCounted!, Assert.True);
         Assert.Equal(losses, open.LastRowLosses!);
         Assert.True(Math.Abs(openLoss - maskedLoss) > 1e-4, "masking changed nothing: it is not being tested");
+    }
+
+    [Fact]
+    public void A_Plain_Start_Is_Plain_DFlash_At_Step_Zero()
+    {
+        // The convolutions as attach --block-plain makes them (base [stage][tap: own, previous][C]: each stage's own
+        // tap 1, the projection zero) and a fresh selector (its successor codebook zero, as SpecForge starts one).
+        var s = WithSelector(Make(gated: true, seed: 5), 9);
+        var w = new Dictionary<string, float[]>(s.W);
+        int groups = Hidden / s.Policy.ConvGroup;
+        foreach (var key in s.W.Keys.Where(k => k.EndsWith(".base_kernel", StringComparison.Ordinal)))
+        {
+            var identity = new float[4 * Hidden];
+            Array.Fill(identity, 1f, 0, Hidden);
+            Array.Fill(identity, 1f, 2 * Hidden, Hidden);
+            w[key] = identity;
+        }
+        foreach (var key in s.W.Keys.Where(k => k.EndsWith("_conv.kernel_projection.weight", StringComparison.Ordinal)))
+        {
+            w[key] = new float[4 * groups * Hidden];
+        }
+        w[BlockDrafterTrainer.SelectorSuccessors] = new float[w[BlockDrafterTrainer.SelectorSuccessors].Length];
+        var start = s with { W = w };
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = SelectorTrainer(b, start, 0);
+        double got = trainer.Run(start.Ex, backward: false);
+        double plainDflash = ReferenceLoss(start, 3.0, plain: true);
+        Assert.True(Math.Abs(got - plainDflash) < 1e-4 * Math.Max(1, plainDflash), $"trainer {got}, plain DFlash {plainDflash}");
+        Assert.True(Math.Abs(ReferenceLoss(s, 3.0, plain: true) - ReferenceLoss(s, 3.0)) > 1e-4, "the convolutions add nothing: the check is empty");
+        // The selector's walk is each row's best token.
+        var walked = trainer.Drafts(start.Ex);
+        trainer.DraftWithSelector = false;
+        Assert.Equal(trainer.Drafts(start.Ex), walked);
     }
 
     [Fact]

@@ -171,4 +171,24 @@ public sealed class BlockTapModesTests : IDisposable
         Assert.NotNull(a.TapsApart);
         Assert.True(a.TapsApart < 0.05, $"the held-out taps are {a.TapsApart:E2} apart from the engine's");
     }
+
+    [Fact]
+    public void A_Reply_At_A_Temperature_Draws_From_The_Softmax_And_At_Zero_Takes_The_Best()
+    {
+        float[] logits = [1f, 2f, 0.5f, 2f - 1e-3f];
+        var rng = new Random(4);
+        Assert.Equal(1, BlockTapSource.Pick(logits, 0, rng));
+        foreach (double t in new[] { 0.8, 2.0 })
+        {
+            var counts = new int[logits.Length];
+            const int draws = 200_000;
+            for (int i = 0; i < draws; i++) counts[BlockTapSource.Pick(logits, t, rng)]++;
+            var e = logits.Select(l => Math.Exp(l / t)).ToArray();
+            for (int v = 0; v < logits.Length; v++)
+            {
+                double want = e[v] / e.Sum(), got = counts[v] / (double)draws;
+                Assert.True(Math.Abs(got - want) < 0.005, $"temperature {t}, token {v}: drawn {got:F4}, softmax {want:F4}");
+            }
+        }
+    }
 }

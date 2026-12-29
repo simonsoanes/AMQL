@@ -33,13 +33,27 @@ internal static partial class Program
 
         // The held-out set's taps made the other ways (the same greedy replies: the check below says so).
         var sets = new List<(string Name, List<BlockExample> Examples)> { (o.Taps.ToString().ToLowerInvariant(), heldOut) };
-        foreach (var mode in HasOption(args, "--study-anchors") ? [] : Enum.GetValues<BlockTapMode>().Where(m => m != o.Taps))
+        // --study-trim: the held-out set's own taps only, data replies with the mask only, no per-anchor pass; the
+        // drafts without the selector on each set instead.
+        bool trim = HasOption(args, "--study-trim");
+        foreach (var mode in HasOption(args, "--study-anchors") || trim ? [] : Enum.GetValues<BlockTapMode>().Where(m => m != o.Taps))
         {
             var other = new BlockTapSource(engine, block, (h, rows) => trainer.Predict(h, rows)) { Mode = mode, KeepHidden = source.KeepHidden };
             var built = DrafterJob.HeldOut(other, heldPrompts, prompt, stop, o.MaxTokens);
             bool same = built.Count == heldOut.Count && built.Zip(heldOut).All(p => p.First.Tokens.AsSpan().SequenceEqual(p.Second.Tokens) && p.First.Anchors.AsSpan().SequenceEqual(p.Second.Anchors));
             log($"held out:   taps {mode.ToString().ToLowerInvariant()}: {built.Sum(e => e.Anchors.Length)} anchors, {(same ? "the same replies and anchors" : "NOT the same replies or anchors")}");
             sets.Add((mode.ToString().ToLowerInvariant(), built));
+        }
+
+        // --study-sampled T: the same prompts answered by the model sampling at temperature T (no top-p or top-k):
+        // each reply's own tokens are its targets, every row counts.
+        if (OptionValue(args, "--study-sampled") is { } temperature && !HasOption(args, "--study-anchors"))
+        {
+            double t = double.Parse(temperature, System.Globalization.CultureInfo.InvariantCulture);
+            var sampler = new BlockTapSource(engine, block, (h, rows) => trainer.Predict(h, rows)) { Mode = o.Taps, KeepHidden = source.KeepHidden, Temperature = t };
+            var sampled = DrafterJob.HeldOut(sampler, heldPrompts, prompt, stop, o.MaxTokens);
+            log($"held out:   sampled at {t:G3}: {sampled.Count} replies, {sampled.Sum(e => e.Anchors.Length)} anchors, {sampled.Sum(e => e.Tokens.Length):N0} tokens");
+            sets.Add(($"sampled-{t:G3}", sampled));
         }
 
         // Text anchors: data replies as they are (taps from one prompt pass, as training makes them), the model's own
@@ -80,7 +94,10 @@ internal static partial class Program
             }
             log($"text:       {text.Count} data replies, {text.Sum(e => e.Anchors.Length)} anchors, {text.Sum(e => e.Tokens.Length):N0} tokens (the last records of {textPath})");
             textSets.Add(("text", text, true));
-            textSets.Add(("text-unmasked", text, false));
+            if (!trim)
+            {
+                textSets.Add(("text-unmasked", text, false));
+            }
         }
 
         // --study-anchors: only the per-anchor part below (B5 to B7).
@@ -106,6 +123,20 @@ internal static partial class Program
             }
             losses[name] = tally.Result();
             log($"loss:       {name,-14} {tally.Line()}");
+            if (trim && policy.Rank > 0)
+            {
+                // B7 from the set's own taps: the same rows, each row's best token in place of the selector's walk.
+                trainer.DraftWithSelector = false;
+                var plain = new RowTally(drafts);
+                foreach (var ex in examples)
+                {
+                    var (loss, kept) = trainer.Evaluate(ex);
+                    plain.Add(loss, kept, trainer.LastRowLosses!, trainer.LastRowCounted!);
+                }
+                trainer.DraftWithSelector = true;
+                losses[name + " (no selector)"] = plain.Result();
+                log($"no walk:    {name,-14} {plain.Line()}");
+            }
         }
         trainer.MaskAfterMismatch = true;
         result["loss"] = losses;
@@ -149,6 +180,11 @@ internal static partial class Program
         trainer.MaskAfterMismatch = true;
         result["gradient"] = grads;
         Save();
+
+        if (trim)
+        {
+            return 0;
+        }
 
         // B5, B6, B7: each held-out anchor through the engine (its own taps), then the trainer from those taps with the
         // selector and without, and with shorter windows.
