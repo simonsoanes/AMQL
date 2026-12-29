@@ -877,7 +877,17 @@ first, one at a time until its device has the room: never a model with a request
 one. They stay listed and load again on their next request. A join that still does not fit is refused with the
 numbers.
 
-**The device gate.** On a CUDA build, models that do not batch take turns on the device through one process-wide
+**Nomic embeddings.** On CUDA devices with stream priorities, Nomic uses its own low-priority
+non-blocking stream and cuBLAS handle. A separate semaphore serialises all Nomic hosts that
+share encoder scratch and captured graphs. Each input in an array takes a separate turn.
+When foreground work is active, the first embedding can run immediately. Subsequent inputs
+wait up to 24 times the previous embedding duration, capped at 100 ms per turn, to protect
+generation throughput. Idle time counts toward this pause. This wait is included in the
+`queue` field of `Server-Timing`. Set `AMQL_NOMIC_INDEPENDENT=0` before model load to
+restore shared scheduling. Older native libraries and session-based embeddings retain
+shared scheduling on the GPU.
+
+**The device gate.** On a CUDA build, other models that do not batch take turns on the device through one process-wide
 lock (`ModelHost.DeviceGate`): a request holds it for its whole length. A batching model's scheduler holds it
 around each device call (a step, a prefill, a mark, a rewind, a fork…), so models interleave a step at a time.
 Nothing else takes it: loads, warm-up, unloads and sequence releases run without it, for local and distributed

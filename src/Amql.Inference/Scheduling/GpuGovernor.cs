@@ -96,6 +96,11 @@ public sealed class GpuGovernor
     /// <summary>Changes whenever batch work should ask again before its unit is up.</summary>
     internal int Changes => Volatile.Read(ref _changes);
 
+    internal bool HasForegroundWork
+    {
+        get { lock (_lock) return _demands.Count != 0; }
+    }
+
     // ── Foreground work ───────────────────────────────────────────────────────────────────────────────────────
 
     /// <summary>Foreground work arrives (it may still have to queue); disposed when it ends.</summary>

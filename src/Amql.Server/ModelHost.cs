@@ -66,11 +66,36 @@ public sealed partial class ModelHost : IDisposable
     /// the rest waiting their turn inside the scheduler.</summary>
     public const int BatchQueue = 64;
 
-    /// <summary>One request at a time across every model while CUDA is on: the
+    /// <summary>One request at a time across models using the shared CUDA context: the
     /// native kernels stage through process-wide device buffers, so two
     /// sessions on the GPU at once would overwrite each other's activations.
     /// On the CPU each model has its own gate and different models run in parallel.</summary>
     public static SemaphoreSlim DeviceGate { get; } = new(1, 1);
+
+    // All Nomic hosts share the native encoder's private scratch and graph cache.
+    private static readonly SemaphoreSlim NomicGate = new(1, 1);
+    internal bool IndependentEmbedding => ReferenceEquals(Gate, NomicGate);
+    private static long _nextEmbedding;
+
+    // NomicGate is held. Admit isolated requests immediately, but keep a
+    // sustained stream of embeddings from eating decode memory bandwidth.
+    // Recheck during long pauses so the limit goes away when replies end.
+    internal static async Task PaceEmbedding(CancellationToken cancel)
+    {
+        while (GpuGovernor.Shared.HasForegroundWork || DeviceTurns.ScheduledWithin(StepGapSeconds))
+        {
+            double ms = (_nextEmbedding - System.Diagnostics.Stopwatch.GetTimestamp())
+                * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            if (ms < 1) break;
+            await Task.Delay((int)Math.Min(ms, 10), cancel);
+        }
+    }
+
+    internal static void NoteEmbedding(long started)
+    {
+        long end = System.Diagnostics.Stopwatch.GetTimestamp();
+        _nextEmbedding = end + Math.Min((end - started) * 24, System.Diagnostics.Stopwatch.Frequency / 10);
+    }
 
     /// <summary><see cref="DeviceGate"/> as the batch scheduler and a cluster's engines take it: it
     /// knows which thread holds it, so a distributed engine lets it go while it waits on a link
@@ -249,9 +274,9 @@ public sealed partial class ModelHost : IDisposable
                        (embedder is null ? Capability.None : Capability.Embeddings) |
                        (classifier is null ? Capability.None : Capability.Classification);
         Created = new DateTimeOffset(Directory.GetCreationTimeUtc(path)).ToUnixTimeSeconds();
-        // A batching model takes many requests and schedules the device itself;
-        // anything else on the GPU waits its turn behind every other model.
-        Gate = generator?.Concurrency > 1 ? new SemaphoreSlim(BatchQueue, BatchQueue) : CudaShim.Enabled ? DeviceGate : new SemaphoreSlim(1, 1);
+        Gate = generator?.Concurrency > 1 ? new SemaphoreSlim(BatchQueue, BatchQueue)
+            : embedder?.Independent == true ? NomicGate
+            : CudaShim.Enabled ? DeviceGate : new SemaphoreSlim(1, 1);
         DecisionTurns = decisions is ISharedDecisionEngine shared
             ? new SharedTurns<PreparedDecision>(EnterAsync, Exit, shared.Read, d => d.Prompts.Count, GpuEngine.MaxBatch)
             : null;
@@ -718,7 +743,13 @@ public sealed partial class ModelHost : IDisposable
     public void Warm()
     {
         Generator?.Warm();
-        Embedder?.Warm();
+        if (IndependentEmbedding)
+        {
+            NomicGate.Wait();
+            try { Embedder!.Warm(); }
+            finally { NomicGate.Release(); }
+        }
+        else Embedder?.Warm();
         Recognizer?.Warm();
         Synthesizer?.Warm();
     }
@@ -897,7 +928,7 @@ public sealed partial class ModelHost : IDisposable
             Free(store.Dispose);
             Free(container.Dispose);
         }
-        if (!SharesDevice)
+        if (!SharesDevice && !IndependentEmbedding)
         {
             Free(Gate.Dispose);
         }
@@ -5080,6 +5111,7 @@ public sealed class Embedder : IDisposable
 {
     private readonly DecodeSession? _session;
     private readonly NomicBertEncoder? _encoder;
+    internal bool Independent => _encoder?.Independent == true;
 
     /// <summary>Frees the session's device engine.</summary>
     public void Dispose() => _session?.Dispose();

@@ -1,4 +1,5 @@
 using Amql.Inference;
+using Amql.Server;
 using Amql.Vindex3;
 
 namespace Amql.Tests;
@@ -6,6 +7,38 @@ namespace Amql.Tests;
 [Collection("gpu")]
 public sealed class NomicGpuTests
 {
+    [Fact]
+    public async Task Nomic_runs_while_decode_holds_the_device_and_serialises_other_encoders()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_TEST_NOMIC_MODEL") is not { Length: > 0 } path) return;
+        using var first = ModelHost.Load("one", path);
+        using var second = ModelHost.Load("two", path);
+        Assert.True(first.IndependentEmbedding);
+        Assert.True(second.IndependentEmbedding);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await ModelHost.DeviceGate.WaitAsync(timeout.Token);
+        try
+        {
+            await first.EnterAsync(timeout.Token);
+            try
+            {
+                var encoder = first.Embedder!;
+                var vector = encoder.Embed(encoder.Encode("search_query: how do tides work?"));
+                Assert.InRange(vector.Sum(v => v * v), 0.999f, 1.001f);
+                using var cancel = new CancellationTokenSource();
+                var waiting = second.EnterAsync(cancel.Token);
+                Assert.False(waiting.IsCompleted);
+                cancel.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+            }
+            finally { first.Exit(); }
+            first.Dispose();
+            await second.EnterAsync(timeout.Token);
+            second.Exit();
+        }
+        finally { ModelHost.DeviceGate.Release(); }
+    }
+
     [Fact]
     public void Half_graph_preserves_embeddings_across_input_and_scratch_changes()
     {

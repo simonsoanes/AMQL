@@ -3478,15 +3478,51 @@ __global__ void l2norm(float* __restrict__ out, int hidden)
 }
 
 // C[m,n] = x[m,k] @ W[n,k]^T, all F32 device pointers, row-major.
-static int sgemm_tb(const float* x, const float* w, float* c, int m, int k, int n)
+static int sgemm_tb(cublasHandle_t handle, const float* x, const float* w, float* c, int m, int k, int n)
 {
     float alpha = 1.f, beta = 0.f;
-    cublasStatus_t st = cublasSgemm(gCtx.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+    cublasStatus_t st = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
         n, m, k, &alpha, w, k, x, k, &beta, c, n);
     return st == CUBLAS_STATUS_SUCCESS ? 0 : -1;
 }
 
+// The stream, handle, scratch and graph cache belong to the same serial
+// Nomic queue. Never change the shared BLAS handle's stream during decode.
+struct Execution {
+    cudaStream_t stream = nullptr;
+    cublasHandle_t blas = nullptr;
+    Execution()
+    {
+#ifndef AMQL_HIP
+        int least, greatest;
+        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
+            least == greatest ||
+            cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least) != cudaSuccess)
+            return;
+        if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS)
+        {
+            if (blas) cublasDestroy(blas);
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+            blas = nullptr;
+        }
+#endif
+    }
+};
+
+static Execution& execution()
+{
+    static Execution instance;
+    return instance;
+}
 } // namespace nomic
+
+AMQL_EXPORT int amql_nomic_independent()
+{
+    AMQL_BIND_DEVICE();
+    return nomic::execution().blas != nullptr;
+}
 
 AMQL_EXPORT int amql_nomic_fast_available()
 {
@@ -3508,10 +3544,12 @@ AMQL_EXPORT int amql_nomic_forward_ex(
     float* out, int fp16, long long model)
 {
     AMQL_BIND_DEVICE();
-    if (ctx_ensure() != 0) return -1;
     if (t <= 0 || heads * headDim != hidden) return -2;
-    cudaStream_t stream = gCtx.stream;
     using namespace nomic;
+    auto& queue = execution();
+    if (!queue.blas && ctx_ensure() != 0) return -1;
+    cudaStream_t stream = queue.blas ? queue.stream : gCtx.stream;
+    cublasHandle_t handle = queue.blas ? queue.blas : gCtx.cublas;
     auto reserve = [](void** slot, size_t* bytes, size_t want) -> int {
 #ifndef AMQL_HIP
         if (*bytes < want) invalidate(); // captured pointers must not outlive scratch
@@ -3543,12 +3581,12 @@ AMQL_EXPORT int amql_nomic_forward_ex(
     long totalXH = (long)t * hidden;
     auto run = [&]() -> int {
         auto project = [&](const float* a, const float* w, float* c, int m, int k, int n, bool reuse = false) {
-            if (!fp16) return sgemm_tb(a, w, c, m, k, n);
+            if (!fp16) return sgemm_tb(handle, a, w, c, m, k, n);
             auto input = (__half*)gBuf.input;
             if (!reuse)
                 cast_f32_to_f16<<<(m*k + 255)/256, 256, 0, stream>>>(a, input, m*k);
             float alpha = 1.f, beta = 0.f;
-            return cublasGemmEx(gCtx.cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k,
+            return cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k,
                 &alpha, w, CUDA_R_16F, k, input, CUDA_R_16F, k, &beta, c, CUDA_R_32F, n,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS ? 0 : -1;
         };

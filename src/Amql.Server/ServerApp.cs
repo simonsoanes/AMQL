@@ -817,21 +817,43 @@ public static partial class ServerApp
         {
             trace.PromptTokens += tokens;
         }
-        var vectors = await Locked(model, ctx.RequestAborted, () =>
+        var vectors = new List<float[]>(inputs.Count);
+        double elapsed = 0;
+        void Encode(int[] ids)
         {
-            double start = timer.Elapsed.TotalMilliseconds;
-            trace?.ReadStarted(tokens);
-            var result = new List<float[]>(inputs.Count);
+            if (vectors.Count == 0) trace?.ReadStarted(tokens);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            vectors.Add(embedder.Embed(ids));
+            elapsed += System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            if (model.IndependentEmbedding) ModelHost.NoteEmbedding(start);
+            trace?.Read(ids.Length);
+        }
+        if (model.IndependentEmbedding)
+        {
+            // Admit each input separately. A large array must not monopolise
+            // the encoder or bypass generation pacing.
             foreach (int[] ids in inputs)
             {
-                result.Add(embedder.Embed(ids));
-                trace?.Read(ids.Length);
+                await model.EnterAsync(ctx.RequestAborted);
+                try
+                {
+                    await ModelHost.PaceEmbedding(ctx.RequestAborted);
+                    await Task.Run(() => Encode(ids), ctx.RequestAborted);
+                }
+                finally { model.Exit(); }
             }
-            double elapsed = timer.Elapsed.TotalMilliseconds - start;
-            ctx.Response.Headers["Server-Timing"] = FormattableString.Invariant(
-                $"prepare;dur={preparation:F3}, queue;dur={start - preparation:F3}, embed;dur={elapsed:F3}");
-            return result;
-        });
+        }
+        else
+        {
+            await Locked(model, ctx.RequestAborted, () =>
+            {
+                foreach (int[] ids in inputs) Encode(ids);
+                return true;
+            });
+        }
+        double queue = timer.Elapsed.TotalMilliseconds - preparation - elapsed;
+        ctx.Response.Headers["Server-Timing"] = FormattableString.Invariant(
+            $"prepare;dur={preparation:F3}, queue;dur={queue:F3}, embed;dur={elapsed:F3}");
 
         var data = new JsonArray();
         for (int i = 0; i < vectors.Count; i++)

@@ -60,6 +60,18 @@ public sealed class NomicBertEncoder
     private static extern int amql_nomic_fast_available();
 
     [System.Runtime.InteropServices.DllImport("amql_cuda")]
+    private static extern int amql_nomic_independent();
+
+    internal bool Independent { get; }
+
+    private static bool IndependentAvailable()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_NOMIC_INDEPENDENT") == "0") return false;
+        try { return amql_nomic_independent() != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("amql_cuda")]
     private static extern int amql_nomic_forward_ex(int[] ids, int t,
         int hidden, int heads, int headDim, int inter, int layers, float eps, float ropeTheta, int vocab,
         IntPtr words, IntPtr tokenTypes, IntPtr embLnW, IntPtr embLnB,
@@ -93,6 +105,7 @@ public sealed class NomicBertEncoder
         _layers = layers;
         _eps = eps;
         _gpu = gpu;
+        Independent = gpu is not null && IndependentAvailable();
         _ropeTheta = ropeTheta;
         HiddenSize = hidden;
         NumHeads = heads;
@@ -280,6 +293,11 @@ public sealed class NomicBertEncoder
             if (Interlocked.Exchange(ref _reportedFallback, 1) == 0)
                 Console.Error.WriteLine($"Nomic GPU forward failed (code {rc}, {t} tokens). Falling back to CPU.");
         }
+        // EncoderGemm can redispatch to the shared CUDA buffers. An isolated
+        // forward that failed has no device gate, so expose host weights only.
+        Tensor2D Project(Tensor2D input, Tensor2D weight) =>
+            EncoderGemm.MatMulTransposedB(input, Independent
+                ? new Tensor2D(weight.Data, weight.Rows, weight.Cols) : weight);
         var x = new Tensor2D(new float[t * h], t, h);
         for (int i = 0; i < t; i++)
         {
@@ -307,18 +325,18 @@ public sealed class NomicBertEncoder
         foreach (var layer in _layers)
         {
             // ── attention, then residual + norm1 (post-LN) ────────────
-            var qkv = EncoderGemm.MatMulTransposedB(x, layer.Wqkv);
+            var qkv = Project(x, layer.Wqkv);
             ApplyRope(qkv, pos, layer.InvFreq);
             var context = Attend(qkv, t);
-            var attnOut = EncoderGemm.MatMulTransposedB(context, layer.Wo);
+            var attnOut = Project(context, layer.Wo);
             AddInPlace(x.Data, attnOut.Data);
             LayerNorm(x, layer.Norm1W, layer.Norm1B, _eps);
 
             // ── SwiGLU FFN, then residual + norm2 ─────────────────────
             // fc12 is the gate, fc11 the up projection (verified against the
             // official ONNX export: Sigmoid reads fc12).
-            var up = EncoderGemm.MatMulTransposedB(x, layer.Fc11);
-            var gate = EncoderGemm.MatMulTransposedB(x, layer.Fc12);
+            var up = Project(x, layer.Fc11);
+            var gate = Project(x, layer.Fc12);
             var gated = new Tensor2D(new float[t * IntermediateSize], t, IntermediateSize);
             Parallel.For(0, t, i =>
             {
@@ -331,7 +349,7 @@ public sealed class NomicBertEncoder
                     o[j] = s / (1f + MathF.Exp(-s)) * u[j];
                 }
             });
-            var mlpOut = EncoderGemm.MatMulTransposedB(gated, layer.Fc2);
+            var mlpOut = Project(gated, layer.Fc2);
             AddInPlace(x.Data, mlpOut.Data);
             LayerNorm(x, layer.Norm2W, layer.Norm2B, _eps);
         }
