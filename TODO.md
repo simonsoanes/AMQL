@@ -125,6 +125,22 @@ docs before clearing `obj/`).
   sharing off): the first 4.4K-token prompt after a start returns an empty reply
   in 3.5 s; the second identical request answers right in 1.35 s.
 - Kimi K3: the untested work was removed on 2026-12-27 at Simon's request; the model is 1.56 TB and will not fit this hardware.
+- [ ] **Loop adapters: the GPU runs and 35B.** docs/loop-adapter-training.md ("Device paths"). Built
+  (2026-12-29, uncommitted): device loss/teacher/row-scale kernels, anchors from the inference engine with the
+  trainer loading only the range and above, `--stream` for the frozen layers, an OOM refusal and a probe of the
+  heaviest step, `--check` on the engine; tiny-fixture tests of all of these pass on the 5090. Left, waiting for a
+  free card: `train-loop` itself on the GPU (0.8B), `loop-check` and
+  `generate --loop` with a trained adapter, and a few measured steps on a throwaway 35B copy (probe peak, seconds a
+  step, resident vs `--stream`). Done means those numbers in the doc.
+- [ ] **Loop adapters in the web Studio.** Needs `/amql/loop-runs` (start/follow/pause/resume `train-loop` on
+  the server's container, under the GPU governor) and a `loop` kind in `PipelineRoutes` with an `/mcp` catalogue
+  line; until then the step stays disabled there (doc, "Web Studio").
+- [ ] **Loop adapters: is the gain depth or fitting?** The 0.8B run gained 0.19 nats at 3 passes from 30 steps
+  on 120 rows; 1.6M trained values would fit the data's style either way. Done means a same-size LoRA (or the bridge
+  at 1 pass with its own weights) on the same rows beside it, and a task that needs more steps of reasoning.
+- [ ] **Loop adapter training speed.** The loss, teacher rows and row scales now run on the device (2026-12-29,
+  uncommitted; kernels checked against their host twins on the GPU). Left: time a real step against the host path
+  (the 0.8B GPU run), and a fused bridge kernel only if the bridges show up in that profile.
 - [ ] **Neutrino 2: check the import against the real files.** Import written, 15
   CPU tests pass, never run on the GPU, never given real weights (needs both
   published files, 9.6 GB). Decided 2026-12-27 not worth more effort for now.
