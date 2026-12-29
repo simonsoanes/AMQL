@@ -85,6 +85,9 @@ public sealed class BlockStream(long limitBytes, int tapWidth)
 
     public long Bytes { get; private set; }
 
+    /// <summary>The size limit: past it, the oldest sequence goes.</summary>
+    public long LimitBytes => limitBytes;
+
     /// <summary>Anchors waiting to be drawn.</summary>
     public long Waiting { get; private set; }
 

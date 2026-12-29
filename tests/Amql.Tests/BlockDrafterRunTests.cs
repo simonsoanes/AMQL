@@ -161,9 +161,9 @@ public class BlockDrafterRunTests
         }
     }
 
-    /// <summary>A finished run's weights and step count on made-up sequences of four anchors each (block 4, length 8),
-    /// so a draw of 4 anchors a sequence takes whole sequences and k draws of n take what one draw of k·n would.</summary>
-    private static (Dictionary<string, float[]> Weights, int Steps, int TrainerSteps) Finished(BlockRunOptions o)
+    /// <summary>A finished run's weights, step count and each step's gradient norm before its update, on made-up
+    /// sequences of <paramref name="length"/> tokens (block 4: length − 4 anchors each).</summary>
+    private static (Dictionary<string, float[]> Weights, int Steps, int TrainerSteps, List<double> Norms) Finished(BlockRunOptions o, int length = 13)
     {
         var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 7);
         string dir = Temp();
@@ -171,9 +171,13 @@ public class BlockDrafterRunTests
         {
             using var b = new CpuBackend();
             using var trainer = BlockDrafterTrainerTests.Trainer_(b, s);
-            var run = new BlockDrafterRun(trainer, new BlockStream(1L << 30, s.Ex.Taps.Length / s.Ex.Tokens.Length), Producer(s, length: 8), [s.Ex], o, dir);
+            var norms = new List<double>();
+            var run = new BlockDrafterRun(trainer, new BlockStream(1L << 30, s.Ex.Taps.Length / s.Ex.Tokens.Length), Producer(s, length: length), [s.Ex], o, dir)
+            {
+                BeforeUpdate = () => norms.Add(trainer.GradNorm()),
+            };
             Assert.Equal(BlockRunEnd.Finished, run.Run(new Random(5)));
-            return (trainer.Weights(), run.Step, trainer.Steps);
+            return (trainer.Weights(), run.Step, trainer.Steps, norms);
         }
         finally
         {
@@ -187,50 +191,67 @@ public class BlockDrafterRunTests
     private static double Largest(Dictionary<string, float[]> a, Dictionary<string, float[]> b) =>
         a.Max(kv => kv.Value.Zip(b[kv.Key], (x, y) => Math.Abs(x - y) / Math.Max(1e-3, Math.Abs(y))).DefaultIfEmpty(0).Max());
 
+    private static BlockRunOptions Recipe(int anchors, int accumulate, float clip, float beta1 = 0.9f, float beta2 = 0.95f) => new()
+    {
+        Tokens = 400, Anchors = anchors, Accumulate = accumulate, PerSequence = 4, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0,
+        LearningRate = 1e-2, Clip = clip, Beta1 = beta1, Beta2 = beta2,
+    };
+
     [Fact]
     public void Accumulated_Pieces_Make_The_Same_Step_As_One_Piece_Of_Their_Size()
     {
-        // 3 pieces of 4 anchors against 1 piece of 12, with a clip small enough to act on every step, a warm-up and a
-        // cosine: the same updates, and the schedule and the clip count optimiser steps, not pieces.
-        var common = new BlockRunOptions { Tokens = 400, PerSequence = 4, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2, Clip = 0.05f };
-        var one = Finished(new BlockRunOptions
-        {
-            Tokens = common.Tokens, PerSequence = 4, Warmup = 3, EvalEvery = common.EvalEvery, SaveEvery = 0, LearningRate = common.LearningRate, Clip = common.Clip,
-            Anchors = 12,
-        });
-        var pieces = Finished(new BlockRunOptions
-        {
-            Tokens = common.Tokens, PerSequence = 4, Warmup = 3, EvalEvery = common.EvalEvery, SaveEvery = 0, LearningRate = common.LearningRate, Clip = common.Clip,
-            Anchors = 4, Accumulate = 3,
-        });
+        // Sequences of 9 anchors, 4 drawn from each: 3 pieces of 5 anchors (an example split across two pieces)
+        // against 1 piece of 15. Without the clip, each step's gradient norm before its update is the same (a
+        // piece scaled by its own share instead of the step's would differ by the number of pieces); with a clip
+        // small enough to act on every step, the weights end the same, and the schedule counts optimiser steps.
+        var one = Finished(Recipe(15, 1, clip: 0));
+        var pieces = Finished(Recipe(5, 3, clip: 0));
         Assert.True(one.Steps >= 5, $"only {one.Steps} steps");
         Assert.Equal(one.Steps, pieces.Steps);
         Assert.Equal(one.Steps, pieces.TrainerSteps);
-        double apart = Largest(pieces.Weights, one.Weights);
-        Assert.True(apart < 1e-5, $"weights apart by {apart:E2} (relative, largest)");
+        Assert.Equal(one.Norms.Count, pieces.Norms.Count);
+        for (int i = 0; i < one.Norms.Count; i++)
+        {
+            Assert.True(Math.Abs(one.Norms[i] - pieces.Norms[i]) <= 1e-5 * one.Norms[i], $"step {i + 1}: norm {pieces.Norms[i]:G8} against {one.Norms[i]:G8}");
+        }
+        double plain = Largest(pieces.Weights, one.Weights);
+        Assert.True(plain < 1e-4, $"weights apart by {plain:E2} without the clip");   // float sums in another order (measured 1.8e-5)
+
+        var clippedOne = Finished(Recipe(15, 1, clip: 0.05f));
+        var clippedPieces = Finished(Recipe(5, 3, clip: 0.05f));
+        Assert.All(clippedOne.Norms, n => Assert.True(n > 0.05));   // the clip acts on every step
+        double apart = Largest(clippedPieces.Weights, clippedOne.Weights);
+        Assert.True(apart < 1e-4, $"weights apart by {apart:E2} (relative, largest)");
 
         // Pieces stepped one at a time are a different run: the comparison can tell them apart.
-        var each = Finished(new BlockRunOptions
-        {
-            Tokens = common.Tokens, PerSequence = 4, Warmup = 3, EvalEvery = common.EvalEvery, SaveEvery = 0, LearningRate = common.LearningRate, Clip = common.Clip,
-            Anchors = 4,
-        });
-        Assert.True(each.Steps > 2 * one.Steps);   // about three times the steps (the last pieces make a short one)
-        Assert.True(Largest(each.Weights, one.Weights) > 1e-3);
+        var each = Finished(Recipe(5, 1, clip: 0.05f));
+        Assert.True(each.Steps > 2 * one.Steps);
+        Assert.True(Largest(each.Weights, clippedOne.Weights) > 1e-3);
+    }
+
+    [Fact]
+    public void A_Step_Is_Cut_Into_Pieces_Of_Its_Size_Keeping_Every_Anchor_In_Order()
+    {
+        BlockExample Ex(params int[] anchors) => new() { Tokens = new int[20], Taps = [], Anchors = anchors };
+        var pieces = BlockDrafterRun.Pieces([Ex(1, 2, 3, 4), Ex(5, 6, 7), Ex(8, 9)], 4);
+        Assert.Equal([4, 4, 1], pieces.Select(p => p.Sum(e => e.Anchors.Length)));
+        Assert.Equal(Enumerable.Range(1, 9), pieces.SelectMany(p => p.SelectMany(e => e.Anchors)));
+        Assert.Equal(2, pieces[1].Count);   // 5 6 7 and 8
+        Assert.Single(BlockDrafterRun.Pieces([Ex(1, 2)], 4));
+        Assert.Empty(BlockDrafterRun.Pieces([], 4));
     }
 
     [Fact]
     public void The_Moment_Decays_Reach_The_Optimiser()
     {
+        var fallback = Finished(new BlockRunOptions { Tokens = 200, Anchors = 8, PerSequence = 4, Warmup = 1, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2 });
         BlockRunOptions With(float beta1, float beta2) => new()
         {
             Tokens = 200, Anchors = 8, PerSequence = 4, Warmup = 1, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2, Beta1 = beta1, Beta2 = beta2,
         };
-        var named = Finished(With(0.9f, 0.95f));
-        var fallback = Finished(new BlockRunOptions { Tokens = 200, Anchors = 8, PerSequence = 4, Warmup = 1, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2 });
-        Assert.Equal(0, Largest(named.Weights, fallback.Weights));   // the defaults are 0.9 and 0.95
-        var recipe = Finished(With(0.9f, 0.999f));
-        Assert.True(Largest(recipe.Weights, fallback.Weights) > 1e-4);
+        Assert.Equal(0, Largest(Finished(With(0.9f, 0.95f)).Weights, fallback.Weights));   // the defaults are 0.9 and 0.95
+        Assert.True(Largest(Finished(With(0.9f, 0.999f)).Weights, fallback.Weights) > 1e-4);
+        Assert.True(Largest(Finished(With(0.5f, 0.95f)).Weights, fallback.Weights) > 1e-4);
     }
 
     [Fact]

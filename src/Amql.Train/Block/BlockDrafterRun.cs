@@ -129,6 +129,43 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
 
     public List<BlockEval> Evals { get; } = [];
 
+    /// <summary>Runs before each optimiser step, the step's gradients collected (for tests).</summary>
+    internal Action? BeforeUpdate { get; init; }
+
+    /// <summary><paramref name="examples"/> cut into pieces of exactly <paramref name="size"/> anchors (the last one
+    /// less), an example split across two pieces where it straddles them: the same anchors in the same order.</summary>
+    internal static List<List<BlockExample>> Pieces(List<BlockExample> examples, int size)
+    {
+        var pieces = new List<List<BlockExample>>();
+        var piece = new List<BlockExample>();
+        int room = size;
+        foreach (var ex in examples)
+        {
+            int at = 0;
+            while (at < ex.Anchors.Length)
+            {
+                int n = Math.Min(room, ex.Anchors.Length - at);
+                piece.Add(at == 0 && n == ex.Anchors.Length ? ex : new BlockExample
+                {
+                    Tokens = ex.Tokens, Taps = ex.Taps, Anchors = ex.Anchors[at..(at + n)], Predicted = ex.Predicted, Hidden = ex.Hidden,
+                });
+                at += n;
+                room -= n;
+                if (room == 0)
+                {
+                    pieces.Add(piece);
+                    piece = [];
+                    room = size;
+                }
+            }
+        }
+        if (piece.Count > 0)
+        {
+            pieces.Add(piece);
+        }
+        return pieces;
+    }
+
     public int Step { get; private set; }
 
     /// <summary>Runs the trainer's device work (a step, a held-out example); a server makes each a guest turn of the
@@ -262,6 +299,10 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                 {
                     stream.Add(s);
                     _madeHere += s.Tokens.Length;
+                    if (stream.Bytes >= stream.LimitBytes * 3 / 4)
+                    {
+                        break;   // enough waiting for the buffer: making more would drop the oldest undrawn
+                    }
                 }
                 else if (stop.IsCancellationRequested || pause.IsCancellationRequested)
                 {
@@ -276,17 +317,8 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             {
                 continue;
             }
-            // A step's pieces, each of up to a piece's anchors (fewer once the data has run out).
-            var pieces = new List<List<BlockExample>>();
-            for (int k = 0; k < Math.Max(1, o.Accumulate); k++)
-            {
-                var piece = stream.Draw(o.Anchors, o.PerSequence);
-                if (piece.Count == 0)
-                {
-                    break;
-                }
-                pieces.Add(piece);
-            }
+            // The step's anchors drawn as one piece of their size would be, then cut into pieces that each fit.
+            var pieces = Pieces(stream.Draw(o.Anchors * Math.Max(1, o.Accumulate), o.PerSequence), o.Anchors);
             int anchors = pieces.Sum(p => p.Sum(e => e.Anchors.Length));
             if (anchors == 0)
             {
@@ -315,6 +347,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                     }
                     if (last)
                     {
+                        BeforeUpdate?.Invoke();
                         // The cosine follows the share of the token budget made (prompt tokens make no anchors, so
                         // steps cannot be counted ahead); the last few steps, after making stops, run at the tenth.
                         trainer.Update((float)rate, o.Clip, o.Beta1, o.Beta2);
