@@ -21,13 +21,14 @@ internal static partial class Program
 {
     private static int Drafter(string[] args)
     {
-        string verb = Arg(args, 0) ?? throw new CliException("drafter requires a verb: train, score, measure");
+        string verb = Arg(args, 0) ?? throw new CliException("drafter requires a verb: train, score, measure, replies");
         return verb switch
         {
             "train" => DrafterTrain(args[1..]),
             "score" => DrafterScore(args[1..]),
             "measure" => DrafterMeasure(args[1..]),
-            _ => throw new CliException($"unknown drafter verb '{verb}': train, score, measure"),
+            "replies" => DrafterReplies(args[1..]),
+            _ => throw new CliException($"unknown drafter verb '{verb}': train, score, measure, replies"),
         };
     }
 
@@ -36,12 +37,12 @@ internal static partial class Program
     internal static readonly string[] DefaultDrafterSkips = DrafterJob.DefaultSkips;
 
     /// <summary>A container's chat prompt for a first user turn, its stop tokens, tokenizer and end-of-turn token.</summary>
-    internal static (Func<string, int[]> Prompt, IReadOnlySet<int> Stop, Amql.Hf.HfTokenizer Tokenizer, int EndOfTurn) DrafterPrompter(string dir)
+    internal static (Func<string, int[]> Prompt, IReadOnlySet<int> Stop, Amql.Hf.HfTokenizer Tokenizer, int EndOfTurn) DrafterPrompter(string dir, bool thinking = false)
     {
         var tokenizer = Tokenizer(dir);
         var template = ChatTemplate.Load(dir) ?? throw new CliException("the container has no chat template");
         var stop = ResolveStopTokens(dir, tokenizer);
-        return (user => PromptIds(template, tokenizer, [], user, false, null), stop, tokenizer, stop.Count > 0 ? stop.Min() : -1);
+        return (user => PromptIds(template, tokenizer, [], user, thinking, null), stop, tokenizer, stop.Count > 0 ? stop.Min() : -1);
     }
 
     /// <summary>drafter train's options from its command line.</summary>
@@ -86,6 +87,7 @@ internal static partial class Program
             Accumulate = IntOption(args, "--accumulate", 1) is var k and >= 1 and <= 4096 ? k : throw new CliException("--accumulate is from 1 to 4096"),
             Beta1 = DoubleOption(args, "--beta1", 0.9) is var b1 and >= 0 and < 1 ? b1 : throw new CliException("--beta1 is from 0 to below 1"),
             Beta2 = DoubleOption(args, "--beta2", 0.95) is var b2 and >= 0 and < 1 ? b2 : throw new CliException("--beta2 is from 0 to below 1"),
+            Decay = DoubleOption(args, "--decay", 7.0) is var dc and > 0 and <= 1000 ? dc : throw new CliException("--decay is above 0"),
         };
     }
 
@@ -115,6 +117,7 @@ internal static partial class Program
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
     //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
     //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)
+    //   [--decay 7] (row j weighed exp(-(j-1)/decay)) [--until HH:mm] [--stop-file <path>] (pause there at a step boundary)
     //   [--weighting decay|dpace|dpace-cumulative|dpace-continuation] [--dpace-alpha 0.5] [--token-loss ce|kl|tv|lk|lk-alpha|renyi] [--lk-eta 3]
     //   [--selector-weight 1] [--selector-warmup 0.0005] [--selector-ramp 0.0005] [--selector-stop-gradient] (a drafter with a path selector)
     //   [--taps whole|exact|serving] (training's taps: one prompt pass of the whole sequence; the same with f32 products; or as serving makes them)
@@ -262,7 +265,14 @@ internal static partial class Program
             run.Restore(progress);
             Log($"resumed:    {progress.Tokens:N0} tokens made and {progress.Anchors:N0} anchors trained before");
         }
-        run.Run(rng);
+        using var stopping = DrafterStopSignal(args);
+        var end = run.Run(rng, stopping.Token);
+        if (end == BlockRunEnd.Paused)
+        {
+            // --until or --stop-file: the state and progress written at a step boundary; --resume carries on.
+            Log($"paused:     at step {run.Step}, state written; --resume carries on");
+            return 0;
+        }
         Log($"data:       {counts.GroupsRead()} row groups read, {counts.Skipped:N0} records left out");
         Log($"done:       {stream.Tokens:N0} tokens made, {stream.Drawn:N0} anchors trained in {run.Step} steps, {stream.Dropped:N0} anchors dropped undrawn");
         if (HasOption(args, "--write"))

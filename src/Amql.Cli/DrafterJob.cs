@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Diagnostics;
 using Amql.Hf.Datasets;
 using Amql.Inference;
@@ -65,6 +66,9 @@ public sealed class DrafterJobOptions
 
     public double Beta1 { get; init; } = 0.9;
     public double Beta2 { get; init; } = 0.95;
+
+    /// <summary>The row weights' decay (<see cref="BlockDrafterTrainer.Decay"/>): row j weighs exp(-(j-1)/decay).</summary>
+    public double Decay { get; init; } = 7.0;
 }
 
 /// <summary>The trainer of a container's block drafter, with what was read to make it.</summary>
@@ -181,7 +185,7 @@ public static class DrafterJob
             output.LogitSoftcapping, EmbedRows, layers, o.MaxPositions + policy.Block, bf16Head: true)
         {
             KvFormat = kvFormat, Weighting = o.Weighting, WeightAlpha = o.DpaceAlpha,
-            TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient, MaskAfterMismatch = !o.AllRows,
+            TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient, MaskAfterMismatch = !o.AllRows, Decay = o.Decay,
         };
         var memory = BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
             output.LogitSoftcapping is not null, bf16Head: true);
@@ -283,6 +287,27 @@ public static class DrafterJob
         return files;
     }
 
+    /// <summary>The field of a made reply's record holding its exact tokens (<c>drafter replies</c>), which
+    /// <see cref="Producer"/> reads in place of the reply's text, and the length of the prompt it was made after.</summary>
+    public const string ReplyTokensField = "reply_tokens";
+
+    public const string PromptTokensField = "prompt_tokens";
+
+    /// <summary>A made reply's exact prompt and reply tokens from its record (<c>drafter replies</c>): the prompt as it
+    /// was rendered then (with or without thinking), the reply with its stop token when it ended on one. Null when the
+    /// record holds none, and its text is read instead.</summary>
+    public static (int[] Prompt, int[] Reply)? ReplyTokens(string record)
+    {
+        using var doc = JsonDocument.Parse(record);
+        var root = doc.RootElement;
+        if (!root.TryGetProperty(ReplyTokensField, out var r) || r.ValueKind != JsonValueKind.Array
+            || !root.TryGetProperty(PromptTokensField, out var p) || p.ValueKind != JsonValueKind.Array || p.GetArrayLength() == 0)
+        {
+            return null;
+        }
+        return (p.EnumerateArray().Select(x => x.GetInt32()).ToArray(), r.EnumerateArray().Select(x => x.GetInt32()).ToArray());
+    }
+
     /// <summary>
     /// The stream's producer: conversations from <paramref name="files"/> in a random order (a Hub dataset a row group
     /// at a time), a share of them answered greedily by the model on <paramref name="source"/>'s engine, the rest the
@@ -310,7 +335,8 @@ public static class DrafterJob
                     counts.Skipped++;
                     continue;
                 }
-                var ids = prompt(messages[u].Content);
+                var madeReply = ReplyTokens(record);
+                var ids = madeReply?.Prompt ?? prompt(messages[u].Content);
                 if (ids.Length + block * 2 > o.MaxPositions)
                 {
                     continue;
@@ -336,11 +362,20 @@ public static class DrafterJob
                     }
                     continue;
                 }
-                var reply = tokenizer.EncodeToIds(messages[u + 1].Content).ToArray();
-                int[] all = [.. ids, .. reply];
-                if (endOfTurn >= 0)
+                int[] all;
+                if (madeReply is { } made)
                 {
-                    all = [.. all, endOfTurn];
+                    // A reply drafter replies made: its exact prompt and reply, its stop token included when it ended on one.
+                    all = [.. ids, .. made.Reply];
+                }
+                else
+                {
+                    var reply = tokenizer.EncodeToIds(messages[u + 1].Content).ToArray();
+                    all = [.. ids, .. reply];
+                    if (endOfTurn >= 0)
+                    {
+                        all = [.. all, endOfTurn];
+                    }
                 }
                 if (all.Length > o.MaxPositions)
                 {
