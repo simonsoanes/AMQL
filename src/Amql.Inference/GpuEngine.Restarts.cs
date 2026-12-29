@@ -96,11 +96,11 @@ public sealed partial class GpuEngine
         long bytes = 0;
         foreach (var point in seq.Restarts ?? [])
         {
-            for (int i = 0; i < _layers.Length; i++)
+            for (int i = 0; i < seq.Slots; i++)
             {
                 if (point.State?[i] is { } s && s != IntPtr.Zero)
                 {
-                    bytes += _layers[i].StateBytes + _layers[i].ConvHistoryBytes;
+                    bytes += Slot(i).StateBytes + Slot(i).ConvHistoryBytes;
                 }
             }
         }

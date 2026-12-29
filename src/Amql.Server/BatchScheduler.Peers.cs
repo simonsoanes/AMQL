@@ -82,7 +82,7 @@ internal sealed partial class BatchScheduler
     private void PeerArrived(Job job)
     {
         var run = job.Run;
-        if (_peers is not { Any: true } peers || !PrefixReuse || run.Lora is not null || run.Residual is not null ||
+        if (_peers is not { Any: true } peers || !PrefixReuse || !run.PlainState || run.Residual is not null ||
             run.Prompt.Length <= KvPeers.LeastGain || PeerKey is not { } key)
         {
             return;
@@ -253,7 +253,7 @@ internal sealed partial class BatchScheduler
     });
 
     private GpuSequence? KeptAt(int[] tokens, bool extended) => _free.FirstOrDefault(s =>
-        s.Extended == extended && GpuEngine.LoraOf(s) is null && (s.MarkedAt == tokens.Length || s.EarlierMarkedAt == tokens.Length) &&
+        s.Extended == extended && PlainState(s) && (s.MarkedAt == tokens.Length || s.EarlierMarkedAt == tokens.Length) &&
         _held.TryGetValue(s, out var held) && held.Length >= tokens.Length && held.AsSpan(0, tokens.Length).SequenceEqual(tokens));
 
     /// <summary>Whether a peer's conversation of this size fits beside what is kept here: it takes no room from this

@@ -48,11 +48,11 @@ internal sealed partial class BatchScheduler
             return true;
         }
         long need = active.Where(j => j.Seq is null).Append(job).Sum(j =>
-            PromptBytes(j.Run.Prompt) + (j.Run.Contrast is { } c ? PromptBytes(c.Without) : 0));
+            PromptBytes(j.Run.Prompt, j.Run.Passes) + (j.Run.Contrast is { } c ? PromptBytes(c.Without, j.Run.Passes) : 0));
         return bounds.Fits(need, GpuEngine.DeviceMemoryAvailable(), _free.Sum(_engine.DeviceBytes));
     }
 
-    private long PromptBytes(int[] prompt) => _engine.CacheBytes(prompt.Length + 1, ExactFor(prompt), _paging.ExactF16);
+    private long PromptBytes(int[] prompt, int passes) => _engine.CacheBytes(prompt.Length + 1, ExactFor(prompt), _paging.ExactF16, passes);
 
     /// <summary>The next reply that fits the rows the batch has free, in the order they came.</summary>
     private bool TakeWaiting(List<Job> active, out Job job)
@@ -132,7 +132,7 @@ internal sealed partial class BatchScheduler
         {
             var seq = Device(() =>
             {
-                var (s, at) = PrefixReuse ? Reusable(w, _engine.Extends(planned), null) : (null, 0);
+                var (s, at) = PrefixReuse ? Reusable(w, _engine.Extends(planned), null, job.Run.Passes) : (null, 0);
                 if (s is not null && Beside(s, at, w) is { } own)
                 {
                     s = own;
@@ -147,7 +147,7 @@ internal sealed partial class BatchScheduler
                 }
                 else
                 {
-                    s = _engine.NewSequence();
+                    s = _engine.NewSequence(job.Run.Passes);
                     _engine.SetExactRows(s, ExactFor(w), _paging.ExactF16);
                 }
                 _held.Remove(s);

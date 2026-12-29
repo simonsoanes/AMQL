@@ -147,6 +147,10 @@ public sealed partial class GpuEngine
                 read?.Invoke(s, take[0]);
                 continue;
             }
+            if (LoopOrder(members.Select(s => seqs[s]).ToArray(), out var looped) is not null && looped is not null)
+            {
+                (members, take) = (looped.Select(j => members[j]).ToList(), looped.Select(j => take[j]).ToList());   // most passes first
+            }
             // The head (and the vocabulary-wide download) only when a prompt ends here.
             bool closes = produceLogits && members.Select((s, j) => done[s] + take[j] == prompts[s].Length).Any(c => c);
             var logits = SharedPass(members.Select(s => seqs[s]).ToArray(),

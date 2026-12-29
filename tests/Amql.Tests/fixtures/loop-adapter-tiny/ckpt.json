@@ -1,0 +1,29 @@
+{
+  "format": "looped-qwen4-exp-v1",
+  "version": 1,
+  "sha256": "0f0326cb8e1035f1c2878b3758e8f3f5cb9fe4ad109023f903913f060e51f2ea",
+  "loop_config": {
+    "core_start": 2,
+    "core_end": 5,
+    "num_passes": 3,
+    "max_passes": 8,
+    "max_trained_passes": 3,
+    "hc_count": 4,
+    "hidden_size": 64,
+    "entry_rank": 8,
+    "mixer_rank": 8,
+    "mixer_layers": [
+      3,
+      4
+    ],
+    "lora_rank": 0,
+    "coda_lora_rank": 0,
+    "gate_lora_rank": 0,
+    "coda_gate_lora_rank": 0,
+    "per_pass_conditioning": true,
+    "s_hat_mode": "rms_match",
+    "mixer_source": "core_exit",
+    "loop_cd_omega": 0.0,
+    "delta_rms_match": true
+  }
+}

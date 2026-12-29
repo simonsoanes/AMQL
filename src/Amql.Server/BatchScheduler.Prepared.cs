@@ -75,12 +75,12 @@ internal sealed partial class BatchScheduler
             return true;
         }
         var prompt = job.Run.Prompt;
-        var (seq, at) = Reusable(prompt, _engine.Extends((long)prompt.Length + 1), job.Run.Lora);
+        var (seq, at) = Reusable(prompt, _engine.Extends((long)prompt.Length + 1), job.Run.Lora, job.Run.Passes);
         if (GoesOn(Math.Max(at, job.Paged?.Mark ?? 0), prompt.Length))
         {
             return true;
         }
-        long need = seq is null ? PromptBytes(prompt) : _engine.GrowthBytes(seq, prompt.Length + 1);
+        long need = seq is null ? PromptBytes(prompt, job.Run.Passes) : _engine.GrowthBytes(seq, prompt.Length + 1);
         // Under the floor something kept would leave for it (KvBounds.Leaves).
         return GpuEngine.DeviceMemoryAvailable() - need >= Bounds.Floor;
     }

@@ -135,7 +135,7 @@ internal sealed partial class BatchScheduler
     {
         // A stored system block is the weights' state alone: a reply that runs a LoRA beside them neither
         // counts, reads nor saves one.
-        if (_prefixes is not { } store || !PrefixReuse || job.Run.Lora is not null)
+        if (_prefixes is not { } store || !PrefixReuse || !job.Run.PlainState)
         {
             return;
         }
@@ -191,7 +191,7 @@ internal sealed partial class BatchScheduler
         {
             return;
         }
-        _keptView = _free.Where(s => _held.ContainsKey(s) && GpuEngine.LoraOf(s) is null)
+        _keptView = _free.Where(s => _held.ContainsKey(s) && PlainState(s))
             .SelectMany(s => new[] { s.EarlierMarkedAt, s.MarkedAt }.Where(at => at > 0).Select(at => new KeptView(_held[s], at, s.Extended,
                 _peers is null ? 0 : _engine.MarkBytes(s, earlier: at != s.MarkedAt), _usedAt.GetValueOrDefault(s),
                 _peers is null ? 0 : _engine.MarkFixedBytes(s, earlier: at != s.MarkedAt), GpuEngine.LayoutOf(s), TagOf(s).Session, TagOf(s).Passed))).ToArray();
@@ -284,7 +284,7 @@ internal sealed partial class BatchScheduler
     private void Capture(PrefixPlan p, GpuSequence seq, int[] prompt)
     {
         p.Capture = false;
-        if (_prefixes is not { } store || GpuEngine.LoraOf(seq) is not null)
+        if (_prefixes is not { } store || !PlainState(seq))
         {
             return;
         }

@@ -182,11 +182,11 @@ public sealed partial class GpuEngine
         {
             return;
         }
-        seq.IxKeys ??= new IntPtr[_layers.Length];
-        seq.IxBlocks ??= new IntPtr[_layers.Length];
-        for (int i = 0; i < _layers.Length; i++)
+        seq.IxKeys ??= new IntPtr[seq.Slots];
+        seq.IxBlocks ??= new IntPtr[seq.Slots];
+        for (int i = 0; i < seq.Slots; i++)
         {
-            if (_layers[i].Index is not { } ix)
+            if (Slot(i).Index is not { } ix)
             {
                 continue;
             }
@@ -244,9 +244,9 @@ public sealed partial class GpuEngine
         {
             return;
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < source.Slots; i++)
         {
-            if (_layers[i].Index is not { } ix)
+            if (Slot(i).Index is not { } ix)
             {
                 continue;
             }
@@ -276,14 +276,14 @@ public sealed partial class GpuEngine
 
     /// <summary>Bytes a saved mark at <paramref name="at"/> holds for layer i's indexer (0 without one).</summary>
     private long IndexMarkBytes(int i, long at) =>
-        _layers[i].Index is { } ix ? IndexKeyBytes(ix, at) + IndexBlockBytes(ix, at) : 0;
+        Slot(i).Index is { } ix ? IndexKeyBytes(ix, at) + IndexBlockBytes(ix, at) : 0;
 
     /// <summary>Layer i's index rows from <paramref name="from"/> to the mark, through <paramref name="io"/> (a save
     /// writes them, a restore reads them back), after the layer's KV rows. The block <paramref name="from"/> falls in
     /// is among them once it is complete: a sequence that stands there does not have it.</summary>
     private void IndexMarkRows(GpuSequence seq, int i, long from, long at, Action<IntPtr, long> io)
     {
-        if (_layers[i].Index is not { } ix)
+        if (Slot(i).Index is not { } ix)
         {
             return;
         }
@@ -311,9 +311,9 @@ public sealed partial class GpuEngine
     private long IndexDeviceBytes(GpuSequence seq)
     {
         long bytes = 0;
-        for (int i = 0; HasIndex && i < _layers.Length; i++)
+        for (int i = 0; HasIndex && i < seq.Slots; i++)
         {
-            if (_layers[i].Index is { } ix && seq.IxKeys?[i] is { } k && k != IntPtr.Zero)
+            if (Slot(i).Index is { } ix && seq.IxKeys?[i] is { } k && k != IntPtr.Zero)
             {
                 bytes += IndexKeyBytes(ix, seq.IxCapacity) + IndexBlockBytes(ix, seq.IxCapacity) + ix.Op.HeadDim * 4L;
             }
@@ -328,14 +328,14 @@ public sealed partial class GpuEngine
         {
             return;
         }
-        var table = new long[_layers.Length * IxTableKinds * MaxBatch];
-        for (int i = 0; i < _layers.Length; i++)
+        var table = new long[SlotCount * IxTableKinds * MaxBatch];
+        for (int i = 0; i < SlotCount; i++)
         {
-            if (_layers[i].Index is not { } ix)
+            if (Slot(i).Index is not { } ix)
             {
                 continue;
             }
-            for (int r = 0; r < batch.Length; r++)
+            for (int r = 0; r < batch.Length && i < batch[r].Slots; r++)
             {
                 int at = i * IxTableKinds * MaxBatch + r;
                 table[at] = batch[r].IxKeys![i];

@@ -200,6 +200,10 @@ public sealed partial class GpuEngine
         if (lora is not null)
         {
             LiveLora(lora);
+            if (seq.Passes > 1)
+            {
+                throw new UnsupportedOperatorException("a sequence's own LoRA beside a loop's further passes");
+            }
         }
         seq.Lora = lora;
         _graphReady = false;   // which rows run which adapter is part of a captured pass

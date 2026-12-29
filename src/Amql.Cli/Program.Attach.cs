@@ -22,6 +22,10 @@ internal static partial class Program
             "attach requires a container directory, e.g. 'amql-cli attach <container> --drafter <checkpoint>'");
         string? drafter = OptionValue(args, "--drafter"), vision = OptionValue(args, "--vision"), adapters = OptionValue(args, "--adapter");
         string? mtp = OptionValue(args, "--mtp");
+        if (OptionValue(args, "--loop") is { } loop)
+        {
+            return AttachLoop(containerDir, loop, OptionValue(args, "--name"));   // Program.Loop.cs
+        }
         if (HasOption(args, "--block-from-mtp"))
         {
             // A block drafter of our own, started from the model's MTP layer (to train).
@@ -155,7 +159,7 @@ internal static partial class Program
         {
             throw new CliException("the container has no drafter (amql-cli attach --drafter)");
         }
-        var plain = engine.NewSequence();
+        var plain = engine.NewSequence(engine.MainPasses);
         var expected = new List<int> { Sampler.ArgMax(engine.Prefill(plain, prompt)) };
         engine.StepInPlace(new[] { plain }, new[] { expected[0] });   // capture outside the timing
         expected.Add(Sampler.ArgMax(engine.HostLogits(0)));
@@ -175,7 +179,7 @@ internal static partial class Program
         for (int n = 0; n <= drafts + 1; n++)
         {
             var pace = n > drafts ? engine.NewPace(engine.DraftsThatPay) : null;   // last, as the server does it
-            var seq = engine.NewSequence();
+            var seq = engine.NewSequence(engine.MainPasses);
             var reply = new List<int> { Sampler.ArgMax(engine.Prefill(seq, prompt)) };
             int cycles = 0, drafted = 0, kept = 0;
             long tDraft = 0, tVerify = 0, tChoose = 0, tAccept = 0;

@@ -91,7 +91,7 @@ internal sealed partial class BatchScheduler
         int from = seq.Position, chunk = _engine.PromptChunkRows;
         int stop = SplitStop(seq, from, to, prompt.Length);   // BatchScheduler.Restarts.cs
         int end = stop > 0 ? stop : from + SplitRows(from, to, chunk);
-        if (job.SplitAsks >= MostSplitAsks || !Splits || end - from < Math.Max(SplitFrom, 2 * chunk) || _peers is not { Any: true } peers || job.Run.Lora is not null ||
+        if (job.SplitAsks >= MostSplitAsks || !Splits || end - from < Math.Max(SplitFrom, 2 * chunk) || _peers is not { Any: true } peers || !job.Run.PlainState ||
             job.Run.Residual is not null || seq.Images is not null || (from > 0 && job.SplitAsks == 0 && seq.MarkedAt != from) ||
             _engine.IsDistributed || _engine.SplitRefusal is not null || PeerKey is not { } key)
         {

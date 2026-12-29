@@ -51,7 +51,11 @@ public sealed partial class GpuEngine
             }
             exact = want;
         }
-        var seq = into ?? NewSequence();
+        if (into is not null && into.Passes != source.Passes)
+        {
+            throw new InvalidOperationException($"a sequence of {source.Passes} passes cannot be forked into one of {into.Passes}");
+        }
+        var seq = into ?? NewSequence(source.Passes);
         try
         {
             SetExactRows(seq, exact, source.ExactF16);
@@ -60,10 +64,10 @@ public sealed partial class GpuEngine
             seq.RopeChosen = source.RopeChosen;
             EnsureKv(seq, at + 1);
             seq.WinBase = source.WinBase;
-            for (int i = 0; i < _layers.Length; i++)
+            for (int i = 0; i < source.Slots; i++)
             {
                 long kv = Windowed(i) ? WinBytes(i, at - source.WinBase)
-                    : _layers[i].Plan.Attention is not null ? KvBytes(i, at, source) : 0;
+                    : Slot(i).Plan.Attention is not null ? KvBytes(i, at, source) : 0;
                 if (kv > 0)
                 {
                     Check(Native.amqe_copy_async(_engine, seq.K[i], source.K[i], (nuint)kv, 3), "fork");
@@ -71,15 +75,15 @@ public sealed partial class GpuEngine
                 }
                 if (source.State[i] != IntPtr.Zero)
                 {
-                    Check(Native.amqe_copy_async(_engine, seq.State[i], source.State[i], (nuint)_layers[i].StateBytes, 3), "fork");
+                    Check(Native.amqe_copy_async(_engine, seq.State[i], source.State[i], (nuint)Slot(i).StateBytes, 3), "fork");
                     if (source.Conv[i] != IntPtr.Zero)
                     {
-                        Check(Native.amqe_copy_async(_engine, seq.Conv[i], source.Conv[i], (nuint)_layers[i].ConvHistoryBytes, 3), "fork");
+                        Check(Native.amqe_copy_async(_engine, seq.Conv[i], source.Conv[i], (nuint)Slot(i).ConvHistoryBytes, 3), "fork");
                     }
                 }
                 if (source.NgramTok[i] != IntPtr.Zero)
                 {
-                    var ng = _layers[i].Ngram!;
+                    var ng = Slot(i).Ngram!;
                     Check(Native.amqe_copy_async(_engine, seq.NgramTok[i], source.NgramTok[i], (nuint)ng.TokBytes, 3), "fork");
                     Check(Native.amqe_copy_async(_engine, seq.NgramConv[i], source.NgramConv[i], (nuint)ng.ConvBytes, 3), "fork");
                 }
@@ -148,9 +152,9 @@ public sealed partial class GpuEngine
         {
             throw new InvalidOperationException("a sequence is followed between steps, not with a verify's rows still to accept");
         }
-        if (seq.ExactRows != source.ExactRows || seq.ExactF16 != source.ExactF16)
+        if (seq.ExactRows != source.ExactRows || seq.ExactF16 != source.ExactF16 || seq.Passes != source.Passes)
         {
-            throw new InvalidOperationException("a sequence follows only one with the same exact rows (its fork)");
+            throw new InvalidOperationException("a sequence follows only one with the same exact rows and passes (its fork)");
         }
         int at = source.Position;
         from = Math.Clamp(from, 0, Math.Min(at, seq.Position));
@@ -167,9 +171,9 @@ public sealed partial class GpuEngine
                 Check(Native.amqe_copy_async(_engine, dst + (nint)a, src + (nint)a, (nuint)(b - a), 3), what);
             }
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < source.Slots; i++)
         {
-            if (_layers[i].Plan.Attention is not null)
+            if (Slot(i).Plan.Attention is not null)
             {
                 long a = KvBytes(i, from, source), b = KvBytes(i, at, source);
                 Range(seq.K[i], source.K[i], a, b, "follow");
@@ -177,15 +181,15 @@ public sealed partial class GpuEngine
             }
             if (source.State[i] != IntPtr.Zero)
             {
-                Check(Native.amqe_copy_async(_engine, seq.State[i], source.State[i], (nuint)_layers[i].StateBytes, 3), "follow");
+                Check(Native.amqe_copy_async(_engine, seq.State[i], source.State[i], (nuint)Slot(i).StateBytes, 3), "follow");
                 if (source.Conv[i] != IntPtr.Zero)
                 {
-                    Check(Native.amqe_copy_async(_engine, seq.Conv[i], source.Conv[i], (nuint)_layers[i].ConvHistoryBytes, 3), "follow");
+                    Check(Native.amqe_copy_async(_engine, seq.Conv[i], source.Conv[i], (nuint)Slot(i).ConvHistoryBytes, 3), "follow");
                 }
             }
             if (source.NgramTok[i] != IntPtr.Zero)
             {
-                var ng = _layers[i].Ngram!;
+                var ng = Slot(i).Ngram!;
                 Check(Native.amqe_copy_async(_engine, seq.NgramTok[i], source.NgramTok[i], (nuint)ng.TokBytes, 3), "follow");
                 Check(Native.amqe_copy_async(_engine, seq.NgramConv[i], source.NgramConv[i], (nuint)ng.ConvBytes, 3), "follow");
             }
@@ -236,9 +240,9 @@ public sealed partial class GpuEngine
                 Check(Native.amqe_copy_async(_engine, dstBlocks + (nint)c, srcBlocks + (nint)c, (nuint)(d - c), 3), "follow");
             }
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < source.Slots; i++)
         {
-            if (_layers[i].Index is { } ix)
+            if (Slot(i).Index is { } ix)
             {
                 Rows(seq.IxKeys![i], source.IxKeys![i], seq.IxBlocks![i], source.IxBlocks![i], ix, from);
             }

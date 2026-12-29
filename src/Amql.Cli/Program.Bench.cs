@@ -48,6 +48,10 @@ internal static partial class Program
         var load = Stopwatch.StartNew();
         // --exact: prompts in f32 throughout (no BF16 activations, no TF32), as the parity tests read them.
         using var session = new DecodeSession(plan, store, null, workingSet) { ExactGpuPrefill = HasOption(args, "--exact") };
+        if (LoopOption(args, containerDir) is { } loop)
+        {
+            session.UseLoop(loop.Adapter, loop.Passes);   // --loop N: Program.Loop.cs
+        }
         if (DistributedEngine is { } distributed)
         {
             session.UseDeviceEngine(distributed, owns: false);   // --tp: the cluster owns it
@@ -165,7 +169,7 @@ internal static partial class Program
         {
             throw new CliException("--page needs a prompt of at least 2 tokens");
         }
-        var seq = engine.NewSequence();
+        var seq = engine.NewSequence(engine.MainPasses);
         engine.Prefill(seq, prompt.AsSpan(0, prompt.Length - 1));
         engine.Mark(seq);
         int[] last = [prompt[^1]];
@@ -247,7 +251,7 @@ internal static partial class Program
         max = Math.Clamp(max, 1, GpuEngine.MaxBatch);
         for (int b = 1; b <= max; b = b < max && b * 2 > max ? max : b * 2)
         {
-            var seqs = Enumerable.Range(0, b).Select(_ => engine.NewSequence()).ToList();
+            var seqs = Enumerable.Range(0, b).Select(_ => engine.NewSequence(engine.MainPasses)).ToList();
             var tokens = new int[b];
             for (int i = 0; i < b; i++)
             {

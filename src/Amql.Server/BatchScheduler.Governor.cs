@@ -52,7 +52,7 @@ internal sealed partial class BatchScheduler
 
     // A reply from its queueing to its end. Until it is admitted its whole prompt counts as unread and its cache as new.
     private GpuDemand Opened(GenerationRun run) =>
-        Governor.Open(GpuWork.Interactive, run.Prompt.Length, _engine.CacheBytes(run.Prompt.Length + 1, 0, _paging.ExactF16));
+        Governor.Open(GpuWork.Interactive, run.Prompt.Length, _engine.CacheBytes(run.Prompt.Length + 1, 0, _paging.ExactF16, run.Passes));
 
     // The batch was doing something else than generating: the time until now is no token's.
     private void PaceFromHere() => _pacedFrom = System.Diagnostics.Stopwatch.GetTimestamp();

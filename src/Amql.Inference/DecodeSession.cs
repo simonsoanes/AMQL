@@ -318,8 +318,25 @@ public sealed class DecodeSession : IDisposable
             }
             _gpuRefused = _gpu is null;
         }
+        if (_loop is { } loop)
+        {
+            if (_gpu is null)
+            {
+                throw new UnsupportedOperatorException($"a loop adapter on the managed runtime runs a plan written out for its passes (LoopAdapter.Unroll); not on the device engine because: {GpuRefusal}");
+            }
+            if (_gpu.Loop is null)
+            {
+                _gpu.UseLoop(loop.Adapter);
+            }
+            _gpu.MainPasses = loop.Passes;
+        }
         return _gpu is null ? null : Steered(_gpu);
     }
+
+    private (LoopAdapter Adapter, int Passes)? _loop;
+
+    /// <summary>Runs the session's own sequence with a loop adapter's passes, on the device engine, from its next prefill.</summary>
+    public void UseLoop(LoopAdapter adapter, int passes) => _loop = (adapter, passes);
 
     /// <summary>The engine with this session's steering on it, or null (and why) when it cannot run that steering:
     /// the sequence then runs on the managed runtime, which runs any steering the plan takes.</summary>

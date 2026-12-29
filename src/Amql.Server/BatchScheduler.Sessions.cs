@@ -69,12 +69,12 @@ internal sealed partial class BatchScheduler
         {
             return;
         }
-        MarkPassed(new Newer(held, seq.MarkedAt, partial ? null : session, _usedAt[seq]), seq, seq.Extended, GpuEngine.LoraOf(seq), []);
+        MarkPassed(new Newer(held, seq.MarkedAt, partial ? null : session, _usedAt[seq]), seq, seq.Extended, GpuEngine.LoraOf(seq), seq.Passes, []);
     }
 
-    private void MarkPassed(Newer by, GpuSequence? self, bool extended, DeviceLora? lora, IReadOnlyList<(int Mark, DateTime UsedAt)> elsewhere)
+    private void MarkPassed(Newer by, GpuSequence? self, bool extended, DeviceLora? lora, int passes, IReadOnlyList<(int Mark, DateTime UsedAt)> elsewhere)
     {
-        bool Comparable(GpuSequence s) => s != self && s.Extended == extended && ReferenceEquals(GpuEngine.LoraOf(s), lora) && _held.ContainsKey(s);
+        bool Comparable(GpuSequence s) => s != self && s.Extended == extended && s.Passes == passes && ReferenceEquals(GpuEngine.LoraOf(s), lora) && _held.ContainsKey(s);
         foreach (var old in _free.Where(Comparable).ToList())
         {
             var tag = TagOf(old);
@@ -88,7 +88,7 @@ internal sealed partial class BatchScheduler
             return;
         }
         // The conversation's branches, the newest first: those past the first few have been left.
-        var branches = _free.Where(s => s.Extended == extended && ReferenceEquals(GpuEngine.LoraOf(s), lora) && TagOf(s) is { Passed: false } t && t.Session == by.Session && _held.ContainsKey(s)).ToList();
+        var branches = _free.Where(s => s.Extended == extended && s.Passes == passes && ReferenceEquals(GpuEngine.LoraOf(s), lora) && TagOf(s) is { Passed: false } t && t.Session == by.Session && _held.ContainsKey(s)).ToList();
         foreach (var old in branches)
         {
             bool Counts(int mark, DateTime usedAt) => usedAt > _usedAt[old] && (long)mark * LengthShare >= old.MarkedAt;
@@ -128,7 +128,7 @@ internal sealed partial class BatchScheduler
         foreach (int at in new[] { seq.MarkedAt, seq.EarlierMarkedAt })
         {
             if (at >= MarkSpan && at <= block && !_free.Any(s => s != seq && !TagOf(s).Passed && s.Extended == seq.Extended &&
-                (s.MarkedAt == at || s.EarlierMarkedAt == at) && ReferenceEquals(GpuEngine.LoraOf(s), GpuEngine.LoraOf(seq)) &&
+                (s.MarkedAt == at || s.EarlierMarkedAt == at) && s.Passes == seq.Passes && ReferenceEquals(GpuEngine.LoraOf(s), GpuEngine.LoraOf(seq)) &&
                 _held.TryGetValue(s, out var other) && other.Length >= at && other.AsSpan(0, at).SequenceEqual(held.AsSpan(0, at))))
             {
                 return true;
@@ -163,7 +163,7 @@ internal sealed partial class BatchScheduler
     /// there. Nobody waits for it.</summary>
     private void TellPeers(GpuSequence kept, string? session)
     {
-        if (_peers is not { Any: true } peers || kept.MarkedAt < KvPeers.LeastGain || GpuEngine.LoraOf(kept) is not null ||
+        if (_peers is not { Any: true } peers || kept.MarkedAt < KvPeers.LeastGain || !PlainState(kept) ||
             !_free.Contains(kept) || !_held.TryGetValue(kept, out var held) || PeerKey is not { } key)
         {
             return;
@@ -185,7 +185,7 @@ internal sealed partial class BatchScheduler
                 return;
             }
             var now = DateTime.UtcNow;
-            MarkPassed(new Newer(tokens, tokens.Length, session, now), null, extended, null, newest.Select(n => (n.Mark, now - n.Age)).ToList());
+            MarkPassed(new Newer(tokens, tokens.Length, session, now), null, extended, null, 1, newest.Select(n => (n.Mark, now - n.Age)).ToList());
             PublishKept();
         }, cancel);
 }

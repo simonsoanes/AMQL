@@ -48,7 +48,7 @@ public sealed partial class GpuEngine
 
     /// <summary>What packing would free of a sequence's caches beyond the rows it has: room for rows not written.</summary>
     public long SlackBytes(GpuSequence seq) => seq.Packed is not null || seq.MarkedAt <= 0 ? 0
-        : CapacityBytes(seq.KvCapacity, seq.ExactRows, seq.ExactF16) - CapacityBytes(seq.MarkedAt, seq.ExactRows, seq.ExactF16);
+        : CapacityBytes(seq.KvCapacity, seq.ExactRows, seq.ExactF16, seq.Slots) - CapacityBytes(seq.MarkedAt, seq.ExactRows, seq.ExactF16, seq.Slots);
 
     /// <summary>Takes a sequence back to its mark and moves its cache rows into blocks shared with every other packed
     /// sequence that begins with the same tokens (<paramref name="tokens"/>: those it has read, up to the mark at
@@ -62,7 +62,7 @@ public sealed partial class GpuEngine
             return true;
         }
         // An image's or a clip's ids do not tell what it shows; a LoRA's rows are its own.
-        if (!CanPack || at <= BlockRows || tokens.Length < at || seq.Lora is not null || seq.RopeDelta != 0 || ReferenceEquals(seq, _main) ||
+        if (!CanPack || at <= BlockRows || tokens.Length < at || seq.Lora is not null || seq.Passes > 1 || seq.RopeDelta != 0 || ReferenceEquals(seq, _main) ||
             tokens[..at].IndexOfAnyInRange(int.MinValue, -1) >= 0)
         {
             return false;
@@ -258,15 +258,15 @@ public sealed partial class GpuEngine
                 total += b - a;
             }
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
-            if (_layers[i].Plan.Attention is not null)
+            if (Slot(i).Plan.Attention is not null)
             {
                 long a = KvBytes(i, from, seq), b = KvBytes(i, to, seq);
                 Range(seq.K[i], a, b);
                 Range(seq.V[i], a, b);
             }
-            if (_layers[i].Index is { } ix)
+            if (Slot(i).Index is { } ix)
             {
                 Range(seq.IxKeys![i], IndexKeyBytes(ix, from), IndexKeyBytes(ix, to));
                 Range(seq.IxBlocks![i], IndexBlockBytes(ix, from), IndexBlockBytes(ix, to));

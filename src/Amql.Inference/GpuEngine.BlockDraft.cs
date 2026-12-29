@@ -116,7 +116,7 @@ public sealed partial class GpuEngine
                 Inter = inter, Block = p.Block, Window = p.Window, TopK = p.TopK, Rank = p.Rank, Capacity = capacity, Splits = SplitsOf(capacity),
                 Pairs = pairs, Gated = p.OutputGate, Interleaved = p.RopeInterleaved,
                 ScoreScale = (float)(p.ScoreScale ?? 1.0 / Math.Sqrt(p.HeadDim)),
-                TapSlot = slot,
+                TapSlot = e.LoopTaps(slot),
                 Fc = e.Matrix(weights, plan.Fc, w, p.TapLayers.Count * e._hidden, project: true),
                 Selector = plan.SelectorProjection is { } sp ? e.Matrix(weights, sp, p.Rank, w, project: true) : null,
                 Pred = plan.Predecessors is { } pr ? e.Matrix(weights, pr, e._vocab, p.Rank) : null,

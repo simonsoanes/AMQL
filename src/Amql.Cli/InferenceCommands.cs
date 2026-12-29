@@ -84,6 +84,9 @@ public static class InferenceRunner
 
     public static Speed? LastSpeed { get; private set; }
 
+    /// <summary>The loop adapter and passes the next <see cref="Generate"/> runs with (generate --loop N).</summary>
+    internal static (LoopAdapter Adapter, int Passes)? Loop { get; set; }
+
     public static (int[] Prefill, List<StepOutcome> Steps) Generate(
         Vindex3Container container, string componentId, int[] tokens,
         int steps, SamplingConfig config, int? showTopK = null,
@@ -106,7 +109,15 @@ public static class InferenceRunner
             }
         }
 
+        if (Loop is { } managed && !CudaShim.Enabled)
+        {
+            plan = managed.Adapter.Unroll(plan, managed.Passes);   // the managed runtime runs the passes as layers
+        }
         var session = new DecodeSession(plan, store, patch, options?.WeightWorkingSet);
+        if (Loop is { } loop && plan.LoopRun is null)
+        {
+            session.UseLoop(loop.Adapter, loop.Passes);
+        }
         if (Program.DistributedEngine is { } distributed)
         {
             if ((patch is null) != (Program.DistributedPatch is null))

@@ -77,7 +77,7 @@ public sealed partial class GpuEngine
         {
             throw new ArgumentOutOfRangeException(nameof(row), _keepHidden ? $"the last pass kept {_keptRows} rows" : "KeepHidden is off");
         }
-        return new ReadOnlySpan<float>((float*)(_keptHost + (nint)((long)row * _hidden * 4)), _hidden);
+        return new ReadOnlySpan<float>((float*)(_keptHost + (nint)((long)(_rowMap?[row] ?? row) * _hidden * 4)), _hidden);
     }
 
     /// <summary>The last prefill's last row (the state after the prompt), with <see cref="KeepHidden"/>

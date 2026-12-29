@@ -1595,6 +1595,9 @@ special tokens, as `apply_chat_template` does.
   other content parts, images where the model reads none, tool types other than functions, and the Responses API's
   `conversation`.
 - **`vote`** (an extension): see [Fork and vote](#fork-and-vote).
+- **`loop`** (an extension): how many passes this reply makes of the layers the model's loop adapter covers: a number, `true`
+  for the adapter's own count, `{"adapter": name, "passes": n}`, or `false` (the default: the model alone). See
+  [loop-adapters.md](loop-adapters.md).
 
 ### Chat templates
 

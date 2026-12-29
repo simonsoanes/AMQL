@@ -44,6 +44,10 @@ public sealed partial class GpuEngine
         {
             return "a multi-stream gated residual has no single residual row to steer";
         }
+        if (_sequences.Any(s => s.Passes > 1))
+        {
+            return "a sequence goes round a loop adapter's layers more than once";
+        }
         return steering.Refusal(_plan);
     }
 

@@ -54,6 +54,7 @@
     <None Update="fixtures\qwen-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\qwen-lm-engine\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\arch-zoo\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="fixtures\loop-adapter-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\nemochonk-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\neutrino2-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\deepseek-v41-tiny\**" CopyToOutputDirectory="PreserveNewest" />

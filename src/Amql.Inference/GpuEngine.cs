@@ -178,7 +178,7 @@ public sealed partial class GpuEngine : IDisposable
     public const int MaxBatch = 8;
 
     // The sequence the single-sequence API (Prefill, Step, Reset, Position) runs.
-    private readonly GpuSequence _main;
+    private GpuSequence _main;
     private readonly List<GpuSequence> _sequences = new();
 
     // The captured decode graph and the sequences it was captured for, in order.
@@ -186,7 +186,7 @@ public sealed partial class GpuEngine : IDisposable
 
     // A batch's per-sequence pointers, by layer: K caches, V caches, positions,
     // recurrent states, conv histories, MaxBatch of each (see BatchTable).
-    private readonly IntPtr _batchTable;
+    private IntPtr _batchTable;
     private const int TableKinds = 6;
     private bool _graphReady
     {
@@ -791,6 +791,10 @@ public sealed partial class GpuEngine : IDisposable
         {
             return VisitUnsupported(plan);
         }
+        if (plan.LoopRun is not null)
+        {
+            return "a loop adapter written out over the layers (the engine takes the adapter itself)";
+        }
         if (plan.Diffusion is not null)
         {
             return "masked diffusion";
@@ -1014,7 +1018,9 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>A sequence of its own beside the others: its KV cache,
     /// recurrent state and position, over the engine's one copy of the weights.
     /// Release it when done.</summary>
-    public GpuSequence NewSequence()
+    public GpuSequence NewSequence() => NewSequenceCore(1);
+
+    private GpuSequence NewSequenceCore(int passes)
     {
         if (_visits is not null)
         {
@@ -1022,15 +1028,15 @@ public sealed partial class GpuEngine : IDisposable
             _sequences.Add(depth);
             return depth;
         }
-        var seq = new GpuSequence(_layers.Length) { Pos = Alloc(16) };
-        for (int i = 0; i < _layers.Length; i++)
+        var seq = new GpuSequence(SlotsFor(passes)) { Pos = Alloc(16), Passes = passes };
+        for (int i = 0; i < seq.Slots; i++)
         {
-            if (_layers[i].StateBytes > 0)
+            if (Slot(i).StateBytes > 0)
             {
-                seq.State[i] = Alloc(_layers[i].StateBytes);
-                seq.Conv[i] = _layers[i].ConvHistoryBytes > 0 ? Alloc(_layers[i].ConvHistoryBytes) : IntPtr.Zero;
+                seq.State[i] = Alloc(Slot(i).StateBytes);
+                seq.Conv[i] = Slot(i).ConvHistoryBytes > 0 ? Alloc(Slot(i).ConvHistoryBytes) : IntPtr.Zero;
             }
-            if (_layers[i].Ngram is { } ng)
+            if (Slot(i).Ngram is { } ng)
             {
                 seq.NgramTok[i] = Alloc(ng.TokBytes);
                 seq.NgramConv[i] = Alloc(ng.ConvBytes);
@@ -1140,19 +1146,19 @@ public sealed partial class GpuEngine : IDisposable
         {
             UploadPos(seq.MtpPos, 0, ExactSpec(seq));
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (seq.State[i] != IntPtr.Zero)
             {
-                Check(Native.amqe_memset(_engine, seq.State[i], 0, (nuint)_layers[i].StateBytes), "reset");
+                Check(Native.amqe_memset(_engine, seq.State[i], 0, (nuint)Slot(i).StateBytes), "reset");
                 if (seq.Conv[i] != IntPtr.Zero)
                 {
-                    Check(Native.amqe_memset(_engine, seq.Conv[i], 0, (nuint)_layers[i].ConvHistoryBytes), "reset");
+                    Check(Native.amqe_memset(_engine, seq.Conv[i], 0, (nuint)Slot(i).ConvHistoryBytes), "reset");
                 }
             }
             if (seq.NgramTok[i] != IntPtr.Zero)
             {
-                var ng = _layers[i].Ngram!;
+                var ng = Slot(i).Ngram!;
                 Check(Native.amqe_ngram_init(_engine, seq.NgramTok[i], ng.Eos, ng.N - 1, seq.NgramConv[i], (nuint)ng.ConvBytes), "reset ngram");
             }
         }
@@ -1192,9 +1198,9 @@ public sealed partial class GpuEngine : IDisposable
         {
             seq.Earlier!.Forget();
         }
-        seq.MarkState ??= new IntPtr[_layers.Length];
-        seq.MarkConv ??= new IntPtr[_layers.Length];
-        for (int i = 0; i < _layers.Length; i++)
+        seq.MarkState ??= new IntPtr[seq.Slots];
+        seq.MarkConv ??= new IntPtr[seq.Slots];
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (seq.State[i] == IntPtr.Zero)
             {
@@ -1202,27 +1208,27 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (seq.MarkState[i] == IntPtr.Zero)
             {
-                seq.MarkState[i] = Alloc(_layers[i].StateBytes);
+                seq.MarkState[i] = Alloc(Slot(i).StateBytes);
             }
-            Check(Native.amqe_copy_async(_engine, seq.MarkState[i], seq.State[i], (nuint)_layers[i].StateBytes, 3), "mark");
+            Check(Native.amqe_copy_async(_engine, seq.MarkState[i], seq.State[i], (nuint)Slot(i).StateBytes, 3), "mark");
             if (seq.Conv[i] != IntPtr.Zero)
             {
                 if (seq.MarkConv[i] == IntPtr.Zero)
                 {
-                    seq.MarkConv[i] = Alloc(_layers[i].ConvHistoryBytes);
+                    seq.MarkConv[i] = Alloc(Slot(i).ConvHistoryBytes);
                 }
-                Check(Native.amqe_copy_async(_engine, seq.MarkConv[i], seq.Conv[i], (nuint)_layers[i].ConvHistoryBytes, 3), "mark");
+                Check(Native.amqe_copy_async(_engine, seq.MarkConv[i], seq.Conv[i], (nuint)Slot(i).ConvHistoryBytes, 3), "mark");
             }
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (seq.NgramTok[i] == IntPtr.Zero)
             {
                 continue;
             }
-            var ng = _layers[i].Ngram!;
-            seq.MarkNgramTok ??= new IntPtr[_layers.Length];
-            seq.MarkNgramConv ??= new IntPtr[_layers.Length];
+            var ng = Slot(i).Ngram!;
+            seq.MarkNgramTok ??= new IntPtr[seq.Slots];
+            seq.MarkNgramConv ??= new IntPtr[seq.Slots];
             if (seq.MarkNgramTok[i] == IntPtr.Zero)
             {
                 seq.MarkNgramTok[i] = Alloc(ng.TokBytes);
@@ -1288,25 +1294,25 @@ public sealed partial class GpuEngine : IDisposable
         {
             throw new InvalidOperationException("the sequence has no mark");
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (seq.State[i] == IntPtr.Zero)
             {
                 continue;
             }
-            Check(Native.amqe_copy_async(_engine, seq.State[i], seq.MarkState[i], (nuint)_layers[i].StateBytes, 3), "rewind");
+            Check(Native.amqe_copy_async(_engine, seq.State[i], seq.MarkState[i], (nuint)Slot(i).StateBytes, 3), "rewind");
             if (seq.Conv[i] != IntPtr.Zero)
             {
-                Check(Native.amqe_copy_async(_engine, seq.Conv[i], seq.MarkConv[i], (nuint)_layers[i].ConvHistoryBytes, 3), "rewind");
+                Check(Native.amqe_copy_async(_engine, seq.Conv[i], seq.MarkConv[i], (nuint)Slot(i).ConvHistoryBytes, 3), "rewind");
             }
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (seq.NgramTok[i] == IntPtr.Zero || seq.MarkNgramTok is null || seq.MarkNgramTok[i] == IntPtr.Zero)
             {
                 continue;
             }
-            var ng = _layers[i].Ngram!;
+            var ng = Slot(i).Ngram!;
             Check(Native.amqe_copy_async(_engine, seq.NgramTok[i], seq.MarkNgramTok[i], (nuint)ng.TokBytes, 3), "rewind");
             Check(Native.amqe_copy_async(_engine, seq.NgramConv[i], seq.MarkNgramConv![i], (nuint)ng.ConvBytes, 3), "rewind");
         }
@@ -1330,7 +1336,7 @@ public sealed partial class GpuEngine : IDisposable
             // The windowed caches have slid past the mark: the rows it needs, put back. They go over
             // rows the mark beside it may still read there, which are kept aside first.
             KeepOtherMarkWindow(seq);
-            for (int i = 0; i < _layers.Length; i++)
+            for (int i = 0; i < seq.Slots; i++)
             {
                 if (Windowed(i))
                 {
@@ -1470,22 +1476,22 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>What the caches of a sequence reserved for <paramref name="positions"/> positions take on this
     /// engine's device, the first <paramref name="exact"/> kept out of NVFP4. An estimate made before there is a
     /// sequence: its recurrent state is not in it. 0 for an engine whose sequences hold full slots.</summary>
-    public long CacheBytes(int positions, int exact, bool f16) => CapacityBytes(GrownCapacity(0, positions), exact, f16);
+    public long CacheBytes(int positions, int exact, bool f16, int passes = 1) => CapacityBytes(GrownCapacity(0, positions), exact, f16, SlotsFor(passes));
 
     /// <summary>What <see cref="Reserve"/> would add to a sequence's caches.</summary>
     public long GrowthBytes(GpuSequence seq, int positions) => positions <= seq.KvCapacity ? 0
-        : CapacityBytes(GrownCapacity(seq.KvCapacity, positions), seq.ExactRows, seq.ExactF16) - CapacityBytes(seq.KvCapacity, seq.ExactRows, seq.ExactF16);
+        : CapacityBytes(GrownCapacity(seq.KvCapacity, positions), seq.ExactRows, seq.ExactF16, seq.Slots) - CapacityBytes(seq.KvCapacity, seq.ExactRows, seq.ExactF16, seq.Slots);
 
-    private long CapacityBytes(long rows, int exact, bool f16)
+    private long CapacityBytes(long rows, int exact, bool f16, int slots)
     {
         if (_visits is not null)
         {
             return 0;
         }
         long bytes = _mtp is null ? 0 : 2L * MixedBytes(rows, exact, f16, _mtpKvRow, _mtpKvRowF32);
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < slots; i++)
         {
-            if (_layers[i].Plan.Attention is not null)
+            if (Slot(i).Plan.Attention is not null)
             {
                 bytes += 2L * (Windowed(i) ? WinBytes(i, Math.Min(rows, WinRows)) : MixedBytes(rows, exact, f16, _kvRow[i], _kvRowF32[i]));
             }
@@ -1533,7 +1539,7 @@ public sealed partial class GpuEngine : IDisposable
         seq.ExactF16 = f16;
         int capacity = seq.KvCapacity;
         seq.KvCapacity = 0;
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (seq.K[i] != IntPtr.Zero)
             {
@@ -1570,7 +1576,7 @@ public sealed partial class GpuEngine : IDisposable
     /// last <see cref="WinKeep"/> rows move to the front. Those layers count rows
     /// from the sequence's <c>WinBase</c> (in the third int of their position
     /// counter; the rotary position adds it back), and nothing else differs.</summary>
-    private bool Windowed(int layer) => layer >= 0 && _layers[layer].Plan.Attention?.Window is not null;
+    private bool Windowed(int layer) => layer >= 0 && Slot(layer).Plan.Attention?.Window is not null;
 
     private const int WinMargin = 64;   // rows a verify may take back, and alignment
     private int WinKeep => _window + WinMargin;
@@ -1615,7 +1621,7 @@ public sealed partial class GpuEngine : IDisposable
         // What the marks need is about to go: kept aside until the next mark.
         KeepMarkWindow(seq);
         KeepOtherMarkWindow(seq);
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (Windowed(i))
             {
@@ -1645,9 +1651,9 @@ public sealed partial class GpuEngine : IDisposable
         if (seq.MarkedAt >= 0 && seq.MarkWinRows == 0 && seq.MarkedAt > 0)
         {
             int kept = Math.Min(seq.MarkedAt - seq.WinBase, WinKeep);
-            seq.MarkWinK ??= new IntPtr[_layers.Length];
-            seq.MarkWinV ??= new IntPtr[_layers.Length];
-            for (int i = 0; i < _layers.Length; i++)
+            seq.MarkWinK ??= new IntPtr[seq.Slots];
+            seq.MarkWinV ??= new IntPtr[seq.Slots];
+            for (int i = 0; i < seq.Slots; i++)
             {
                 if (!Windowed(i))
                 {
@@ -1795,9 +1801,9 @@ public sealed partial class GpuEngine : IDisposable
             return seq.Depth?.Bytes ?? 0;
         }
         long bytes = 0;
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
-            if (_layers[i].Plan.Attention is { } attn)
+            if (Slot(i).Plan.Attention is { } attn)
             {
                 bytes += 2L * LayerBytes(i, seq.KvCapacity, seq);
                 foreach (var kept in new[] { seq.MarkWinK, seq.Earlier?.WinK })
@@ -1810,12 +1816,12 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (seq.State[i] != IntPtr.Zero)
             {
-                long state = _layers[i].StateBytes + _layers[i].ConvHistoryBytes;
+                long state = Slot(i).StateBytes + Slot(i).ConvHistoryBytes;
                 int copies = 1 + (seq.MarkState?[i] is { } m && m != IntPtr.Zero ? 1 : 0) + (seq.Earlier?.State?[i] is { } e && e != IntPtr.Zero ? 1 : 0);
                 bytes += copies * state;
                 if (seq.SnapState?[i] is { } s && s != IntPtr.Zero)
                 {
-                    bytes += SnapStateBytes(_layers[i]) + seq.SnapRows * _layers[i].ConvHistoryBytes;
+                    bytes += SnapStateBytes(Slot(i)) + seq.SnapRows * Slot(i).ConvHistoryBytes;
                 }
             }
         }
@@ -1866,20 +1872,20 @@ public sealed partial class GpuEngine : IDisposable
         }
         long at = Math.Max(0, seq.MarkedAt);
         long bytes = MarkHeader;
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
-            if (_layers[i].Plan.Attention is { } attn)
+            if (Slot(i).Plan.Attention is { } attn)
             {
                 bytes += 2 * (Windowed(i) ? WinBytes(i, MarkWindow(seq)) : KvBytes(i, at, seq));
             }
             bytes += IndexMarkBytes(i, at);
             if (seq.State[i] != IntPtr.Zero)
             {
-                bytes += _layers[i].StateBytes + _layers[i].ConvHistoryBytes;
+                bytes += Slot(i).StateBytes + Slot(i).ConvHistoryBytes;
             }
             if (seq.NgramTok[i] != IntPtr.Zero)
             {
-                var ng = _layers[i].Ngram!;
+                var ng = Slot(i).Ngram!;
                 bytes += ng.TokBytes + ng.ConvBytes;
             }
         }
@@ -1966,9 +1972,9 @@ public sealed partial class GpuEngine : IDisposable
     private long CacheRowBytes(GpuSequence seq, long rows)
     {
         long bytes = _mtp is null ? 0 : 2 * MtpKvBytes(rows, seq);
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
-            bytes += _layers[i].Plan.Attention is not null && !Windowed(i) ? 2 * KvBytes(i, rows, seq) : 0;
+            bytes += Slot(i).Plan.Attention is not null && !Windowed(i) ? 2 * KvBytes(i, rows, seq) : 0;
             bytes += IndexMarkBytes(i, rows);
         }
         return bytes;
@@ -2004,7 +2010,7 @@ public sealed partial class GpuEngine : IDisposable
         part.ReadExactly(head);
         int at = BitConverter.ToInt32(head, 0);
         int layout = BitConverter.ToInt32(head, 8) | (head[5] != 0 ? 1 << 30 : 0);
-        if (from != here || at <= from || head[6] != 0 != seq.Extended || !SameLayout(layout, ExactSpec(seq), at))
+        if (from != here || at <= from || head[6] >> 1 != seq.Passes - 1 || (head[6] & 1) != 0 != seq.Extended || !SameLayout(layout, ExactSpec(seq), at))
         {
             throw new InvalidDataException($"the part from {from} to {at} does not go on from this sequence at {here}");
         }
@@ -2029,9 +2035,9 @@ public sealed partial class GpuEngine : IDisposable
                         done += n;
                     }
                 }
-                for (int i = 0; i < _layers.Length; i++)
+                for (int i = 0; i < seq.Slots; i++)
                 {
-                    if (_layers[i].Plan.Attention is not null)
+                    if (Slot(i).Plan.Attention is not null)
                     {
                         long skip = KvBytes(i, from, seq), rows = KvBytes(i, at, seq) - skip;
                         In(seq.K[i] + (nint)skip, rows);
@@ -2040,15 +2046,15 @@ public sealed partial class GpuEngine : IDisposable
                     IndexMarkRows(seq, i, from, at, In);
                     if (seq.State[i] != IntPtr.Zero)
                     {
-                        In(seq.State[i], _layers[i].StateBytes);
-                        if (_layers[i].ConvHistoryBytes > 0)
+                        In(seq.State[i], Slot(i).StateBytes);
+                        if (Slot(i).ConvHistoryBytes > 0)
                         {
-                            In(seq.Conv[i], _layers[i].ConvHistoryBytes);
+                            In(seq.Conv[i], Slot(i).ConvHistoryBytes);
                         }
                     }
                     if (seq.NgramTok[i] != IntPtr.Zero)
                     {
-                        var ng = _layers[i].Ngram!;
+                        var ng = Slot(i).Ngram!;
                         In(seq.NgramTok[i], ng.TokBytes);
                         In(seq.NgramConv[i], ng.ConvBytes);
                     }
@@ -2111,7 +2117,7 @@ public sealed partial class GpuEngine : IDisposable
         head[4] = (byte)(seq.MarkMtpValid ? 1 : 0);
         BitConverter.TryWriteBytes(head.AsSpan(8, 4), seq.ExactRows);
         head[5] = (byte)(seq.ExactF16 ? 1 : 0);
-        head[6] = (byte)(seq.Extended ? 1 : 0);
+        head[6] = (byte)((seq.Extended ? 1 : 0) | (seq.Passes - 1) << 1);   // 0 further passes: as marks were before loops
         int winRows = _window > 0 ? MarkWindow(seq) : 0;
         BitConverter.TryWriteBytes(head.AsSpan(12, 4), winRows);
         to.Write(head);
@@ -2129,7 +2135,7 @@ public sealed partial class GpuEngine : IDisposable
                     done += n;
                 }
             }
-            for (int i = 0; i < Math.Min(_layers.Length, layers); i++)
+            for (int i = 0; i < Math.Min(seq.Slots, layers); i++)
             {
                 if (Windowed(i))
                 {
@@ -2137,7 +2143,7 @@ public sealed partial class GpuEngine : IDisposable
                     Out((seq.MarkWinRows > 0 ? seq.MarkWinK![i] : seq.K[i]) + skip, WinBytes(i, winRows));
                     Out((seq.MarkWinRows > 0 ? seq.MarkWinV![i] : seq.V[i]) + skip, WinBytes(i, winRows));
                 }
-                else if (_layers[i].Plan.Attention is { } attn)
+                else if (Slot(i).Plan.Attention is { } attn)
                 {
                     long skip = KvBytes(i, from, seq), rows = KvBytes(i, at, seq) - skip;
                     Out(seq.K[i] + (nint)skip, rows);
@@ -2146,20 +2152,20 @@ public sealed partial class GpuEngine : IDisposable
                 IndexMarkRows(seq, i, from, at, Out);   // a block-sparse indexer's rows; nothing without one
                 if (seq.State[i] != IntPtr.Zero)
                 {
-                    Out(seq.MarkState[i], _layers[i].StateBytes);
-                    if (_layers[i].ConvHistoryBytes > 0)
+                    Out(seq.MarkState[i], Slot(i).StateBytes);
+                    if (Slot(i).ConvHistoryBytes > 0)
                     {
-                        Out(seq.MarkConv[i], _layers[i].ConvHistoryBytes);
+                        Out(seq.MarkConv[i], Slot(i).ConvHistoryBytes);
                     }
                 }
                 if (seq.NgramTok[i] != IntPtr.Zero)
                 {
-                    var ng = _layers[i].Ngram!;
+                    var ng = Slot(i).Ngram!;
                     Out(seq.MarkNgramTok![i], ng.TokBytes);
                     Out(seq.MarkNgramConv![i], ng.ConvBytes);
                 }
             }
-            if (_mtp is not null && layers >= _layers.Length)
+            if (_mtp is not null && layers >= seq.Slots)
             {
                 long skip = MtpKvBytes(MtpRowsAt(from), seq), rows = MtpKvBytes(at, seq) - skip;
                 Out(seq.MtpK + (nint)skip, rows);
@@ -2233,17 +2239,17 @@ public sealed partial class GpuEngine : IDisposable
             }
             rows = same ? want : rows;
         }
-        var seq = NewSequence();
+        var seq = NewSequence((head[6] >> 1) + 1);
         try
         {
             SetExactRows(seq, rows, head[5] != 0);
-            seq.Extended = head[6] != 0;
+            seq.Extended = (head[6] & 1) != 0;
             seq.RopeChosen = true;
             EnsureKv(seq, at + 1);
             int winRows = BitConverter.ToInt32(head, 12);
             seq.WinBase = _window > 0 ? at - winRows : 0;
-            seq.MarkState = new IntPtr[_layers.Length];
-            seq.MarkConv = new IntPtr[_layers.Length];
+            seq.MarkState = new IntPtr[seq.Slots];
+            seq.MarkConv = new IntPtr[seq.Slots];
             var buffer = new byte[16 << 20];
             var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
             try
@@ -2258,14 +2264,14 @@ public sealed partial class GpuEngine : IDisposable
                         done += n;
                     }
                 }
-                for (int i = 0; i < _layers.Length; i++)
+                for (int i = 0; i < seq.Slots; i++)
                 {
                     if (Windowed(i))
                     {
                         In(seq.K[i], WinBytes(i, winRows));
                         In(seq.V[i], WinBytes(i, winRows));
                     }
-                    else if (_layers[i].Plan.Attention is { } attn)
+                    else if (Slot(i).Plan.Attention is { } attn)
                     {
                         In(seq.K[i], KvBytes(i, at, seq));
                         In(seq.V[i], KvBytes(i, at, seq));
@@ -2273,19 +2279,19 @@ public sealed partial class GpuEngine : IDisposable
                     IndexMarkRows(seq, i, 0, at, In);
                     if (seq.State[i] != IntPtr.Zero)
                     {
-                        seq.MarkState[i] = Alloc(_layers[i].StateBytes);
-                        In(seq.MarkState[i], _layers[i].StateBytes);
-                        if (_layers[i].ConvHistoryBytes > 0)
+                        seq.MarkState[i] = Alloc(Slot(i).StateBytes);
+                        In(seq.MarkState[i], Slot(i).StateBytes);
+                        if (Slot(i).ConvHistoryBytes > 0)
                         {
-                            seq.MarkConv[i] = Alloc(_layers[i].ConvHistoryBytes);
-                            In(seq.MarkConv[i], _layers[i].ConvHistoryBytes);
+                            seq.MarkConv[i] = Alloc(Slot(i).ConvHistoryBytes);
+                            In(seq.MarkConv[i], Slot(i).ConvHistoryBytes);
                         }
                     }
                     if (seq.NgramTok[i] != IntPtr.Zero)
                     {
-                        var ng = _layers[i].Ngram!;
-                        seq.MarkNgramTok ??= new IntPtr[_layers.Length];
-                        seq.MarkNgramConv ??= new IntPtr[_layers.Length];
+                        var ng = Slot(i).Ngram!;
+                        seq.MarkNgramTok ??= new IntPtr[seq.Slots];
+                        seq.MarkNgramConv ??= new IntPtr[seq.Slots];
                         seq.MarkNgramTok[i] = Alloc(ng.TokBytes);
                         In(seq.MarkNgramTok[i], ng.TokBytes);
                         seq.MarkNgramConv[i] = Alloc(ng.ConvBytes);
@@ -2550,6 +2556,7 @@ public sealed partial class GpuEngine : IDisposable
         seq.VerifyRows = n;
         seq.VerifySegStart = 0;
         seq.Position += n;
+        _rowMap = null;
         _lastRows = n;
         Kept(n);
     }
@@ -2583,28 +2590,28 @@ public sealed partial class GpuEngine : IDisposable
                 from.Add(snap + (nint)((rows - 1) * size));
                 sizes.Add((nuint)size);
             }
-            for (int i = 0; i < _layers.Length; i++)
+            for (int i = 0; i < seq.Slots; i++)
             {
                 if (seq.State[i] == IntPtr.Zero)
                 {
                     continue;
                 }
-                long cb = _layers[i].ConvHistoryBytes;
+                long cb = Slot(i).ConvHistoryBytes;
                 states.Add(seq.State[i]);
                 snaps.Add(seq.SnapState![i]);
-                shapes.AddRange(GdnShape(_layers[i]));
+                shapes.AddRange(GdnShape(Slot(i)));
                 if (seq.Conv[i] != IntPtr.Zero)
                 {
                     Restore(seq.Conv[i], seq.SnapConv![i], cb);
                 }
             }
-            for (int i = 0; i < _layers.Length; i++)
+            for (int i = 0; i < seq.Slots; i++)
             {
                 if (seq.NgramTok[i] == IntPtr.Zero)
                 {
                     continue;
                 }
-                var ng = _layers[i].Ngram!;
+                var ng = Slot(i).Ngram!;
                 Restore(seq.NgramTok[i], seq.SnapNgramTok![i], ng.TokBytes);
                 Restore(seq.NgramConv[i], seq.SnapNgramConv![i], ng.ConvBytes);
             }
@@ -2665,6 +2672,15 @@ public sealed partial class GpuEngine : IDisposable
                 Verify(seqs[s], tokens[s]);
             }
             return;
+        }
+        if (LoopOrder(seqs.ToArray(), out var order) is var ordered && order is not null)
+        {
+            _rowMap = RowsAsked(order, tokens);
+            (seqs, tokens) = (ordered, order.Select(i => tokens[i]).ToArray());
+        }
+        else
+        {
+            _rowMap = null;
         }
         int count = seqs.Count, rows = 0;
         var start = new int[count];
@@ -3072,16 +3088,16 @@ public sealed partial class GpuEngine : IDisposable
         // The arrays must exist even for a zero-row verify (a reply carrying no drafts):
         // the segmented pass reads snap[i] for every sequence, and a null array there is a
         // NullReferenceException. A zero element means "no snapshot", which the kernels accept.
-        seq.SnapState ??= new IntPtr[_layers.Length];
-        seq.SnapConv ??= new IntPtr[_layers.Length];
-        seq.SnapNgramTok ??= new IntPtr[_layers.Length];
-        seq.SnapNgramConv ??= new IntPtr[_layers.Length];
+        seq.SnapState ??= new IntPtr[seq.Slots];
+        seq.SnapConv ??= new IntPtr[seq.Slots];
+        seq.SnapNgramTok ??= new IntPtr[seq.Slots];
+        seq.SnapNgramConv ??= new IntPtr[seq.Slots];
         if (rows <= seq.SnapRows)
         {
             return;
         }
         _graphReady = false;
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (seq.State[i] == IntPtr.Zero)
             {
@@ -3089,7 +3105,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (seq.SnapState[i] == IntPtr.Zero)
             {
-                seq.SnapState[i] = Alloc(SnapStateBytes(_layers[i]));   // as large for any verify
+                seq.SnapState[i] = Alloc(SnapStateBytes(Slot(i)));   // as large for any verify
             }
             if (seq.Conv[i] != IntPtr.Zero)
             {
@@ -3097,16 +3113,16 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     Free(seq.SnapConv[i]);
                 }
-                seq.SnapConv[i] = Alloc(rows * _layers[i].ConvHistoryBytes);
+                seq.SnapConv[i] = Alloc(rows * Slot(i).ConvHistoryBytes);
             }
         }
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
             if (seq.NgramTok[i] == IntPtr.Zero)
             {
                 continue;
             }
-            var ng = _layers[i].Ngram!;
+            var ng = Slot(i).Ngram!;
             if (seq.SnapNgramTok[i] != IntPtr.Zero)
             {
                 Free(seq.SnapNgramTok[i]);
@@ -3175,7 +3191,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             throw new ArgumentException("a sequence can only step once per pass");
         }
-        var batch = seqs.ToArray();
+        var batch = LoopOrder(seqs.ToArray(), out _rowMap);
         foreach (var seq in batch)
         {
             Live(seq);
@@ -3200,7 +3216,11 @@ public sealed partial class GpuEngine : IDisposable
         }
         for (int i = 0; i < b; i++)
         {
-            Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
+            Marshal.WriteInt32(_hostToken, i * 4, tokens[_rowMap?[i] ?? i]);
+        }
+        if (_rowMap is { } order)
+        {
+            _rowMap = RowsAsked(order, null);
         }
         LastPassReplayed = _graphReady || NgramOnHost || SelectionProbe is not null;
         PrepareSteer(batch, b);   // before a capture or a replay: the graph reads the response table as it stands
@@ -3304,7 +3324,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(row), $"the last step had {_lastRows} rows");
         }
-        return new ReadOnlySpan<float>((float*)(_hostLogits + (nint)((long)row * _vocab * 4)), _vocab);
+        return new ReadOnlySpan<float>((float*)(_hostLogits + (nint)((long)(_rowMap?[row] ?? row) * _vocab * 4)), _vocab);
     }
 
     private float[] ReadLogits(int row, bool fromDevice)
@@ -3439,9 +3459,9 @@ public sealed partial class GpuEngine : IDisposable
             return false;
         }
         int capacity = GrownCapacity(seq.KvCapacity, needed);
-        for (int i = 0; i < _layers.Length; i++)
+        for (int i = 0; i < seq.Slots; i++)
         {
-            if (_layers[i].Plan.Attention is not { } attn)
+            if (Slot(i).Plan.Attention is not { } attn)
             {
                 continue;
             }
@@ -3511,10 +3531,10 @@ public sealed partial class GpuEngine : IDisposable
     /// The captured graph reads this table, so it is written before each capture.</summary>
     private void UploadBatchTable(GpuSequence[] batch)
     {
-        var table = new long[_layers.Length * TableKinds * MaxBatch];
-        for (int i = 0; i < _layers.Length; i++)
+        var table = new long[SlotCount * TableKinds * MaxBatch];
+        for (int i = 0; i < SlotCount; i++)
         {
-            for (int r = 0; r < batch.Length; r++)
+            for (int r = 0; r < batch.Length && i < batch[r].Slots; r++)   // (most passes first: LoopOrder)
             {
                 int at = i * TableKinds * MaxBatch + r;
                 table[at] = batch[r].K[i];
@@ -3522,7 +3542,7 @@ public sealed partial class GpuEngine : IDisposable
                 table[at + 2 * MaxBatch] = PosOf(batch[r], i);
                 table[at + 3 * MaxBatch] = batch[r].State[i];
                 table[at + 4 * MaxBatch] = batch[r].Conv[i];
-                table[at + 5 * MaxBatch] = InvFreq(_layers[i], batch[r]);
+                table[at + 5 * MaxBatch] = InvFreq(Slot(i), batch[r]);
             }
         }
         var handle = GCHandle.Alloc(table, GCHandleType.Pinned);
@@ -3664,6 +3684,11 @@ public sealed partial class GpuEngine : IDisposable
             TapResidual(-1, _x, rows);
             HandResidualRows(-1, seqs, rows);   // a prefill read at the embeddings (GpuEngine.Hidden.cs)
         }
+        bool loops = Loops(seqs);   // GpuEngine.LoopAdapter.cs
+        if (loops && (firstLayer > 0 || endLayer < _layers.Length || _lowerLayer >= 0 || _gramLayer >= 0 || _capture is not null))
+        {
+            throw new UnsupportedOperatorException("a loop's further passes in a pass over part of the layers, or one that reads their values");
+        }
         for (int i = firstLayer; i < endLayer; i++)
         {
             if (i == _lowerLayer && _lowerInto != IntPtr.Zero)
@@ -3676,8 +3701,20 @@ public sealed partial class GpuEngine : IDisposable
                 continue;
             }
             _hyDefer = _streams > 1 && HyperMayDefer(i, rows);   // GpuEngine.Hyper.cs
+            if (loops)
+            {
+                if (i == _loop!.Adapter.Start)
+                {
+                    LoopBegin(seqs, rows);
+                }
+                _hyDefer &= i + 1 != _loop.Adapter.Start && i + 1 != _loop.Adapter.End;
+            }
             Layer(_layers[i], i, seqs, rows, null, snap, stateOnly: i == stateOnly);
             _hyDefer = false;
+            if (loops && i == _loop!.Adapter.End - 1)
+            {
+                LoopAgain(seqs, rows, snap);
+            }
             if (i == stateOnly)
             {
                 break;   // the last layer, its caches and states written: the residual was not finished
@@ -6231,6 +6268,13 @@ public sealed class GpuSequence
 
     internal IntPtr Pos;
     internal readonly IntPtr[] K, V, State, Conv;
+
+    /// <summary>How many times its rows go through the loop of the engine's <see cref="LoopAdapter"/>
+    /// (<see cref="GpuEngine.NewSequence(int)"/>); 1 is the model alone.</summary>
+    public int Passes { get; internal init; } = 1;
+
+    // The layers it keeps something for: the plan's, and the loop's again for each further pass.
+    internal int Slots => K.Length;
 
     /// <summary>Its cache rows in blocks it may share with others (GpuEngine.Blocks.cs); null while it has caches.</summary>
     internal GpuEngine.PackedRows? Packed;

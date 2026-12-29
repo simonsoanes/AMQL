@@ -301,6 +301,7 @@ internal static partial class Program
                 "generate-mtp" => GenerateMtp(args[1..]),
                 "quantise" or "quantize" => Quantise(args[1..]),
                 "attach" => AttachPart(args[1..]),
+                "loop-check" => LoopCheck(args[1..]),
                 "fold" => Fold(args[1..]),
                 "settings" => Settings(args[1..]),
                 "adapter-run" => AdapterRunCommand(args[1..]),
@@ -406,7 +407,7 @@ internal static partial class Program
     {
         "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
         "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "dynamic-adapters", "convert-to-classifier",
-        "convert-to-embedding", "export-onnx", "create-model", "strip", "optimise", "optimize", "convert-mixer", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block", "drafter",
+        "convert-to-embedding", "export-onnx", "create-model", "strip", "optimise", "optimize", "convert-mixer", "attach", "loop-check", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block", "drafter",
         "tokenizer", "unpack-weights",
     };
     private static System.Threading.Timer? _watchdog;
@@ -1193,6 +1194,7 @@ internal static partial class Program
             }
         }
         var patch = LoadPatch(args, container);
+        InferenceRunner.Loop = LoopOption(args, containerDir);
         if (tokenizer is not null)
         {
             bool inContainer = tokenizerSource!.Equals(containerDir, StringComparison.OrdinalIgnoreCase);
@@ -3372,6 +3374,10 @@ internal static partial class Program
                               live merge holds them on the device, and the Entail adapters attached after those it carries;
                               what was folded is recorded in index.json "folded"
               amql-cli attach <container-dir> [--drafter <checkpoint | hf-url>] [--mtp <checkpoint>] [--vision <checkpoint | hf-url>] [--adapter <dir>,…] [--format nvfp4|mxfp4|none]
+              amql-cli attach <container-dir> --loop <checkpoint> [--name loop]
+                              [a loop adapter: a range of layers run N times, N chosen by each request ("loop": N); off otherwise]
+              amql-cli loop-check <container-dir> [--loop-adapter <name>] [--passes 1,2,3] [--rows <rows.jsonl>] [--max-tokens N] [--prompt-tokens N] [--steps N]
+                              [generate and bench take --loop N]
                               adds a drafter (Gemma 4's assistant), a checkpoint's vision tower, or Entail adapters
                               built for the model (a server runs them unless its config names others)
                               --mtp replaces the weights of the drafter the model ships with by a later revision's

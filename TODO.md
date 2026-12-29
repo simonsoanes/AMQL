@@ -12,6 +12,12 @@ each model needs, with owners and state, were logged on 2026-12-27 in
 `obj/model-support/stack-changes.md` (not in git: copy what matters here or into
 docs before clearing `obj/`).
 
+- [ ] **Loop adapters: what is left.** docs/loop-adapters.md. Built and measured on the local Qwen4 (2026-12-29),
+  uncommitted then. To do: a quality measurement on tasks (swe-bench, the hard suite), since only log-loss has been
+  measured; Entail adapters and the drafters' acceptance on looped replies; contrast between passes (`loop_cd_omega`),
+  LoRA beside the bridge and the other published layouts, all refused by the importer; sharing the rows of the layers
+  before the loop between pass counts; paging looped conversations to disk (a saved mark already says its passes);
+  more than one loop adapter on an engine; DGX (needs the new kernel in its native build).
 - [ ] **DeepSeek 4.1 Flash: a real run, and what chat needs.** Model:
   `deepseek-ai/DeepSeek-V4.1-Flash-1214` (MIT, not gated, 510 GB); docs/deepseek-4.1-flash.md.
   Done and tested on a tiny model only (2026-12-27): the import, the CPU path against the

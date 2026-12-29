@@ -100,6 +100,10 @@ public sealed partial class GenericRuntime
             throw new UnsupportedOperatorException(
                 "this plan runs by visit schedule (a depth loop, a block residual or a row-exact op): step it with StepForward, not layer by layer");
         }
+        if (_plan.LoopRun is { } loop)
+        {
+            x = BeforeLayer(loop, x, layer);   // GenericRuntime.LoopAdapter.cs
+        }
         var layerPlan = _plan.Layers[layer];
         int hidden = _plan.HiddenSize;
         if (layerPlan.MixerHyperConnection is not null)

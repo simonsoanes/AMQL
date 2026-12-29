@@ -690,6 +690,16 @@ public sealed class ComponentOpPlan
         DepthLoop = loop, Visits = visits, BlockResidual = BlockResidual, StateLoop = StateLoop,
     };
 
+    /// <summary>Set on a plan whose layers write out a loop adapter's passes (<see cref="LoopAdapter.Unroll"/>):
+    /// what joins the residual between them. The managed runtime's; the device engine takes the adapter itself.</summary>
+    public LoopRun? LoopRun { get; private init; }
+
+    internal ComponentOpPlan WithLoopRun(List<LayerPlan> layers, LoopRun run) => new()
+    {
+        ComponentId = ComponentId, Embedding = Embedding, Layers = layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer, FinalRead = FinalRead,
+        Output = Output, ResidualScale = ResidualScale, KvFormat = KvFormat, NgramFormat = NgramFormat, DrafterChoice = "none", LoopRun = run,
+    };
+
     /// <summary>A range of layers run several times on a carried state, with pass
     /// conditioning (null: none). Its schedule is <see cref="Visits"/>.</summary>
     public StateLoopOp? StateLoop { get; init; }
