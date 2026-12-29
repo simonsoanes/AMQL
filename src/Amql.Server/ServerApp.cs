@@ -1012,7 +1012,8 @@ public static partial class ServerApp
         }
 
         var tools = ChatTools(body, model);
-        var turn = Turn(model, body, settings, messages, tools, ahead ? 1 : maxTokens, ChatEffort(body), format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
+        var turn = Turn(model, body, settings, messages, tools, ahead ? 1 : maxTokens, ChatEffort(body), format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
+            SelfUrl(ctx));
         if (turn.Route is { } routed)
         {
             ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
@@ -1257,7 +1258,8 @@ public static partial class ServerApp
         var tools = ResponseTools(body);
         string? effort = body.TryGetProperty("reasoning", out var reasoningOpt) && reasoningOpt.ValueKind == JsonValueKind.Object
             && reasoningOpt.TryGetProperty("effort", out var eff) && eff.ValueKind == JsonValueKind.String ? eff.GetString() : null;
-        var turn = Turn(model, body, settings, conversation, tools, ahead ? 1 : maxTokens, effort, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers));
+        var turn = Turn(model, body, settings, conversation, tools, ahead ? 1 : maxTokens, effort, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
+            SelfUrl(ctx));
         if (turn.Route is { } routed)
         {
             ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
@@ -1812,7 +1814,7 @@ public static partial class ServerApp
     }
 
     private static ChatTurn Turn(ModelHost model, JsonElement body, ServerSettings settings, List<ChatMessage> messages,
-        List<JsonElement>? tools, int maxTokens, string? effort, JsonFormat? format, string? affinity, string? session = null)
+        List<JsonElement>? tools, int maxTokens, string? effort, JsonFormat? format, string? affinity, string? session = null, string? self = null)
     {
         var generator = model.Generator!;
         long preparationStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1962,7 +1964,8 @@ public static partial class ServerApp
             AnswerVote.Read(body, settings.Vote) is null && !messages.Any(m => m.Parts?.Any(x => x.Text is null) == true) &&
             model.DynamicAdapters(settings) is { } dynamicHost)
         {
-            dynamic = dynamicHost.Plan(messages, tools, thinking, variables, Sampling(body, maxTokens, settings, model.Defaults).Stop.Count, affinity);
+            dynamic = dynamicHost.Plan(messages, tools, thinking, variables, Sampling(body, maxTokens, settings, model.Defaults).Stop.Count, affinity, self,
+                body.TryGetProperty(DynamicAdapterHost.SampleField, out var sample) && sample.ValueKind == JsonValueKind.String ? sample.GetString() : null);
         }
         // A request planned to run a version counts as running it until it ends (ChatTurn.Dynamic is disposed then);
         // one that fails before it is sent releases it here.
@@ -2625,6 +2628,25 @@ public static partial class ServerApp
         "low" or "high" => detail,
         _ => throw new ApiException(400, $"{where}: an image's 'detail' is low, high or auto, not '{detail}'", param: where),
     };
+
+    /// <summary>Where this server answers its own requests: the address and port the request came in on (the
+    /// loopback address for a wildcard or loopback one), for the sample requests of a bake from samples.</summary>
+    private static string? SelfUrl(HttpContext ctx)
+    {
+        if (ctx.Connection.LocalPort <= 0 || ctx.Connection.LocalIpAddress is not { } ip)
+        {
+            return null;
+        }
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+        if (System.Net.IPAddress.IsLoopback(ip) || ip.Equals(System.Net.IPAddress.Any) || ip.Equals(System.Net.IPAddress.IPv6Any))
+        {
+            ip = System.Net.IPAddress.Loopback;
+        }
+        return new UriBuilder(ctx.Request.Scheme, ip.ToString(), ctx.Connection.LocalPort).Uri.GetLeftPart(UriPartial.Authority);
+    }
 
     /// <summary>Effort for chat completions: <c>reasoning_effort</c>, or <c>reasoning.effort</c>.</summary>
     private static string? ChatEffort(JsonElement body) =>

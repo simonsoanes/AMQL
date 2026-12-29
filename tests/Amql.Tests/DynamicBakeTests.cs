@@ -850,4 +850,81 @@ public sealed class DynamicBakeTests : IDisposable
         Assert.Contains("gate: failed", never.Text);
         Assert.Equal("rejected", never.Outcome.Kind);
     }
+    [Fact]
+    public void A_bake_from_samples_trains_on_the_samples_and_the_promotion_it_is_given_not_on_the_store()
+    {
+        var (template, tokenizer) = Model.Value;
+        var prefix = Prefix();
+        var t0 = DateTime.UtcNow.AddHours(-1);
+        int[] call = tokenizer.EncodeToIds(CallText("get_weather", Args("Paris"))).ToArray();
+        var samples = Enumerable.Range(0, 20)
+            .Select(i => Candidate(prefix, [("get_weather", Args("Paris"))], i, t0.AddSeconds(i), tokens: call, user: "Weather please")).ToList();
+        var promotion = new DynamicPromotion(["get_weather"], new Dictionary<string, long> { ["get_weather"] = 500 }, new HashSet<string> { samples[0].Scenario });
+        string root = Path.Combine(_dir.Path, "sampled", ".adapters", "tiny", DynamicAdapterStore.Folder);
+        using var store = new DynamicAdapterStore(root, new DynamicAdapterLimits { Storage = DynamicCandidateStorage.Memory });
+        var trainer = new ScriptedTrainer(10, tokenizer.EncodeToIds("Sorry.").ToArray());
+        var settings = new DynamicBakeSettings { ContainerDir = "unused", Root = root, StopTokens = new HashSet<int> { End } };
+        var o = new StringWriter();
+        var outcome = DynamicBake.BakePrefix(settings, store, prefix.Hash, new DynamicBakeModel(template, tokenizer, settings.StopTokens, trainer), o,
+            sampled: new DynamicSampled(prefix, samples, promotion));
+        _out.WriteLine(o.ToString());
+        Assert.Equal("activated", outcome.Kind);
+        Assert.Contains("candidates: 20 sampled", o.ToString());
+        Assert.Equal(16, outcome.TrainedOn);
+        Assert.Equal(4, outcome.HeldOut);
+        // The store held nothing of the prefix, before or after: no text, no candidates.
+        Assert.Null(store.ReadPrefix(prefix.Hash));
+        Assert.Empty(store.Read(prefix.Hash));
+        Assert.Equal(outcome.Version, store.Active(prefix.Hash)!.Version);
+    }
+
+    [Theory]
+    [InlineData("[\"a\", \"b\", \"a\", \" \", \"c\"]", 5, new[] { "a", "b", "c" })]
+    [InlineData("Here you are:\n```json\n[\"one\", \"two\"]\n```", 1, new[] { "one" })]
+    [InlineData("no array at all", 3, new string[0])]
+    [InlineData("[\"unclosed\"", 3, new string[0])]
+    [InlineData("[1, {\"x\": 2}, \"kept\"]", 3, new[] { "kept" })]
+    public void A_writers_answer_gives_the_distinct_strings_of_its_array(string text, int count, string[] expected) =>
+        Assert.Equal(expected, Amql.Server.DynamicAdapterHost.WrittenMessages(text, count));
+
+    [Fact]
+    public void A_writer_is_shown_the_system_prompt_cut_to_its_limit_every_tool_and_the_chosen_tools_definition()
+    {
+        var prefix = Prefix() with { System = new string('s', Amql.Server.DynamicAdapterHost.WriterSystemChars + 50) };
+        string asked = Amql.Server.DynamicAdapterHost.WriterPrompt(prefix, "get_weather", 7);
+        Assert.Contains(new string('s', Amql.Server.DynamicAdapterHost.WriterSystemChars) + "\n[...]", asked);
+        Assert.DoesNotContain(new string('s', Amql.Server.DynamicAdapterHost.WriterSystemChars + 1), asked);
+        foreach (string name in prefix.ToolNames)
+        {
+            Assert.Contains("- " + name, asked);
+        }
+        Assert.Contains("needs the tool `get_weather`", asked);
+        Assert.Contains("\"name\":\"get_weather\"", asked);
+        Assert.Contains("JSON array of 7 strings", asked);
+        Assert.Contains("messages that need no tool at all", Amql.Server.DynamicAdapterHost.WriterPrompt(Prefix(), null, 3));
+    }
+    [Fact]
+    public void A_split_grouped_by_tool_holds_cases_out_of_a_tool_whose_calls_spread_over_many_shapes()
+    {
+        var prefix = Prefix();
+        var t0 = DateTime.UtcNow.AddHours(-1);
+        // Ten calls in ten argument shapes: by scenario none has three, so nothing is held out.
+        var spread = Enumerable.Range(0, 10).Select(i => Candidate(prefix, [("get_weather", Args("Paris", i % 2 == 0 ? null : i))], i, t0.AddSeconds(i))).ToList();
+        spread.AddRange(Enumerable.Range(0, 8).Select(i => Candidate(prefix, [("get_weather", new JsonObject { ["city"] = "Leeds", [$"x{i}"] = i })], 10 + i, t0.AddSeconds(10 + i))));
+        Assert.Empty(DynamicBake.Split(spread, 0.2, 24).Holdout.Where(c => spread.Count(o => o.Scenario == c.Scenario) < 3));
+        var (train, held) = DynamicBake.Split(spread, 0.2, int.MaxValue, c => DynamicBake.SingleCallTool(c.Label, c.Calls) ?? "tail");
+        Assert.Equal(4, held.Count);   // ceil(0.2 x 18)
+        Assert.Equal(14, train.Count);
+        Assert.Equal(held, DynamicBake.Split(spread, 0.2, int.MaxValue, c => DynamicBake.SingleCallTool(c.Label, c.Calls) ?? "tail").Holdout);   // the same every run
+    }
+
+    [Fact]
+    public void A_samples_kwargs_carry_the_requests_variables_and_its_thinking()
+    {
+        using var doc = global::System.Text.Json.JsonDocument.Parse("{\"reasoning_effort\":\"high\",\"tone\":{\"x\":1}}");
+        var variables = doc.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone());
+        Assert.Equal("{\"reasoning_effort\":\"high\",\"tone\":{\"x\":1},\"enable_thinking\":true}",
+            Amql.Server.DynamicAdapterHost.SampleKwargs(true, variables).ToJsonString());
+        Assert.Equal("{\"enable_thinking\":false}", Amql.Server.DynamicAdapterHost.SampleKwargs(false, new Dictionary<string, global::System.Text.Json.JsonElement>()).ToJsonString());
+    }
 }

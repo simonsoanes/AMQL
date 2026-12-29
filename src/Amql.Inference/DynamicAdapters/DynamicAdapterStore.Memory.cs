@@ -18,8 +18,9 @@ namespace Amql.Inference.DynamicAdapters;
 /// </para>
 /// <para>
 /// <c>counts/&lt;prefix&gt;.json</c>, the only file of a prefix in memory mode, is
-/// <c>{"format":"amql-dynamic-counts-v1","prefix","seen","last_seen","scenarios":[{"hash","seen","last_seen","tool"}]}</c>:
-/// hashes, counts and times. A scenario's <c>tool</c> is the hash of the tool of a scenario that is exactly one call
+/// <c>{"format":"amql-dynamic-counts-v1","prefix","seen","last_seen","scenarios":[{"hash","seen","last_seen","tool"}],
+/// "sample_next"?,"sample_failures"?}</c>: hashes, counts and times. The last two are when a bake from samples may next
+/// be tried and how many in a row did not end in a version (<see cref="SampleSchedule"/>). A scenario's <c>tool</c> is the hash of the tool of a scenario that is exactly one call
 /// (<see cref="ScenarioHash.ToolHash"/>), resolved against the prefix's tools once its text is held again, so a promotion
 /// counts traffic from before a restart. On disk the file has no scenarios (they are in <c>scenario.json</c>).
 /// Counts are written on the timer and when the store closes, not with every request.
@@ -93,6 +94,30 @@ public sealed partial class DynamicAdapterStore
             bool collecting = InMemory ? c.Text is not null : c.Seen >= Math.Max(1, Limits.CollectAfter);
             return new DynamicPrefixCounts(c.Hash, c.Seen, c.LastSeen, collecting, c.Text is not null, c.Held.Count,
                 c.Held.Sum(h => h.Bytes), c.Scenarios.Count, c.Scenarios.Values.Count(s => s.Label is not null));
+        }
+    }
+
+    /// <summary>When a bake from samples of the prefix may next start and how many in a row did not end in a version;
+    /// null when none was ever tried (or the prefix is not counted).</summary>
+    public (DateTime Next, int Failures)? SampleSchedule(string prefixHash)
+    {
+        lock (_gate)
+        {
+            return _counted.TryGetValue(prefixHash, out var c) && c.SampleNext is { } next ? (next, c.SampleFailures) : null;
+        }
+    }
+
+    /// <summary>Sets <see cref="SampleSchedule"/> for a counted prefix; written with the counts.</summary>
+    public void ScheduleSample(string prefixHash, DateTime next, int failures)
+    {
+        lock (_gate)
+        {
+            if (_counted.TryGetValue(prefixHash, out var c))
+            {
+                c.SampleNext = next.ToUniversalTime();
+                c.SampleFailures = Math.Max(0, failures);
+                c.Dirty = true;
+            }
         }
     }
 
@@ -407,6 +432,11 @@ public sealed partial class DynamicAdapterStore
                     ["tool"] = s.Tool,
                 }).ToArray());
             }
+            if (c.SampleNext is { } next)
+            {
+                obj["sample_next"] = next.ToString("o", CultureInfo.InvariantCulture);
+                obj["sample_failures"] = c.SampleFailures;
+            }
             try
             {
                 Directory.CreateDirectory(CountsRoot);
@@ -442,6 +472,11 @@ public sealed partial class DynamicAdapterStore
                 var c = CountedFor(hash);
                 c.Seen = obj["seen"]?.GetValue<long>() ?? 0;
                 c.LastSeen = Time(obj["last_seen"]);
+                if (obj["sample_next"] is not null)
+                {
+                    c.SampleNext = Time(obj["sample_next"]);
+                    c.SampleFailures = obj["sample_failures"]?.GetValue<int>() ?? 0;
+                }
                 foreach (var sn in (obj["scenarios"] as JsonArray ?? []).OfType<JsonObject>())
                 {
                     if ((string?)sn["hash"] is not { } sh || !IsName(sh))
@@ -473,6 +508,8 @@ public sealed partial class DynamicAdapterStore
         public long Seen { get; set; }
         public DateTime LastSeen { get; set; } = DateTime.MinValue;
         public bool Dirty { get; set; }
+        public DateTime? SampleNext { get; set; }
+        public int SampleFailures { get; set; }
         public DynamicPrefix? Text { get; set; }
         public List<Held> Held { get; } = [];
         public Dictionary<string, CountedScenario> Scenarios { get; } = new(StringComparer.Ordinal);

@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **server:** auto mode bakes a dynamic adapter from samples of the prompt ([docs](docs/server.md#dynamic-adapters)). A prefix whose sightings counted on disk reach `--dynamic-bake-after` is baked the next time it is seen. The model writes user messages for the tools its traffic calls, the server answers them with that exact system prompt and tools through its own chat route, and the bake trains on those replies, in memory only. Until now a bake needed 200 replies held at once under one prefix, and in memory each is kept for 30 minutes, so the DGX nodes never baked one: their busiest prefix had about 600 sightings over three days. Tested with the tiny model only (the trigger, the samples, nothing counted or written); not yet run on Qwen4.
 - **gpu, server:** a decision model can run its short passes on 4-bit copies of its weights: the model setting `four_bit_reads`, in tokens, off unless set ([docs](docs/decision-models-tev1.md#short-passes-at-4-bits)). KnowLine-4B on a DGX Spark with 300: a question about a cached state 44 to 24 ms, a new 115-token request 47 to 27 ms, longer ones unchanged; accuracy 0.3 and 0.4 points lower on two sets. NVFP4 conversion at load runs on several threads, with the same result.
 
 ### Changed

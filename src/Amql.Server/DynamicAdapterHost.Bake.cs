@@ -42,9 +42,12 @@ public sealed partial class DynamicAdapterHost
     /// <summary>
     /// Starts a bake of <paramref name="prefixes"/> on a thread of its own, at below-normal priority, its device work
     /// in guest turns of the batch scheduler. Throws a 409 <see cref="ApiException"/> when one is running or none can
-    /// run. Each prefix's count of candidates since its last attempt starts again from nothing.
+    /// run. Each prefix's count of candidates since its last attempt starts again from nothing. With
+    /// <paramref name="sample"/> (one prefix), the job first generates its examples from the prefix
+    /// (<see cref="Sample"/>) and bakes those, not what the store holds.
     /// </summary>
-    internal DynamicBakeJob StartBake(DynamicBakeOptions options, IReadOnlyList<string> prefixes, string trigger, bool peers = true)
+    internal DynamicBakeJob StartBake(DynamicBakeOptions options, IReadOnlyList<string> prefixes, string trigger, bool peers = true,
+        DynamicSamplePlan? sample = null)
     {
         lock (_bakeLock)
         {
@@ -69,9 +72,14 @@ public sealed partial class DynamicAdapterHost
             var settings = options.Settings(_model.Path, Store.Root) with { LowerCacheDeviceBytes = LowerCacheBudget() };
             var thread = new Thread(() =>
             {
-                job.Run((hash, o, progress, cancel) => DynamicBake.BakePrefix(settings, Store, hash, model, o, progress, cancel),
+                job.Run((hash, o, progress, cancel) => DynamicBake.BakePrefix(settings, Store, hash, model, o, progress, cancel,
+                        sample is null ? null : Sample(sample, o, progress, cancel)),
                     Activated, Store.Root, _model.Path, peers ? Replicate : null);
                 Log($"dynamic bake {job.Id} ended: {job.State}");
+                if (sample is not null)
+                {
+                    SampleEnded(sample.Prefix.Hash, job.State);
+                }
             })
             {
                 IsBackground = true,
@@ -245,7 +253,16 @@ public sealed partial class DynamicAdapterHost
         {
             ["refusal"] = BakeRefusal,
             ["share"] = BakeShare,
-            ["auto"] = Mode == DynamicAdapterMode.Auto ? new JsonObject { ["bake_after"] = BakeAfter, ["options"] = AutoBake.ToJson() } : null,
+            ["auto"] = Mode == DynamicAdapterMode.Auto ? new JsonObject
+            {
+                ["bake_after"] = BakeAfter,
+                ["options"] = AutoBake.ToJson(),
+                ["sample"] = new JsonObject
+                {
+                    ["per_tool"] = SamplePerTool, ["others"] = SampleOthers, ["max_tokens"] = SampleMaxTokens,
+                    ["parallel"] = SampleParallel, ["retry_hours"] = SampleRetry.TotalHours,
+                },
+            } : null,
         };
         if (job is not null)
         {

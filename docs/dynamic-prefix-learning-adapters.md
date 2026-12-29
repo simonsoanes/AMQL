@@ -709,6 +709,28 @@ tensors kept beside the served ones until an explicit switch, as ready and activ
 for an adapter; the kept lower layers do not apply once a lower weight can change, and
 the trainer already refuses them then.
 
+### Bakes from samples (2026-12-29)
+
+The auto bake above never ran on the DGX nodes. With candidates held in memory (the privacy rule), each is kept for
+30 minutes and a prefix's for 10 after its last request, and a bake needed 200 held at once. On DGX-01 the busiest
+prefix had about 600 sightings over three days. Across every prefix there were about 80 an hour.
+
+Now the trigger is the count kept on disk. When a prefix's sightings reach `--dynamic-bake-after` and it comes
+again, the server bakes it from samples of that one prompt (`DynamicAdapterHost.Sample.cs`):
+1. **Promote.** The tools to bake come from the scenario counts on disk: the days of traffic, not what is held.
+2. **Write.** The model writes user messages for each promoted tool and for the rest, from the prompt.
+3. **Answer.** Each message is sent with the exact system prompt and tools to the server's own chat route, so it is
+   rendered, generated, parsed and checked as a client's request is. A per-process secret in the body sends the
+   reply to the bake's sink instead of the store; such a request is not counted, adapted or handed to a peer.
+4. **Bake.** `DynamicBake.BakePrefix` takes the prefix, the replies and the promotion in place of the store.
+
+The examples are single-turn: one user message after the system prompt. Real traffic has history, so the gate
+measures the samples, not the traffic. The control fraction of live requests is what shows the difference.
+
+Tested with the tiny model only (`A_prefix_seen_often_enough_is_baked_from_samples_of_its_prompt_and_the_samples_count_no_sighting`):
+the trigger, the writer's prompt, 8 answered through the route, nothing counted, held or written. The tiny model ends
+no reply within 64 tokens, so nothing was trained there. Not yet run on Qwen4.
+
 ## Reproducing the groundwork
 
 The mechanics build on shipped commands: `amql-cli lora-train` (anchors, `--over`,

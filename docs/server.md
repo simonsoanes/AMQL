@@ -2549,7 +2549,32 @@ the registry and loading the version, `total`, `device`: inside its turns, `wait
 `log_from` and `log_next`, and `peers` (what each peer answered to the finished version, below).
 
 **Auto mode.** With `--dynamic-adapters auto` (or `"dynamic_adapters": "auto"`) a model serves as with `on`, and the
-server starts a bake of a prefix by itself when, after a candidate is recorded, (a) no bake is running, (b) at least
+server starts bakes by itself in two ways.
+
+*From samples of the prompt.* A prefix whose sightings reach `--dynamic-bake-after` is baked the next time a request
+brings it. Sightings are counted on disk, as a hash and a count, across days and restarts. The other conditions:
+no bake is running; its traffic promotes tools (at `min_seen`, from the scenario counts, also on disk) that its
+active version does not bake; no version of it was made or received in the last 24 hours; and its schedule allows.
+The schedule is kept with the counts on disk, so it outlives a restart. After a version it waits 24 hours; after a
+rejection 24 hours, doubled for each rejection in a row; after an end with nothing to train on, a failure or a cancel,
+one hour, doubled likewise; at most 32 times either. That request's exact system prompt and tools, its thinking and its
+template variables are kept in memory by the bake while it runs. The bake then works in three steps:
+- The model writes user messages for each promoted tool (48) and for the rest (24). It is shown the system prompt,
+  cut to 8,000 characters, and the tools, and is offered no tools and no thinking.
+- The server answers each message with the exact system prompt and tools, and the thinking and variables of the
+  request that started the bake, through its own chat route. These
+  requests are not counted, never adapted and never handed to a peer, and their replies are kept as a client's would
+  be (ended by themselves, every call valid against its schema). They are marked with a field only this process
+  knows (`amql_dynamic_sample`); a client's request that has the field without that secret is an ordinary request.
+- The bake trains and verifies on those replies, in memory only, and activates a version that passes as below. A fifth
+  of each promoted tool's replies, and of the rest, are held out to verify, whatever their arguments' shapes.
+  Each example is one user message after the system prompt, with no history, so the gate measures first turns; the
+  control fraction of live requests is what measures the rest.
+
+The sample settings are in the status under `bake.auto.sample`. A request on a prefix that is not collecting yet
+starts nothing, and neither does the hash of a prefix whose text was never seen since the restart.
+
+*From held candidates.* The server also starts a bake of a prefix when, after a candidate is recorded, (a) no bake is running, (b) at least
 `--dynamic-bake-after` candidates of that prefix have been recorded since its last bake attempt (or since the model
 was loaded) and, in memory, as many are held, and (c) its traffic promotes tools (at `min_seen`) other than those its active version bakes. Its
 options are the defaults; it never forces, and a version that passes is activated at once (the only bake that serves

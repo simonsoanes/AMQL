@@ -86,6 +86,13 @@ public sealed record DynamicBakeSettings
 /// <param name="HeadScenarios">The scenarios that are one call of a baked tool.</param>
 public sealed record DynamicPromotion(IReadOnlyList<string> Baked, IReadOnlyDictionary<string, long> SeenByTool, IReadOnlySet<string> HeadScenarios);
 
+/// <summary>
+/// What a bake from samples trains on in place of recorded candidates: the prefix as it came with the request that
+/// started it (its exact system prompt and tools), the replies the server generated for it with the full prompt, and
+/// the tools to bake, promoted from the scenario counts kept on disk.
+/// </summary>
+public sealed record DynamicSampled(DynamicPrefix Prefix, IReadOnlyList<DynamicCandidate> Candidates, DynamicPromotion Promotion);
+
 /// <summary>The verdict on a bake: kept or rolled back, and why.</summary>
 public sealed record DynamicGate(bool Passed, string Reason, bool HeadMeasured, bool TailMeasured);
 
@@ -175,12 +182,15 @@ public static class DynamicBake
     /// line, so every run over the same candidates holds out the same ones; a smaller scenario goes wholly to
     /// training. Both lists are by scenario, then oldest first.
     /// </summary>
+    /// <param name="groupOf">What a candidate is grouped by in place of its scenario (a bake from samples groups by the
+    /// baked tool its one call makes, else the tail, so a tool whose calls spread over many argument shapes still holds
+    /// cases out).</param>
     public static (List<DynamicCandidate> Train, List<DynamicCandidate> Holdout) Split(IEnumerable<DynamicCandidate> candidates,
-        double holdout, int maxPerScenario)
+        double holdout, int maxPerScenario, Func<DynamicCandidate, string>? groupOf = null)
     {
         var train = new List<DynamicCandidate>();
         var held = new List<DynamicCandidate>();
-        foreach (var group in candidates.Where(c => !DynamicPrompts.Adapted(c)).GroupBy(c => c.Scenario).OrderBy(g => g.Key, StringComparer.Ordinal))
+        foreach (var group in candidates.Where(c => !DynamicPrompts.Adapted(c)).GroupBy(groupOf ?? (c => c.Scenario)).OrderBy(g => g.Key, StringComparer.Ordinal))
         {
             var chosen = group.Select(c => (Candidate: c, Hash: LineHash(c)))
                 .OrderByDescending(x => x.Candidate.At).ThenBy(x => x.Hash, StringComparer.Ordinal)
@@ -423,8 +433,10 @@ public static class DynamicBake
     /// it back. Prints as it goes to <paramref name="o"/>. A cancelled bake rejects the version it was training
     /// (the active one stays) and throws <see cref="OperationCanceledException"/>.
     /// </summary>
+    /// <param name="sampled">A bake from samples: the prefix, candidates and promotion to use in place of what the
+    /// store holds. Null bakes from the store.</param>
     public static DynamicBakeOutcome BakePrefix(DynamicBakeSettings s, DynamicAdapterStore store, string hash, DynamicBakeModel model, TextWriter o,
-        DynamicBakeProgress? progress = null, CancellationToken cancel = default)
+        DynamicBakeProgress? progress = null, CancellationToken cancel = default, DynamicSampled? sampled = null)
     {
         var seconds = new Dictionary<string, double>(StringComparer.Ordinal);
         var phase = Stopwatch.StartNew();
@@ -444,7 +456,7 @@ public static class DynamicBake
         bool redact = store.InMemory;
         string Show(string tool) => redact ? BakedTools.Token(hash, tool) : tool;
         string ShowAll(IEnumerable<string> tools) => string.Join(", ", tools.Select(Show));
-        var prefix = store.ReadPrefix(hash);
+        var prefix = sampled?.Prefix ?? store.ReadPrefix(hash);
         if (prefix is null)
         {
             if (redact)
@@ -460,7 +472,7 @@ public static class DynamicBake
             return Outcome("skipped", "skipped: no prefix.json");
         }
         var scenarios = store.Scenarios(hash);
-        var candidates = store.Read(hash).ToList();
+        var candidates = sampled?.Candidates.ToList() ?? store.Read(hash).ToList();
         var calls = candidates.GroupBy(c => c.Scenario).ToDictionary(g => g.Key, g => g.Last().Calls, StringComparer.Ordinal);
         long seenTotal = scenarios.Sum(x => x.Seen);
         o.WriteLine(redact
@@ -468,7 +480,7 @@ public static class DynamicBake
             : $"prefix {hash}   tools: {string.Join(", ", prefix.ToolNames)}   system: {prefix.System.Length} chars   seen: {seenTotal}");
 
         // 1. promote
-        var promotion = Promote(prefix, scenarios, calls, s.MinSeen);
+        var promotion = sampled?.Promotion ?? Promote(prefix, scenarios, calls, s.MinSeen);
         var shown = redact ? BakedTools.Tokens(hash, promotion.Baked) : promotion.Baked;
         o.WriteLine($"  single calls seen: {(promotion.SeenByTool.Count == 0 ? "none" : string.Join(", ", promotion.SeenByTool.OrderByDescending(p => p.Value).ThenBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{Show(p.Key)} {p.Value}")))}");
         if (promotion.Baked.Count == 0)
@@ -490,8 +502,10 @@ public static class DynamicBake
             int heldHead = candidates.Count(c => promotion.HeadScenarios.Contains(c.Scenario) && !DynamicPrompts.Adapted(c));
             if (heldHead < MinHeld)
             {
-                string why = $"not enough candidates held ({heldHead} of the head's, at least {MinHeld}): they are held in memory for " +
-                             $"{store.Limits.CandidateLifetime.TotalMinutes:0.#} minutes and none survive a restart";
+                string why = sampled is not null
+                    ? $"not enough sampled replies for the head ({heldHead}, at least {MinHeld})"
+                    : $"not enough candidates held ({heldHead} of the head's, at least {MinHeld}): they are held in memory for " +
+                      $"{store.Limits.CandidateLifetime.TotalMinutes:0.#} minutes and none survive a restart";
                 o.WriteLine($"  nothing to bake: {why}");
                 Took("select");
                 return Outcome("nothing_to_bake", $"nothing to bake: {why}");
@@ -521,9 +535,13 @@ public static class DynamicBake
         }
 
         // 3. select
-        var (trainSet, holdSet) = Split(candidates, s.Holdout, s.MaxPerScenario);
+        var (trainSet, holdSet) = sampled is null
+            ? Split(candidates, s.Holdout, s.MaxPerScenario)
+            // The sample is already the size it should be: grouped by baked tool (or the tail), none left out.
+            : Split(candidates, s.Holdout, int.MaxValue,
+                c => SingleCallTool(c.Label, c.Calls) is { } tool && promotion.Baked.Contains(tool) ? "head " + tool : "tail");
         var byScenario = scenarios.ToDictionary(x => x.Hash, StringComparer.Ordinal);
-        o.WriteLine($"  candidates: {candidates.Count} stored, {candidates.Count(DynamicPrompts.Adapted)} adapted (left out); {trainSet.Count} to train on, {holdSet.Count} held out");
+        o.WriteLine($"  candidates: {candidates.Count} {(sampled is null ? "stored" : "sampled")}, {candidates.Count(DynamicPrompts.Adapted)} adapted (left out); {trainSet.Count} to train on, {holdSet.Count} held out");
         foreach (var g in trainSet.Concat(holdSet).GroupBy(c => c.Scenario).OrderByDescending(g => byScenario.GetValueOrDefault(g.Key)?.Seen ?? 0))
         {
             string group = promotion.HeadScenarios.Contains(g.Key) ? "head" : "tail";

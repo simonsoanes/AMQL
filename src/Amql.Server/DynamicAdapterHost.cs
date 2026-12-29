@@ -591,10 +591,12 @@ public sealed partial class DynamicAdapterHost : IDisposable
     /// call, no output format, no prefill, contrast, vote or image): its prefix, counted as a sighting (and whether
     /// it is collected), and the active version it runs unless it was drawn as a control, with the tools its prompt
     /// renders (the baked ones, resolved by hash against the request's own, shrunk). <paramref name="messages"/> are
-    /// as the template renders them.
+    /// as the template renders them. <paramref name="self"/> is where this server answers its own requests (a bake from
+    /// samples sends them there); <paramref name="sample"/> is a request's <see cref="SampleField"/>, which marks one of
+    /// those: it is not counted, never adapted, and its reply goes to its bake, not the store.
     /// </summary>
     internal DynamicTurn Plan(IReadOnlyList<ChatMessage> messages, IReadOnlyList<JsonElement> tools, bool thinking,
-        IReadOnlyDictionary<string, JsonElement> variables, int stopStrings, string? affinity = null)
+        IReadOnlyDictionary<string, JsonElement> variables, int stopStrings, string? affinity = null, string? self = null, string? sample = null)
     {
         if (Environment.TickCount64 - Interlocked.Read(ref _lastRefresh) > RefreshEvery.TotalMilliseconds)
         {
@@ -611,7 +613,24 @@ public sealed partial class DynamicAdapterHost : IDisposable
         string system = messages.Count > 0 && messages[0].Role == "system" ? messages[0].Content : "";
         var toolArray = new JsonArray(tools.Select(t => JsonNode.Parse(t.GetRawText())).ToArray());
         var prefix = ScenarioHash.Prefix(system, toolArray);
+        if (sample is not null && OwnSample(sample, prefix.Hash, out var sink))
+        {
+            // One of this server's own sample requests: never counted or adapted; with no running bake to take its
+            // reply (it ended, or the prefix differs), not collected either.
+            return new DynamicTurn(this, prefix, toolArray, messages.ToList(), thinking, variables, null, null, false, stopStrings, sink is not null)
+            {
+                Sink = sink, Sampling = true,
+            };
+        }
+        if (self is not null)
+        {
+            _self = self;
+        }
         bool collect = Store.Sighted(prefix);
+        if (collect)
+        {
+            MaybeSample(prefix, thinking, variables);
+        }
         Loaded? adapter = null;
         IReadOnlyList<JsonElement>? renderTools = null;
         bool control = false;
@@ -912,6 +931,12 @@ public sealed class DynamicTurn : IDisposable
     /// <summary>The request's canonical prefix.</summary>
     public DynamicPrefix Prefix { get; }
 
+    /// <summary>The bake from samples this request was sent by, which takes its reply; null for a client's request.</summary>
+    internal DynamicSampleSink? Sink { get; init; }
+
+    /// <summary>Whether it is one of this server's own sample requests (its bake may have ended): it stays here.</summary>
+    internal bool Sampling { get; init; }
+
     /// <summary>Whether it was drawn to be served as before though an adapter was active for its prefix.</summary>
     public bool Control { get; }
 
@@ -985,6 +1010,10 @@ public sealed class DynamicTurn : IDisposable
                 _host.Skipped("not_collecting");
                 return;
             }
+            if (Sink is not null)
+            {
+                Sink.Answer();
+            }
             string finish = reply.ToolCalls.Count > 0 ? "tool_calls" : result.FinishReason;
             string? skip = redone ? "redone"
                 : cancelled || finish == "cancelled" ? "cancelled"
@@ -1008,6 +1037,11 @@ public sealed class DynamicTurn : IDisposable
             }
             if (skip is not null)
             {
+                if (Sink is { } sink)
+                {
+                    sink.Skipped(skip);
+                    return;
+                }
                 _host.Skipped(skip);
                 return;
             }
@@ -1025,6 +1059,10 @@ public sealed class DynamicTurn : IDisposable
                 extra["version"] = a.Entry.Version;
             }
             extra["control"] = Control;
+            if (Sink is not null)
+            {
+                extra["sampled"] = true;
+            }
             if (FullPromptTokens is { } full)
             {
                 extra["full_prompt_tokens"] = full;
@@ -1044,6 +1082,11 @@ public sealed class DynamicTurn : IDisposable
                 result.PromptTokens,
                 result.CompletionTokens,
                 extra);
+            if (Sink is { } into)
+            {
+                into.Add(candidate);
+                return;
+            }
             _host.Recorded(Prefix, candidate);
         }
         catch (Exception e)

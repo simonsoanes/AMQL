@@ -32,7 +32,8 @@ public static partial class ServerApp
     private static async Task<(bool Done, Opened? Opened)> HandedOver(HttpContext ctx, ModelRegistry models, ModelHost model, JsonElement body, ChatTurn turn,
         ReplyPeers.Seat? seat, Action<JsonElement>? finished = null)
     {
-        if (seat is null || models.ReplyPeers is not { } replies || !(model.Settings.Flag("share_replies") ?? true) ||
+        // A bake's own sample request stays here: its reply goes to that bake.
+        if (seat is null || models.ReplyPeers is not { } replies || !(model.Settings.Flag("share_replies") ?? true) || turn.Dynamic?.Sampling == true ||
             model.Generator?.Batch is not { } batch || turn.Params.Lora is not null || turn.Params.Memory is not null ||
             // The peer must choose the same model.
             !body.TryGetProperty("model", out var name) || name.ValueKind != JsonValueKind.String || name.GetString() != model.Id ||

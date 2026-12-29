@@ -373,4 +373,29 @@ public sealed class DynamicAdapterMemoryTests
         }
         Assert.False(DynamicBake.KeepsNoCandidates(diskDir.Path));
     }
+    [Fact]
+    public void A_prefixs_sample_schedule_is_kept_with_its_counts_and_read_back_after_a_restart()
+    {
+        using var tmp = new TempDir();
+        string root = Path.Combine(tmp.Path, "schedule");
+        var prefix = Prefix();
+        var next = new DateTime(2027, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        using (var store = new DynamicAdapterStore(root, new DynamicAdapterLimits { Storage = DynamicCandidateStorage.Memory }))
+        {
+            Assert.Null(store.SampleSchedule(prefix.Hash));
+            store.ScheduleSample(prefix.Hash, next, 2);   // not counted yet: nothing kept
+            Assert.Null(store.SampleSchedule(prefix.Hash));
+            store.Sighted(prefix);
+            store.ScheduleSample(prefix.Hash, next, 2);
+            Assert.Equal((next, 2), store.SampleSchedule(prefix.Hash));
+            store.FlushCounts();
+        }
+        string text = File.ReadAllText(Path.Combine(root, "counts", prefix.Hash + ".json"));
+        Assert.Contains("\"sample_failures\": 2", text);
+        Assert.Empty(LeakScan.Text(text, Secrets));
+        using (var reopened = new DynamicAdapterStore(root, new DynamicAdapterLimits { Storage = DynamicCandidateStorage.Memory }))
+        {
+            Assert.Equal((next, 2), reopened.SampleSchedule(prefix.Hash));
+        }
+    }
 }
