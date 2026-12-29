@@ -400,6 +400,8 @@ internal static partial class McpCatalog
                 "start:mtp|plain|current What the drafter starts from (mtp)", "layers:int Drafter layers (3)", "window:int Context window (2048)", "selector_rank:int A path selector of this rank (0: none)",
                 "tokens:number Tokens to make (5000000)", "anchor_share:number Share of positions kept as anchors (0.25)", "greedy_share:number Share of the model's own replies (0.25)",
                 "lr:number Learning rate (3e-4)", "warmup:int Warm-up steps (200)", "constant_lr:bool Hold the rate after warm-up",
+                "accumulate:int Pieces of anchors a step, one optimiser step over them (1)", "beta1:number AdamW beta1 (0.9)", "beta2:number AdamW beta2 (0.95)",
+                "temperature:number The model's replies sampled at it (0: greedy)", "all_rows:bool Train every row of a text's anchor, no agreement mask",
                 "weighting:decay|dpace|dpace-cumulative|dpace-continuation Row weights", "token_loss:ce|kl|tv|lk|lk-alpha|renyi Row loss",
                 "selector_weight:number The selector's share of the loss (1)", "selector_warmup:number Share of the run before it starts (0.0005)",
                 "selector_ramp:number Share of the run it ramps over (0.0005)", "selector_stop_gradient:bool Keep its loss to its own tensors",

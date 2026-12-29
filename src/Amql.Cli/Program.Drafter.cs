@@ -81,6 +81,11 @@ internal static partial class Program
             EvalEvery = (long)DoubleOption(args, "--eval-every", 250_000), SaveEvery = IntOption(args, "--save-every", 1000),
             BufferGb = DoubleOption(args, "--buffer-gb", 4), TrainMemoryGb = DoubleOption(args, "--train-memory-gb", 8),
             HeadroomGb = DoubleOption(args, "--headroom-gb", 1.5), Seed = IntOption(args, "--seed", 1),
+            Temperature = DoubleOption(args, "--temperature", 0) is var t and >= 0 and <= 10 ? t : throw new CliException("--temperature is from 0 to 10"),
+            AllRows = HasOption(args, "--all-rows"),
+            Accumulate = IntOption(args, "--accumulate", 1) is var k and >= 1 and <= 4096 ? k : throw new CliException("--accumulate is from 1 to 4096"),
+            Beta1 = DoubleOption(args, "--beta1", 0.9) is var b1 and >= 0 and < 1 ? b1 : throw new CliException("--beta1 is from 0 to below 1"),
+            Beta2 = DoubleOption(args, "--beta2", 0.95) is var b2 and >= 0 and < 1 ? b2 : throw new CliException("--beta2 is from 0 to below 1"),
         };
     }
 
@@ -107,6 +112,9 @@ internal static partial class Program
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
     //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
+    //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
+    //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)
     //   [--weighting decay|dpace|dpace-cumulative|dpace-continuation] [--dpace-alpha 0.5] [--token-loss ce|kl|tv|lk|lk-alpha|renyi] [--lk-eta 3]
     //   [--selector-weight 1] [--selector-warmup 0.0005] [--selector-ramp 0.0005] [--selector-stop-gradient] (a drafter with a path selector)
     //   [--taps whole|exact|serving] (training's taps: one prompt pass of the whole sequence; the same with f32 products; or as serving makes them)

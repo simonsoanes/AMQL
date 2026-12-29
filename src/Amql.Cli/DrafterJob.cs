@@ -50,6 +50,21 @@ public sealed class DrafterJobOptions
     public double TrainMemoryGb { get; init; } = 8;
     public double HeadroomGb { get; init; } = 1.5;
     public int Seed { get; init; } = 1;
+
+    /// <summary>The temperature the model's own replies in the stream are sampled at (<see cref="BlockTapSource.Temperature"/>):
+    /// 0, the default, answers greedily. The held-out set stays greedy.</summary>
+    public double Temperature { get; init; }
+
+    /// <summary>Train every row of a text's anchor, not only those up to its first row the model would not have written
+    /// (<see cref="BlockDrafterTrainer.MaskAfterMismatch"/> off). Off by default.</summary>
+    public bool AllRows { get; init; }
+
+    /// <summary>Pieces a step (<see cref="BlockRunOptions.Accumulate"/>): each piece holds <see cref="Anchors"/> or
+    /// what fits, and the optimiser steps once over them all.</summary>
+    public int Accumulate { get; init; } = 1;
+
+    public double Beta1 { get; init; } = 0.9;
+    public double Beta2 { get; init; } = 0.95;
 }
 
 /// <summary>The trainer of a container's block drafter, with what was read to make it.</summary>
@@ -166,7 +181,7 @@ public static class DrafterJob
             output.LogitSoftcapping, EmbedRows, layers, o.MaxPositions + policy.Block, bf16Head: true)
         {
             KvFormat = kvFormat, Weighting = o.Weighting, WeightAlpha = o.DpaceAlpha,
-            TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient,
+            TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient, MaskAfterMismatch = !o.AllRows,
         };
         var memory = BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
             output.LogitSoftcapping is not null, bf16Head: true);
@@ -186,6 +201,7 @@ public static class DrafterJob
         Tokens = o.Tokens, Anchors = anchors, PerSequence = o.PerSequence, LearningRate = o.LearningRate, Warmup = o.Warmup,
         ScheduleTokens = o.ScheduleTokens, ConstantRate = o.ConstantRate, SelectorCoefficient = o.SelectorWeight,
         SelectorWarmup = o.SelectorWarmup, SelectorRamp = o.SelectorRamp, EvalEvery = o.EvalEvery, SaveEvery = o.SaveEvery,
+        Accumulate = o.Accumulate, Beta1 = (float)o.Beta1, Beta2 = (float)o.Beta2,
     };
 
     /// <summary>A row weighting by name (decay, dpace, dpace-cumulative, dpace-continuation); throws <see cref="ArgumentException"/>.</summary>
@@ -302,7 +318,17 @@ public static class DrafterJob
                 bool greedy = counts.Greedy < o.GreedyShare * Math.Max(1, counts.Greedy + counts.Text) || u + 1 >= messages.Count || messages[u + 1].Role != "assistant";
                 if (greedy)
                 {
-                    var s = source.Greedy(ids, stop, Math.Min(o.MaxTokens, o.MaxPositions - ids.Length), r, cancel);
+                    // Sampled at the run's temperature; the source goes back to greedy for anything else (the held-out set).
+                    BlockSequence? s;
+                    source.Temperature = o.Temperature;
+                    try
+                    {
+                        s = source.Greedy(ids, stop, Math.Min(o.MaxTokens, o.MaxPositions - ids.Length), r, cancel);
+                    }
+                    finally
+                    {
+                        source.Temperature = 0;
+                    }
                     if (s is not null)
                     {
                         counts.Greedy += s.Tokens.Length;

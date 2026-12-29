@@ -152,6 +152,34 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         }.ToJsonString());
 
     [Fact]
+    public void The_Recipe_Settings_Parse_Keep_Their_Defaults_And_Survive_The_Saved_Request()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "amql-drafter-req-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var plain = DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse("""{"model":"m"}""").RootElement, root).Options;
+            Assert.Equal((0.0, false, 1, 0.9, 0.95), (plain.Temperature, plain.AllRows, plain.Accumulate, plain.Beta1, plain.Beta2));
+            var set = DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse(
+                """{"model":"m","temperature":0.8,"all_rows":true,"accumulate":22,"beta1":0.9,"beta2":0.999}""").RootElement, root);
+            Assert.Equal((0.8, true, 22, 0.9, 0.999), (set.Options.Temperature, set.Options.AllRows, set.Options.Accumulate, set.Options.Beta1, set.Options.Beta2));
+            // What a run folder keeps reads back the same.
+            var again = DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse(set.ToJson().ToJsonString()).RootElement, root).Options;
+            Assert.Equal((0.8, true, 22, 0.9, 0.999), (again.Temperature, again.AllRows, again.Accumulate, again.Beta1, again.Beta2));
+            var run = Amql.Cli.DrafterJob.RunOptions(set.Options, 24);
+            Assert.Equal((22, 0.9f, 0.999f), (run.Accumulate, run.Beta1, run.Beta2));
+            foreach (var bad in new[] { """{"model":"m","accumulate":0}""", """{"model":"m","beta2":1}""", """{"model":"m","temperature":-1}""" })
+            {
+                Assert.Throws<ApiException>(() => DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse(bad).RootElement, root));
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public async Task A_Request_Is_Checked_Before_Anything_Starts()
     {
         async Task Refused(JsonObject body, HttpStatusCode status, string param)
