@@ -167,7 +167,10 @@ function build(server, servers, signal) {
   function step() {
     const self = {};
     // What the step runs: a training run whose data was sent, or a drafter run its start makes on the step's server.
-    const kind = h('select', { 'aria-label': 'Kind' }, h('option', { value: 'training' }, 'Training run'), h('option', { value: 'drafter' }, 'Drafter run'));
+    // A loop adapter step (amql-cli train-loop, docs/loop-adapter-training.md) is shown but cannot be chosen: the server's
+    // pipelines take training and drafter steps only; desktop Studio's Train loop adapter stage runs the command.
+    const kind = h('select', { 'aria-label': 'Kind' }, h('option', { value: 'training' }, 'Training run'), h('option', { value: 'drafter' }, 'Drafter run'),
+      h('option', { value: 'loop', disabled: true, title: 'A server pipeline does not run amql-cli train-loop yet: use the Train loop adapter stage in Studio on the desktop (docs/loop-adapter-training.md).' }, 'Loop adapter run (desktop Studio only)'));
     const title = h('input', { autocomplete: 'off', placeholder: 'Pre-train', 'aria-label': 'Title' });
     const where = h('select', { 'aria-label': 'Server' }, servers.map((s, i) => h('option', { value: i }, s.base ? s.label : `${s.label} (this page's)`)));
     where.value = String(Math.max(0, servers.indexOf(server)));

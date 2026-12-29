@@ -538,6 +538,7 @@ public sealed class PipelinePage : UserControl
         PipelineStageKind.Classify => "\uE71C",
         PipelineStageKind.Validate => "\uE9D9",
         PipelineStageKind.Drafter => "\uE945",
+        PipelineStageKind.LoopAdapter => "\uE8EE",
         _ => "\uE7BE",
     };
 
@@ -1033,6 +1034,7 @@ public sealed class PipelinePage : UserControl
             PipelineStageKind.Tokenizer => new TokenizerPage(_main, binding),
             PipelineStageKind.Classify => new ClassifyPage(_main, binding),
             PipelineStageKind.Drafter => new DrafterPage(binding),
+            PipelineStageKind.LoopAdapter => new LoopAdapterStagePanel(binding),
             _ => new ValidatePage(_main, binding),
         };
         _stagePages[stage.Id] = (page, inputs, binding);
@@ -1045,6 +1047,7 @@ public sealed class PipelinePage : UserControl
         PipelineStageKind.Tokenizer => stage.Tokenizer!.Form.DataFiles,
         PipelineStageKind.Classify => stage.Classify!.DataFiles,
         PipelineStageKind.Drafter => [],
+        PipelineStageKind.LoopAdapter => stage.LoopAdapter!.Form.DataFiles,
         _ => stage.Validate!.Form.DataFiles,
     };
 
@@ -1146,6 +1149,8 @@ public sealed class PipelinePage : UserControl
                 case PipelineStageKind.Drafter when !Training.DrafterSession.Instance.IsActive:
                     Training.DrafterSession.Instance.Show(run.Directory);
                     break;
+                case PipelineStageKind.LoopAdapter:
+                    break;      // its settings show the form; the run is read from its folder
                 default:
                     Tell($"The {PipelineText.KindPage(stage.Kind)} is showing a run that is going: it can show this one once that has finished or is paused.");
                     return;

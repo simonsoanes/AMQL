@@ -30,6 +30,10 @@ public enum PipelineStageKind
     /// <summary>A block drafter trained on a server against a model it has loaded, then measured against the gate;
     /// promoted into service only when the stage asks for it and the gate passed.</summary>
     Drafter,
+
+    /// <summary>A loop adapter trained over a frozen model (amql-cli train-loop, docs/loop-adapter-training.md). Off when
+    /// added; the command arrives with phase B of that work, and until then the stage says so instead of starting.</summary>
+    LoopAdapter,
 }
 
 /// <summary>Where a stage stands: the state of its latest run.</summary>
@@ -128,6 +132,7 @@ public sealed class PipelineStage
     public ClassifyPageSettings? Classify { get; set; }
     public ValidatePageSettings? Validate { get; set; }
     public DrafterPageSettings? Drafter { get; set; }
+    public LoopAdapterPageSettings? LoopAdapter { get; set; }
 
     /// <summary>Every run the stage made, oldest first; the last is the one that counts.</summary>
     public List<PipelineStageRun> Runs { get; set; } = new();
@@ -161,6 +166,9 @@ public sealed class PipelineStage
             case PipelineStageKind.Drafter:
                 Drafter ??= new DrafterPageSettings();
                 break;
+            case PipelineStageKind.LoopAdapter:
+                LoopAdapter ??= new LoopAdapterPageSettings();
+                break;
         }
     }
 
@@ -172,6 +180,7 @@ public sealed class PipelineStage
         PipelineStageKind.Tokenizer => Tokenizer?.Form.Container ?? "",
         PipelineStageKind.Validate => Validate?.Form.Container ?? "",
         PipelineStageKind.Drafter => Drafter?.Form.Model ?? "",
+        PipelineStageKind.LoopAdapter => LoopAdapter?.Form.Container ?? "",
         _ => "",
     };
 
@@ -275,6 +284,11 @@ public sealed class PipelineDocument
         {
             c.AutoName = false;
         }
+        // An optional stage: off when added, so Run all passes it by until it is switched on.
+        if (kind == PipelineStageKind.LoopAdapter)
+        {
+            stage.Enabled = false;
+        }
         Stages.Insert(Math.Clamp(index ?? Stages.Count, 0, Stages.Count), stage);
         return stage;
     }
@@ -352,6 +366,7 @@ public static class PipelineText
         PipelineStageKind.Classify => "Classify",
         PipelineStageKind.Validate => "Validate",
         PipelineStageKind.Drafter => "Drafter",
+        PipelineStageKind.LoopAdapter => "Train loop adapter",
         _ => "Train",
     };
 
@@ -362,6 +377,7 @@ public static class PipelineText
         PipelineStageKind.Classify => "Classify page",
         PipelineStageKind.Validate => "Validate page",
         PipelineStageKind.Drafter => "Drafter page",
+        PipelineStageKind.LoopAdapter => "loop adapter settings",
         _ => "Train page",
     };
 

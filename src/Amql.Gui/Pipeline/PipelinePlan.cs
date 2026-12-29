@@ -268,6 +268,9 @@ public static class PipelinePlan
                 case PipelineStageKind.Drafter:
                     stage.Drafter!.Form.Model = RemoteTraining.ContainerName(model);      // the id the server serves it as
                     break;
+                case PipelineStageKind.LoopAdapter:
+                    stage.LoopAdapter!.Form.Container = model;
+                    break;
             }
         }
         if (stage.DataFrom.Length > 0 && TakesData(stage.Kind) && doc.Find(stage.DataFrom)?.Latest?.OutputData is { Count: > 0 } data)
@@ -285,6 +288,9 @@ public static class PipelinePlan
                     break;
                 case PipelineStageKind.Classify:
                     stage.Classify!.DataFiles = data.ToList();
+                    break;
+                case PipelineStageKind.LoopAdapter:
+                    stage.LoopAdapter!.Form.DataFiles = data.ToList();
                     break;
             }
         }
@@ -325,6 +331,8 @@ public static class PipelinePlan
             case PipelineStageKind.Drafter:
                 stage.Drafter!.Folder = folder;
                 return stage.Drafter.Form.RunDirectory = Fresh(stage.Drafter.Form.RunDirectory);
+            case PipelineStageKind.LoopAdapter:
+                return stage.LoopAdapter!.Form.RunDirectory = Fresh(stage.LoopAdapter.Form.RunDirectory);
             default:
                 stage.Classify!.RunsFolder = folder;
                 string dir = Fresh(stage.Classify.RunName.Length > 0 ? Path.Combine(folder, stage.Classify.RunName) : "");
@@ -340,6 +348,7 @@ public static class PipelinePlan
         PipelineStageKind.Tokenizer => stage.Tokenizer?.Form.RunDirectory ?? "",
         PipelineStageKind.Validate => stage.Validate?.Form.OutDirectory ?? "",
         PipelineStageKind.Drafter => stage.Drafter?.Form.RunDirectory ?? "",
+        PipelineStageKind.LoopAdapter => stage.LoopAdapter?.Form.RunDirectory ?? "",
         _ => stage.Classify is { RunName.Length: > 0 } c ? Path.Combine(c.RunsFolder, c.RunName) : "",
     };
 
@@ -423,6 +432,7 @@ public static class PipelineReadings
                 PipelineStageKind.Tokenizer => Tokenizer(TokenizerRuns.Describe(directory, isBeingWritten), stage),
                 PipelineStageKind.Classify => Classify(ClassifyRuns.Describe(directory, isBeingWritten)),
                 PipelineStageKind.Drafter => Drafter(DrafterRuns.Read(directory)),
+                PipelineStageKind.LoopAdapter => LoopAdapter(LoopAdapterRuns.Read(directory), stage.LoopAdapter?.Form),
                 _ => Validate(ValidationFolders.Describe(directory, isBeingWritten)),
             };
         }
@@ -430,6 +440,57 @@ public static class PipelineReadings
         {
             return new PipelineReading(PipelineStageStatus.NotStarted, "Cannot be read: " + e.Message, []);
         }
+    }
+
+    /// <summary>A train-loop run (loop_training.json). It leaves its model as it found it, with the adapter in the
+    /// model's adapters folder (or <c>--out</c>), so a later stage that takes its model gets the same container.</summary>
+    public static PipelineReading LoopAdapter(LoopTrainingRecord? record, LoopAdapterSettings? form)
+    {
+        if (record is null)
+        {
+            return new PipelineReading(PipelineStageStatus.NotStarted, "Not started", []);
+        }
+        var status = record.State switch
+        {
+            "finished" => PipelineStageStatus.Completed,
+            "paused" => PipelineStageStatus.Paused,
+            "aborted" or "failed" => PipelineStageStatus.Failed,
+            _ => PipelineStageStatus.Running,
+        };
+        var stats = new List<PipelineStat> { new("Steps", $"{record.Step} of {record.Steps}") };
+        if (record.Latest is { } h)
+        {
+            stats.Add(new("Held-out loss, 1 pass", N(h.Nll1, "0.0000")));
+            if (h.Nll2 is { } n2)
+            {
+                stats.Add(new("Held-out loss, 2 passes", N(n2, "0.0000")));
+            }
+            if (h.Nll3 is { } n3)
+            {
+                stats.Add(new("Held-out loss, 3 passes", N(n3, "0.0000")));
+            }
+            if (h.Gain2 is { } g)
+            {
+                stats.Add(new("Gain at 2 passes", N(g, "0.0000") + " nats a token"));
+            }
+        }
+        if (record.Adapter is { Length: > 0 } adapter)
+        {
+            stats.Add(new("Adapter", adapter));
+        }
+        string summary = record.State switch
+        {
+            "finished" => $"Finished · {record.Step} steps",
+            "aborted" => $"Stopped by the abort rule at step {record.Step}",
+            "paused" => $"Paused at step {record.Step} of {record.Steps}",
+            "failed" => "Failed",
+            _ => $"Step {record.Step} of {record.Steps}",
+        };
+        return new PipelineReading(status, summary, stats)
+        {
+            Message = record.Message,
+            OutputModel = status == PipelineStageStatus.Completed && form?.Container.Trim() is { Length: > 0 } c ? c : null,
+        };
     }
 
     /// <summary>A training run. Its model is the one it trains (updated), the new one it makes, or none (patch only).</summary>

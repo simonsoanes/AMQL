@@ -53,6 +53,7 @@ public sealed partial class PipelineRunner
         Classify.Changed += () => OnSession(PipelineStageKind.Classify);
         Validation.Changed += () => OnSession(PipelineStageKind.Validate);
         Drafter.Changed += () => OnSession(PipelineStageKind.Drafter);
+        LoopAdapterSession.Changed += () => OnSession(PipelineStageKind.LoopAdapter);
     }
 
     private void Raise() => Changed?.Invoke();
@@ -185,6 +186,7 @@ public sealed partial class PipelineRunner
         PipelineStageKind.Tokenizer => Tokenizer.RunDirectory,
         PipelineStageKind.Classify => Classify.RunDirectory,
         PipelineStageKind.Drafter => Drafter.Directory,
+        PipelineStageKind.LoopAdapter => LoopAdapterSession.RunDirectory,
         _ => Validation.Directory,
     };
 
@@ -203,6 +205,7 @@ public sealed partial class PipelineRunner
         PipelineStageKind.Tokenizer => Tokenizer.IsActive,
         PipelineStageKind.Classify => Classify.IsActive,
         PipelineStageKind.Drafter => Drafter.IsActive,
+        PipelineStageKind.LoopAdapter => LoopAdapterSession.IsActive,
         _ => Validation.IsActive,
     };
 
@@ -236,6 +239,8 @@ public sealed partial class PipelineRunner
                             Drafter.Show(run.Directory);        // a run the pipeline's server has is followed through it
                         }
                         break;
+                    case PipelineStageKind.LoopAdapter:
+                        break;      // read from its folder (loop_training.json): a process left going is not followed again
                     default:
                         Validation.Show(run.Directory);
                         break;
@@ -348,6 +353,16 @@ public sealed partial class PipelineRunner
                     _ => null,
                 };
                 message = Classify.State is ClassifyState.Failed or ClassifyState.Stopped ? Classify.Message : null;
+                break;
+            case PipelineStageKind.LoopAdapter:
+                status = LoopAdapterSession.State switch
+                {
+                    LoopAdapterState.Running => PipelineStageStatus.Running,
+                    LoopAdapterState.Paused => PipelineStageStatus.Paused,
+                    LoopAdapterState.Aborted or LoopAdapterState.Failed => PipelineStageStatus.Failed,
+                    _ => null,      // finished: the folder says so, with the adapter it wrote
+                };
+                message = LoopAdapterSession.Message;
                 break;
             case PipelineStageKind.Drafter:
                 // The folder holds what the session last saw: its reading is the run's state. Only the session's own
@@ -510,6 +525,10 @@ public sealed partial class PipelineRunner
         {
             return Fail(stage, string.Join(Environment.NewLine, blockers));
         }
+        if (stage.Kind == PipelineStageKind.LoopAdapter && LoopAdapterCommand.Refusal(stage.LoopAdapter!.Form) is { } refused)
+        {
+            return Fail(stage, refused);    // before Prepare: no run folder is made for a run that cannot start
+        }
         if (SessionActive(stage.Kind))
         {
             return Fail(stage, $"The {PipelineText.KindPage(stage.Kind)} has a run going (outside this pipeline, or another one's). Let it finish, pause it or stop it first.");
@@ -525,6 +544,7 @@ public sealed partial class PipelineRunner
             }),
             PipelineStageKind.Classify => Try(() => StartClassify(stage)),
             PipelineStageKind.Drafter => await Drafter.StartAsync(stage.Drafter!.Form.Clone(), stage.Drafter.Form.RunDirectory, stage.PromoteDrafter),
+            PipelineStageKind.LoopAdapter => Try(() => LoopAdapterSession.Start(LoopAdapterCommand.Arguments(stage.LoopAdapter!.Form), stage.LoopAdapter.Form.RunDirectory)),
             _ => Try(() => Validation.Start(stage.Validate!.Form.Clone())),
         };
         if (problem is null)
@@ -597,6 +617,9 @@ public sealed partial class PipelineRunner
                 break;
             case PipelineStageKind.Classify:
                 Classify.Resume(directory, ClassifyTools.ServerOfRun(directory).Key);
+                break;
+            case PipelineStageKind.LoopAdapter:
+                LoopAdapterSession.Start(LoopAdapterCommand.Resume(stage.LoopAdapter!.Form, directory), directory);
                 break;
             case PipelineStageKind.Drafter:
                 Drafter.Show(directory);
@@ -763,6 +786,9 @@ public sealed partial class PipelineRunner
                     break;
                 case PipelineStageKind.Drafter:
                     _ = Drafter.PauseAsync();
+                    break;
+                case PipelineStageKind.LoopAdapter:
+                    LoopAdapterSession.Stop();
                     break;
                 default:
                     Validation.Stop();
