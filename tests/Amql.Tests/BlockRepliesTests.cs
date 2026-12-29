@@ -82,6 +82,11 @@ public sealed class BlockRepliesTests : IDisposable
             Assert.Equal(a.Stopped, stoppedTogether[p.Index].Stopped);
             Assert.True(a.Stopped ? stopAt.Contains(a.Reply[^1]) : a.Reply.Length == p.MaxTokens);
         }
+        // A made reply taken back as text with its own targets: no model choices, every row its own token's.
+        var asText = new BlockTapSource(engine, 4, (_, _) => throw new InvalidOperationException("no head pass with own targets"));
+        var p0 = prompts[4];
+        var own = asText.Text([.. p0.Prompt, .. alone[p0.Index]], p0.Prompt.Length, new Random(1), ownTargets: true)!;
+        Assert.Null(own.Predicted);
         // The rule drafter train's own replies follow (its reply is what comes after the prompt).
         var source = new BlockTapSource(engine, 4, (_, _) => throw new InvalidOperationException());
         foreach (var p in prompts.Where(p => p.MaxTokens > 4).Take(3))

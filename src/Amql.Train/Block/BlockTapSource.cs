@@ -219,13 +219,21 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
 
     /// <summary><paramref name="tokens"/> as they are, tapped, with the model's own choice at every position;
     /// anchors from <paramref name="from"/> on. Null when there is no room for a block after it.</summary>
-    public BlockSequence? Text(int[] tokens, int from, Random rng)
+    /// <remarks>With <paramref name="ownTargets"/>, the sequence's own tokens are its targets, as for a reply the model
+    /// made (<see cref="BlockSequence.Predicted"/> left null, so no row is weighed by agreement and the head is not
+    /// run for it).</remarks>
+    public BlockSequence? Text(int[] tokens, int from, Random rng, bool ownTargets = false)
     {
         if (tokens.Length - Math.Max(1, from) <= block)
         {
             return null;
         }
         var (taps, hidden) = Mode == BlockTapMode.Serving ? ServingTapped(tokens, Math.Max(1, from)) : TappedInTurn(tokens);
+        if (ownTargets)
+        {
+            return new BlockSequence { Tokens = tokens, Taps = taps, Hidden = KeepHidden ? Bf16(hidden!) : null, Source = "text, own targets" }
+                .WithAnchors(from, block, rng, AnchorShare);
+        }
         // Row i of the hidden states predicts token i + 1 (the trainer's head, on its own device: a turn too).
         int[] choice = [];
         Run(() => choice = predict(hidden!, tokens.Length));

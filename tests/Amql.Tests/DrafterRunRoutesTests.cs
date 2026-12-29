@@ -160,6 +160,10 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         {
             var plain = DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse("""{"model":"m"}""").RootElement, root).Options;
             Assert.Equal((0.0, false, 1, 0.9, 0.95), (plain.Temperature, plain.AllRows, plain.Accumulate, plain.Beta1, plain.Beta2));
+            Assert.Equal((7.0, false), (plain.Decay, plain.OwnTargets));
+            var recipe = DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse("""{"model":"m","decay":4,"own_targets":true}""").RootElement, root);
+            var back = DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse(recipe.ToJson().ToJsonString()).RootElement, root).Options;
+            Assert.Equal((4.0, true), (back.Decay, back.OwnTargets));
             var set = DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse(
                 """{"model":"m","temperature":0.8,"all_rows":true,"accumulate":22,"beta1":0.9,"beta2":0.999}""").RootElement, root);
             Assert.Equal((0.8, true, 22, 0.9, 0.999), (set.Options.Temperature, set.Options.AllRows, set.Options.Accumulate, set.Options.Beta1, set.Options.Beta2));

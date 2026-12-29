@@ -526,6 +526,38 @@ public class BlockDrafterTrainerTests
     }
 
     [Fact]
+    public void A_Sequence_With_Its_Own_Targets_Scores_Every_Row_Against_Its_Tokens()
+    {
+        // A text whose model choices differ (as a sampled reply's would) taken with its own tokens as targets
+        // (Predicted null, as BlockTapSource.Text gives with ownTargets): every row counts, even with the mask on,
+        // and row j's loss is the reference's against the token itself.
+        var s = Make(gated: true, seed: 7, predicted: true);
+        var own = new BlockExample { Tokens = s.Ex.Tokens, Taps = s.Ex.Taps, Anchors = s.Ex.Anchors, Hidden = s.Ex.Hidden };
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = Trainer(b, s);
+        Assert.True(trainer.MaskAfterMismatch);
+        trainer.Run(own, backward: false);
+        Assert.All(trainer.LastRowCounted!, Assert.True);
+        int each = s.Policy.Block - 1;
+        bool differs = false;
+        for (int ai = 0; ai < own.Anchors.Length; ai++)
+        {
+            int s0 = own.Anchors[ai];
+            var rows = ReferenceRows(s, s0);
+            for (int j = 1; j < s.Policy.Block; j++)
+            {
+                var logits = MatVec(s.Head, Vocab, Hidden, rows[j]).Select(v => v * 1.5).ToArray();
+                double max = logits.Max(), lse = max + Math.Log(logits.Sum(v => Math.Exp(v - max)));
+                double want = lse - logits[own.Tokens[s0 + j]];
+                double got = trainer.LastRowLosses![ai * each + j - 1];
+                Assert.True(Math.Abs(got - want) < 1e-4 * Math.Max(1, want), $"anchor {s0} row {j}: trainer {got}, reference {want}");
+                differs |= s.Ex.Predicted![s0 + j] != own.Tokens[s0 + j];
+            }
+        }
+        Assert.True(differs, "the model's choices never differ from the tokens: the targets are not being tested");
+    }
+
+    [Fact]
     public void A_Plain_Start_Is_Plain_DFlash_At_Step_Zero()
     {
         // The convolutions as attach --block-plain makes them (base [stage][tap: own, previous][C]: each stage's own

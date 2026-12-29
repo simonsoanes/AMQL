@@ -31,7 +31,7 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         "lr", "warmup", "constant_lr", "schedule_tokens", "weighting", "dpace_alpha", "token_loss", "lk_eta", "selector_weight", "selector_warmup",
         "selector_ramp", "selector_stop_gradient", "anchors", "per_sequence", "max_tokens", "max_positions", "held", "eval_every", "save_every",
         "buffer_gb", "train_memory_gb", "headroom_gb", "seed", "resume_after_restart", "hfToken",
-        "temperature", "all_rows", "accumulate", "beta1", "beta2", "decay",
+        "temperature", "all_rows", "accumulate", "beta1", "beta2", "decay", "own_targets",
     };
 
     private static ApiException Bad(string param, string message) => new(400, message, code: "invalid_argument", param: param);
@@ -173,6 +173,7 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
             Beta1 = Number(o, "beta1", 0.9, 0, 0.999999),
             Beta2 = Number(o, "beta2", 0.95, 0, 0.999999),
             Decay = Number(o, "decay", 7.0, 0.01, 1000),
+            OwnTargets = Flag(o, "own_targets"),
         };
         return new DrafterRequest(model, start, Whole(o, "layers", 3, 1, 64), Whole(o, "window", 2048, 16, 1 << 17),
             Whole(o, "selector_rank", 0, 0, 4096), held, options, Flag(o, "resume_after_restart"));
@@ -228,6 +229,7 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         ["beta1"] = Options.Beta1,
         ["beta2"] = Options.Beta2,
         ["decay"] = Options.Decay,
+        ["own_targets"] = Options.OwnTargets,
         ["resume_after_restart"] = ResumeAfterRestart,
     };
 
@@ -256,7 +258,7 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
                 SaveEvery = parsed.Options.SaveEvery, BufferGb = parsed.Options.BufferGb, TrainMemoryGb = parsed.Options.TrainMemoryGb,
                 HeadroomGb = parsed.Options.HeadroomGb, Seed = parsed.Options.Seed,
                 Temperature = parsed.Options.Temperature, AllRows = parsed.Options.AllRows, Accumulate = parsed.Options.Accumulate,
-                Beta1 = parsed.Options.Beta1, Beta2 = parsed.Options.Beta2, Decay = parsed.Options.Decay,
+                Beta1 = parsed.Options.Beta1, Beta2 = parsed.Options.Beta2, Decay = parsed.Options.Decay, OwnTargets = parsed.Options.OwnTargets,
             },
         };
     }

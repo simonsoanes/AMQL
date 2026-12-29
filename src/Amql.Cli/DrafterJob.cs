@@ -69,6 +69,11 @@ public sealed class DrafterJobOptions
 
     /// <summary>The row weights' decay (<see cref="BlockDrafterTrainer.Decay"/>): row j weighs exp(-(j-1)/decay).</summary>
     public double Decay { get; init; } = 7.0;
+
+    /// <summary>A text's targets are its own tokens (<see cref="BlockTapSource.Text"/>'s ownTargets), not the model's
+    /// top token after each prefix: the recipes' cross-entropy on the sequence, for replies the model made. Off by
+    /// default.</summary>
+    public bool OwnTargets { get; init; }
 }
 
 /// <summary>The trainer of a container's block drafter, with what was read to make it.</summary>
@@ -381,7 +386,7 @@ public static class DrafterJob
                 {
                     all = all[..o.MaxPositions];
                 }
-                if (source.Text(all, ids.Length, r) is { } t)
+                if (source.Text(all, ids.Length, r, o.OwnTargets) is { } t)
                 {
                     counts.Text += t.Tokens.Length;
                     return t;
