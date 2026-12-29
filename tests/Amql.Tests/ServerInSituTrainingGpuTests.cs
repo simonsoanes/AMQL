@@ -668,7 +668,9 @@ public sealed class ServerInSituTrainingGpuTests : IDisposable
             }
         }
         Assert.True(largest > 0);
-        Assert.True(worst <= 1e-4 * largest, $"the trained change differs by {worst:G4} with the reuse, where the largest change is {largest:G4} ({frozen[1]})");
+        // Equal value for value: two runs without the reuse are, and a sequence is reused only where it was read
+        // (TrainableModel.Frozen.cs). A limit above 0 let 3.6e-7 through from rows reused at another place.
+        Assert.True(worst == 0, $"the trained change differs by {worst:G4} with the reuse, where the largest change is {largest:G4} ({frozen[1]})");
         Assert.Equal(replies[0], replies[1]);
         _output.WriteLine($"{frozen[1]}; worst difference in the trained change {worst:G4} of a largest {largest:G4}");
     }

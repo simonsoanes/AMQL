@@ -40,6 +40,15 @@ public class TrainFrozenReuseTests
         return new TokenBatch { Ids = input, Targets = targets, Batch = seqs, Seq = seq };
     }
 
+    // The sequences of a batch in another order, or some of them alone: a batch of another shape, or the same
+    // sequences at other places in it, which the reuse reads afresh (on the device their rounding can differ).
+    private static TokenBatch Rows(TokenBatch batch, params int[] rows) => new()
+    {
+        Batch = rows.Length, Seq = batch.Seq,
+        Ids = rows.SelectMany(r => batch.Ids.Skip(r * batch.Seq).Take(batch.Seq)).ToArray(),
+        Targets = rows.SelectMany(r => batch.Targets.Skip(r * batch.Seq).Take(batch.Seq)).ToArray(),
+    };
+
     // The weights of the top layer alone: every key the whole model trains that names the layer's index.
     private static TrainSelection TopLayer(TrainArchTests.Fixture f, out int trained)
     {
@@ -56,7 +65,9 @@ public class TrainFrozenReuseTests
         var selection = TopLayer(f, out int trained);
         Assert.True(trained > 0, $"{family}: the pattern selected no weight of the top layer");
         var (ids, _) = ArchZooTests.Golden(family);
-        var batches = new[] { Batch(ids, 2, 6, 0), Batch(ids, 2, 6, 3), Batch(ids, 2, 6, 0), Batch(ids, 3, 5, 1), Batch(ids, 2, 6, 3) };
+        var first = Batch(ids, 2, 6, 0);
+        // Repeats (each sequence at its place again), and the first batch's sequences swapped and alone.
+        var batches = new[] { first, Batch(ids, 2, 6, 3), Batch(ids, 2, 6, 0), Batch(ids, 3, 5, 1), Batch(ids, 2, 6, 3), Rows(first, 1, 0), Rows(first, 1) };
 
         IBackend bOff = backend(), bOn = backend(), bMiss = backend(), bAgain = backend();
         try
@@ -122,7 +133,9 @@ public class TrainFrozenReuseTests
             Assert.Equal(0, miss.FrozenHits);
             if (on.FrozenLayers > 0)
             {
-                Assert.True(on.FrozenHits >= 4, $"{family}: {on.FrozenHits} batches were found kept, of at least 4 repeated");
+                // Sequences used again at their place in a batch of their shape: the two repeats (4) in the first
+                // pass, every batch (2+2+2+3+2, then 2+1 for the swapped pair and the one alone) in the second.
+                Assert.True(on.FrozenHits == 4 + 14, $"{family}: {on.FrozenHits} sequences were found kept, where 18 were used again where they were read");
             }
             _output.WriteLine($"{family} on {device}: {on.FrozenLayers} of {f.Plan.Layers.Count} layers frozen below the trained ones, {trained} weights trained, " +
                               $"{on.FrozenHits} batches reused; worst difference: loss {worstLoss:G3}, gradient {worstGrad:G3} of the step's largest " +
