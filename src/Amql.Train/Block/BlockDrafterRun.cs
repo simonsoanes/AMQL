@@ -36,6 +36,15 @@ public sealed class BlockRunOptions
 
     public float Clip { get; init; } = 1f;
 
+    /// <summary>Pieces of <see cref="Anchors"/> a step: their gradients add up and the optimiser steps once, so a step
+    /// trains <see cref="Accumulate"/> × <see cref="Anchors"/> anchors in the memory of one piece. The warm-up, the
+    /// cosine and the clip count optimiser steps, not pieces.</summary>
+    public int Accumulate { get; init; } = 1;
+
+    /// <summary>AdamW's moment decays (<see cref="BlockDrafterTrainer.Update"/>).</summary>
+    public float Beta1 { get; init; } = 0.9f;
+    public float Beta2 { get; init; } = 0.95f;
+
     /// <summary>The path selector's share of the loss once ramped (a drafter with a pair table).</summary>
     public double SelectorCoefficient { get; init; } = 1.0;
 
@@ -239,7 +248,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                 Save(finished: false, Seconds());
                 return BlockRunEnd.Paused;
             }
-            while (producing && stream.Waiting < (long)o.AheadSteps * o.Anchors && !pause.IsCancellationRequested && !stop.IsCancellationRequested)
+            while (producing && stream.Waiting < (long)o.AheadSteps * o.Anchors * Math.Max(1, o.Accumulate) && !pause.IsCancellationRequested && !stop.IsCancellationRequested)
             {
                 if (stream.Tokens >= o.Tokens)
                 {
@@ -267,8 +276,18 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             {
                 continue;
             }
-            var examples = stream.Draw(o.Anchors, o.PerSequence);
-            int anchors = examples.Sum(e => e.Anchors.Length);
+            // A step's pieces, each of up to a piece's anchors (fewer once the data has run out).
+            var pieces = new List<List<BlockExample>>();
+            for (int k = 0; k < Math.Max(1, o.Accumulate); k++)
+            {
+                var piece = stream.Draw(o.Anchors, o.PerSequence);
+                if (piece.Count == 0)
+                {
+                    break;
+                }
+                pieces.Add(piece);
+            }
+            int anchors = pieces.Sum(p => p.Sum(e => e.Anchors.Length));
             if (anchors == 0)
             {
                 break;
@@ -281,18 +300,27 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                 : o.ConstantRate ? o.LearningRate
                 : o.LearningRate * (0.1 + 0.9 * 0.5 * (1 + Math.Cos(Math.PI * progress)));
             _training.Start();
-            Turn(() =>
+            // A device turn a piece (a server's requests go between them), the optimiser's step in the last piece's.
+            for (int k = 0; k < pieces.Count; k++)
             {
-                foreach (var ex in examples)
+                var piece = pieces[k];
+                bool last = k == pieces.Count - 1;
+                Turn(() =>
                 {
-                    // Each example's loss is its own mean; a step's is the anchors' mean.
-                    float share = (float)ex.Anchors.Length / anchors;
-                    loss += share * trainer.Run(ex, backward: true, scale: share);
-                }
-                // The cosine follows the share of the token budget made (prompt tokens make no anchors, so steps
-                // cannot be counted ahead); the last few steps, after making stops, run at the tenth.
-                trainer.Update((float)rate, o.Clip);
-            });
+                    foreach (var ex in piece)
+                    {
+                        // Each example's loss is its own mean; a step's is the mean over all its pieces' anchors.
+                        float share = (float)ex.Anchors.Length / anchors;
+                        loss += share * trainer.Run(ex, backward: true, scale: share);
+                    }
+                    if (last)
+                    {
+                        // The cosine follows the share of the token budget made (prompt tokens make no anchors, so
+                        // steps cannot be counted ahead); the last few steps, after making stops, run at the tenth.
+                        trainer.Update((float)rate, o.Clip, o.Beta1, o.Beta2);
+                    }
+                });
+            }
             _training.Stop();
             _trainedHere += anchors;
             Step = step;
