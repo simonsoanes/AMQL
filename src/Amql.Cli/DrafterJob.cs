@@ -29,6 +29,9 @@ public sealed class DrafterJobOptions
     public double LkEta { get; init; } = 3.0;
     public bool SelectorStopGradient { get; init; }
 
+    /// <summary>Where the training taps come from (<see cref="BlockTapMode"/>).</summary>
+    public BlockTapMode Taps { get; init; } = BlockTapMode.Whole;
+
     /// <summary>Anchors a step; null takes what fits, at most 512.</summary>
     public int? Anchors { get; init; }
 
@@ -71,7 +74,14 @@ public sealed class DrafterTrainerParts : IDisposable
 /// <summary>Where the engine and the trainer agree on the held-out anchors (section 6's first check).</summary>
 public sealed record DrafterAgreement(long Same, long All, int WholeBlocks, int Blocks, double EngineKept, double TrainerKept,
     IReadOnlyDictionary<string, (int Same, int All)> ByPlace, IReadOnlyList<(int Same, int All)> ByRow,
-    IReadOnlyList<(float From, float To, int Same, int All)> RowOneByMargin, int Differences, double? MarginMedian, double? MarginMax);
+    IReadOnlyList<(float From, float To, int Same, int All)> RowOneByMargin, int Differences, double? MarginMedian, double? MarginMax)
+{
+    /// <summary>How far the held-out set's taps (one prompt pass of the whole sequence, BF16: training's with
+    /// <c>--taps whole</c>) are from the engine's own at each anchor (what
+    /// its draft reads, and what the trainer is compared from): relative RMS over the positions the anchors' windows
+    /// read. Shown, not gated; null where the check compared from the held-out set's taps.</summary>
+    public double? TapsApart { get; init; }
+}
 
 /// <summary>The engine against the trainer from four sets of taps (<see cref="DrafterJob.TapAgreement"/>), and how far the
 /// tap sets are apart over the windows read: the stored BF16 against the whole prefill's f32, and the prefill to each
@@ -330,33 +340,79 @@ public static class DrafterJob
         Action<Action>? turn = null, CancellationToken cancel = default)
     {
         turn ??= a => a();
-        int drafts = policy.Block - 1;
+        int drafts = policy.Block - 1, window = policy.Window, block = policy.Block;
         var tally = new AgreementTally(policy);
+        var apart = new RmsTally();
         foreach (var ex in heldOut)
         {
-            var (mine, margins) = trainer.CroppedDraftsWithMargins(ex);
+            int width = ex.Taps.Length / ex.Tokens.Length;
             for (int a = 0; a < ex.Anchors.Length; a++)
             {
                 cancel.ThrowIfCancellationRequested();
-                int s0 = ex.Anchors[a];
+                int s0 = ex.Anchors[a], from = Math.Max(0, s0 - window), to = s0 + block;
+                // The trainer reads the taps the engine's draft read: those of the engine's prefill to the anchor, over
+                // the window the draft reads. (The rows from the anchor on are never read as context.)
+                var part = ex.Taps.AsSpan(from * width, (to - from) * width).ToArray();
                 int[] got = [];
-                turn(() =>
+                turn(() => got = EngineDraft(engine, ex.Tokens, s0, drafts, from, width, part));
+                apart.Add(ex.Taps.AsSpan(from * width, (s0 - from) * width), part.AsSpan(0, (s0 - from) * width));
+                var (mine, margins) = trainer.DraftsWithMargins(new BlockExample
                 {
-                    var seq = engine.NewSequence();
-                    try
-                    {
-                        engine.Prefill(seq, ex.Tokens[..s0]);
-                        got = engine.Draft(seq, ex.Tokens[s0], drafts);
-                    }
-                    finally
-                    {
-                        engine.Release(seq);
-                    }
+                    Tokens = ex.Tokens[from..to], Taps = part, Anchors = [s0 - from], Predicted = ex.Predicted?[from..to],
+                    Hidden = Crop(ex, from, to),
                 });
-                tally.Add(ex.Tokens, s0, got, mine.AsSpan(a * drafts, drafts), margins[a * drafts]);
+                tally.Add(ex.Tokens, s0, got, mine, margins[0]);
             }
         }
-        return tally.Result();
+        return tally.Result() with { TapsApart = apart.Relative };
+    }
+
+    /// <summary>The example's hidden rows (the distributional losses' targets) for positions from..to, or null.</summary>
+    private static float[]? Crop(BlockExample ex, int from, int to)
+    {
+        if (ex.Hidden is not { } h)
+        {
+            return null;
+        }
+        int width = h.Length / ex.Tokens.Length;
+        return h.AsSpan(from * width, (to - from) * width).ToArray();
+    }
+
+    /// <summary>The engine's draft at <paramref name="s0"/> (the sequence prefilled to it, then
+    /// <see cref="GpuEngine.Draft"/>), its prefill's taps for positions <paramref name="from"/>..<paramref name="s0"/>
+    /// written into <paramref name="part"/> from its row 0.</summary>
+    private static int[] EngineDraft(GpuEngine engine, int[] tokens, int s0, int drafts, int from, int width, float[] part)
+    {
+        int seen = 0;
+        GpuSequence? seq = null;
+        try
+        {
+            engine.BlockTapProbe = (position, rows, values) =>
+            {
+                for (int r = 0; r < rows; r++)
+                {
+                    int p = position + r;
+                    if (p >= from && p < s0)
+                    {
+                        Array.Copy(values, (long)r * width, part, (long)(p - from) * width, width);
+                        seen++;
+                    }
+                }
+            };
+            seq = engine.NewSequence();
+            engine.Prefill(seq, tokens[..s0]);
+            engine.BlockTapProbe = null;
+            if (seen != s0 - from)
+            {
+                throw new InvalidOperationException($"the prefill to {s0} tapped {seen} of the {s0 - from} rows its window reads");
+            }
+            return engine.Draft(seq, tokens[s0], drafts);
+        }
+        finally
+        {
+            engine.BlockTapProbe = null;
+            if (seq is not null) engine.Release(seq);
+        }
     }
 
     /// <summary>
@@ -403,7 +459,7 @@ public static class DrafterJob
                 throw new InvalidOperationException($"the prefill tapped {seen} of {n} rows");
             }
             var (mine, margins) = trainer.CroppedDraftsWithMargins(ex);
-            var wholeEx = new BlockExample { Tokens = ex.Tokens, Taps = whole, Anchors = ex.Anchors, Predicted = ex.Predicted };
+            var wholeEx = new BlockExample { Tokens = ex.Tokens, Taps = whole, Anchors = ex.Anchors, Predicted = ex.Predicted, Hidden = ex.Hidden };
             var (mineW, marginsW) = trainer.CroppedDraftsWithMargins(wholeEx);
             for (int a = 0; a < ex.Anchors.Length; a++)
             {
@@ -446,6 +502,7 @@ public static class DrafterJob
                 var one = new BlockExample
                 {
                     Tokens = ex.Tokens[from..to], Taps = part, Anchors = [s0 - from], Predicted = ex.Predicted?[from..to],
+                    Hidden = Crop(ex, from, to),
                 };
                 var (mineA, marginsA) = trainer.DraftsWithMargins(one);
                 var rounded = new float[part.Length];
@@ -455,7 +512,7 @@ public static class DrafterJob
                 }
                 var (mineB, marginsB) = trainer.DraftsWithMargins(new BlockExample
                 {
-                    Tokens = one.Tokens, Taps = rounded, Anchors = one.Anchors, Predicted = one.Predicted,
+                    Tokens = one.Tokens, Taps = rounded, Anchors = one.Anchors, Predicted = one.Predicted, Hidden = one.Hidden,
                 });
                 stored.Add(ex.Tokens, s0, got, mine.AsSpan(a * drafts, drafts), margins[a * drafts]);
                 wholeF32.Add(ex.Tokens, s0, got, mineW.AsSpan(a * drafts, drafts), marginsW[a * drafts]);

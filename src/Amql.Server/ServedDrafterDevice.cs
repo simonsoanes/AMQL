@@ -98,6 +98,7 @@ internal static class ServedDrafterDevice
         {
             KeepHidden = o.TokenLoss != BlockTokenLoss.CrossEntropy,
             Turn = turn,
+            Mode = o.Taps,
         };
         var files = DrafterJob.Files(o.Data, c.Log);
         var prompts = HeldOutPrompts(c, files);

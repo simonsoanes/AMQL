@@ -308,6 +308,11 @@ public sealed partial class GpuEngine
     /// them, in its tap order). Each call waits for the device; for training a block drafter.</summary>
     public Action<int, int, float[]>? BlockTapProbe { get; set; }
 
+    /// <summary>When set, every plain step's taps are given here, a sequence at a time: the sequence, the row's
+    /// position, and [taps × hidden] as the drafter reads them. Each step then waits for the device; for training a
+    /// block drafter on the taps decode makes (they differ from a long prompt pass's).</summary>
+    public Action<GpuSequence, int, float[]>? BlockStepTapProbe { get; set; }
+
     /// <summary>The block drafter's tapped layers in the order it reads them, or null without one.</summary>
     public IReadOnlyList<int>? BlockTapLayers => _block?.Plan.Policy.TapLayers;
 
@@ -373,6 +378,16 @@ public sealed partial class GpuEngine
     {
         var d = _block!;
         long row = (long)d.TapWidth * 4;
+        if (BlockStepTapProbe is { } probe)
+        {
+            // The step has finished (its caller waited for the device): row i of the taps is batch[i]'s.
+            var host = new float[(long)batch.Length * d.TapWidth];
+            Download(host, d.TapRows);
+            for (int i = 0; i < batch.Length; i++)
+            {
+                probe(batch[i], batch[i].Position - 1, host.AsSpan(i * d.TapWidth, d.TapWidth).ToArray());
+            }
+        }
         var to = new IntPtr[batch.Length];
         var from = new IntPtr[batch.Length];
         for (int i = 0; i < batch.Length; i++)

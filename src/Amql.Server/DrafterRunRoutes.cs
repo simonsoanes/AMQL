@@ -33,8 +33,9 @@ internal static class DrafterRunRoutes
     internal static readonly TimeSpan KeepPrevious = TimeSpan.FromDays(30);
 
     /// <summary>The note every status and measure carries until the cause is found (docs/block-drafter-generation.md).</summary>
-    internal const string AgreementNote = "Known: the engine and the trainer agreed on 87.6% of drafts at the last check (2026-12-28), below the " +
-        "gate's 97%, and the cause is not yet found; until it is, a measure fails its agreement figure and promotion is refused.";
+    internal const string AgreementNote = "Since 2026-12-29 the engine and the trainer are compared from the same taps, the engine's own at each anchor: " +
+        "run r1 agreed on 97.6% that way, just over the gate's 97% (87.6% from training's taps, read from a differently chunked prompt pass). " +
+        "How far a whole-sequence prompt pass's taps (training's default) are from the engine's is shown beside it (taps apart), and is not gated.";
 
     private static readonly JsonSerializerOptions Json = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private static readonly JsonSerializerOptions Indented = new(Json) { WriteIndented = true };

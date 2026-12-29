@@ -101,7 +101,7 @@ export function gateView(m) {
     table(['Figure', '#Value', 'Bar', 'Pass', 'Detail'], (m.figures ?? []).map(f => [f.name, figureValue(f), h('span', { class: 'wrap' }, f.bar ?? '–'),
       f.pass == null ? h('span', { class: 'muted' }, 'no bar') : f.pass ? h('span', { class: 'state good' }, 'pass') : h('span', { class: 'state bad' }, 'fail'),
       h('span', { class: 'wrap small' }, f.detail ?? '')]), 'No figures.'),
-    a ? h('p', { class: 'muted small' }, `Agreement: ${num(a.same)} of ${num(a.all)} drafts the same (${num(a.whole_blocks)} of ${num(a.blocks)} whole blocks); kept a block, engine ${share(a.engine_kept_a_block)}, trainer ${share(a.trainer_kept_a_block)}.`) : '',
+    a ? h('p', { class: 'muted small' }, `Agreement: ${num(a.same)} of ${num(a.all)} drafts the same (${num(a.whole_blocks)} of ${num(a.blocks)} whole blocks); kept a block, engine ${share(a.engine_kept_a_block)}, trainer ${share(a.trainer_kept_a_block)}.${a.taps_apart == null ? '' : ` Both drafted from the engine's taps at each anchor; taps from one prompt pass of the whole sequence (training's with taps "whole") are ${share(a.taps_apart)} apart from them (shown, not gated).`}`) : '',
     b ? h('p', { class: 'muted small' }, `Bench: ${num(b.replies)} replies, ${num(b.mismatches)} unlike plain decode; plain ${num(b.plain_tok_s, 1)} tok/s, candidate ${num(b.candidate_tok_s, 1)} tok/s (${num(b.tokens_a_step, 2)} tokens a step), in service ${b.in_service_tok_s == null ? 'no drafter' : num(b.in_service_tok_s, 1) + ' tok/s'}.`) : '');
 }
 

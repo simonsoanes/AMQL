@@ -65,6 +65,13 @@ internal static partial class Program
             Weighting = DrafterWeighting(OptionValue(args, "--weighting") ?? "decay"), DpaceAlpha = DoubleOption(args, "--dpace-alpha", 0.5),
             TokenLoss = DrafterTokenLoss(OptionValue(args, "--token-loss") ?? "ce"), LkEta = DoubleOption(args, "--lk-eta", 3.0),
             SelectorStopGradient = HasOption(args, "--selector-stop-gradient"),
+            Taps = (OptionValue(args, "--taps") ?? "whole").ToLowerInvariant() switch
+            {
+                "whole" => BlockTapMode.Whole,
+                "exact" => BlockTapMode.Exact,
+                "serving" => BlockTapMode.Serving,
+                var other => throw new CliException($"unknown taps '{other}': whole, exact or serving"),
+            },
             Anchors = OptionValue(args, "--anchors") is not null ? IntOption(args, "--anchors", 128) : null,
             AnchorShare = DoubleOption(args, "--anchor-share", 0.25), PerSequence = IntOption(args, "--per-sequence", 32),
             LearningRate = DoubleOption(args, "--lr", 3e-4), Warmup = IntOption(args, "--warmup", 200),
@@ -102,6 +109,7 @@ internal static partial class Program
     //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--weighting decay|dpace|dpace-cumulative|dpace-continuation] [--dpace-alpha 0.5] [--token-loss ce|kl|tv|lk|lk-alpha|renyi] [--lk-eta 3]
     //   [--selector-weight 1] [--selector-warmup 0.0005] [--selector-ramp 0.0005] [--selector-stop-gradient] (a drafter with a path selector)
+    //   [--taps whole|exact|serving] (training's taps: one prompt pass of the whole sequence; the same with f32 products; or as serving makes them)
     //   [--eval-every 250000] [--save-every 1000] [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
     //   [--write-only] (with --resume: the state's weights into the container, nothing else)
     //   [--score [--score-long 3000,7000] [--score-taps [--score-exact]]] (the held-out set through the engine and the trainer, compared: the container must hold the trainer's weights)
@@ -168,8 +176,9 @@ internal static partial class Program
         {
             // The distributional losses score rows against the model's distribution: every sequence keeps its hidden rows.
             KeepHidden = o.TokenLoss != BlockTokenLoss.CrossEntropy,
+            Mode = o.Taps,
         };
-        Log($"drafter:    {parts.Describe()}");
+        Log($"drafter:    {parts.Describe()}; taps from {o.Taps.ToString().ToLowerInvariant()}");
 
         // The held-out set: greedy replies to prompts that never enter the stream.
         var heldPrompts = Lines(heldPath).Select(l => l.Replace("\\n", "\n")).Take(o.Held).ToList();
@@ -256,6 +265,10 @@ internal static partial class Program
         yield return $"engine:     {a.Blocks} anchors, {a.EngineKept:F2} drafts kept a block";
         yield return $"trainer:    {a.Blocks} anchors, {a.TrainerKept:F2} drafts kept a block";
         yield return $"check:      {a.Same} of {a.All} drafts the same ({100.0 * a.Same / Math.Max(1, a.All):F1}%), {a.WholeBlocks} of {a.Blocks} blocks whole";
+        if (a.TapsApart is { } apart)
+        {
+            yield return $"taps:       both from the engine's taps at each anchor; a whole-sequence prompt pass's (--taps whole) are {100 * apart:F1}% apart from them (relative RMS)";
+        }
         yield return $"by place:   window {policy.Window}, ring {GpuEngine.BlockRingCapacity(policy) - policy.Block}: " +
             string.Join("; ", a.ByPlace.Select(kv => $"{kv.Key} {kv.Value.Same}/{kv.Value.All} ({100.0 * kv.Value.Same / Math.Max(1, kv.Value.All):F1}%)"));
         yield return $"by row:     {string.Join(" ", a.ByRow.Select(r => $"{100.0 * r.Same / Math.Max(1, r.All):F1}"))} % the same";

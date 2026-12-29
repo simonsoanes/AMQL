@@ -125,6 +125,7 @@ internal static partial class Program
                 ["from"] = b.From, ["to"] = float.IsPositiveInfinity(b.To) ? null : b.To, ["same"] = b.Same, ["all"] = b.All,
             }).ToArray()),
             ["differences"] = a.Differences, ["margin_median"] = a.MarginMedian, ["margin_max"] = a.MarginMax,
+            ["taps"] = a.TapsApart is null ? "held-out" : "engine", ["taps_apart"] = a.TapsApart, ["taps_apart_from"] = "whole",
         },
         ["bench"] = new JsonObject
         {

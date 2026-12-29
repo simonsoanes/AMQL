@@ -18,6 +18,13 @@ namespace Amql.Train.Block;
 /// </summary>
 public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], int, int[]> predict)
 {
+    /// <summary>Where the taps come from (<see cref="BlockTapMode"/>); <see cref="BlockTapMode.Whole"/> unless set.</summary>
+    public BlockTapMode Mode { get; set; } = BlockTapMode.Whole;
+
+    /// <summary>Rows a pass in <see cref="BlockTapMode.Serving"/> for a text's reply: a verify pass's (the block's)
+    /// unless set.</summary>
+    public int ServingRows { get; set; } = block;
+
     private readonly int _width = (engine.BlockTapLayers ?? throw new ArgumentException("the engine has no block drafter to say which layers to tap")).Count
                                   * engine.HiddenWidth;
 
@@ -69,19 +76,60 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
     public BlockSequence? Greedy(int[] prompt, IReadOnlySet<int> stop, int maxTokens, Random rng, CancellationToken cancel = default)
     {
         var reply = new List<int>();
+        bool serving = Mode == BlockTapMode.Serving;
+        // Serving: the prompt's taps from its pass as served, the reply's from the decode's own steps (each row its
+        // step's, the last token stepped once more for its own).
+        var taps = serving ? new ushort[(long)(prompt.Length + maxTokens) * _width] : null;
+        int tapped = 0;
         GpuSequence? seq = null;
+        void Keep(int position, int rows, float[] values)
+        {
+            if (position + rows > prompt.Length + maxTokens)
+            {
+                throw new InvalidOperationException($"a tap at {position} past the {prompt.Length + maxTokens} rows kept");
+            }
+            for (long i = 0; i < (long)rows * _width; i++)
+            {
+                taps![(long)position * _width + i] = BitPattern.EncodeBf16(values[i]);
+            }
+            tapped += rows;
+        }
+        void StepTap(GpuSequence s, int position, float[] values)
+        {
+            if (ReferenceEquals(s, seq)) Keep(position, 1, values);
+        }
+        // Probes are set inside a turn and put back in it: between turns the engine serves others.
+        void Probed(Action work)
+        {
+            if (!serving)
+            {
+                work();
+                return;
+            }
+            engine.BlockTapProbe = Keep;
+            engine.BlockStepTapProbe = StepTap;
+            try
+            {
+                work();
+            }
+            finally
+            {
+                engine.BlockTapProbe = null;
+                engine.BlockStepTapProbe = null;
+            }
+        }
         try
         {
             int next = 0;
-            Run(() =>
+            Run(() => Probed(() =>
             {
                 seq = engine.NewSequence();
                 next = ArgMax(engine.Prefill(seq, prompt));
-            });
+            }));
             bool ended = false;
             while (!ended && reply.Count < maxTokens && !cancel.IsCancellationRequested)
             {
-                Run(() =>
+                Run(() => Probed(() =>
                 {
                     for (int i = 0; i < StepsATurn && reply.Count < maxTokens; i++)
                     {
@@ -89,11 +137,15 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
                         if (stop.Contains(next) || reply.Count >= maxTokens)
                         {
                             ended = true;
+                            if (serving)
+                            {
+                                engine.Step([seq!], [next]);
+                            }
                             return;
                         }
                         next = ArgMax(engine.Step([seq!], [next])[0]);
                     }
-                });
+                }));
             }
         }
         finally
@@ -108,10 +160,28 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
             return null;
         }
         int[] all = [.. prompt, .. reply];
-        (ushort[] Taps, float[]? Hidden) tapped = default;
-        Run(() => tapped = Tapped(all, hidden: KeepHidden));
-        var (taps, hidden) = tapped;
-        return new BlockSequence { Tokens = all, Taps = taps, Hidden = KeepHidden ? Bf16(hidden!) : null, Source = "greedy" }
+        float[]? hidden = null;
+        if (serving)
+        {
+            if (tapped != all.Length)
+            {
+                throw new InvalidOperationException($"the prompt and the decode tapped {tapped} of {all.Length} rows");
+            }
+            Array.Resize(ref taps, all.Length * _width);
+            if (KeepHidden)
+            {
+                // The hidden states (for the distributional losses) from a pass over the whole sequence: they are the
+                // targets, not what the drafter reads.
+                Run(() => hidden = HiddenOnly(all));
+            }
+        }
+        else
+        {
+            (ushort[] Taps, float[]? Hidden) made = default;
+            Run(() => made = Tapped(all, hidden: KeepHidden, exact: Mode == BlockTapMode.Exact));
+            (taps, hidden) = made;
+        }
+        return new BlockSequence { Tokens = all, Taps = taps!, Hidden = KeepHidden ? Bf16(hidden!) : null, Source = "greedy" }
             .WithAnchors(prompt.Length, block, rng, AnchorShare);
     }
 
@@ -123,9 +193,7 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         {
             return null;
         }
-        (ushort[] Taps, float[]? Hidden) tapped = default;
-        Run(() => tapped = Tapped(tokens, hidden: true));
-        var (taps, hidden) = tapped;
+        var (taps, hidden) = Mode == BlockTapMode.Serving ? ServingTapped(tokens, Math.Max(1, from)) : TappedInTurn(tokens);
         // Row i of the hidden states predicts token i + 1 (the trainer's head, on its own device: a turn too).
         int[] choice = [];
         Run(() => choice = predict(hidden!, tokens.Length));
@@ -148,8 +216,97 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         return bf;
     }
 
-    /// <summary>One prefill of <paramref name="tokens"/> with every chunk tapped (and every row's final hidden state).</summary>
-    private (ushort[] Taps, float[]? Hidden) Tapped(int[] tokens, bool hidden)
+    private (ushort[] Taps, float[] Hidden) TappedInTurn(int[] tokens)
+    {
+        (ushort[] Taps, float[]? Hidden) made = default;
+        Run(() => made = Tapped(tokens, hidden: true, exact: Mode == BlockTapMode.Exact));
+        return (made.Taps, made.Hidden!);
+    }
+
+    /// <summary>Every row's final hidden state from one prefill of <paramref name="tokens"/>, nothing tapped.</summary>
+    private float[] HiddenOnly(int[] tokens)
+    {
+        var seq = engine.NewSequence();
+        try
+        {
+            return engine.PrefillHidden(seq, tokens);
+        }
+        finally
+        {
+            engine.Release(seq);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="BlockTapMode.Serving"/> for a text: the tokens before <paramref name="from"/> (its prompt) in one
+    /// prefill as served, the rest in passes of <see cref="ServingRows"/> as a verify reads them, a few passes a turn;
+    /// every row tapped and its final hidden state kept.
+    /// </summary>
+    private (ushort[] Taps, float[] Hidden) ServingTapped(int[] tokens, int from)
+    {
+        var taps = new ushort[(long)tokens.Length * _width];
+        var states = new float[(long)tokens.Length * engine.HiddenWidth];
+        int seen = 0;
+        void Keep(int position, int rows, float[] values)
+        {
+            for (long i = 0; i < (long)rows * _width; i++)
+            {
+                taps[(long)position * _width + i] = BitPattern.EncodeBf16(values[i]);
+            }
+            seen += rows;
+        }
+        GpuSequence? seq = null;
+        void Pass(int start, int end)
+        {
+            engine.BlockTapProbe = Keep;
+            try
+            {
+                var h = engine.PrefillHidden(seq!, tokens.AsSpan(start, end - start));
+                Array.Copy(h, 0, states, (long)start * engine.HiddenWidth, h.LongLength);
+            }
+            finally
+            {
+                engine.BlockTapProbe = null;
+            }
+        }
+        int rows = Math.Max(1, ServingRows);
+        try
+        {
+            Run(() =>
+            {
+                seq = engine.NewSequence();
+                Pass(0, from);
+            });
+            for (int at = from; at < tokens.Length;)
+            {
+                Run(() =>
+                {
+                    for (int i = 0; i < StepsATurn && at < tokens.Length; i++)
+                    {
+                        int end = Math.Min(tokens.Length, at + rows);
+                        Pass(at, end);
+                        at = end;
+                    }
+                });
+            }
+        }
+        finally
+        {
+            if (seq is not null)
+            {
+                Run(() => engine.Release(seq));
+            }
+        }
+        if (seen != tokens.Length)
+        {
+            throw new InvalidOperationException($"the passes tapped {seen} of {tokens.Length} rows");
+        }
+        return (taps, states);
+    }
+
+    /// <summary>One prefill of <paramref name="tokens"/> with every chunk tapped (and every row's final hidden state);
+    /// <paramref name="exact"/> runs it with f32 products (<see cref="GpuEngine.ExactPrefill"/>), as decode's are.</summary>
+    private (ushort[] Taps, float[]? Hidden) Tapped(int[] tokens, bool hidden, bool exact = false)
     {
         var taps = new ushort[(long)tokens.Length * _width];
         int seen = 0;
@@ -163,8 +320,13 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         };
         var seq = engine.NewSequence();
         float[]? states = null;
+        bool wasExact = engine.ExactPrefill;
         try
         {
+            if (exact)
+            {
+                engine.ExactPrefill = true;
+            }
             if (hidden)
             {
                 states = engine.PrefillHidden(seq, tokens);
@@ -176,6 +338,10 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         }
         finally
         {
+            if (exact)
+            {
+                engine.ExactPrefill = wasExact;
+            }
             engine.BlockTapProbe = null;
             engine.Release(seq);
         }
@@ -185,4 +351,20 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         }
         return (taps, states);
     }
+}
+
+/// <summary>Where a block drafter's training taps come from (docs/block-drafter-generation.md, section 8).</summary>
+public enum BlockTapMode
+{
+    /// <summary>One prefill of the whole sequence, as fast as the engine's prompt passes go (BF16 products from 9
+    /// rows a chunk).</summary>
+    Whole,
+
+    /// <summary>One prefill of the whole sequence with f32 products, as decode's are
+    /// (<see cref="GpuEngine.ExactPrefill"/>); slower.</summary>
+    Exact,
+
+    /// <summary>As serving makes them: the prompt's from its prefill; a greedy reply's from its own decode steps; a
+    /// text's reply from passes of a verify's rows. Free for greedy replies, slow for texts.</summary>
+    Serving,
 }
