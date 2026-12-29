@@ -275,6 +275,7 @@ public sealed partial class ModelHost
                     {
                         Candidates = DynamicAdapterHost.CandidatesOf(Defaults.DynamicCandidates) ?? settings.DynamicAdapters.Candidates,
                         CollectAfter = Defaults.DynamicCollectAfter ?? settings.DynamicAdapters.CollectAfter,
+                        Examples = Defaults.DynamicExamples ?? settings.DynamicAdapters.Examples,
                     };
                     _dynamic = new DynamicAdapterHost(this, mode, dynamic, DynamicAdapterHost.OpenRoot(settings, Id, ContainerFolder), settings);
                 }

@@ -878,6 +878,210 @@ public sealed class DynamicBakeTests : IDisposable
         Assert.Equal(outcome.Version, store.Active(prefix.Hash)!.Version);
     }
 
+    [Fact]
+    public void A_bake_of_the_whole_prefix_trains_on_prompts_with_neither_the_system_prompt_nor_the_tools()
+    {
+        var (template, tokenizer) = Model.Value;
+        var prefix = Prefix() with { System = "You are QX-Desk, the parcel desk of Quillfeather and Sons." };
+        prefix = prefix with { Hash = ScenarioHash.Prefix(prefix.System, prefix.Tools).Hash };
+        var t0 = DateTime.UtcNow.AddHours(-1);
+        int[] call = tokenizer.EncodeToIds(CallText("get_weather", Args("Paris"))).ToArray();
+        var samples = Enumerable.Range(0, 12)
+            .Select(i => Candidate(prefix, [("get_weather", Args("Paris"))], i, t0.AddSeconds(i), tokens: call, user: $"Weather please, {i}")).ToList();
+        samples.AddRange(Enumerable.Range(0, 8).Select(i => Candidate(prefix, [], 20 + i, t0.AddSeconds(20 + i), reply: "Tides come from the moon.", user: $"Explain tides, {i}")));
+        var query = new JsonObject { ["query"] = "tide tables" };
+        int[] search = tokenizer.EncodeToIds(CallText("search", query)).ToArray();
+        samples.AddRange(Enumerable.Range(0, 5).Select(i => Candidate(prefix, [("search", query)], 40 + i, t0.AddSeconds(40 + i), tokens: search, user: $"Look up tides, {i}")));
+        var promotion = Amql.Server.DynamicAdapterHost.WholePromotion(prefix, samples);
+        Assert.Equal([BakedTools.WholePrefix], promotion.Baked);
+        Assert.Equal(12, promotion.SeenByTool["get_weather"]);
+        Assert.Equal(5, promotion.SeenByTool["search"]);
+
+        string root = Path.Combine(_dir.Path, "whole", ".adapters", "tiny", DynamicAdapterStore.Folder);
+        using var store = new DynamicAdapterStore(root, new DynamicAdapterLimits { Storage = DynamicCandidateStorage.Memory });
+        var trainer = new RecordingTrainer(new ScriptedTrainer(10, tokenizer.EncodeToIds("Sorry.").ToArray()));
+        var settings = new DynamicBakeSettings { ContainerDir = "unused", Root = root, StopTokens = new HashSet<int> { End } };
+        var o = new StringWriter();
+        var outcome = DynamicBake.BakePrefix(settings, store, prefix.Hash, new DynamicBakeModel(template, tokenizer, settings.StopTokens, trainer), o,
+            sampled: new DynamicSampled(prefix, samples, promotion));
+        _out.WriteLine(o.ToString());
+        Assert.Equal("activated", outcome.Kind);
+        Assert.Contains("bakes the whole prompt", o.ToString());
+        Assert.Contains("first 32 tokens as with the full prompt: 0% -> 100%", o.ToString());
+        Assert.True(BakedTools.IsWhole(prefix.Hash, store.Active(prefix.Hash)!.BakedTools));   // kept as a hash in a store that keeps no text
+
+        // Every prompt trained or held out is the user's turn alone: no system prompt, no tool.
+        var prompts = trainer.TrainSeen.Concat(trainer.EvalSeen).Select(e => tokenizer.DecodeText(e.Prompt.ToArray(), skipSpecialTokens: false)).ToList();
+        Assert.Equal(25, prompts.Count);
+        Assert.All(prompts, p =>
+        {
+            Assert.DoesNotContain("QX-Desk", p);
+            Assert.DoesNotContain("get_weather", p);
+        });
+        var whole = new DynamicPrompts(template, tokenizer, prefix, [BakedTools.WholePrefix]);
+        var turn = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = "Hello." });
+        Assert.Contains("QX-Desk", whole.Render(turn, false, null, shrunk: false));
+        Assert.Contains("get_weather", whole.Render(turn, false, null, shrunk: false));
+        Assert.Equal(template.Apply([new ChatMessage("user", "Hello.")], false, null), whole.Render(turn, false, null));
+        Assert.True(whole.SavedTokensPerRequest() > 0);
+
+        // A tool the samples never call refuses the bake: it would leave the prompt with nothing to call it by.
+        string root2 = Path.Combine(_dir.Path, "whole2", ".adapters", "tiny", DynamicAdapterStore.Folder);
+        using var store2 = new DynamicAdapterStore(root2, new DynamicAdapterLimits { Storage = DynamicCandidateStorage.Memory });
+        var noSearch = samples.Where(c => DynamicBake.SingleCallTool(c.Label, c.Calls) != "search").ToList();
+        var o2 = new StringWriter();
+        var refused = DynamicBake.BakePrefix(settings, store2, prefix.Hash, new DynamicBakeModel(template, tokenizer, settings.StopTokens, trainer), o2,
+            sampled: new DynamicSampled(prefix, noSearch, Amql.Server.DynamicAdapterHost.WholePromotion(prefix, noSearch)));
+        Assert.Equal("nothing_to_bake", refused.Kind);
+        Assert.Contains("1 of the 2 tools were called fewer than 2 times", refused.Summary);
+
+        // Plain replies that do not follow the full prompt's reject it, whatever the calls do.
+        string root3 = Path.Combine(_dir.Path, "whole3", ".adapters", "tiny", DynamicAdapterStore.Folder);
+        using var store3 = new DynamicAdapterStore(root3, new DynamicAdapterLimits { Storage = DynamicCandidateStorage.Memory });
+        var o3 = new StringWriter();
+        var offText = DynamicBake.BakePrefix(settings, store3, prefix.Hash,
+            new DynamicBakeModel(template, tokenizer, settings.StopTokens, new PlainOffTrainer(new ScriptedTrainer(10, tokenizer.EncodeToIds("Sorry.").ToArray()), samples)), o3,
+            sampled: new DynamicSampled(prefix, samples, promotion));
+        _out.WriteLine(o3.ToString());
+        Assert.Equal("rejected", offText.Kind);
+        Assert.Contains("plain replies follow the full prompt's 0%", offText.Summary);
+    }
+
+    // Passes its inner trainer's report through, with every plain reply's held-out case wrong from its first token
+    // after training (its output, and so its call check, unchanged).
+    private sealed class PlainOffTrainer(IDynamicBakeTrainer inner, IReadOnlyList<DynamicCandidate> samples) : IDynamicBakeTrainer
+    {
+        public string Describe => inner.Describe;
+        public string ContainerModel => inner.ContainerModel;
+        public List<int> DefaultLayers() => inner.DefaultLayers();
+
+        public LoraTrainReport Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options, Action<object> log, CancellationToken cancel)
+        {
+            var report = inner.Train(train, eval, options, log, cancel);
+            // Example ids end in the first 8 characters of their scenario.
+            var plain = samples.Where(c => c.Calls is not { Count: > 0 }).Select(c => "-" + c.Scenario[..8]).ToHashSet(StringComparer.Ordinal);
+            return report with
+            {
+                EvalAfter = report.EvalAfter.Select((c, i) => plain.Any(eval[i].Id.EndsWith) ? c with { FirstWrong = 0 } : c).ToList(),
+            };
+        }
+    }
+
+    [Fact]
+    public void A_version_that_bakes_tools_never_replaces_one_of_the_whole_prompt_that_became_active_while_it_trained()
+    {
+        var (template, tokenizer) = Model.Value;
+        var prefix = Prefix();
+        var t0 = DateTime.UtcNow.AddHours(-1);
+        int[] call = tokenizer.EncodeToIds(CallText("get_weather", Args("Paris"))).ToArray();
+        var samples = Enumerable.Range(0, 20)
+            .Select(i => Candidate(prefix, [("get_weather", Args("Paris"))], i, t0.AddSeconds(i), tokens: call, user: "Weather please")).ToList();
+        var promotion = new DynamicPromotion(["get_weather"], new Dictionary<string, long> { ["get_weather"] = 500 }, new HashSet<string> { samples[0].Scenario });
+        string root = Path.Combine(_dir.Path, "race", ".adapters", "tiny", DynamicAdapterStore.Folder);
+        using var store = new DynamicAdapterStore(root, new DynamicAdapterLimits { Storage = DynamicCandidateStorage.Memory });
+        string? wholeVersion = null;
+        var trainer = new ScriptedTrainer(10, tokenizer.EncodeToIds("Sorry.").ToArray());
+        // Once trained and saved, before it is verified: a peer's version of the whole prompt arrives and is activated.
+        var progress = new DynamicBakeProgress
+        {
+            Phase = phase =>
+            {
+                if (phase == "verify")
+                {
+                    wholeVersion = Path.GetFileName(store.NewVersion(prefix.Hash));
+                    store.Activate(prefix.Hash, wholeVersion, [BakedTools.WholePrefix], new JsonObject());
+                }
+            },
+        };
+        var settings = new DynamicBakeSettings { ContainerDir = "unused", Root = root, StopTokens = new HashSet<int> { End } };
+        var o = new StringWriter();
+        var outcome = DynamicBake.BakePrefix(settings, store, prefix.Hash, new DynamicBakeModel(template, tokenizer, settings.StopTokens, trainer), o,
+            progress, sampled: new DynamicSampled(prefix, samples, promotion));
+        Assert.Equal("rejected", outcome.Kind);
+        Assert.Contains("a version of the whole prompt, became active while it trained", outcome.Summary);
+        Assert.Equal(wholeVersion, store.Active(prefix.Hash)!.Version);
+    }
+
+    [Fact]
+    public void A_version_of_the_whole_prompt_serves_first_turns_only_and_refuses_a_prefix_it_cannot_cover()
+    {
+        static ChatMessage M(string role) => new(role, "x");
+        Assert.True(Amql.Server.DynamicAdapterHost.FirstTurn([M("system"), M("user")]));
+        Assert.True(Amql.Server.DynamicAdapterHost.FirstTurn([M("user")]));
+        Assert.False(Amql.Server.DynamicAdapterHost.FirstTurn([M("system"), M("user"), M("assistant"), M("user")]));
+        Assert.False(Amql.Server.DynamicAdapterHost.FirstTurn([M("system"), M("user"), M("assistant"), M("tool")]));
+        Assert.False(Amql.Server.DynamicAdapterHost.FirstTurn([M("system")]));
+
+        var prefix = Prefix();
+        Assert.Null(Amql.Server.DynamicAdapterHost.WholeRefusal(prefix, 2));
+        Assert.Contains("2 tools, more than the 1", Amql.Server.DynamicAdapterHost.WholeRefusal(prefix, 1));
+        var marked = JsonNode.Parse("""[{"type":"function","function":{"name":"*prefix*","parameters":{"type":"object"}}}]""")!.AsArray();
+        Assert.Contains("reserved mark", Amql.Server.DynamicAdapterHost.WholeRefusal(ScenarioHash.Prefix("s", marked), 48));
+    }
+
+    [Fact]
+    public void A_whole_prefix_with_no_tool_is_decided_by_its_tail_alone()
+    {
+        var none = DynamicRates.Of([]);
+        var good = DynamicRates.Of(Enumerable.Repeat(new DynamicCallScore(true, true, true, 0), 10).ToList());
+        var bad = DynamicRates.Of(Enumerable.Repeat(new DynamicCallScore(false, false, false, 0), 10).ToList());
+        Assert.False(DynamicBake.Gate(none, good, 0.9, 0.9).Passed);   // a tool prefix must verify its calls
+        Assert.True(DynamicBake.Gate(none, good, 0.9, 0.9, needHead: false).Passed);
+        Assert.False(DynamicBake.Gate(none, bad, 0.9, 0.9, needHead: false).Passed);
+    }
+
+    [Fact]
+    public void An_active_version_of_the_whole_prefix_is_up_to_date_for_any_of_its_tools()
+    {
+        var prefix = Prefix();
+        var entry = new DynamicAdapterEntry(prefix.Hash, "v0001", "dir", [BakedTools.Token(prefix.Hash, BakedTools.WholePrefix)], null);
+        Assert.True(DynamicBake.UpToDate(entry, ["get_weather"]));
+        Assert.False(DynamicBake.UpToDate(entry with { BakedTools = ["get_weather"] }, ["get_time"]));
+    }
+
+    [Fact]
+    public void Example_turns_are_the_first_user_message_of_each_record_from_a_local_file_or_folder()
+    {
+        string folder = Path.Combine(_dir.Path, "examples");
+        Directory.CreateDirectory(Path.Combine(folder, "more"));
+        File.WriteAllLines(Path.Combine(folder, "chat.jsonl"),
+        [
+            """{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Name three rivers in Spain."},{"role":"assistant","content":"Ebro, Tajo, Duero."}]}""",
+            """{"conversations":[{"from":"human","value":"Write a haiku about frost."},{"from":"gpt","value":"..."}]}""",
+            """{"messages":[{"role":"user","content":"Hi"}]}""",
+            """{"messages":[{"role":"user","content":"Name three rivers in Spain."}]}""",
+            """{"prompt":"Summarise the plot of Hamlet in two lines."}""",
+            """{"messages":"not a chat"}""",
+        ]);
+        File.WriteAllText(Path.Combine(folder, "more", "notes.csv"), "instruction,output\n\"Convert 5 miles to km.\",8\n");
+        File.WriteAllText(Path.Combine(folder, "README.md"), "# not data");
+        var pool = DynamicExampleTurns.Load(folder, 1000, 1000, 1);
+        Assert.Equal(
+            ["Convert 5 miles to km.", "Name three rivers in Spain.", "Summarise the plot of Hamlet in two lines.", "Write a haiku about frost."],
+            pool.Order(StringComparer.Ordinal).ToList());
+        Assert.Equal(2, DynamicExampleTurns.Draw(pool, 2, new Random(3)).Distinct().Count());
+        Assert.Equal(4, DynamicExampleTurns.Draw(pool, 10, new Random(3)).Count);
+        Assert.Equal(2, DynamicExampleTurns.Load(folder, 1000, 2, 1).Count);   // the reservoir keeps at most that many
+        Assert.Throws<FileNotFoundException>(() => DynamicExampleTurns.Load(Path.Combine(_dir.Path, "empty-folder-" + Guid.NewGuid().ToString("N")[..6]), 10, 10, 1));
+    }
+
+    private sealed class RecordingTrainer(IDynamicBakeTrainer inner) : IDynamicBakeTrainer
+    {
+        public List<LoraExample> TrainSeen { get; } = [];
+        public List<LoraExample> EvalSeen { get; } = [];
+        public string Describe => inner.Describe;
+        public string ContainerModel => inner.ContainerModel;
+        public List<int> DefaultLayers() => inner.DefaultLayers();
+
+        LoraTrainReport IDynamicBakeTrainer.Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options,
+            Action<object> log, CancellationToken cancel)
+        {
+            TrainSeen.AddRange(train);
+            EvalSeen.AddRange(eval);
+            return inner.Train(train, eval, options, log, cancel);
+        }
+    }
+
     [Theory]
     [InlineData("[\"a\", \"b\", \"a\", \" \", \"c\"]", 5, new[] { "a", "b", "c" })]
     [InlineData("Here you are:\n```json\n[\"one\", \"two\"]\n```", 1, new[] { "one" })]
@@ -901,7 +1105,7 @@ public sealed class DynamicBakeTests : IDisposable
         Assert.Contains("needs the tool `get_weather`", asked);
         Assert.Contains("\"name\":\"get_weather\"", asked);
         Assert.Contains("JSON array of 7 strings", asked);
-        Assert.Contains("messages that need no tool at all", Amql.Server.DynamicAdapterHost.WriterPrompt(Prefix(), null, 3));
+        Assert.Contains("that need no tool", Amql.Server.DynamicAdapterHost.WriterPrompt(Prefix(), null, 3));
     }
     [Fact]
     public void A_split_grouped_by_tool_holds_cases_out_of_a_tool_whose_calls_spread_over_many_shapes()

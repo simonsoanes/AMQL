@@ -2553,28 +2553,45 @@ server starts bakes by itself in two ways.
 
 *From samples of the prompt.* A prefix whose sightings reach `--dynamic-bake-after` is baked the next time a request
 brings it. Sightings are counted on disk, as a hash and a count, across days and restarts. The other conditions:
-no bake is running; its traffic promotes tools (at `min_seen`, from the scenario counts, also on disk) that its
-active version does not bake; no version of it was made or received in the last 24 hours; and its schedule allows.
-The schedule is kept with the counts on disk, so it outlives a restart. After a version it waits 24 hours; after a
-rejection 24 hours, doubled for each rejection in a row; after an end with nothing to train on, a failure or a cancel,
-one hour, doubled likewise; at most 32 times either. That request's exact system prompt and tools, its thinking and its
-template variables are kept in memory by the bake while it runs. The bake then works in three steps:
-- The model writes user messages for each promoted tool (48) and for the rest (24). It is shown the system prompt,
-  cut to 8,000 characters, and the tools, and is offered no tools and no thinking.
-- The server answers each message with the exact system prompt and tools, and the thinking and variables of the
-  request that started the bake, through its own chat route. These
-  requests are not counted, never adapted and never handed to a peer, and their replies are kept as a client's would
-  be (ended by themselves, every call valid against its schema). They are marked with a field only this process
-  knows (`amql_dynamic_sample`); a client's request that has the field without that secret is an ordinary request.
-- The bake trains and verifies on those replies, in memory only, and activates a version that passes as below. A fifth
-  of each promoted tool's replies, and of the rest, are held out to verify, whatever their arguments' shapes.
-  Each example is one user message after the system prompt, with no history, so the gate measures first turns; the
-  control fraction of live requests is what measures the rest.
+no bake is running; its active version does not already carry the whole prompt; no version of it was made or
+received in the last 24 hours; and its schedule allows. The schedule is kept with the counts on disk, so it outlives
+a restart. After a version it waits 24 hours; after a rejection 24 hours, doubled for each rejection in a row; after
+an end with nothing to train on, a failure or a cancel, one hour, doubled likewise; at most 32 times either. That
+request's exact system prompt and tools, its thinking and its template variables are kept in memory by the bake while
+it runs. Nothing else of it, and nothing of any other client's request, is used.
+
+The version this bakes carries the **whole prompt**: the system prompt and every tool. A request on the prefix is
+then rendered with its leading system message left out and no tools, so its prompt is the conversation alone; the
+call grammar and the reply's reading still use the full tools. The bake works in three steps:
+- The user turns: 64 opening turns drawn from the model's example source, and requests the model writes for each of
+  the prefix's tools (12 each, the most called first) and 16 that need no tool. A prefix with more than 48 tools is
+  not baked. A named source that cannot be read or gives no turn bakes nothing (tried again an hour later). The
+  example source is `"dynamic_examples"` per model or `--dynamic-examples`: a Hugging Face dataset
+  (`hf://datasets/owner/name`) or a local file or folder (Parquet, JSONL, JSON, CSV), streamed, never downloaded
+  whole; `none` uses none. The default is `hf://datasets/allenai/tulu-3-sft-mixture`. Each record's first user
+  message is used (`messages`, `conversations` or `conversation`; else `prompt`, `instruction`, `question`, `input`
+  or `text`). 20,000 records are read once per source and process, and 4,000 kept in memory. The writer is shown the
+  system prompt, cut to 8,000 characters, and the tools, and is offered no tools and no thinking.
+- The server answers each turn with the exact system prompt and tools, and the thinking and variables of the request
+  that started the bake, through its own chat route. These requests are not counted, never adapted and never handed
+  to a peer, and their replies are kept as a client's would be (ended by themselves, every call valid against its
+  schema, at most 2,048 tokens). They are marked with a field only this process knows (`amql_dynamic_sample`); a
+  client's request that has the field without that secret is an ordinary request.
+- The bake trains on those replies with neither the system prompt nor the tools in the prompt, in memory only, and
+  activates a version that passes. Each tool must be called at least twice in the samples. A fifth of each tool's
+  single calls, and of the rest, are held out. The head is every single call of one of the prefix's tools (valid, same
+  tool and argument shape, 90%); the tail is every other reply (the same scenario, 90%). The samples are answered
+  greedily, and at least half the held-out plain replies must give their first 32 tokens as the full prompt did, and
+  no fewer than without the adapter.
+
+A whole version serves **first turns only**: one user message after the system prompt, the shape it was trained on.
+A request with history is served in full and counted as `whole_not_first_turn` in the status. In auto mode the bake
+from held candidates below is off: it trains on clients' turns.
 
 The sample settings are in the status under `bake.auto.sample`. A request on a prefix that is not collecting yet
 starts nothing, and neither does the hash of a prefix whose text was never seen since the restart.
 
-*From held candidates.* The server also starts a bake of a prefix when, after a candidate is recorded, (a) no bake is running, (b) at least
+*From held candidates* (off in auto mode since bakes from samples, as it trains on clients' turns; held candidates are still what a manual or API bake trains on). The server also starts a bake of a prefix when, after a candidate is recorded, (a) no bake is running, (b) at least
 `--dynamic-bake-after` candidates of that prefix have been recorded since its last bake attempt (or since the model
 was loaded) and, in memory, as many are held, and (c) its traffic promotes tools (at `min_seen`) other than those its active version bakes. Its
 options are the defaults; it never forces, and a version that passes is activated at once (the only bake that serves

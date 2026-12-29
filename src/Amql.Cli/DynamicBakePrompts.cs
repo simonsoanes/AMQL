@@ -25,9 +25,14 @@ public sealed class DynamicPrompts
         _tokenizer = tokenizer;
         _prefix = prefix;
         Baked = baked;
+        Whole = BakedTools.IsWhole(prefix.Hash, baked);
         FullTools = Elements(prefix.Tools);
-        ShrunkTools = Elements(PrefixShrink.Tools(prefix.Tools, baked));
+        ShrunkTools = Whole ? [] : Elements(PrefixShrink.Tools(prefix.Tools, baked));
     }
+
+    /// <summary>Whether the adapter carries the whole prefix (<see cref="BakedTools.WholePrefix"/>): its prompts leave out
+    /// the system prompt and every tool, as the server renders a request on such a version.</summary>
+    public bool Whole { get; }
 
     /// <summary>The tools baked into the adapter.</summary>
     public IReadOnlyList<string> Baked { get; }
@@ -39,16 +44,17 @@ public sealed class DynamicPrompts
     public IReadOnlyList<JsonElement> ShrunkTools { get; }
 
     /// <summary>The text of a request: the prefix's system prompt (when it has one) then <paramref name="messages"/>,
-    /// with the shrunk tools or the full ones.</summary>
+    /// with the shrunk tools or the full ones. Shrunk, an adapter that carries the whole prefix has neither the system
+    /// prompt nor any tool: <paramref name="messages"/> alone.</summary>
     public string Render(JsonArray messages, bool thinking, JsonObject? variables, bool shrunk = true)
     {
         var list = new List<ChatMessage>();
-        if (_prefix.System.Length > 0)
+        if (_prefix.System.Length > 0 && !(shrunk && Whole))
         {
             list.Add(new ChatMessage("system", _prefix.System));
         }
         list.AddRange(Messages(messages));
-        return _template.Apply(list, thinking, shrunk ? ShrunkTools : FullTools, Variables(variables));
+        return _template.Apply(list, thinking, shrunk && Whole ? null : shrunk ? ShrunkTools : FullTools, Variables(variables));
     }
 
     /// <summary>The tokens of <see cref="Render"/>, as the server encodes a rendered prompt.</summary>

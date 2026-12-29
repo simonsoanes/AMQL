@@ -81,6 +81,11 @@ public sealed record DynamicAdapterSettings
     /// <summary>The options of a bake the server starts by itself in auto mode.</summary>
     public DynamicBakeOptions AutoBake { get; init; } = new();
 
+    /// <summary>Where a bake from samples draws its opening user turns (<c>--dynamic-examples</c>, <c>"dynamic_examples"</c>
+    /// per model): a Hugging Face dataset (<c>hf://datasets/owner/name</c>) or a local file or folder, streamed; <c>none</c>
+    /// uses none. Default Tulu 3's SFT mixture.</summary>
+    public string Examples { get; init; } = Amql.Cli.DynamicExampleTurns.DefaultSource;
+
     /// <summary>The time the in-memory limits go by (UTC); null: the system's. Tests set their own.</summary>
     public Func<DateTime>? Clock { get; init; }
 }
@@ -108,7 +113,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
     private volatile bool _paused;
     private long _lastRefresh;
 
-    private long _recorded, _adapted, _controls, _saved;
+    private long _recorded, _adapted, _controls, _saved, _wholeHistory;
     private readonly ConcurrentDictionary<string, long> _skipped = new(StringComparer.Ordinal);
 
     // The bake running or last run, and in auto mode the candidates each prefix recorded since its last attempt.
@@ -128,6 +133,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
         BakeAfter = Math.Max(1, settings.BakeAfter);
         BakeShare = Math.Clamp(settings.BakeShare, 0.01, 1.0);
         AutoBake = settings.AutoBake;
+        ExamplesSource = settings.Examples;
         Store = new DynamicAdapterStore(root, new DynamicAdapterLimits
         {
             MaxCandidateBytes = Math.Max(1, settings.CandidateBytes),
@@ -641,15 +647,28 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 control = true;
                 Interlocked.Increment(ref _controls);
             }
+            // A version of the whole prompt was trained on first turns only (one user message after the system prompt):
+            // a request with history is served in full, as before.
+            else if (loaded.Whole && !FirstTurn(messages))
+            {
+                Interlocked.Increment(ref _wholeHistory);
+            }
             // A version being taken off the device as this request was planned: the request is served without it.
             else if (loaded.TryAcquire())
             {
                 adapter = loaded;
-                renderTools = Loaded.Shrink(prefix, loaded.Entry);
+                renderTools = loaded.Whole ? [] : Loaded.Shrink(prefix, loaded.Entry);
                 Interlocked.Increment(ref _adapted);
             }
         }
         return new DynamicTurn(this, prefix, toolArray, messages.ToList(), thinking, variables, adapter, renderTools, control, stopStrings, collect);
+    }
+
+    /// <summary>Whether a request is a first turn: after its leading system message (if any), one user message alone.</summary>
+    internal static bool FirstTurn(IReadOnlyList<ChatMessage> messages)
+    {
+        int start = messages.Count > 0 && messages[0].Role == "system" ? 1 : 0;
+        return messages.Count == start + 1 && messages[start].Role == "user";
     }
 
     // Stable across replicas, restarts and promotions of the same prefix. No session identifier is retained.
@@ -672,7 +691,9 @@ public sealed partial class DynamicAdapterHost : IDisposable
             return;
         }
         Interlocked.Increment(ref _recorded);
-        if (Mode == DynamicAdapterMode.Auto)
+        // Auto mode bakes from samples of the prompt, never from clients' turns; the bake from held candidates is
+        // the old trigger, kept for tests and for a server told to (SampleBakes off).
+        if (Mode == DynamicAdapterMode.Auto && !SampleBakes)
         {
             AutoBakeIfDue(prefix.Hash);
         }
@@ -774,6 +795,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
                     .Select(k => KeyValuePair.Create(k.Key, (JsonNode?)k.Value))),
                 ["adapted"] = Interlocked.Read(ref _adapted),
                 ["control"] = Interlocked.Read(ref _controls),
+                ["whole_not_first_turn"] = Interlocked.Read(ref _wholeHistory),
                 ["saved_tokens"] = Interlocked.Read(ref _saved),
                 ["loaded_loras"] = onDevice.Loaded,
                 ["unloading_loras"] = onDevice.Unloading,
@@ -892,6 +914,10 @@ public sealed partial class DynamicAdapterHost : IDisposable
         public static IReadOnlyList<JsonElement> Shrink(DynamicPrefix prefix, DynamicAdapterEntry entry) =>
             PrefixShrink.Tools(prefix.Tools, BakedTools.Names(prefix, entry.BakedTools)).Select(t => JsonSerializer.SerializeToElement(t)).ToList();
 
+        /// <summary>Whether the version carries its whole prefix (<see cref="BakedTools.WholePrefix"/>): a request on it is
+        /// rendered with neither the system prompt nor any tool.</summary>
+        public bool Whole => BakedTools.IsWhole(Entry.PrefixHash, Entry.BakedTools);
+
         public void Measured(int saved) => Interlocked.CompareExchange(ref _saved, saved, -1);
     }
 }
@@ -949,8 +975,22 @@ public sealed class DynamicTurn : IDisposable
     /// <summary>The LoRA it runs beside the weights, or null.</summary>
     public DeviceLora? Lora => _adapter?.Lora;
 
-    /// <summary>The tools its prompt is rendered with when adapted (the baked ones shrunk, in canonical order), else null.</summary>
+    /// <summary>The tools its prompt is rendered with when adapted (the baked ones shrunk, in canonical order; none when the
+    /// version carries the whole prefix), else null.</summary>
     public IReadOnlyList<JsonElement>? RenderTools { get; }
+
+    /// <summary>Whether it runs a version that carries the whole prefix: its prompt is rendered without the system prompt
+    /// and without tools (<see cref="Render"/>); the call grammar and the reply's reading still use the full tools.</summary>
+    public bool Whole => _adapter?.Whole == true;
+
+    /// <summary>
+    /// The messages and tools its prompt is rendered with: as they came when not adapted; with the baked tools shrunk
+    /// when adapted; with the leading system message left out and no tools when the version carries the whole prefix
+    /// (the same render the bake trained it on: <c>DynamicPrompts.Render</c>).
+    /// </summary>
+    public (IReadOnlyList<ChatMessage> Messages, IReadOnlyList<JsonElement>? Tools) Render(IReadOnlyList<ChatMessage> messages, IReadOnlyList<JsonElement>? tools) =>
+        Whole ? (messages.Count > 0 && messages[0].Role == "system" ? messages.Skip(1).ToList() : messages, null)
+            : (messages, RenderTools ?? tools);
 
     /// <summary>Whether its prefix is collecting, so its reply may be recorded as a candidate.</summary>
     public bool Collect { get; }

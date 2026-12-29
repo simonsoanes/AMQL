@@ -1959,9 +1959,10 @@ public static partial class ServerApp
         // Dynamic adapters (DynamicAdapterHost): a plain tool request is recorded, and on a prefix with an active
         // version it may run that version with the baked tools' schemas left out of its prompt. Everything but the
         // prompt's render keeps the full tools: the call grammar, the reply's reading and the agent rules.
+        int passes = LoopRequest.Read(body, model);   // LoopRequest.cs: a loop adapter's, for this request
         DynamicTurn? dynamic = null;
         if (tools is { Count: > 0 } && format is null && forced is null && prefill is null && contrast is null &&
-            AnswerVote.Read(body, settings.Vote) is null && !messages.Any(m => m.Parts?.Any(x => x.Text is null) == true) &&
+            passes == 1 && AnswerVote.Read(body, settings.Vote) is null && !messages.Any(m => m.Parts?.Any(x => x.Text is null) == true) &&
             model.DynamicAdapters(settings) is { } dynamicHost)
         {
             dynamic = dynamicHost.Plan(messages, tools, thinking, variables, Sampling(body, maxTokens, settings, model.Defaults).Stop.Count, affinity, self,
@@ -1971,7 +1972,7 @@ public static partial class ServerApp
         // one that fails before it is sent releases it here.
         try
         {
-            IReadOnlyList<JsonElement>? renderTools = dynamic?.RenderTools ?? tools;
+            var (renderMessages, renderTools) = dynamic?.Render(messages, tools) ?? (messages, tools);
 
             int[] prompt;
             IReadOnlyList<PromptImage>? images;
@@ -1981,7 +1982,7 @@ public static partial class ServerApp
             try
             {
                 RefuseAudio(model, messages);
-                string rendered = generator.Template.Apply(messages, thinking, renderTools, variables);
+                string rendered = generator.Template.Apply(renderMessages, thinking, renderTools, variables);
                 thinkOpened = format is null && generator.Dialect.OpensThinking(rendered);
                 // Where there is no switch, the prompt or the model may open a block all the same.
                 thinking |= thinkOpened || (format is null && forced is null && !generator.Thinks && generator.Dialect.ThinkOpen is not null);
@@ -2026,7 +2027,7 @@ public static partial class ServerApp
                 Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
                     without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),
                 Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
-                Lora = dynamic?.Lora, Session = session,
+                Lora = dynamic?.Lora, Session = session, Passes = passes,
             };
             if (ServerStats.Current is { } trace)
             {

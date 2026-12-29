@@ -13,6 +13,20 @@ public static class BakedTools
     /// <summary>The first character of a hash token.</summary>
     public const char HashMark = '#';
 
+    /// <summary>
+    /// What a version bakes when it carries the whole prefix: its system prompt and every tool. A request on the prefix
+    /// is then served with neither in its prompt. It is kept like a tool (by name, or as the hash of this name under the
+    /// prefix), so the registry, its peers and the status carry it unchanged; no tool can be called this.
+    /// </summary>
+    public const string WholePrefix = "*prefix*";
+
+    /// <summary>Whether <paramref name="tools"/> bake the whole prefix (<see cref="WholePrefix"/>, by name or hash).</summary>
+    public static bool IsWhole(string prefixHash, IEnumerable<string> tools)
+    {
+        string whole = ScenarioHash.ToolHash(prefixHash, WholePrefix);
+        return tools.Any(t => t == WholePrefix || Hash(prefixHash, t) == whole);
+    }
+
     /// <summary>Whether a baked tool is a hash token rather than a name.</summary>
     public static bool IsHash(string tool) => tool.Length > 0 && tool[0] == HashMark;
 

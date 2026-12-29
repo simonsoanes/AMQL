@@ -932,6 +932,7 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
         var host = s.Registry.Find("on")!.Host!;
         var tokenizer = host.Generator!.Tokenizer;
         var dynamic = host.DynamicAdapters(s.Settings)!;
+        dynamic.SampleBakes = false;   // this tests the bake from held candidates
         Assert.Equal(DynamicAdapterMode.Auto, dynamic.Mode);
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
         Seed(dynamic, prefix, tokenizer);   // the head is there, but none of it came as a recorded request
@@ -993,6 +994,7 @@ public sealed partial class DynamicAdapterServerTests : IDisposable
         var host = s.Registry.Find("on")!.Host!;
         var tokenizer = host.Generator!.Tokenizer;
         var dynamic = host.DynamicAdapters(s.Settings)!;
+        dynamic.SampleBakes = false;   // the other prefix reaches the trigger too: this tests the bake from held candidates
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
         Seed(dynamic, prefix, tokenizer);
         var other = Ask("on", Tools(), system: "You are another assistant entirely.", user: "Add 2 and 3.");

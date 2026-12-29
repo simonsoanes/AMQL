@@ -11,14 +11,16 @@ namespace Amql.Server;
 
 // Bakes from samples (docs/dynamic-prefix-learning-adapters.md, "Bakes from samples"). Auto mode's first trigger: a
 // prefix whose sightings, counted on disk across days and restarts, reach BakeAfter is baked the next time a request
-// brings it. That request's exact system prompt and tools are kept by the bake for as long as it runs. The server
-// writes user messages for the tools its traffic calls (promoted from the scenario counts on disk), answers each with
-// the full prompt through its own chat route, and the bake trains on those replies. Nothing a client sent beyond the
-// prefix is used, and none of the samples is written anywhere.
+// brings it. That request's exact system prompt and tools are kept by the bake for as long as it runs: the static part
+// the adapter is to carry, so that a request on the prefix is served without either in its prompt. The user turns come
+// from elsewhere: opening turns of a public post-training set (the model's example source, Tulu 3 by default), and
+// requests the model writes for each of the prefix's tools. The model answers every one with the full prompt through
+// the server's own chat route, so the adapter learns the model's own replies and nothing else. Nothing a client sent
+// beyond the prefix is used, and none of the samples is written anywhere.
 
-/// <summary>What a bake from samples is for: the prefix as it came, the tools its traffic promotes, and the thinking
-/// and template variables of the request that brought it, which every sample is sent with.</summary>
-internal sealed record DynamicSamplePlan(DynamicPrefix Prefix, DynamicPromotion Promotion, bool Thinking, IReadOnlyDictionary<string, JsonElement> Variables);
+/// <summary>What a bake from samples is for: the prefix as it came, the tools to write requests for (the most called
+/// first), and the thinking and template variables of the request that brought it, which every sample is sent with.</summary>
+internal sealed record DynamicSamplePlan(DynamicPrefix Prefix, IReadOnlyList<string> Tools, bool Thinking, IReadOnlyDictionary<string, JsonElement> Variables);
 
 /// <summary>Where the replies to a bake's own sample requests go: kept in memory for that bake only.</summary>
 internal sealed class DynamicSampleSink(string prefixHash)
@@ -71,14 +73,36 @@ public sealed partial class DynamicAdapterHost
     private readonly ConcurrentDictionary<string, DynamicSampleSink> _sinks = new(StringComparer.Ordinal);
     private volatile string? _self;
 
-    /// <summary>User messages written for each promoted tool.</summary>
-    public int SamplePerTool { get; internal set; } = 48;
+    /// <summary>Opening turns drawn from the example source (<see cref="ExamplesSource"/>) for each bake.</summary>
+    public int SampleGeneral { get; internal set; } = 64;
 
-    /// <summary>User messages written for the rest (other tools, or no tool), so the gate measures the tail too.</summary>
-    public int SampleOthers { get; internal set; } = 24;
+    /// <summary>Requests the model writes for each of the prefix's tools.</summary>
+    public int SamplePerTool { get; internal set; } = 12;
+
+    /// <summary>The most tools a prefix may have for its whole prompt to be baked: requests are written for every one of
+    /// them, and each must be called in the samples (<see cref="DynamicBakeSettings.MinPerTool"/>).</summary>
+    public int SampleMaxTools { get; internal set; } = 48;
+
+    /// <summary>Messages the model writes for this assistant that need no tool.</summary>
+    public int SampleOthers { get; internal set; } = 16;
 
     /// <summary>The most tokens a sample reply may take; one cut off is not used.</summary>
-    public int SampleMaxTokens { get; internal set; } = 1536;
+    public int SampleMaxTokens { get; internal set; } = 2048;
+
+    /// <summary>Where the opening turns come from (<c>"dynamic_examples"</c> per model, <c>--dynamic-examples</c>): a Hugging
+    /// Face dataset or a local file or folder, streamed; <see cref="DynamicExampleTurns.None"/> uses none.</summary>
+    public string ExamplesSource { get; internal set; } = DynamicExampleTurns.DefaultSource;
+
+    /// <summary>Records read from the example source to fill its pool (once per source and process).</summary>
+    public int ExamplesScan { get; internal set; } = 20000;
+
+    /// <summary>Opening turns the pool keeps, drawn from for each bake.</summary>
+    public int ExamplesKeep { get; internal set; } = 4000;
+
+    // The pools of opening turns, by source: public data, kept in memory for the process. A source that could not be
+    // read is tried again at the next bake.
+    private static readonly Dictionary<string, List<string>> s_pools = new(StringComparer.Ordinal);
+    private static readonly object s_poolLock = new();
 
     /// <summary>Sample requests sent at once.</summary>
     public int SampleParallel { get; init; } = 4;
@@ -93,6 +117,10 @@ public sealed partial class DynamicAdapterHost
 
     /// <summary>The guard set when a bake from samples starts, should the process end before it does.</summary>
     public static readonly TimeSpan SampleGuard = TimeSpan.FromHours(6);
+
+    /// <summary>Whether auto mode bakes from samples of the prompt (the default); false (tests) keeps it to the old bakes
+    /// from held candidates, which train on clients' turns.</summary>
+    internal bool SampleBakes { get; set; } = true;
 
     /// <summary>Tests: writes the user messages in place of the model (prefix, tool or null for the rest, count).</summary>
     internal Func<DynamicPrefix, string?, int, IReadOnlyList<string>>? SampleWriter { get; set; }
@@ -117,11 +145,11 @@ public sealed partial class DynamicAdapterHost
     /// <summary>
     /// Auto mode, for a request whose prefix is collecting: starts a bake from samples of it when its sightings on disk
     /// reach <see cref="BakeAfter"/>, its schedule on disk allows (<see cref="SampleEnded"/>), no version came within
-    /// <see cref="SampleRetry"/>, its traffic promotes a tool, and no version already bakes those tools. Never throws.
+    /// <see cref="SampleRetry"/>, and its active version does not already carry the whole prefix. Never throws.
     /// </summary>
     private void MaybeSample(DynamicPrefix prefix, bool thinking, IReadOnlyDictionary<string, JsonElement> variables)
     {
-        if (Mode != DynamicAdapterMode.Auto || _self is null)
+        if (Mode != DynamicAdapterMode.Auto || _self is null || !SampleBakes)
         {
             return;
         }
@@ -144,21 +172,24 @@ public sealed partial class DynamicAdapterHost
                 {
                     return;
                 }
-                var promotion = DynamicBake.Promote(prefix, Store.Scenarios(prefix.Hash), null, AutoBake.MinSeen);
-                if (promotion.Baked.Count == 0)
+                if (Store.Active(prefix.Hash) is { } active && BakedTools.IsWhole(prefix.Hash, active.BakedTools))
+                {
+                    return;
+                }
+                if (WholeRefusal(prefix, SampleMaxTools) is { } why)
                 {
                     Store.ScheduleSample(prefix.Hash, now + SampleRetry, failures);
-                    Log($"dynamic adapters: prefix {prefix.Hash} seen {Store.Counts(prefix.Hash)?.Seen} times, but no tool's single calls were seen {AutoBake.MinSeen} times: not sampled");
+                    Log($"dynamic adapters: prefix {prefix.Hash} seen {Store.Counts(prefix.Hash)?.Seen} times, not baked: {why}");
                     return;
                 }
-                if (DynamicBake.UpToDate(Store.Active(prefix.Hash), promotion.Baked))
-                {
-                    return;
-                }
+                // The tools the traffic calls most come first (single calls counted on disk), then the rest by name.
+                var seen = DynamicBake.Promote(prefix, Store.Scenarios(prefix.Hash), null, 0).SeenByTool;
+                var tools = prefix.ToolNames.Distinct(StringComparer.Ordinal)
+                    .OrderByDescending(t => seen.GetValueOrDefault(t)).ThenBy(t => t, StringComparer.Ordinal).ToList();
                 Store.ScheduleSample(prefix.Hash, now + SampleGuard, failures);
-                Log($"dynamic adapters: prefix {prefix.Hash} seen {Store.Counts(prefix.Hash)?.Seen} times: baking {ShowTools(prefix.Hash, promotion.Baked)} from samples");
+                Log($"dynamic adapters: prefix {prefix.Hash} seen {Store.Counts(prefix.Hash)?.Seen} times: baking its whole prompt ({prefix.ToolNames.Count} tools) from samples");
                 StartBake(AutoBake with { Force = false, DryRun = false, Activate = true }, [prefix.Hash], "sampled",
-                    sample: new DynamicSamplePlan(prefix, promotion, thinking, new Dictionary<string, JsonElement>(variables, StringComparer.Ordinal)));
+                    sample: new DynamicSamplePlan(prefix, tools, thinking, new Dictionary<string, JsonElement>(variables, StringComparer.Ordinal)));
             }
         }
         catch (Exception e)
@@ -187,12 +218,26 @@ public sealed partial class DynamicAdapterHost
         Store.FlushCounts();
     }
 
+    /// <summary>Why the whole prompt of <paramref name="prefix"/> cannot be baked, or null: more tools than requests are
+    /// written for, or a tool whose name is a reserved mark.</summary>
+    internal static string? WholeRefusal(DynamicPrefix prefix, int maxTools)
+    {
+        int tools = prefix.ToolNames.Distinct(StringComparer.Ordinal).Count();
+        if (tools > maxTools)
+        {
+            return $"it has {tools} tools, more than the {maxTools} a bake of the whole prompt covers";
+        }
+        return prefix.ToolNames.Any(n => n == BakedTools.WholePrefix || BakedTools.IsHash(n)) ? "a tool's name is a reserved mark" : null;
+    }
+
     private string ShowTools(string prefixHash, IEnumerable<string> tools) =>
         string.Join(", ", Store.InMemory ? BakedTools.Tokens(prefixHash, tools.ToList()) : tools);
 
     /// <summary>
-    /// The bake's examples: user messages written for each promoted tool and for the rest, each answered by this server
-    /// with the prefix's exact system prompt and tools, the replies that would be recorded kept (on the bake's thread).
+    /// The bake's examples: opening turns drawn from the example source, requests the model writes for each of the
+    /// prefix's tools and messages that need none, each answered by this server with the prefix's exact system prompt and
+    /// tools, the replies that would be recorded kept (on the bake's thread). The adapter is to carry the whole prefix;
+    /// the head the gate verifies is every single call of one of its tools.
     /// </summary>
     internal DynamicSampled Sample(DynamicSamplePlan plan, TextWriter o, DynamicBakeProgress? progress, CancellationToken cancel)
     {
@@ -209,18 +254,27 @@ public sealed partial class DynamicAdapterHost
                 http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key);
             }
             var asks = new List<string>();
-            foreach (string tool in plan.Promotion.Baked)
+            if (General(SampleGeneral, o, cancel) is not { } general)
+            {
+                // A source was named and gave nothing: a bake without the general turns could lose what the system
+                // prompt does for them, unmeasured. Tried again on the shorter schedule.
+                return new DynamicSampled(prefix, [], WholePromotion(prefix, []));
+            }
+            o.WriteLine($"  sample: {general.Count} opening turns from {(IsNone(ExamplesSource) ? "no example source" : ExamplesSource)}");
+            asks.AddRange(general);
+            foreach (string tool in plan.Tools)
             {
                 var written = Write(http, prefix, tool, SamplePerTool, cancel);
-                o.WriteLine($"  sample: {written.Count} messages written for {ShowTools(prefix.Hash, [tool])}");
+                o.WriteLine($"  sample: {written.Count} requests written for {ShowTools(prefix.Hash, [tool])}");
                 asks.AddRange(written);
             }
             if (SampleOthers > 0)
             {
                 var written = Write(http, prefix, null, SampleOthers, cancel);
-                o.WriteLine($"  sample: {written.Count} messages written for the rest");
+                o.WriteLine($"  sample: {written.Count} messages written that need no tool");
                 asks.AddRange(written);
             }
+            asks = asks.Distinct(StringComparer.Ordinal).ToList();
             int failed = 0;
             try
             {
@@ -240,21 +294,71 @@ public sealed partial class DynamicAdapterHost
             string skipped = sink.SkippedText();
             o.WriteLine($"  sample: {asks.Count} answered with the full prompt, {candidates.Count} kept" +
                         (skipped.Length > 0 ? $"; not kept: {skipped}" : "") + (failed > 0 ? $"; {failed} requests failed" : ""));
-            // The head is the promoted tools' scenarios: those the traffic counted, and any other single call of them.
-            var head = plan.Promotion.HeadScenarios.ToHashSet(StringComparer.Ordinal);
-            foreach (var c in candidates)
-            {
-                if (DynamicBake.SingleCallTool(c.Label, c.Calls) is { } tool && plan.Promotion.Baked.Contains(tool))
-                {
-                    head.Add(c.Scenario);
-                }
-            }
-            return new DynamicSampled(prefix, candidates, plan.Promotion with { HeadScenarios = head });
+            return new DynamicSampled(prefix, candidates, WholePromotion(prefix, candidates));
         }
         finally
         {
             _sinks.TryRemove(id, out _);
         }
+    }
+
+    /// <summary>What a bake of the whole prefix bakes (<see cref="BakedTools.WholePrefix"/>), and its head: the scenarios
+    /// of the samples whose reply is one call of a tool the prefix offers.</summary>
+    internal static DynamicPromotion WholePromotion(DynamicPrefix prefix, IReadOnlyList<DynamicCandidate> candidates)
+    {
+        var offered = prefix.ToolNames.ToHashSet(StringComparer.Ordinal);
+        var seen = new Dictionary<string, long>(StringComparer.Ordinal);
+        var head = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var c in candidates)
+        {
+            if (DynamicBake.SingleCallTool(c.Label, c.Calls) is { } tool && offered.Contains(tool))
+            {
+                seen[tool] = seen.GetValueOrDefault(tool) + 1;
+                head.Add(c.Scenario);
+            }
+        }
+        return new DynamicPromotion([BakedTools.WholePrefix], seen, head);
+    }
+
+    private static bool IsNone(string source) => source.Trim().Length == 0 || source.Trim().Equals(DynamicExampleTurns.None, StringComparison.OrdinalIgnoreCase);
+
+    // Opening turns for one bake, drawn from the example source's pool (read once per source and process, and kept only
+    // when it gave turns). None when the source is "none"; null when it was named but cannot be read or gave no turn
+    // (logged; it is tried again at the next bake).
+    private List<string>? General(int count, TextWriter o, CancellationToken cancel)
+    {
+        string source = ExamplesSource.Trim();
+        if (count <= 0 || IsNone(source))
+        {
+            return [];
+        }
+        List<string>? pool;
+        lock (s_poolLock)
+        {
+            s_pools.TryGetValue(source, out pool);
+        }
+        if (pool is null)
+        {
+            try
+            {
+                pool = DynamicExampleTurns.Load(source, ExamplesScan, ExamplesKeep, Environment.TickCount, note => o.WriteLine($"  sample: {note}"), cancel);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                o.WriteLine($"  sample: the example source {source} could not be read ({e.Message}): nothing baked this time");
+                return null;
+            }
+            if (pool.Count == 0)
+            {
+                o.WriteLine($"  sample: the example source {source} gave no opening turn (no chat or text column it knows): nothing baked this time");
+                return null;
+            }
+            lock (s_poolLock)
+            {
+                s_pools[source] = pool;
+            }
+        }
+        return DynamicExampleTurns.Draw(pool, count, Random.Shared);
     }
 
     // One sample: the prefix's system prompt and tools exactly, one user message, the thinking and template variables of
@@ -275,6 +379,9 @@ public sealed partial class DynamicAdapterHost
             ["messages"] = messages,
             ["tools"] = prefix.Tools.DeepClone(),
             ["max_tokens"] = SampleMaxTokens,
+            // Greedy: the adapter is to give what the model gives with the full prompt, and the gate measures how far
+            // its own greedy reply follows that one.
+            ["temperature"] = 0,
             ["chat_template_kwargs"] = SampleKwargs(plan.Thinking, plan.Variables),
             [SampleField] = tag,
         };
@@ -370,7 +477,7 @@ public sealed partial class DynamicAdapterHost
         b.Append("</tools>\n\n");
         b.Append(tool is not null
             ? $"Write {count} different messages that a user of this assistant might send, each of which needs the tool `{tool}`. Its definition:\n{chosen?.ToJsonString()}\n\n"
-            : $"Write {count} different messages that a user of this assistant might send: a mix of requests for its other tools and messages that need no tool at all.\n\n");
+            : $"Write {count} different messages that a user of this assistant might send that need no tool: questions about what it does or knows, and requests it answers directly.\n\n");
         b.Append($"Vary the topic, the length and the wording, and use concrete values (names, numbers, dates, paths) rather than placeholders. Answer with a JSON array of {count} strings and nothing else.");
         return b.ToString();
     }

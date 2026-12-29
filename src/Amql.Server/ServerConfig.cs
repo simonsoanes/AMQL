@@ -212,7 +212,7 @@ public static class ServerConfig
     {
         "id", "path", "adapters", "think", "max_tokens", "temperature", "top_p", "top_k", "ngram_packs", "format", "kv_dir",
         "max_context", "rope_extend", "thinking_budget", "cluster", "loras", "adapters_exact", "dynamic_adapters",
-        "dynamic_candidates", "dynamic_collect_after", "idle_minutes", "adapters_off",
+        "dynamic_candidates", "dynamic_collect_after", "dynamic_examples", "idle_minutes", "adapters_off",
     };
 
     /// <summary>A model's settings as a <c>--config</c> entry (absolute paths), which <see cref="ParseModel"/> reads
@@ -249,6 +249,7 @@ public static class ServerConfig
         if (d.DynamicAdapters is { } da) o["dynamic_adapters"] = da;
         if (d.DynamicCandidates is { } dc) o["dynamic_candidates"] = dc;
         if (d.DynamicCollectAfter is { } dca) o["dynamic_collect_after"] = dca;
+        if (d.DynamicExamples is { } dex) o["dynamic_examples"] = dex;
         if (d.NGramPacks is { } packs) o["ngram_packs"] = new JsonArray(packs.Select(p => (JsonNode?)p).ToArray());
         if (spec.Format is { } f) o["format"] = f;
         if (spec.KvDir is { } kv) o["kv_dir"] = Path.GetFullPath(kv);
@@ -409,6 +410,10 @@ public static class ServerConfig
                     : throw new InvalidDataException($"{where}: dynamic_candidates is memory or disk")
                 : null,
             DynamicCollectAfter = Int("dynamic_collect_after") is { } dca ? dca >= 1 ? dca : throw new InvalidDataException($"{where}: dynamic_collect_after is 1 or more") : null,
+            DynamicExamples = m.TryGetProperty("dynamic_examples", out var dex) && dex.ValueKind != JsonValueKind.Null
+                ? dex.ValueKind == JsonValueKind.String && dex.GetString()!.Trim().Length > 0 ? dex.GetString()!.Trim()
+                    : throw new InvalidDataException($"{where}: dynamic_examples is a Hugging Face dataset (hf://datasets/owner/name), a local file or folder, or none")
+                : null,
         })
         {
             Format = format,

@@ -544,6 +544,14 @@ for (int i = 0; i < args.Length; i++)
             }
             dynamicAdapters = dynamicAdapters with { CollectAfter = collectAfter };
             break;
+        case "--dynamic-examples":
+            if (Next() is not { Length: > 0 } examples)
+            {
+                Console.Error.WriteLine("--dynamic-examples needs a Hugging Face dataset (hf://datasets/owner/name), a local file or folder, or none");
+                return 2;
+            }
+            dynamicAdapters = dynamicAdapters with { Examples = examples.Trim() };
+            break;
         case "--dynamic-candidate-minutes":
             if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double candidateMinutes) || candidateMinutes <= 0)
             {
@@ -759,6 +767,10 @@ for (int i = 0; i < args.Length; i++)
                                 amql-cli dynamic-adapters bake reads offline ("dynamic_candidates" per model)
                   --dynamic-collect-after N  the requests a system prompt and toolset are seen in before anything of
                                 them is kept beyond a hash and a count (default 20; "dynamic_collect_after" per model)
+                  --dynamic-examples SRC  where a bake from samples draws opening user turns: a Hugging Face dataset
+                                (hf://datasets/owner/name) or a local file or folder (Parquet, JSONL, JSON, CSV),
+                                streamed; none for none (default hf://datasets/allenai/tulu-3-sft-mixture;
+                                "dynamic_examples" per model)
                   --dynamic-candidate-minutes M  in memory, how long a candidate is kept (default 30)
                   --dynamic-prefix-minutes M  in memory, how long a prompt and its candidates are kept after its last
                                 request (default 10); each request keeps it longer

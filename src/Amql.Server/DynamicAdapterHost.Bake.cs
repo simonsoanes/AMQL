@@ -259,7 +259,8 @@ public sealed partial class DynamicAdapterHost
                 ["options"] = AutoBake.ToJson(),
                 ["sample"] = new JsonObject
                 {
-                    ["per_tool"] = SamplePerTool, ["others"] = SampleOthers, ["max_tokens"] = SampleMaxTokens,
+                    ["examples"] = ExamplesSource, ["general"] = SampleGeneral, ["per_tool"] = SamplePerTool, ["max_tools"] = SampleMaxTools,
+                    ["others"] = SampleOthers, ["max_tokens"] = SampleMaxTokens,
                     ["parallel"] = SampleParallel, ["retry_hours"] = SampleRetry.TotalHours,
                 },
             } : null,

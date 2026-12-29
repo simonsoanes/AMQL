@@ -716,20 +716,69 @@ The auto bake above never ran on the DGX nodes. With candidates held in memory (
 prefix had about 600 sightings over three days. Across every prefix there were about 80 an hour.
 
 Now the trigger is the count kept on disk. When a prefix's sightings reach `--dynamic-bake-after` and it comes
-again, the server bakes it from samples of that one prompt (`DynamicAdapterHost.Sample.cs`):
-1. **Promote.** The tools to bake come from the scenario counts on disk: the days of traffic, not what is held.
-2. **Write.** The model writes user messages for each promoted tool and for the rest, from the prompt.
-3. **Answer.** Each message is sent with the exact system prompt and tools to the server's own chat route, so it is
-   rendered, generated, parsed and checked as a client's request is. A per-process secret in the body sends the
-   reply to the bake's sink instead of the store; such a request is not counted, adapted or handed to a peer.
-4. **Bake.** `DynamicBake.BakePrefix` takes the prefix, the replies and the promotion in place of the store.
+again, the server bakes it from samples of that one prompt (`DynamicAdapterHost.Sample.cs`).
 
-The examples are single-turn: one user message after the system prompt. Real traffic has history, so the gate
-measures the samples, not the traffic. The control fraction of live requests is what shows the difference.
+**What it bakes: the whole prompt.** The first version of this (af936d3b) baked the tools the traffic called, as
+the bakes above do, and wrote user messages from the client's prompt. That missed the point. The prefix is the
+static part of every request on it: the system prompt and the tool list. A version baked from samples carries all
+of it. A request whose prefix has such a version is rendered with its leading system message left out and no tools
+at all (`DynamicTurn.Render`), so its prompt is the conversation alone. The call grammar, the call parser and the
+agent rules still use the full tools. The version is marked by the reserved name `*prefix*`
+(`BakedTools.WholePrefix`) in its baked tools, kept by name or as its hash like any tool, so the registry, the
+status and the peers carry it unchanged. An active whole version counts as up to date for any of its tools, so a
+bake from held candidates never replaces it with a tool-only one.
 
-Tested with the tiny model only (`A_prefix_seen_often_enough_is_baked_from_samples_of_its_prompt_and_the_samples_count_no_sighting`):
-the trigger, the writer's prompt, 8 answered through the route, nothing counted, held or written. The tiny model ends
-no reply within 64 tokens, so nothing was trained there. Not yet run on Qwen4.
+**Where the user turns come from: never from a client.** The user turn is not what the adapter learns, so no
+client's turn is used:
+1. **Opening turns** of a public post-training set: the first user message of each record, from the model's
+   example source (`"dynamic_examples"` per model, `--dynamic-examples`; default
+   `hf://datasets/allenai/tulu-3-sft-mixture`). A source is a Hugging Face dataset or a local file or folder (Parquet,
+   JSONL, JSON, CSV), streamed: `DynamicExampleTurns` reads 20,000 records in stretches of 2,000 from random places
+   (Parquet skips to them by row group) and keeps a pool of 4,000 in memory for the process; each bake draws 64.
+   20,000 Tulu 3 records read in 1.7 s from the NAS and 6,000 in 1.9 s from the Hub.
+2. **Tool requests** the model writes for each of the prefix's tools (12 each, the most called first), and 16
+   messages for this assistant that need no tool. The writer is shown the system prompt. A prefix with more than 48
+   tools, or a tool named like a reserved mark, is not baked.
+
+A named example source that cannot be read, or gives no turn, bakes nothing (tried again an hour later): without the
+general turns nothing would show what the system prompt does for them.
+
+**Who answers: the model, with the full prompt.** Each turn is sent with the exact system prompt and tools to the
+server's own chat route, so it is rendered, generated, parsed and checked as a client's request is. A per-process
+secret in the body sends the reply to the bake's sink instead of the store; such a request is not counted, adapted
+or handed to a peer. The adapter is trained on the model's own replies with the full prompt, from the same turn
+with no system prompt and no tools: it learns what the prompt did and nothing else, so the model's behaviour is
+what it keeps.
+
+**The gate.** Every tool leaves the prompt, so each must be called at least twice in the samples, or nothing is
+baked. Held out, a fifth of each tool's single calls and of the rest. The head is every single call of one of the
+prefix's tools: valid and the same tool and argument shape at least 90%. The tail is every other reply: the same
+scenario at least 90% (a plain reply must stay a plain reply). The call checks cannot see what a plain reply says,
+so the samples are answered greedily and the held-out plain replies are compared token by token, teacher-forced: at
+least half must give the first 32 tokens as the full prompt did, and no fewer than without the adapter (on the tiny
+model's scripted test, 0% before, 100% after). Both thresholds are first guesses, not measured on a real model.
+
+**First turns only.** The examples are one user message after the system prompt. A whole version therefore serves
+only requests of that shape; a request with history (assistant turns, tool results) is served in full, as before,
+and counted in the status as `whole_not_first_turn`. Agent loops such as Ariadne's are mostly later turns, so until
+continuation samples exist (the model simulating a tool result and answering again) most of their requests are not
+adapted.
+
+**No client turns at all.** In auto mode the old bake from held candidates is off, since it trains on clients'
+turns. A version that bakes tools never replaces a whole one that became active while it trained (unless forced).
+
+Tested with the tiny model (`A_prefix_seen_often_enough_is_baked_from_samples_of_its_prompt_and_the_samples_count_no_sighting`,
+`A_version_of_the_whole_prefix_serves_its_requests_with_neither_the_system_prompt_nor_the_tools`,
+`A_bake_of_the_whole_prefix_trains_on_prompts_with_neither_the_system_prompt_nor_the_tools`): the trigger, opening
+turns from a file, written requests per tool, answers through the route, nothing counted, held or written; a whole
+version served with the prompt of a request with no system message and no tools, and its LoRA running. The tiny
+model calls no tool, so nothing was trained there. Not yet run on Qwen4: on the 5090 a 35B bake peaked at 30.8 GB,
+and other programs held 7.3 GB, so the run waits for a card with the room.
+
+Reviewed independently (Fable 5.2). Fixed from it: tools past the cap were removed from the prompt untrained; plain
+replies were unmeasured; later turns were served by an adapter trained on first turns; held-candidate bakes on client
+turns still ran; the Parquet probe read a whole row group for its row count; an unreadable source still baked.
+Left: early stop never fires for a whole bake (it runs every step).
 
 ## Reproducing the groundwork
 

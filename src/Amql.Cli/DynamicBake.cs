@@ -69,6 +69,18 @@ public sealed record DynamicBakeSettings
     public bool Device { get; init; }
     public double MinPass { get; init; } = 0.9;
     public double MinTail { get; init; } = 0.9;
+
+    /// <summary>A bake of the whole prompt: the fewest single calls of each of the prefix's tools the samples must hold;
+    /// a tool the model was not seen to call would leave the prompt with nothing in the adapter to call it by.</summary>
+    public int MinPerTool { get; init; } = 2;
+
+    /// <summary>A bake of the whole prompt: the fraction of held-out plain replies whose first <see cref="TextTokens"/>
+    /// tokens the adapter must give as the model gave them with the full prompt (teacher-forced, greedy), and at least
+    /// as many as without the adapter. The call checks cannot see what a plain reply says.</summary>
+    public double MinText { get; init; } = 0.5;
+
+    /// <summary>How many leading tokens of a plain reply <see cref="MinText"/> compares.</summary>
+    public int TextTokens { get; init; } = 32;
     public bool DryRun { get; init; }
     public bool Force { get; init; }
 
@@ -89,7 +101,7 @@ public sealed record DynamicPromotion(IReadOnlyList<string> Baked, IReadOnlyDict
 /// <summary>
 /// What a bake from samples trains on in place of recorded candidates: the prefix as it came with the request that
 /// started it (its exact system prompt and tools), the replies the server generated for it with the full prompt, and
-/// the tools to bake, promoted from the scenario counts kept on disk.
+/// what to bake: the whole prefix (<see cref="BakedTools.WholePrefix"/>), its head every single call of one of its tools.
 /// </summary>
 public sealed record DynamicSampled(DynamicPrefix Prefix, IReadOnlyList<DynamicCandidate> Candidates, DynamicPromotion Promotion);
 
@@ -165,9 +177,9 @@ public static class DynamicBake
     }
 
     /// <summary>Whether the prefix's active version already bakes exactly these tools (compared by hash: a store that
-    /// keeps no text registers hashes only).</summary>
+    /// keeps no text registers hashes only), or carries the whole prefix, which covers any of its tools.</summary>
     public static bool UpToDate(DynamicAdapterEntry? active, IReadOnlyList<string> baked) =>
-        active is not null && BakedTools.Same(active.PrefixHash, active.BakedTools, baked);
+        active is not null && (BakedTools.Same(active.PrefixHash, active.BakedTools, baked) || BakedTools.IsWhole(active.PrefixHash, active.BakedTools));
 
     /// <summary>In a store that keeps no text, the candidates of the head a bake needs held: fewer, and it waits
     /// for more (after a restart, or when they have expired).</summary>
@@ -217,8 +229,16 @@ public static class DynamicBake
     /// theirs at least <paramref name="minTail"/>. A tail with no held-out case is not measured and passes; a
     /// head with none fails, since nothing verified the baked calls.
     /// </summary>
-    public static DynamicGate Gate(DynamicRates head, DynamicRates tail, double minPass, double minTail)
+    /// <param name="needHead">False for an adapter of the whole prefix when the prefix has no tool: there is no call to
+    /// verify, and the tail alone decides.</param>
+    public static DynamicGate Gate(DynamicRates head, DynamicRates tail, double minPass, double minTail, bool needHead = true)
     {
+        if (!head.Measured && !needHead)
+        {
+            bool tailPassed = !tail.Measured || tail.SameScenario >= minTail;
+            return new DynamicGate(tailPassed, tailPassed ? "passed (no tool to verify)" + (tail.Measured ? "" : ", tail not measured")
+                : $"tail same_scenario {Pct(tail.SameScenario)} < {Pct(minTail)}", false, tail.Measured);
+        }
         if (!head.Measured)
         {
             return new DynamicGate(false, "no held-out case of a baked tool: nothing verified the baked calls", false, tail.Measured);
@@ -255,12 +275,12 @@ public static class DynamicBake
     /// <param name="head">Per held-out case, in the check's order: whether it is a case of a baked tool.</param>
     /// <param name="score">A case's score from its output tokens.</param>
     public static bool GoodEnough(LoraStopCheck check, IReadOnlyList<bool> head, Func<int, int[], DynamicCallScore> score,
-        double minPass, double minTail, double margin)
+        double minPass, double minTail, double margin, bool needHead = true)
     {
         var cases = check.Cases;
         var heads = Enumerable.Range(0, cases.Count).Where(i => head[i]).ToList();
         var tails = Enumerable.Range(0, cases.Count).Where(i => !head[i]).ToList();
-        if (heads.Count == 0)
+        if (heads.Count == 0 && needHead)
         {
             return false;   // nothing verifies the baked calls: the gate fails whatever is decoded
         }
@@ -273,18 +293,18 @@ public static class DynamicBake
         var failing = new DynamicCallScore(false, false, false, 0);
         DynamicRates Rates(List<int> set, Func<int, DynamicCallScore> of) => DynamicRates.Of(set.Select(of).ToList());
         DynamicCallScore Cheap(int i) => cases[i].Exact ? score(i, cases[i].Output) : failing;
-        var cheap = Gate(Rates(heads, Cheap), Rates(tails, Cheap), barPass, barTail);
+        var cheap = Gate(Rates(heads, Cheap), Rates(tails, Cheap), barPass, barTail, needHead);
         if (cheap.Passed)
         {
             check.Reason = $"{rates}: the exact cases alone pass the gate by {Pct(margin)}";
             return true;
         }
-        if (headExact < barPass - DecodeWithin || tails.Count > 0 && tailExact < barTail - DecodeWithin)
+        if (heads.Count > 0 && headExact < barPass - DecodeWithin || tails.Count > 0 && tailExact < barTail - DecodeWithin)
         {
             return false;
         }
         DynamicCallScore Full(int i) => score(i, check.Output(i));
-        var full = Gate(Rates(heads, Full), Rates(tails, Full), barPass, barTail);
+        var full = Gate(Rates(heads, Full), Rates(tails, Full), barPass, barTail, needHead);
         if (full.Passed)
         {
             check.Reason = $"{rates}; the misses decoded: the gate passes by {Pct(margin)}";
@@ -454,7 +474,7 @@ public static class DynamicBake
         // A store that keeps no text has its log, its outcome and what a job keeps of them name tools by hash, and
         // print no scenario labels: they outlive the text they came from.
         bool redact = store.InMemory;
-        string Show(string tool) => redact ? BakedTools.Token(hash, tool) : tool;
+        string Show(string tool) => tool == BakedTools.WholePrefix ? "the whole prompt" : redact ? BakedTools.Token(hash, tool) : tool;
         string ShowAll(IEnumerable<string> tools) => string.Join(", ", tools.Select(Show));
         var prefix = sampled?.Prefix ?? store.ReadPrefix(hash);
         if (prefix is null)
@@ -482,6 +502,10 @@ public static class DynamicBake
         // 1. promote
         var promotion = sampled?.Promotion ?? Promote(prefix, scenarios, calls, s.MinSeen);
         var shown = redact ? BakedTools.Tokens(hash, promotion.Baked) : promotion.Baked;
+        // An adapter of the whole prefix (a bake from samples) carries its system prompt and every tool; with no tool
+        // there is no call to verify, and the tail alone decides.
+        bool whole = BakedTools.IsWhole(hash, promotion.Baked);
+        bool needHead = !(whole && prefix.ToolNames.Count == 0);
         o.WriteLine($"  single calls seen: {(promotion.SeenByTool.Count == 0 ? "none" : string.Join(", ", promotion.SeenByTool.OrderByDescending(p => p.Value).ThenBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{Show(p.Key)} {p.Value}")))}");
         if (promotion.Baked.Count == 0)
         {
@@ -489,15 +513,19 @@ public static class DynamicBake
             Took("select");
             return Outcome("nothing_to_bake", "nothing to bake: no tool in the head");
         }
-        o.WriteLine($"  head (seen >= {s.MinSeen}): {ShowAll(promotion.Baked)}");
+        o.WriteLine(whole
+            ? $"  bakes the whole prompt: the system prompt ({prefix.System.Length} chars) and {prefix.ToolNames.Count} tools"
+            : $"  head (seen >= {s.MinSeen}): {ShowAll(promotion.Baked)}");
         var active = store.Active(hash);
         if (UpToDate(active, promotion.Baked) && !s.Force)
         {
-            o.WriteLine($"  up to date: {active!.Version} already bakes {ShowAll(promotion.Baked)}");
+            o.WriteLine(BakedTools.IsWhole(hash, active!.BakedTools)
+                ? $"  up to date: {active.Version} carries the whole prompt"
+                : $"  up to date: {active.Version} already bakes {ShowAll(promotion.Baked)}");
             Took("select");
             return Outcome("up_to_date", $"up to date ({active.Version})") with { Version = active.Version, Baked = shown };
         }
-        if (redact)
+        if (redact && needHead)
         {
             int heldHead = candidates.Count(c => promotion.HeadScenarios.Contains(c.Scenario) && !DynamicPrompts.Adapted(c));
             if (heldHead < MinHeld)
@@ -506,6 +534,20 @@ public static class DynamicBake
                     ? $"not enough sampled replies for the head ({heldHead}, at least {MinHeld})"
                     : $"not enough candidates held ({heldHead} of the head's, at least {MinHeld}): they are held in memory for " +
                       $"{store.Limits.CandidateLifetime.TotalMinutes:0.#} minutes and none survive a restart";
+                o.WriteLine($"  nothing to bake: {why}");
+                Took("select");
+                return Outcome("nothing_to_bake", $"nothing to bake: {why}");
+            }
+        }
+
+        if (whole && needHead)
+        {
+            // Every tool leaves the prompt: each must be called in the samples, or nothing would call it.
+            var called = candidates.Select(c => SingleCallTool(c.Label, c.Calls)).OfType<string>().GroupBy(t => t).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            var missing = prefix.ToolNames.Distinct(StringComparer.Ordinal).Where(t => called.GetValueOrDefault(t) < s.MinPerTool).ToList();
+            if (missing.Count > 0)
+            {
+                string why = $"{missing.Count} of the {prefix.ToolNames.Count} tools were called fewer than {s.MinPerTool} times in the samples ({ShowAll(missing.Take(8))}{(missing.Count > 8 ? ", ..." : "")})";
                 o.WriteLine($"  nothing to bake: {why}");
                 Took("select");
                 return Outcome("nothing_to_bake", $"nothing to bake: {why}");
@@ -529,7 +571,7 @@ public static class DynamicBake
         o.WriteLine($"  saving: {saved} tokens per request, {savedSeen} over the {seenTotal} seen");
         if (saved <= 0)
         {
-            o.WriteLine("  shrinking the baked tools saves nothing: nothing to bake");
+            o.WriteLine(whole ? "  leaving out the prompt saves nothing: nothing to bake" : "  shrinking the baked tools saves nothing: nothing to bake");
             Took("select");
             return Outcome("nothing_to_bake", "nothing to bake: no saving");
         }
@@ -539,7 +581,7 @@ public static class DynamicBake
             ? Split(candidates, s.Holdout, s.MaxPerScenario)
             // The sample is already the size it should be: grouped by baked tool (or the tail), none left out.
             : Split(candidates, s.Holdout, int.MaxValue,
-                c => SingleCallTool(c.Label, c.Calls) is { } tool && promotion.Baked.Contains(tool) ? "head " + tool : "tail");
+                c => promotion.HeadScenarios.Contains(c.Scenario) && SingleCallTool(c.Label, c.Calls) is { } tool ? "head " + tool : "tail");
         var byScenario = scenarios.ToDictionary(x => x.Hash, StringComparer.Ordinal);
         o.WriteLine($"  candidates: {candidates.Count} {(sampled is null ? "stored" : "sampled")}, {candidates.Count(DynamicPrompts.Adapted)} adapted (left out); {trainSet.Count} to train on, {holdSet.Count} held out");
         foreach (var g in trainSet.Concat(holdSet).GroupBy(c => c.Scenario).OrderByDescending(g => byScenario.GetValueOrDefault(g.Key)?.Seen ?? 0))
@@ -635,7 +677,7 @@ public static class DynamicBake
             {
                 StopWhen = check => GoodEnough(check, heads,
                     (i, output) => DynamicCalls.Score(Decode(tokenizer, output, model.StopTokens), prefix, held[i].Candidate, template.Dialect, held[i].Opened),
-                    s.MinPass, s.MinTail, s.StopMargin),
+                    s.MinPass, s.MinTail, s.StopMargin, needHead),
             };
         }
         LoraTrainReport report;
@@ -644,8 +686,9 @@ public static class DynamicBake
         string logPath = Path.Combine(versionDir, "train.log.jsonl");
         try
         {
-            // The training log holds the examples' ids and outputs: a store that keeps no text writes none.
-            using (var log = redact ? new StreamWriter(Stream.Null) : new StreamWriter(logPath) { AutoFlush = true })
+            // The training log holds the examples' ids and outputs: a store that keeps no text writes none, and nor does
+            // a bake from samples, whose samples are kept nowhere.
+            using (var log = redact || sampled is not null ? new StreamWriter(Stream.Null) : new StreamWriter(logPath) { AutoFlush = true })
             {
                 report = model.Trainer.Train(train, held.Select(h => h.Example).ToList(), options, Printer(log, o, entry =>
                 {
@@ -691,11 +734,40 @@ public static class DynamicBake
                     After: DynamicRates.Of(scored.Where(x => x.Head).Select(x => x.After).ToList()));
         var tail = (Before: DynamicRates.Of(scored.Where(x => !x.Head).Select(x => x.Before).ToList()),
                     After: DynamicRates.Of(scored.Where(x => !x.Head).Select(x => x.After).ToList()));
-        o.WriteLine("  verify (held out; before = shrunk prompt without the adapter, after = with it):");
+        o.WriteLine(whole
+            ? "  verify (held out; before = no system prompt or tools and no adapter, after = with the adapter):"
+            : "  verify (held out; before = shrunk prompt without the adapter, after = with it):");
         o.WriteLine("           n   valid          same_scenario  exact");
         o.WriteLine(RatesLine("head", head.Before, head.After));
         o.WriteLine(RatesLine("tail", tail.Before, tail.After));
-        var gate = Gate(head.After, tail.After, s.MinPass, s.MinTail);
+        var gate = Gate(head.After, tail.After, s.MinPass, s.MinTail, needHead);
+        // The plain replies' text (a bake of the whole prompt): what the call checks cannot see.
+        (double Before, double After, int N) text = (1, 1, 0);
+        if (whole)
+        {
+            bool Follows(LoraEvalCase c, LoraExample e) => c.FirstWrong < 0 || c.FirstWrong >= Math.Min(s.TextTokens, e.Completion.Length);
+            var plain = held.Select((h, i) => (h, i)).Where(x => x.h.Candidate.Calls is not { Count: > 0 }).Select(x => x.i).ToList();
+            if (plain.Count > 0)
+            {
+                text = ((double)plain.Count(i => Follows(report.EvalBefore[i], held[i].Example)) / plain.Count,
+                        (double)plain.Count(i => Follows(report.EvalAfter[i], held[i].Example)) / plain.Count, plain.Count);
+                o.WriteLine($"    text  {text.N,3}   first {s.TextTokens} tokens as with the full prompt: {Pct(text.Before)} -> {Pct(text.After)}");
+                if (gate.Passed && (text.After < s.MinText || text.After < text.Before))
+                {
+                    gate = gate with { Passed = false, Reason = $"plain replies follow the full prompt's {Pct(text.After)} (before {Pct(text.Before)}), under {Pct(s.MinText)} or under before" };
+                }
+            }
+            else if (gate.Passed)
+            {
+                gate = gate with { Passed = false, Reason = "no held-out plain reply: nothing verified what the system prompt does for them" };
+            }
+        }
+        // A version that bakes tools never takes the place of one of the whole prompt that became active while it trained
+        // (here or from a peer), unless forced.
+        if (!whole && !s.Force && store.Active(hash) is { } now && BakedTools.IsWhole(hash, now.BakedTools))
+        {
+            gate = gate with { Passed = false, Reason = $"{now.Version}, a version of the whole prompt, became active while it trained" };
+        }
         bool forced = !gate.Passed && s.Force;
         o.WriteLine($"  gate: {(gate.Passed ? "passed" : "failed")}: {gate.Reason}{(forced ? s.Activate ? " -- activated anyway (--force)" : " -- kept anyway (--force)" : "")}");
         Took("verify");
@@ -721,11 +793,15 @@ public static class DynamicBake
             ["gate"] = gate.Reason,
             ["forced"] = forced,
         };
+        if (whole)
+        {
+            info["text"] = new JsonObject { ["n"] = text.N, ["tokens"] = s.TextTokens, ["before"] = text.Before, ["after"] = text.After };
+        }
         if (s.KeepRun)
         {
             File.WriteAllText(Path.Combine(versionDir, "bake.json"), info.ToJsonString(Indented));
         }
-        else
+        else if (File.Exists(logPath))   // its folder is gone when another version was activated meanwhile
         {
             File.Delete(logPath);
         }
