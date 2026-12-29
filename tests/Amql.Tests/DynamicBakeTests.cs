@@ -757,7 +757,7 @@ public sealed class DynamicBakeTests : IDisposable
 
         public string Describe => "scripted";
         public string ContainerModel => "scripted";
-        public List<int> DefaultLayers() => [0];
+        public List<int> DefaultLayers(int count = 4) => [0];
 
         public LoraTrainReport Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options,
             Action<object> log, CancellationToken cancel)
@@ -892,6 +892,13 @@ public sealed class DynamicBakeTests : IDisposable
         var query = new JsonObject { ["query"] = "tide tables" };
         int[] search = tokenizer.EncodeToIds(CallText("search", query)).ToArray();
         samples.AddRange(Enumerable.Range(0, 5).Select(i => Candidate(prefix, [("search", query)], 40 + i, t0.AddSeconds(40 + i), tokens: search, user: $"Look up tides, {i}")));
+        // Later turns: a reply, then the user's next message.
+        samples.AddRange(Enumerable.Range(0, 14).Select(i => Candidate(prefix, [], 60 + i, t0.AddSeconds(60 + i), reply: "Twice a day.", user: "x") with
+        {
+            Messages = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = $"Explain tides, {i}" },
+                new JsonObject { ["role"] = "assistant", ["content"] = "Tides come from the moon." },
+                new JsonObject { ["role"] = "user", ["content"] = $"How often, {i}?" }),
+        }));
         var promotion = Amql.Server.DynamicAdapterHost.WholePromotion(prefix, samples);
         Assert.Equal([BakedTools.WholePrefix], promotion.Baked);
         Assert.Equal(12, promotion.SeenByTool["get_weather"]);
@@ -912,7 +919,9 @@ public sealed class DynamicBakeTests : IDisposable
 
         // Every prompt trained or held out is the user's turn alone: no system prompt, no tool.
         var prompts = trainer.TrainSeen.Concat(trainer.EvalSeen).Select(e => tokenizer.DecodeText(e.Prompt.ToArray(), skipSpecialTokens: false)).ToList();
-        Assert.Equal(25, prompts.Count);
+        Assert.Equal(39, prompts.Count);
+        Assert.Equal(1, store.Active(prefix.Hash)!.Info!["max_turns"]!.GetValue<int>());   // the deepest trained
+        Assert.Contains(trainer.EvalSeen, e => tokenizer.DecodeText(e.Prompt.ToArray(), skipSpecialTokens: false).Contains("How often"));   // later turns held out too
         Assert.All(prompts, p =>
         {
             Assert.DoesNotContain("QX-Desk", p);
@@ -953,7 +962,7 @@ public sealed class DynamicBakeTests : IDisposable
     {
         public string Describe => inner.Describe;
         public string ContainerModel => inner.ContainerModel;
-        public List<int> DefaultLayers() => inner.DefaultLayers();
+        public List<int> DefaultLayers(int count = 4) => inner.DefaultLayers(count);
 
         public LoraTrainReport Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options, Action<object> log, CancellationToken cancel)
         {
@@ -1003,20 +1012,109 @@ public sealed class DynamicBakeTests : IDisposable
     }
 
     [Fact]
-    public void A_version_of_the_whole_prompt_serves_first_turns_only_and_refuses_a_prefix_it_cannot_cover()
+    public void A_requests_depth_is_its_assistant_turns_and_a_prefix_it_cannot_cover_is_refused()
     {
         static ChatMessage M(string role) => new(role, "x");
-        Assert.True(Amql.Server.DynamicAdapterHost.FirstTurn([M("system"), M("user")]));
-        Assert.True(Amql.Server.DynamicAdapterHost.FirstTurn([M("user")]));
-        Assert.False(Amql.Server.DynamicAdapterHost.FirstTurn([M("system"), M("user"), M("assistant"), M("user")]));
-        Assert.False(Amql.Server.DynamicAdapterHost.FirstTurn([M("system"), M("user"), M("assistant"), M("tool")]));
-        Assert.False(Amql.Server.DynamicAdapterHost.FirstTurn([M("system")]));
+        Assert.Equal(0, Amql.Server.DynamicAdapterHost.Turns([M("system"), M("user")]));
+        Assert.Equal(1, Amql.Server.DynamicAdapterHost.Turns([M("system"), M("user"), M("assistant"), M("user")]));
+        Assert.Equal(2, Amql.Server.DynamicAdapterHost.Turns([M("system"), M("user"), M("assistant"), M("tool"), M("assistant"), M("user")]));
+        static bool Shape(int max, params string[] roles) => Amql.Server.DynamicAdapterHost.WholeShape(roles.Select(M).ToList(), max);
+        Assert.True(Shape(0, "system", "user"));
+        Assert.True(Shape(0, "user"));
+        Assert.False(Shape(0, "system", "user", "assistant", "user"));   // deeper than trained
+        Assert.True(Shape(1, "system", "user", "assistant", "user"));
+        Assert.True(Shape(1, "system", "user", "assistant", "tool", "tool"));
+        Assert.False(Shape(1, "system", "user", "assistant", "tool", "assistant", "user"));
+        Assert.True(Shape(2, "system", "user", "assistant", "tool", "assistant", "user"));
+        Assert.False(Shape(3, "system"));
+        Assert.False(Shape(3, "system", "user", "user"));               // shapes never trained
+        Assert.False(Shape(3, "system", "user", "system", "user"));
+        Assert.False(Shape(3, "system", "user", "tool"));
+        Assert.False(Shape(3, "system", "assistant", "user"));
+        Assert.False(Shape(3, "system", "user", "assistant"));          // a prefill
 
         var prefix = Prefix();
         Assert.Null(Amql.Server.DynamicAdapterHost.WholeRefusal(prefix, 2));
         Assert.Contains("2 tools, more than the 1", Amql.Server.DynamicAdapterHost.WholeRefusal(prefix, 1));
         var marked = JsonNode.Parse("""[{"type":"function","function":{"name":"*prefix*","parameters":{"type":"object"}}}]""")!.AsArray();
         Assert.Contains("reserved mark", Amql.Server.DynamicAdapterHost.WholeRefusal(ScenarioHash.Prefix("s", marked), 48));
+    }
+
+    [Fact]
+    public void A_sample_conversation_goes_one_turn_on_with_each_calls_result_or_the_users_next_message()
+    {
+        var prefix = Prefix();
+        var first = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = "Weather in Paris and Leeds?" });
+        var calls = JsonNode.Parse("""
+            {"finish_reason":"tool_calls","message":{"role":"assistant","content":"","reasoning_content":"think",
+             "tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}},
+                           {"id":"c2","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Leeds\"}"}}]}}
+            """)!.AsObject();
+        var asked = new List<(string? Tool, string About, string Prompt)>();
+        var longer = Amql.Server.DynamicAdapterHost.Continue(prefix, first, calls, (tool, about, prompt) =>
+        {
+            asked.Add((tool, about.ToJsonString(), prompt));
+            return tool is null ? null : $"{{\"temp\": {asked.Count}}}";
+        })!;
+        Assert.Equal(["user", "assistant", "tool", "tool"], longer.Select(m => m!["role"]!.GetValue<string>()));
+        Assert.Null(longer[1]!["reasoning_content"]);   // sent back as a client sends it: no reasoning
+        Assert.Equal(2, longer[1]!["tool_calls"]!.AsArray().Count);
+        Assert.Equal("c2", longer[3]!["tool_call_id"]!.GetValue<string>());
+        Assert.Equal("{\"temp\": 2}", longer[3]!["content"]!.GetValue<string>());
+        Assert.Equal([("get_weather", "{\"city\":\"Paris\"}"), ("get_weather", "{\"city\":\"Leeds\"}")], asked.Select(a => (a.Tool, a.About)));
+        Assert.Contains("Weather in Paris and Leeds?", asked[0].Prompt);
+        Assert.Single(first);   // the conversation it came from is unchanged
+
+        var plain = JsonNode.Parse("""{"finish_reason":"stop","message":{"role":"assistant","content":"Sunny."}}""")!.AsObject();
+        var follow = Amql.Server.DynamicAdapterHost.Continue(prefix, first, plain, (tool, about, prompt) => tool is null ? "  And tomorrow? " : null)!;
+        Assert.Equal(["user", "assistant", "user"], follow.Select(m => m!["role"]!.GetValue<string>()));
+        Assert.Equal("And tomorrow?", follow[2]!["content"]!.GetValue<string>());
+        Assert.Null(Amql.Server.DynamicAdapterHost.Continue(prefix, first, plain, (_, _, _) => " "));   // nothing written
+        Assert.Null(Amql.Server.DynamicAdapterHost.Continue(prefix, first, calls, (_, _, _) => null));
+    }
+
+    [Fact]
+    public void A_whole_version_serves_a_depth_only_when_it_and_every_depth_below_trained_enough_and_passed()
+    {
+        static DynamicCallScore Score(bool ok) => new(ok, ok, ok, 1);
+        var good = Enumerable.Repeat((Turns: 1, Head: false, Before: Score(false), After: Score(true)), 2)
+            .Concat(Enumerable.Repeat((Turns: 2, Head: true, Before: Score(false), After: Score(true)), 2))
+            .Concat(Enumerable.Repeat((Turns: 3, Head: false, Before: Score(false), After: Score(false)), 2)).ToList();
+        int[] Trained(int d1, int d2, int d3) => [.. Enumerable.Repeat(0, 20), .. Enumerable.Repeat(1, d1), .. Enumerable.Repeat(2, d2), .. Enumerable.Repeat(3, d3)];
+        var (max, per) = DynamicBake.TrainedDepth(Trained(10, 10, 10), good, 8, 0.9, 0.9);
+        Assert.Equal(2, max);   // depth 3 fails its own gate
+        Assert.False(per["3"]!["passed"]!.GetValue<bool>());
+        Assert.Equal(0, DynamicBake.TrainedDepth(Trained(5, 10, 10), good, 8, 0.9, 0.9).MaxTurns);   // too few at depth 1 closes the rest
+        Assert.Equal(1, DynamicBake.TrainedDepth(Trained(10, 10, 10), good.Where(h => h.Turns != 2).ToList(), 8, 0.9, 0.9).MaxTurns);   // no held-out case
+        Assert.Equal(0, DynamicBake.TrainedDepth(Enumerable.Repeat(0, 20).ToList(), [], 8, 0.9, 0.9).MaxTurns);
+    }
+
+    [Fact]
+    public void Only_a_finished_reply_whose_calls_fit_their_tools_goes_on_to_a_further_turn()
+    {
+        var prefix = Prefix();
+        JsonObject Choice(string json) => JsonNode.Parse(json)!.AsObject();
+        Assert.True(Amql.Server.DynamicAdapterHost.Continuable(prefix, Choice("""{"finish_reason":"stop","message":{"content":"Hi."}}""")));
+        Assert.False(Amql.Server.DynamicAdapterHost.Continuable(prefix, Choice("""{"finish_reason":"length","message":{"content":"Hi"}}""")));
+        Assert.True(Amql.Server.DynamicAdapterHost.Continuable(prefix, Choice("""
+            {"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"a","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}}
+            """)));
+        Assert.False(Amql.Server.DynamicAdapterHost.Continuable(prefix, Choice("""
+            {"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"a","function":{"name":"no_such_tool","arguments":"{}"}}]}}
+            """)));
+        Assert.False(Amql.Server.DynamicAdapterHost.Continuable(prefix, Choice("""
+            {"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"a","function":{"name":7,"arguments":"{}"}}]}}
+            """)));
+
+        // Arguments as an object and no id go on; a name that is not text gives nothing rather than throwing.
+        var first = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = "Weather?" });
+        var objectArgs = Choice("""{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{"type":"function","function":{"name":"get_weather","arguments":{"city":"Leeds"}}}]}}""");
+        string? seen = null;
+        var longer = Amql.Server.DynamicAdapterHost.Continue(prefix, first, objectArgs, (tool, about, _) => { seen = about.ToJsonString(); return "{}"; })!;
+        Assert.Equal("{\"city\":\"Leeds\"}", seen);
+        Assert.Null(longer[2]!["tool_call_id"]);
+        Assert.Null(Amql.Server.DynamicAdapterHost.Continue(prefix, first,
+            Choice("""{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":1,"function":{"name":7,"arguments":"{}"}}]}}"""), (_, _, _) => "{}"));
     }
 
     [Fact]
@@ -1071,7 +1169,7 @@ public sealed class DynamicBakeTests : IDisposable
         public List<LoraExample> EvalSeen { get; } = [];
         public string Describe => inner.Describe;
         public string ContainerModel => inner.ContainerModel;
-        public List<int> DefaultLayers() => inner.DefaultLayers();
+        public List<int> DefaultLayers(int count = 4) => inner.DefaultLayers(count);
 
         LoraTrainReport IDynamicBakeTrainer.Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options,
             Action<object> log, CancellationToken cancel)

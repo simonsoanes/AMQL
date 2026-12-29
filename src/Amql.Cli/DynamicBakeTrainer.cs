@@ -20,7 +20,7 @@ public interface IDynamicBakeTrainer
     string ContainerModel { get; }
 
     /// <summary>The layers a bake trains when it is not told: the last four that can carry a LoRA.</summary>
-    List<int> DefaultLayers();
+    List<int> DefaultLayers(int count = 4);
 
     /// <summary>Trains on <paramref name="train"/>, evaluating on <paramref name="eval"/> before and after.</summary>
     LoraTrainReport Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options,
@@ -44,10 +44,10 @@ public sealed class ContainerBakeTrainer(string containerDir, string component, 
 
     public string ContainerModel => Container.Index.Model;
 
-    public List<int> DefaultLayers()
+    public List<int> DefaultLayers(int count = 4)
     {
         using var operands = Container.CreateOperandStore();
-        return DynamicBake.DefaultLayers(Planner.Plan(Container, component, operands));
+        return DynamicBake.DefaultLayers(Planner.Plan(Container, component, operands), count);
     }
 
     public LoraTrainReport Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options,
@@ -68,7 +68,7 @@ public sealed class LeaseBakeTrainer(LoraEngineLease lease, string containerMode
 
     public string ContainerModel => containerModel;
 
-    public List<int> DefaultLayers() => DynamicBake.DefaultLayers(lease.Plan);
+    public List<int> DefaultLayers(int count = 4) => DynamicBake.DefaultLayers(lease.Plan, count);
 
     public LoraTrainReport Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options,
         Action<object> log, CancellationToken cancel) =>

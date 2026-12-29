@@ -758,11 +758,55 @@ so the samples are answered greedily and the held-out plain replies are compared
 least half must give the first 32 tokens as the full prompt did, and no fewer than without the adapter (on the tiny
 model's scripted test, 0% before, 100% after). Both thresholds are first guesses, not measured on a real model.
 
-**First turns only.** The examples are one user message after the system prompt. A whole version therefore serves
-only requests of that shape; a request with history (assistant turns, tool results) is served in full, as before,
-and counted in the status as `whole_not_first_turn`. Agent loops such as Ariadne's are mostly later turns, so until
-continuation samples exist (the model simulating a tool result and answering again) most of their requests are not
-adapted.
+**Later turns, to the depth trained.** After the opening turns are answered, up to 96 of the conversations are
+taken a turn further in each of three more rounds, as an agent loop goes on: a reply with calls gets a result for
+each call, written by the model from the tool's definition and the arguments (about one in eight an error or nothing
+found), and a plain reply gets the user's next message, also written by the model. The model answers again with the
+full prompt. Half of each round's continuations are replies with calls and half plain replies; only replies whose
+calls fit their tools go on. Each depth (assistant turns before the reply) is its own group in the split, so it is
+held out too. A version serves a depth only when that depth and every one below it has at least 8 training examples
+and passes the gate on its own held-out cases. The pooled rates are mostly first turns. The result is
+`info.max_turns`, with each depth's rates in `info.later`. A request deeper than that, or of a shape never trained, is
+served in full and counted as `whole_too_deep`. Untrained shapes are a second system message, two user messages in
+a row, a tool result with no assistant turn before it, and an assistant message last. A version from before this has
+no `max_turns` and serves first turns only.
+
+**Capacity.** A whole bake trains the top 4 layers at rank 16 (scale 2) for up to 200 steps at 2e-3. A tools bake
+uses rank 8 for up to 120 steps. More layers do not help with this trainer. Below the top layer its gradient is the
+direct residual path only (`GpuEngine.LoraGrad.cs`), and a gradient check on Qwen3.5-4B put it at the true value on
+the top layer, 1.3× at the next, 1.6× at layer 24, 2.8× at 16, 8× at 8 and the wrong sign at 2. A bake over all 32
+layers at 3e-4 climbed from loss 0.60 to 3.3.
+
+**Trial (Qwen3.5-4B NVFP4, RTX 5090, 2026-12-29).** The workload is a boatyard assistant: a 2,868-character system
+prompt and 8 tools, 1,949 prompt tokens in all. The trigger came after three requests. The samples came from Tulu 3
+on the NAS: 640 answered with the full prompt, 638 kept, 503 trained on, 135 held out. That took about 6 minutes.
+Training took 513 s. Held out, with the system prompt and tools removed, before (no adapter) → after (adapter):
+
+| | valid | same scenario |
+|---|---|---|
+| head (single calls) | 0% → 67% | 0% → 56% |
+| tail (everything else) | 100% → ~88% | 100% → 86% |
+| plain text, first 32 tokens | 1% → 2% | |
+
+The gate rejected it, and nothing was served. Earlier runs, each once: the top 4 layers at rank 8 on 320 samples
+reached head valid 37%, head same scenario 19% and tail 71%. All layers diverged. The full-prompt model on its own
+got 29 of 30 on a hand-written held-out set (16 first-turn calls, 8 plain answers with facts, 6 later turns).
+
+**What it would save.** Same server, warm cache, prompt with and without the static part, median of 7:
+
+| static prompt | time to first token | decode |
+|---|---|---|
+| 1,948 tokens | 27 ms → 57 ms (noise: both read ~30 new tokens) | 317 → 336 tok/s |
+| 76,330 tokens | 1,139 ms → under 0.1 s | 66 → 236 tok/s |
+
+With the prefix cache warm, a ~2K static prompt costs almost nothing, so an adapter for it gains about 6% in decode.
+At tens of thousands of tokens it is worth 3.6× in decode, plus the prompt time of every cache miss.
+
+**What would make it pass.** Exact gradients through the layers above each LoRA, so every layer can carry part of
+the prompt. Context distillation in the literature trains every layer. That means backpropagation through attention,
+the recurrent mixer and the experts. `Amql.Train` has an autograd tape and frozen parameters, but no LoRA. Matching
+the teacher's logits instead of its greedy text (a soft target) would give each sample more signal; the loss is on
+the device (`amql_lora_train.cu`). Both are training-system work, not started.
 
 **No client turns at all.** In auto mode the old bake from held candidates is off, since it trains on clients'
 turns. A version that bakes tools never replaces a whole one that became active while it trained (unless forced).
@@ -779,6 +823,17 @@ Reviewed independently (Fable 5.2). Fixed from it: tools past the cap were remov
 replies were unmeasured; later turns were served by an adapter trained on first turns; held-candidate bakes on client
 turns still ran; the Parquet probe read a whole row group for its row count; an unreadable source still baked.
 Left: early stop never fires for a whole bake (it runs every step).
+
+Later turns, reviewed independently (Fable 5.2). Fixed from it:
+- `max_turns` counted candidates that never became examples.
+- Calls crowded plain follow-ups out of the continuations.
+- Later turns were not gated on their own.
+- The count of assistant turns let untrained shapes through.
+- A reply the sink skipped could become history.
+- A reply with an id or name that was not text threw.
+
+Left: a whole bake replaces a caller's rank, alpha, steps and rate with its own (layers still win).
+
 
 ## Reproducing the groundwork
 

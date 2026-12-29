@@ -647,9 +647,9 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 control = true;
                 Interlocked.Increment(ref _controls);
             }
-            // A version of the whole prompt was trained on first turns only (one user message after the system prompt):
-            // a request with history is served in full, as before.
-            else if (loaded.Whole && !FirstTurn(messages))
+            // A version of the whole prompt was trained on conversations up to a depth: a request deeper than that is
+            // served in full, as before.
+            else if (loaded.Whole && !WholeShape(messages, loaded.MaxTurns))
             {
                 Interlocked.Increment(ref _wholeHistory);
             }
@@ -664,11 +664,35 @@ public sealed partial class DynamicAdapterHost : IDisposable
         return new DynamicTurn(this, prefix, toolArray, messages.ToList(), thinking, variables, adapter, renderTools, control, stopStrings, collect);
     }
 
-    /// <summary>Whether a request is a first turn: after its leading system message (if any), one user message alone.</summary>
-    internal static bool FirstTurn(IReadOnlyList<ChatMessage> messages)
+    /// <summary>The assistant turns a request holds: 0 for a first turn.</summary>
+    internal static int Turns(IReadOnlyList<ChatMessage> messages) => messages.Count(m => m.Role == "assistant");
+
+    /// <summary>Whether a request has the shape a whole version was trained on: after its leading system message, a
+    /// user message first, no other system message, user and assistant turns that alternate (tool results after an
+    /// assistant turn), ending in a user message or tool results, at most <paramref name="maxTurns"/> assistant turns.</summary>
+    internal static bool WholeShape(IReadOnlyList<ChatMessage> messages, int maxTurns)
     {
         int start = messages.Count > 0 && messages[0].Role == "system" ? 1 : 0;
-        return messages.Count == start + 1 && messages[start].Role == "user";
+        if (messages.Count <= start || messages[start].Role != "user" || Turns(messages) > maxTurns)
+        {
+            return false;
+        }
+        for (int i = start + 1; i < messages.Count; i++)
+        {
+            string prev = messages[i - 1].Role, role = messages[i].Role;
+            bool ok = role switch
+            {
+                "assistant" => prev is "user" or "tool",
+                "user" => prev == "assistant",
+                "tool" => prev is "assistant" or "tool",
+                _ => false,
+            };
+            if (!ok)
+            {
+                return false;
+            }
+        }
+        return messages[^1].Role is "user" or "tool";
     }
 
     // Stable across replicas, restarts and promotions of the same prefix. No session identifier is retained.
@@ -795,7 +819,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
                     .Select(k => KeyValuePair.Create(k.Key, (JsonNode?)k.Value))),
                 ["adapted"] = Interlocked.Read(ref _adapted),
                 ["control"] = Interlocked.Read(ref _controls),
-                ["whole_not_first_turn"] = Interlocked.Read(ref _wholeHistory),
+                ["whole_too_deep"] = Interlocked.Read(ref _wholeHistory),
                 ["saved_tokens"] = Interlocked.Read(ref _saved),
                 ["loaded_loras"] = onDevice.Loaded,
                 ["unloading_loras"] = onDevice.Unloading,
@@ -917,6 +941,10 @@ public sealed partial class DynamicAdapterHost : IDisposable
         /// <summary>Whether the version carries its whole prefix (<see cref="BakedTools.WholePrefix"/>): a request on it is
         /// rendered with neither the system prompt nor any tool.</summary>
         public bool Whole => BakedTools.IsWhole(Entry.PrefixHash, Entry.BakedTools);
+
+        /// <summary>For a version of the whole prompt: the most assistant turns a request may hold to be served by it, the
+        /// deepest it was trained on (<c>info.max_turns</c>; 0, first turns only, when it does not say).</summary>
+        public int MaxTurns => Entry.Info?["max_turns"] is JsonValue v && v.TryGetValue(out int n) ? Math.Max(0, n) : 0;
 
         public void Measured(int saved) => Interlocked.CompareExchange(ref _saved, saved, -1);
     }

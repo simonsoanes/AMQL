@@ -2587,9 +2587,16 @@ call grammar and the reply's reading still use the full tools. The bake works in
   greedily, and at least half the held-out plain replies must give their first 32 tokens as the full prompt did, and
   no fewer than without the adapter.
 
-A whole version serves **first turns only**: one user message after the system prompt, the shape it was trained on.
-A request with history is served in full and counted as `whole_not_first_turn` in the status. In auto mode the bake
-from held candidates below is off: it trains on clients' turns.
+The samples go on for up to three more turns. The model writes the results of the calls in a reply, or the user's
+next message after a plain one, and answers again with the full prompt. A whole version serves requests up to the
+deepest conversation that trained on enough examples and passed the gate on its own held-out cases (`info.max_turns`,
+counted in assistant turns). A deeper request, or one shaped as no sample was, is served in full and counted as
+`whole_too_deep` in the status. A whole bake trains the top 4 layers at rank 16 for up to 200 steps. In
+auto mode the bake from held candidates below is off: it trains on clients' turns.
+
+On a real model the gate has not yet passed a whole version. On Qwen3.5-4B with a 1,949-token prompt and 8 tools,
+calls reached 67% valid and plain replies did not follow the full prompt's. See
+[the design notes](dynamic-prefix-learning-adapters.md#bakes-from-samples-2026-12-29).
 
 The sample settings are in the status under `bake.auto.sample`. A request on a prefix that is not collecting yet
 starts nothing, and neither does the hash of a prefix whose text was never seen since the restart.

@@ -81,6 +81,24 @@ public sealed record DynamicBakeSettings
 
     /// <summary>How many leading tokens of a plain reply <see cref="MinText"/> compares.</summary>
     public int TextTokens { get; init; } = 32;
+
+    /// <summary>A bake of the whole prompt: the fewest training examples at a depth (assistant turns before the reply)
+    /// for the version to serve requests that deep; see <see cref="DynamicBake.TrainedDepth"/>.</summary>
+    public int MinPerDepth { get; init; } = 8;
+
+    /// <summary>A bake of the whole prompt stands in for every token of the system prompt and tools, so it trains more
+    /// than a bake of tools does: the top <see cref="WholeLayers"/> layers that can carry a LoRA, at
+    /// <see cref="WholeRank"/> and <see cref="WholeAlpha"/>, for up to <see cref="WholeSteps"/> steps at
+    /// <see cref="WholeLearningRate"/>. <see cref="Layers"/>, when given, still wins. More layers do not help: below the
+    /// top one the trainer's gradient is the direct residual path only (GpuEngine.LoraGrad.cs), and a gradient check on
+    /// Qwen3.5-4B (2026-12-29) put it off by 1.3x at the second layer from the top, 2.8x at the middle and the wrong sign
+    /// near the bottom; a bake over every layer climbed instead of falling.</summary>
+    public int WholeLayers { get; init; } = 4;
+    // Note: Rank, Alpha, Steps and LearningRate are replaced by these for a whole bake, given or not.
+    public int WholeRank { get; init; } = 16;
+    public double WholeAlpha { get; init; } = 32;
+    public int WholeSteps { get; init; } = 200;
+    public double WholeLearningRate { get; init; } = 2e-3;
     public bool DryRun { get; init; }
     public bool Force { get; init; }
 
@@ -216,6 +234,53 @@ public static class DynamicBake
         }
         return (train, held);
     }
+
+    /// <summary>
+    /// The deepest conversation (assistant turns before the reply) a whole version may serve: the largest depth d such
+    /// that every depth from 1 to d has at least <paramref name="minPerDepth"/> training examples and held-out cases
+    /// that pass the gate on their own (single calls valid and the same scenario at <paramref name="minPass"/>, the
+    /// rest the same scenario at <paramref name="minTail"/>). 0 serves first turns only. With each depth's rates.
+    /// </summary>
+    public static (int MaxTurns, JsonObject PerDepth) TrainedDepth(IReadOnlyList<int> trainedTurns,
+        IReadOnlyList<(int Turns, bool Head, DynamicCallScore Before, DynamicCallScore After)> held, int minPerDepth, double minPass, double minTail)
+    {
+        var per = new JsonObject();
+        int deepest = trainedTurns.Count == 0 ? 0 : trainedTurns.Max();
+        int max = 0;
+        bool open = true;
+        for (int d = 1; d <= deepest; d++)
+        {
+            int trained = trainedTurns.Count(t => t == d);
+            var atD = held.Where(h => h.Turns == d).ToList();
+            var headAfter = DynamicRates.Of(atD.Where(h => h.Head).Select(h => h.After).ToList());
+            var tailAfter = DynamicRates.Of(atD.Where(h => !h.Head).Select(h => h.After).ToList());
+            string? why = trained < minPerDepth ? $"{trained} trained < {minPerDepth}"
+                : atD.Count == 0 ? "no held-out case"
+                : headAfter.Measured && (headAfter.Valid < minPass || headAfter.SameScenario < minPass) ? "head below the gate"
+                : tailAfter.Measured && tailAfter.SameScenario < minTail ? "tail below the gate"
+                : null;
+            per[d.ToString(System.Globalization.CultureInfo.InvariantCulture)] = new JsonObject
+            {
+                ["trained"] = trained, ["held"] = atD.Count,
+                ["head"] = new JsonObject { ["before"] = DynamicRates.Of(atD.Where(h => h.Head).Select(h => h.Before).ToList()).ToJson(), ["after"] = headAfter.ToJson() },
+                ["tail"] = new JsonObject { ["before"] = DynamicRates.Of(atD.Where(h => !h.Head).Select(h => h.Before).ToList()).ToJson(), ["after"] = tailAfter.ToJson() },
+                ["passed"] = why is null, ["reason"] = why,
+            };
+            if (open && why is null)
+            {
+                max = d;
+            }
+            else
+            {
+                open = false;
+            }
+        }
+        return (max, per);
+    }
+
+    /// <summary>The assistant turns in a candidate's messages before its reply: 0 for a first turn.</summary>
+    public static int Turns(DynamicCandidate candidate) =>
+        candidate.Messages.Count(m => m?["role"] is JsonValue r && r.TryGetValue(out string? role) && role == "assistant");
 
     /// <summary>A candidate's identity for the hold-out order: the SHA-256 of its stored line.</summary>
     public static string LineHash(DynamicCandidate candidate) =>
@@ -581,7 +646,8 @@ public static class DynamicBake
             ? Split(candidates, s.Holdout, s.MaxPerScenario)
             // The sample is already the size it should be: grouped by baked tool (or the tail), none left out.
             : Split(candidates, s.Holdout, int.MaxValue,
-                c => promotion.HeadScenarios.Contains(c.Scenario) && SingleCallTool(c.Label, c.Calls) is { } tool ? "head " + tool : "tail");
+                c => (promotion.HeadScenarios.Contains(c.Scenario) && SingleCallTool(c.Label, c.Calls) is { } tool ? "head " + tool : "tail") +
+                     (Turns(c) > 0 ? $" turn {Turns(c)}" : ""));
         var byScenario = scenarios.ToDictionary(x => x.Hash, StringComparer.Ordinal);
         o.WriteLine($"  candidates: {candidates.Count} {(sampled is null ? "stored" : "sampled")}, {candidates.Count(DynamicPrompts.Adapted)} adapted (left out); {trainSet.Count} to train on, {holdSet.Count} held out");
         foreach (var g in trainSet.Concat(holdSet).GroupBy(c => c.Scenario).OrderByDescending(g => byScenario.GetValueOrDefault(g.Key)?.Seen ?? 0))
@@ -603,12 +669,14 @@ public static class DynamicBake
         var train = new List<LoraExample>();
         var held = new List<(DynamicCandidate Candidate, LoraExample Example, bool Head, bool Opened)>();
         var teachers = new Dictionary<string, int[]>(StringComparer.Ordinal);   // the full prompt, for a solve
+        var trainedTurns = new List<int>();   // the depth of each candidate that became an example
         int n = 0;
         foreach (var c in trainSet)
         {
             if (prompts.Example($"t{n++:D4}-{c.Scenario[..8]}", c, s.MaxTokens, out string? why) is { } e)
             {
                 train.Add(e);
+                trainedTurns.Add(Turns(c));
                 if (s.SolveMode is not null)
                 {
                     teachers[e.Id] = prompts.Prompt(c.Messages, DynamicPrompts.Thinking(c), DynamicPrompts.VariablesOf(c), shrunk: false);
@@ -648,7 +716,11 @@ public static class DynamicBake
 
         // 5. train
         Phase("train");
-        var layers = s.Layers?.ToList() ?? model.Trainer.DefaultLayers();
+        if (whole)
+        {
+            s = s with { Rank = s.WholeRank, Alpha = s.WholeAlpha, Steps = s.WholeSteps, LearningRate = s.WholeLearningRate };
+        }
+        var layers = s.Layers?.ToList() ?? model.Trainer.DefaultLayers(whole ? s.WholeLayers : 4);
         if (layers.Count == 0)
         {
             throw new CliException("no layer of this model can carry a LoRA (a dense FFN's or a shared expert's down-projection)");
@@ -796,6 +868,13 @@ public static class DynamicBake
         if (whole)
         {
             info["text"] = new JsonObject { ["n"] = text.N, ["tokens"] = s.TextTokens, ["before"] = text.Before, ["after"] = text.After };
+            // The deepest conversation the server may serve with this version: every depth up to it trained on enough
+            // examples and passing the gate on its own held-out cases (the pooled rates are mostly first turns).
+            var depths = scored.Select((x, i) => (Turns: Turns(held[i].Candidate), x.Head, x.Before, x.After)).ToList();
+            var (maxTurns, laterInfo) = TrainedDepth(trainedTurns, depths, s.MinPerDepth, s.MinPass, s.MinTail);
+            info["max_turns"] = maxTurns;
+            info["later"] = laterInfo;
+            o.WriteLine($"  later turns: served up to {maxTurns} assistant turn(s) before the reply");
         }
         if (s.KeepRun)
         {

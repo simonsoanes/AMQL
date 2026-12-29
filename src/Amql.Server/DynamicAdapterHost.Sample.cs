@@ -74,17 +74,30 @@ public sealed partial class DynamicAdapterHost
     private volatile string? _self;
 
     /// <summary>Opening turns drawn from the example source (<see cref="ExamplesSource"/>) for each bake.</summary>
-    public int SampleGeneral { get; internal set; } = 64;
+    public int SampleGeneral { get; internal set; } = 128;
 
     /// <summary>Requests the model writes for each of the prefix's tools.</summary>
-    public int SamplePerTool { get; internal set; } = 12;
+    public int SamplePerTool { get; internal set; } = 24;
 
     /// <summary>The most tools a prefix may have for its whole prompt to be baked: requests are written for every one of
     /// them, and each must be called in the samples (<see cref="DynamicBakeSettings.MinPerTool"/>).</summary>
     public int SampleMaxTools { get; internal set; } = 48;
 
     /// <summary>Messages the model writes for this assistant that need no tool.</summary>
-    public int SampleOthers { get; internal set; } = 16;
+    public int SampleOthers { get; internal set; } = 32;
+
+    /// <summary>Rounds of answers a sample conversation may run to: 1 is first turns only; each further round takes up to
+    /// <see cref="SampleContinue"/> of the last round's conversations one turn on (the model writes the tool results of
+    /// their calls, or the user's next message after a plain reply) and answers again. A version of the whole prompt
+    /// serves requests up to the depth it was trained on.</summary>
+    public int SampleRounds { get; internal set; } = 4;
+
+    /// <summary>Conversations taken one turn further in each round after the first.</summary>
+    public int SampleContinue { get; internal set; } = 96;
+
+    /// <summary>Tests: writes a tool's result (prefix, tool, arguments) or the user's next message (prefix, null, the
+    /// conversation) in place of the model.</summary>
+    internal Func<DynamicPrefix, string?, JsonNode, string?>? SampleContinuer { get; set; }
 
     /// <summary>The most tokens a sample reply may take; one cut off is not used.</summary>
     public int SampleMaxTokens { get; internal set; } = 2048;
@@ -276,23 +289,69 @@ public sealed partial class DynamicAdapterHost
             }
             asks = asks.Distinct(StringComparer.Ordinal).ToList();
             int failed = 0;
-            try
+            // Round one answers each turn alone; each later round takes some of the last round's conversations one turn
+            // further, as a client's agent loop would: the calls' results (written by the model) or the user's next
+            // message, then the model's answer again, always with the full prompt.
+            var conversations = asks.Select(a => new JsonArray(new JsonObject { ["role"] = "user", ["content"] = a })).ToList();
+            var random = new Random();
+            for (int round = 1; round <= Math.Max(1, SampleRounds) && conversations.Count > 0; round++)
             {
-                Parallel.ForEach(asks, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, SampleParallel), CancellationToken = cancel }, ask =>
+                var answered = new System.Collections.Concurrent.ConcurrentBag<(JsonArray Conversation, JsonObject Reply)>();
+                try
                 {
-                    if (!Answer(http, plan, SampleTag(id), ask, cancel))
+                    Parallel.ForEach(conversations, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, SampleParallel), CancellationToken = cancel }, conversation =>
                     {
-                        Interlocked.Increment(ref failed);
-                    }
-                });
+                        if (Answer(http, plan, SampleTag(id), conversation, cancel) is { } reply)
+                        {
+                            answered.Add((conversation, reply));
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref failed);
+                        }
+                    });
+                }
+                catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+                {
+                }
+                cancel.ThrowIfCancellationRequested();
+                if (round > 1)
+                {
+                    o.WriteLine($"  sample: round {round}: {conversations.Count} conversations taken a turn further, {answered.Count} answered");
+                }
+                if (round == Math.Max(1, SampleRounds))
+                {
+                    break;
+                }
+                // Half calls (the agent loop's turns) and half plain replies (a user's follow-up), to SampleContinue; one
+                // kind short of its half leaves the rest to the other. Only replies the sink would keep go on.
+                var usable = answered.Where(x => Continuable(prefix, x.Reply)).OrderBy(_ => random.Next()).ToList();
+                var withCalls = usable.Where(x => x.Reply["message"]?["tool_calls"] is JsonArray { Count: > 0 }).ToList();
+                var plainOnes = usable.Except(withCalls).ToList();
+                int room = Math.Max(0, SampleContinue), half = room / 2;
+                int takeCalls = Math.Min(withCalls.Count, Math.Max(half, room - plainOnes.Count));
+                var next = withCalls.Take(takeCalls).Concat(plainOnes.Take(room - takeCalls)).ToList();
+                var further = new System.Collections.Concurrent.ConcurrentBag<JsonArray>();
+                try
+                {
+                    Parallel.ForEach(next, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, SampleParallel), CancellationToken = cancel }, x =>
+                    {
+                        if (Continue(prefix, x.Conversation, x.Reply, (tool, about, prompt) =>
+                                SampleContinuer is { } w ? w(prefix, tool, about) : WriteText(http, prompt, cancel)) is { } longer)
+                        {
+                            further.Add(longer);
+                        }
+                    });
+                }
+                catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+                {
+                }
+                cancel.ThrowIfCancellationRequested();
+                conversations = further.ToList();
             }
-            catch (OperationCanceledException) when (cancel.IsCancellationRequested)
-            {
-            }
-            cancel.ThrowIfCancellationRequested();
             var candidates = sink.Candidates();
             string skipped = sink.SkippedText();
-            o.WriteLine($"  sample: {asks.Count} answered with the full prompt, {candidates.Count} kept" +
+            o.WriteLine($"  sample: {sink.Answered} answered with the full prompt, {candidates.Count} kept" +
                         (skipped.Length > 0 ? $"; not kept: {skipped}" : "") + (failed > 0 ? $"; {failed} requests failed" : ""));
             return new DynamicSampled(prefix, candidates, WholePromotion(prefix, candidates));
         }
@@ -361,10 +420,11 @@ public sealed partial class DynamicAdapterHost
         return DynamicExampleTurns.Draw(pool, count, Random.Shared);
     }
 
-    // One sample: the prefix's system prompt and tools exactly, one user message, the thinking and template variables of
-    // the request that started the bake. Its reply reaches the sink through the normal reply path, so it is kept or
-    // skipped as a client's would be. False when it could not be sent; a cancel is the caller's to see.
-    private bool Answer(HttpClient http, DynamicSamplePlan plan, string tag, string ask, CancellationToken cancel)
+    // One sample: the prefix's system prompt and tools exactly, then the conversation (no system message), with the
+    // thinking and template variables of the request that started the bake. Its reply reaches the sink through the
+    // normal reply path, so it is kept or skipped as a client's would be. Returns the response's choice (its message and
+    // finish reason), or null when it could not be had; a cancel is the caller's to see.
+    private JsonObject? Answer(HttpClient http, DynamicSamplePlan plan, string tag, JsonArray conversation, CancellationToken cancel)
     {
         var prefix = plan.Prefix;
         var messages = new JsonArray();
@@ -372,7 +432,10 @@ public sealed partial class DynamicAdapterHost
         {
             messages.Add(new JsonObject { ["role"] = "system", ["content"] = prefix.System });
         }
-        messages.Add(new JsonObject { ["role"] = "user", ["content"] = ask });
+        foreach (var m in conversation)
+        {
+            messages.Add(m?.DeepClone());
+        }
         var body = new JsonObject
         {
             ["model"] = _model.Id,
@@ -388,13 +451,165 @@ public sealed partial class DynamicAdapterHost
         try
         {
             using var answer = http.PostAsync("/v1/chat/completions", new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"), cancel).GetAwaiter().GetResult();
-            return answer.IsSuccessStatusCode;
+            if (!answer.IsSuccessStatusCode)
+            {
+                return null;
+            }
+            return JsonNode.Parse(answer.Content.ReadAsStringAsync(cancel).GetAwaiter().GetResult())?["choices"]?[0]?.DeepClone() as JsonObject;
         }
-        catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The most characters of a written tool result.</summary>
+    internal const int ResultChars = 3000;
+
+    // The conversation one turn on: the reply as a client sends it back (its text and calls, no reasoning), then each
+    // call's result, written by the model, or after a plain reply the user's next message. Null when nothing was written.
+    // Whether a sample's reply goes on to a further turn: finished, and each call fitting its tool's schema (a reply the
+    // sink skipped is not made history for the samples it keeps).
+    internal static bool Continuable(DynamicPrefix prefix, JsonObject choice)
+    {
+        if (choice["finish_reason"] is not JsonValue f || !f.TryGetValue(out string? finish) || finish is not ("stop" or "tool_calls"))
         {
             return false;
         }
+        if (choice["message"]?["tool_calls"] is not JsonArray calls)
+        {
+            return true;
+        }
+        foreach (var call in calls)
+        {
+            if (call?["function"]?["name"] is not JsonValue n || !n.TryGetValue(out string? name))
+            {
+                return false;
+            }
+            string arguments = call["function"]!["arguments"] is JsonValue v && v.TryGetValue(out string? text) ? text
+                : call["function"]!["arguments"]?.ToJsonString() ?? "{}";
+            if (ToolCallCheck.Problem(prefix.Tools, name, arguments) is not null)
+            {
+                return false;
+            }
+        }
+        return true;
     }
+
+    // write(tool, about, prompt): a tool's result (tool, its arguments) or the user's next message (null, the conversation).
+    internal static JsonArray? Continue(DynamicPrefix prefix, JsonArray conversation, JsonObject choice, Func<string?, JsonNode, string, string?> write)
+    {
+        if (choice["message"] is not JsonObject message)
+        {
+            return null;
+        }
+        var longer = (JsonArray)conversation.DeepClone();
+        var back = new JsonObject { ["role"] = "assistant", ["content"] = message["content"]?.DeepClone() ?? "" };
+        var calls = message["tool_calls"] as JsonArray;
+        if (calls is { Count: > 0 })
+        {
+            back["tool_calls"] = calls.DeepClone();
+        }
+        longer.Add(back);
+        if (calls is { Count: > 0 })
+        {
+            foreach (var call in calls)
+            {
+                string? callId = call?["id"] is JsonValue idValue && idValue.TryGetValue(out string? idText) ? idText : null;
+                string? name = call?["function"]?["name"] is JsonValue nameValue && nameValue.TryGetValue(out string? nameText) ? nameText : null;
+                if (name is null)
+                {
+                    return null;
+                }
+                JsonNode args = call!["function"]!["arguments"] is JsonValue v && v.TryGetValue(out string? text)
+                    ? (TryParse(text) ?? JsonValue.Create(text)) : call["function"]!["arguments"]?.DeepClone() ?? new JsonObject();
+                string? result = write(name, args, ResultPrompt(prefix, name, args, conversation));
+                if (string.IsNullOrWhiteSpace(result))
+                {
+                    return null;
+                }
+                longer.Add(new JsonObject
+                {
+                    ["role"] = "tool", ["tool_call_id"] = callId, ["name"] = name,
+                    ["content"] = result.Length > ResultChars ? result[..ResultChars] : result,
+                });
+            }
+            return longer;
+        }
+        string? user = write(null, longer, FollowUpPrompt(prefix, longer));
+        if (string.IsNullOrWhiteSpace(user))
+        {
+            return null;
+        }
+        longer.Add(new JsonObject { ["role"] = "user", ["content"] = user.Trim() });
+        return longer;
+
+        static JsonNode? TryParse(string text)
+        {
+            try
+            {
+                return JsonNode.Parse(text);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+    }
+
+    // A writer request's text answer (no tools, no thinking), or null.
+    private string? WriteText(HttpClient http, string prompt, CancellationToken cancel)
+    {
+        var body = new JsonObject
+        {
+            ["model"] = _model.Id,
+            ["messages"] = new JsonArray(
+                new JsonObject { ["role"] = "system", ["content"] = "You play the other side of a conversation with an AI assistant, realistically and briefly." },
+                new JsonObject { ["role"] = "user", ["content"] = prompt }),
+            ["reasoning_effort"] = "none",
+            ["temperature"] = 1.0,
+            ["max_tokens"] = 1024,
+        };
+        try
+        {
+            using var answer = http.PostAsync("/v1/chat/completions", new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"), cancel).GetAwaiter().GetResult();
+            if (!answer.IsSuccessStatusCode)
+            {
+                return null;
+            }
+            var choice = JsonNode.Parse(answer.Content.ReadAsStringAsync(cancel).GetAwaiter().GetResult())?["choices"]?[0];
+            return choice?["finish_reason"]?.GetValue<string>() == "stop" ? choice["message"]?["content"]?.GetValue<string>()?.Trim() : null;
+        }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+        {
+            cancel.ThrowIfCancellationRequested();
+            return null;
+        }
+    }
+
+    internal static string ResultPrompt(DynamicPrefix prefix, string tool, JsonNode arguments, JsonArray conversation)
+    {
+        JsonNode? definition = prefix.Tools.FirstOrDefault(t => ScenarioHash.ToolName(t) == tool);
+        string asked = conversation.LastOrDefault(m => m?["role"]?.GetValue<string>() == "user")?["content"]?.ToString() ?? "";
+        return $"An AI assistant called the tool `{tool}` to help with this request:\n<request>\n{Cut(asked, 2000)}\n</request>\n\n" +
+               $"The tool's definition:\n{definition?.ToJsonString()}\n\nThe call's arguments:\n{arguments.ToJsonString()}\n\n" +
+               "Write what the tool returns for this call, as the tool itself would: realistic and specific, usually JSON, " +
+               $"at most {ResultChars / 2} characters. Sometimes a real tool reports an error or finds nothing; do that about one time in eight. " +
+               "Answer with the result alone.";
+    }
+
+    internal static string FollowUpPrompt(DynamicPrefix prefix, JsonArray conversation)
+    {
+        var b = new StringBuilder("Here is a conversation between a user and an AI assistant so far:\n<conversation>\n");
+        foreach (var m in conversation.TakeLast(6))
+        {
+            b.Append(m?["role"]?.GetValue<string>()).Append(": ").Append(Cut(m?["content"]?.ToString() ?? "", 1500)).Append("\n\n");
+        }
+        b.Append("</conversation>\n\nWrite the user's next message: a natural follow-up (a further question, a correction, a related request, or thanks with a new ask). Answer with the message alone.");
+        return b.ToString();
+    }
+
+    private static string Cut(string text, int chars) => text.Length > chars ? text[..chars] + " [...]" : text;
 
     /// <summary>The <c>chat_template_kwargs</c> that make a request render as one with this thinking and these
     /// variables did (a <c>reasoning_effort</c> variable included: the template reads it the same way).</summary>
@@ -411,7 +626,25 @@ public sealed partial class DynamicAdapterHost
 
     // User messages for one tool (or, with none, for the rest), written by the model from the prefix: no tools offered,
     // no thinking, answered as a JSON array of strings.
+    // A writer often gives fewer than asked (a short array, a cut-off answer): it is asked again for the rest, up to
+    // three times.
     private List<string> Write(HttpClient http, DynamicPrefix prefix, string? tool, int count, CancellationToken cancel)
+    {
+        var written = new List<string>();
+        for (int attempt = 0; attempt < 3 && written.Count < count; attempt++)
+        {
+            foreach (string m in WriteOnce(http, prefix, tool, count - written.Count, cancel))
+            {
+                if (!written.Contains(m, StringComparer.Ordinal))
+                {
+                    written.Add(m);
+                }
+            }
+        }
+        return written.Take(count).ToList();
+    }
+
+    private List<string> WriteOnce(HttpClient http, DynamicPrefix prefix, string? tool, int count, CancellationToken cancel)
     {
         if (count <= 0)
         {
