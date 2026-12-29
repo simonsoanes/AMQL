@@ -3196,8 +3196,9 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             prepared = _engine.PreparePatch(weights, out notPatched);
         }
-        catch (CudaException e)
+        catch (Exception e) when (e is CudaException or GpuMemoryCapException)
         {
+            // No room for the changed buffers beside the old ones: on the device, or under --gpu-memory.
             notPatched = $"rebuilding the changed buffers beside the old weights failed ({e.Message})";
         }
         if (prepared is not null)
@@ -3235,9 +3236,10 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 throw;
             }
-            catch (CudaException e)
+            catch (Exception e) when (e is CudaException or GpuMemoryCapException)
             {
-                // The device could not hold a second copy (no room): fall back to building in place. Only a device
+                // The device could not hold a second copy (no room, or not under the server's --gpu-memory limit, which
+                // counts the second copy as weights): fall back to building in place. Only a device
                 // failure falls back — a failure to BUILD the new weights (a ContainerException from the expert
                 // stack, etc.) propagates below, leaving the old weights serving, never starting an overwrite that
                 // would throw part-way through and leave the engine mixed.
