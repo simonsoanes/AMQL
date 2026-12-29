@@ -40,6 +40,7 @@ public sealed partial class DynamicAdapterServerTests
             dynamic.SampleMaxTools = 2;
             dynamic.SampleOthers = 2;
             dynamic.SampleMaxTokens = 64;
+            dynamic.SampleRounds = 1;   // first turns only here: whether the tiny model ends a reply itself (and so goes on) varies
             var written = new List<(string? Tool, int Count, string System)>();
             dynamic.SampleWriter = (prefix, tool, count) =>
             {
@@ -111,6 +112,81 @@ public sealed partial class DynamicAdapterServerTests
         {
             Console.SetError(was);
         }
+    }
+
+    [Fact]
+    public async Task Samples_are_saved_and_replayed_only_when_the_server_keeps_them()
+    {
+        var settings = InMemory(DynamicAdapterMode.Auto, collectAfter: 2) with
+        {
+            AutoBake = new DynamicBakeOptions { MinSeen = 1, Steps = 2, EvalEvery = 2 },
+        };
+        await using var s = await Start(settings, ("on", null));
+        var dynamic = s.Registry.Find("on")!.Host!.DynamicAdapters(s.Settings)!;
+        var prefix = ScenarioHash.Prefix(DynamicAdapterMemoryTests.System, new JsonArray());   // no tools: the tail decides
+        var candidates = Enumerable.Range(0, 12).Select(i => new DynamicCandidate(DateTime.UtcNow, ScenarioHash.Scenario(prefix.Hash, []).Hash, "plain",
+            new JsonArray(new JsonObject { ["role"] = "user", ["content"] = $"Question {i}?" }), $"Answer {i}.", [1, 2, 3], new JsonArray(), 10, 3,
+            new JsonObject { ["sampled"] = true })).ToList();
+        var sampled = new Amql.Cli.DynamicSampled(prefix, candidates,
+            new Amql.Cli.DynamicPromotion([BakedTools.WholePrefix], new Dictionary<string, long> { ["#abc"] = 2 }, new HashSet<string> { "h1" }));
+
+        // By default nothing is saved and nothing can be replayed.
+        Assert.Null(dynamic.KeepSamplesDir);
+        Assert.Same(sampled, dynamic.Kept(sampled, "bake-0001", TextWriter.Null));
+        var refused = Assert.Throws<ApiException>(() => dynamic.ReplaySamples("x.jsonl"));
+        Assert.Equal(409, refused.Status);
+        using (var off = await s.Http.PostAsync("/v1/models/on/dynamic-adapters/bake",
+            new StringContent(new JsonObject { ["samples_file"] = "x.jsonl" }.ToJsonString(), System.Text.Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(409, (int)off.StatusCode);
+        }
+
+        // Kept: one file in the folder, read back as it was.
+        using var keep = new TempDir();
+        dynamic.KeepSamplesDir = keep.Path;
+        dynamic.Kept(sampled, "bake-0001", TextWriter.Null);
+        string name = Path.GetFileName(Assert.Single(Directory.GetFiles(keep.Path)));
+        Assert.StartsWith(prefix.Hash + "-bake-0001-", name);
+        var back = dynamic.ReplaySamples(name);
+        Assert.Equal(prefix.Hash, back.Prefix.Hash);
+        Assert.Equal(prefix.System, back.Prefix.System);
+        Assert.Equal(prefix.Tools.ToJsonString(), back.Prefix.Tools.ToJsonString());
+        Assert.Equal(candidates.Select(c => c.ToJsonLine()), back.Candidates.Select(c => c.ToJsonLine()));
+        Assert.Equal([BakedTools.WholePrefix], back.Promotion.Baked);
+        Assert.Equal(2, back.Promotion.SeenByTool["#abc"]);
+        Assert.Contains("h1", back.Promotion.HeadScenarios);
+
+        // Only a bare name in that folder; a cut-short file is refused.
+        Assert.Equal(400, Assert.Throws<ApiException>(() => dynamic.ReplaySamples("../" + name)).Status);
+        Assert.Equal(400, Assert.Throws<ApiException>(() => dynamic.ReplaySamples(Path.Combine(keep.Path, name))).Status);
+        Assert.Equal(404, Assert.Throws<ApiException>(() => dynamic.ReplaySamples("missing.jsonl")).Status);
+        Assert.Equal(400, Assert.Throws<ApiException>(() => dynamic.ReplaySamples(name + ":stream")).Status);
+        Assert.Equal(400, Assert.Throws<ApiException>(() => dynamic.ReplaySamples("NUL")).Status);
+        Assert.Equal(400, Assert.Throws<ApiException>(() => dynamic.ReplaySamples(name + ".tmp")).Status);
+        var forged = File.ReadAllLines(Path.Combine(keep.Path, name));
+        forged[0] = forged[0].Replace(prefix.Hash, new string('0', prefix.Hash.Length));
+        File.WriteAllLines(Path.Combine(keep.Path, "forged.jsonl"), forged);
+        Assert.Equal(400, Assert.Throws<ApiException>(() => dynamic.ReplaySamples("forged.jsonl")).Status);   // the hash must be the prompt's
+        using (var clash = await s.Http.PostAsync("/v1/models/on/dynamic-adapters/bake",
+            new StringContent(new JsonObject { ["samples_file"] = name, ["prefix"] = "all" }.ToJsonString(), System.Text.Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(400, (int)clash.StatusCode);
+        }
+        var lines = File.ReadAllLines(Path.Combine(keep.Path, name));
+        File.WriteAllLines(Path.Combine(keep.Path, "short.jsonl"), lines[..^1]);
+        Assert.Equal(400, Assert.Throws<ApiException>(() => dynamic.ReplaySamples("short.jsonl")).Status);
+
+        // The route replays it: a bake of that prefix from the saved samples, nothing sampled anew.
+        using var post = await s.Http.PostAsync("/v1/models/on/dynamic-adapters/bake",
+            new StringContent(new JsonObject { ["samples_file"] = name, ["wait"] = true }.ToJsonString(), System.Text.Encoding.UTF8, "application/json"));
+        string body = await post.Content.ReadAsStringAsync();
+        Assert.True(post.IsSuccessStatusCode, body);
+        var job = JsonNode.Parse(body)!;
+        Assert.Equal("replay", job["trigger"]!.GetValue<string>());
+        Assert.Equal(prefix.Hash, job["prefixes"]![0]!.GetValue<string>());
+        Assert.DoesNotContain("opening turns", body);
+        Assert.Contains("training v0001", body);   // it trained on the saved samples
+        Assert.Contains(job["state"]!.GetValue<string>(), new[] { "activated", "ready", "rejected" });
     }
 
     [Fact]

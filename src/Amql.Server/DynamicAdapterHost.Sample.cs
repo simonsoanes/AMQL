@@ -106,6 +106,61 @@ public sealed partial class DynamicAdapterHost
     /// Face dataset or a local file or folder, streamed; <see cref="DynamicExampleTurns.None"/> uses none.</summary>
     public string ExamplesSource { get; internal set; } = DynamicExampleTurns.DefaultSource;
 
+    /// <summary>See <see cref="DynamicAdapterSettings.KeepSamples"/>; null keeps nothing.</summary>
+    public string? KeepSamplesDir { get; internal set; }
+
+    // A bake's samples saved for replay, when the server keeps them (development only). A failure to save is logged and
+    // does not stop the bake.
+    internal DynamicSampled Kept(DynamicSampled sampled, string bake, TextWriter o)
+    {
+        if (KeepSamplesDir is not { } dir || sampled.Candidates.Count == 0)
+        {
+            return sampled;
+        }
+        try
+        {
+            Directory.CreateDirectory(dir);
+            string name = $"{sampled.Prefix.Hash}-{bake}-{DateTime.UtcNow:yyyyMMddTHHmmss}.jsonl";
+            DynamicSampleFile.Write(Path.Combine(dir, name), sampled);
+            o.WriteLine($"  sample: kept as {name} in {dir} (--dynamic-keep-samples)");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            o.WriteLine($"  sample: not kept: {e.Message}");
+        }
+        return sampled;
+    }
+
+    /// <summary>A saved sample set to replay, by its file name in <see cref="KeepSamplesDir"/> (no folder: nothing else
+    /// on the machine can be read this way). Refused when the server keeps no samples.</summary>
+    internal DynamicSampled ReplaySamples(string name)
+    {
+        if (KeepSamplesDir is not { } dir)
+        {
+            throw new ApiException(409, "replaying a saved sample set needs a server started with --dynamic-keep-samples <dir> (development only)",
+                code: "dynamic_samples_not_kept", param: "samples_file");
+        }
+        if (name.Length == 0 || name != Path.GetFileName(name) || name.Contains("..", StringComparison.Ordinal) ||
+            name.Contains(':') || !name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ApiException(400, "'samples_file' is the name of a .jsonl file in the server's --dynamic-keep-samples folder, with no folder", param: "samples_file");
+        }
+        string path = Path.Combine(dir, name);
+        if (!File.Exists(path))
+        {
+            throw new ApiException(404, $"no saved sample set {name}", code: "dynamic_samples_not_found", param: "samples_file");
+        }
+        try
+        {
+            return DynamicSampleFile.Read(path);
+        }
+        catch (Exception e) when (e is FormatException or System.Text.Json.JsonException or InvalidOperationException or IOException or
+                                     ArgumentException or NullReferenceException or UnauthorizedAccessException)
+        {
+            throw new ApiException(400, $"{name}: {e.Message}", param: "samples_file");
+        }
+    }
+
     /// <summary>Records read from the example source to fill its pool (once per source and process).</summary>
     public int ExamplesScan { get; internal set; } = 20000;
 

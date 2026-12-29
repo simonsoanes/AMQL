@@ -86,6 +86,11 @@ public sealed record DynamicAdapterSettings
     /// uses none. Default Tulu 3's SFT mixture.</summary>
     public string Examples { get; init; } = Amql.Cli.DynamicExampleTurns.DefaultSource;
 
+    /// <summary>DEVELOPMENT ONLY (<c>--dynamic-keep-samples</c>): a folder each bake from samples saves its samples to,
+    /// and the only folder a bake may replay a saved set from (<c>"samples_file"</c>). Null, the default, keeps samples in
+    /// memory only and replays nothing. Never set on the inference cluster: the samples hold the model's replies.</summary>
+    public string? KeepSamples { get; init; }
+
     /// <summary>The time the in-memory limits go by (UTC); null: the system's. Tests set their own.</summary>
     public Func<DateTime>? Clock { get; init; }
 }
@@ -134,6 +139,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
         BakeShare = Math.Clamp(settings.BakeShare, 0.01, 1.0);
         AutoBake = settings.AutoBake;
         ExamplesSource = settings.Examples;
+        KeepSamplesDir = settings.KeepSamples;
         Store = new DynamicAdapterStore(root, new DynamicAdapterLimits
         {
             MaxCandidateBytes = Math.Max(1, settings.CandidateBytes),

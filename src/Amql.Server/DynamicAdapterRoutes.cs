@@ -67,8 +67,17 @@ internal static class DynamicAdapterRoutes
             var options = DynamicBakeOptions.From(body);
             bool wait = ManagementRoutes.Flag(body, "wait");
             bool peers = AdapterRoutes.Propagate(ctx, settings);
-            var prefixes = Scope(dynamic, body, options);
-            var job = dynamic.StartBake(options, prefixes, "request", peers);
+            // A saved sample set (development only, --dynamic-keep-samples): its prefix is the bake's, nothing else.
+            if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("samples_file", out _) &&
+                new[] { "prefix", "system", "messages", "tools" }.FirstOrDefault(k => body.TryGetProperty(k, out _)) is { } clash)
+            {
+                throw new ApiException(400, $"'samples_file' names its prefix itself: '{clash}' cannot come with it", param: clash);
+            }
+            var replay = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("samples_file", out var file)
+                ? dynamic.ReplaySamples(file.ValueKind == JsonValueKind.String ? file.GetString()! : throw new ApiException(400, "'samples_file' is a file name", param: "samples_file"))
+                : null;
+            var prefixes = replay is null ? Scope(dynamic, body, options) : [replay.Prefix.Hash];
+            var job = dynamic.StartBake(options, prefixes, replay is null ? "request" : "replay", peers && replay is null, replay: replay);
             if (!wait)
             {
                 return Results.Json(job.ToJson(), Json, statusCode: 202);

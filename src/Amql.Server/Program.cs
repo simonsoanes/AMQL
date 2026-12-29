@@ -552,6 +552,14 @@ for (int i = 0; i < args.Length; i++)
             }
             dynamicAdapters = dynamicAdapters with { Examples = examples.Trim() };
             break;
+        case "--dynamic-keep-samples":
+            if (Next() is not { Length: > 0 } keepSamples)
+            {
+                Console.Error.WriteLine("--dynamic-keep-samples needs a folder (development only: bakes from samples save their samples there)");
+                return 2;
+            }
+            dynamicAdapters = dynamicAdapters with { KeepSamples = Path.GetFullPath(keepSamples) };
+            break;
         case "--dynamic-candidate-minutes":
             if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double candidateMinutes) || candidateMinutes <= 0)
             {
@@ -771,6 +779,10 @@ for (int i = 0; i < args.Length; i++)
                                 (hf://datasets/owner/name) or a local file or folder (Parquet, JSONL, JSON, CSV),
                                 streamed; none for none (default hf://datasets/allenai/tulu-3-sft-mixture;
                                 "dynamic_examples" per model)
+                  --dynamic-keep-samples DIR  DEVELOPMENT ONLY: each bake from samples saves its samples to DIR (the
+                                clients' system prompt and tools as sent, and the model's replies), and a bake may
+                                replay one from there ("samples_file"); never on a server whose prompts and replies
+                                must stay off disk (default: kept in memory only)
                   --dynamic-candidate-minutes M  in memory, how long a candidate is kept (default 30)
                   --dynamic-prefix-minutes M  in memory, how long a prompt and its candidates are kept after its last
                                 request (default 10); each request keeps it longer

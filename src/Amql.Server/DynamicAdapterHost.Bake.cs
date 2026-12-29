@@ -47,7 +47,7 @@ public sealed partial class DynamicAdapterHost
     /// (<see cref="Sample"/>) and bakes those, not what the store holds.
     /// </summary>
     internal DynamicBakeJob StartBake(DynamicBakeOptions options, IReadOnlyList<string> prefixes, string trigger, bool peers = true,
-        DynamicSamplePlan? sample = null)
+        DynamicSamplePlan? sample = null, DynamicSampled? replay = null)
     {
         lock (_bakeLock)
         {
@@ -63,7 +63,8 @@ public sealed partial class DynamicAdapterHost
             var generator = _model.Generator!;
             var batch = generator.Batch!;
             var job = new DynamicBakeJob($"bake-{++_bakes:D4}", _model.Id, trigger, options, prefixes);
-            foreach (string p in prefixes)
+            // A replay of saved samples (development) leaves the prefix's own schedule alone.
+            foreach (string p in replay is null ? prefixes : [])
             {
                 _sinceAttempt[p] = 0;
             }
@@ -73,7 +74,7 @@ public sealed partial class DynamicAdapterHost
             var thread = new Thread(() =>
             {
                 job.Run((hash, o, progress, cancel) => DynamicBake.BakePrefix(settings, Store, hash, model, o, progress, cancel,
-                        sample is null ? null : Sample(sample, o, progress, cancel)),
+                        replay ?? (sample is null ? null : Kept(Sample(sample, o, progress, cancel), job.Id, o))),
                     Activated, Store.Root, _model.Path, peers ? Replicate : null);
                 Log($"dynamic bake {job.Id} ended: {job.State}");
                 if (sample is not null)

@@ -78,6 +78,27 @@ existing training produces: full training and the current LoRA trainer stay bit-
 - Check: today's trainer reproduces the trial's numbers on it (head valid 67%, same scenario 56%, tail 86%, give or
   take run-to-run noise, measured over 3 runs).
 
+Built (2026-12-29): the server's `--dynamic-keep-samples DIR` saves a sampled bake's set (`DynamicSampleFile`), and
+`"samples_file"` replays one from that folder only. Measured: see "Stage 0 results" below.
+
+### Stage 0 results (2026-12-29)
+
+The set is in `D:\Dev\amql-bench\dynamic-whole`, outside the repo: the workload, the hand-written held-out set, the
+scripts, and `479ab2051594f0a38631e97a-bake-0001-20261229T114430.jsonl`. That file holds 633 samples: 503 train, 130
+held out. This is a new sample draw, so it differs from the trial's numbers above. On Qwen3.5-4B NVFP4 (5090, cap
+10 GB), with today's trainer (top 4 layers, rank 16, 200 steps), the sampled bake and two replays of the file gave the
+same result to the last digit:
+
+| held out | n | valid | same scenario |
+|---|---|---|---|
+| head | 46 | 0% → 61% | 0% → 28% |
+| tail | 81 | 100% → 94% | 100% → 90% |
+| text (first 32 tokens) | 81 | 4% → 4% | |
+
+Rejected: head valid 61% and same scenario 28%, against 90%. Training took 582-601 s, with loss 0.762 → 0.275. On the
+same samples a bake is deterministic here, so a difference between trainers on this file is the trainers'. Between
+sample draws the head moves a lot: 67%/56% on the trial's draw against 61%/28% here. Compare trainers on this one file.
+
 ### 0b. Trainer and engine agree on the base model
 
 - Logits of `TrainableModel` with no LoRA against the serving engine's, on the 4B and on Qwen4: the same prompts,

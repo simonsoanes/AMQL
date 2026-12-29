@@ -167,6 +167,10 @@ internal static partial class Program
         {
             body["activate"] = true;
         }
+        if (OptionValue(args, "--samples-file") is { } samplesFile)
+        {
+            body["samples_file"] = samplesFile;   // a saved sample set on the server (development only)
+        }
         using var http = DynamicBakeClient.Http(server, OptionValue(args, "--api-key") ?? Environment.GetEnvironmentVariable("AMQL_API_KEY"));
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler stop = (_, e) =>

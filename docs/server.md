@@ -2566,8 +2566,8 @@ it runs. Nothing else of it, and nothing of any other client's request, is used.
 The version this bakes carries the **whole prompt**: the system prompt and every tool. A request on the prefix is
 then rendered with its leading system message left out and no tools, so its prompt is the conversation alone; the
 call grammar and the reply's reading still use the full tools. The bake works in three steps:
-- The user turns: 64 opening turns drawn from the model's example source, and requests the model writes for each of
-  the prefix's tools (12 each, the most called first) and 16 that need no tool. A prefix with more than 48 tools is
+- The user turns: 128 opening turns drawn from the model's example source, and requests the model writes for each of
+  the prefix's tools (24 each, the most called first) and 32 that need no tool. A prefix with more than 48 tools is
   not baked. A named source that cannot be read or gives no turn bakes nothing (tried again an hour later). The
   example source is `"dynamic_examples"` per model or `--dynamic-examples`: a Hugging Face dataset
   (`hf://datasets/owner/name`) or a local file or folder (Parquet, JSONL, JSON, CSV), streamed, never downloaded
@@ -2593,6 +2593,13 @@ deepest conversation that trained on enough examples and passed the gate on its 
 counted in assistant turns). A deeper request, or one shaped as no sample was, is served in full and counted as
 `whole_too_deep` in the status. A whole bake trains the top 4 layers at rank 16 for up to 200 steps. In
 auto mode the bake from held candidates below is off: it trains on clients' turns.
+
+For development only, `--dynamic-keep-samples DIR` saves each bake's samples to `DIR`. A bake can then replay one
+(`"samples_file": "<name>"` on `POST …/dynamic-adapters/bake`, or `amql-cli dynamic-adapters bake --server … --samples-file
+<name>`), so trainers can be compared on the same data. A replay names a file in that folder only, and is refused (409)
+when the server was started without the flag, or when the file's prefix hash does not match its system prompt and
+tools. A saved set holds the system prompt and tools exactly as clients sent them, and the model's replies, so the flag
+is never set on a server whose prompts and replies must stay off disk.
 
 On a real model the gate has not yet passed a whole version. On Qwen3.5-4B with a 1,949-token prompt and 8 tools,
 calls reached 67% valid and plain replies did not follow the full prompt's. See

@@ -3617,8 +3617,9 @@ internal static partial class Program
               amql-cli dynamic-adapters bake --server <url> --model <id> (--prefix <hash>|all | [--system <text>|--system-file <file>] --tools-file <tools.json>)
                               [--api-key <key>] [--min-seen 20] [--holdout 0.2] [--max-per-scenario 24] [--max-tokens 4096] [--layers a,b,c] [--rank 8]
                               [--alpha 16] [--lr 2e-3] [--steps 120] [--batch 0] [--eval-every 10] [--min-pass 0.9] [--min-tail 0.9] [--dry-run] [--force]
-                              [--stop-margin 0.03] [--no-early-stop] [--activate]
-                              (the same bake run by the server on the engine and weights it serves from, between requests; a version that passes is
+                              [--stop-margin 0.03] [--no-early-stop] [--activate] [--samples-file <name>]
+                              (--samples-file replays a sample set the server saved with --dynamic-keep-samples, development only;
+                              the same bake run by the server on the engine and weights it serves from, between requests; a version that passes is
                               kept ready, not served, unless --activate; one prefix, named or as a request sends its system prompt and tools;
                               followed until it ends, Ctrl+C cancels it; a finished version goes to the server's peers)
               amql-cli dynamic-adapters activate --server <url> --model <id> --prefix <hash> [--version vNNNN] [--api-key <key>]
