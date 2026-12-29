@@ -53,3 +53,7 @@ dist/
 
 # Local cluster settings (addresses, paths, key file)
 scripts/cluster-update.local.env
+
+# Local tool data and Studio pipeline runs (machine paths)
+.ariadne/
+pipelines/
