@@ -1,0 +1,5 @@
+{
+  "inputs": ["bit", "bit", "bit", "bit"],
+  "output": "bool",
+  "expression": "(a and b and not d) or (a and c and not d) or (b and c and not d)"
+}

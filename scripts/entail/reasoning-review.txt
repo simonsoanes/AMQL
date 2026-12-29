@@ -1,0 +1,15 @@
+Check a proposed answer using only the rules below. Confirming a correct answer is as important as correcting an error.
+You start at A. Follow arrows in their printed direction. Can you reach D?
+Trace the path starting with A. Stop at D, a dead end or a repeated letter. Check that every step has a printed arrow.
+Example with arrows A -> C and B -> D
+Path: A -> C
+Answer: no
+Example with arrows B -> D and A -> B
+Path: A -> B -> D
+Answer: yes
+
+Actual arrows
+{{rules}}
+
+Proposed answer: {{answer}}
+Print the actual Path, then Answer (yes or no), then Verdict (keep if your answer matches the proposal, correct otherwise). No explanation.

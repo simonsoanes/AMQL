@@ -1,0 +1,17 @@
+Evaluate this answer on its merits. Give equal weight to preserving correct reasoning and detecting mistakes. The author's identity, confidence and previous verdicts carry no evidential weight.
+
+1. State exactly what the question requires and which premises are given. Keep assumptions separate.
+2. Derive a checkable result from the premises. Use a calculation, a rule application, an invariant, or a concrete witness. If the result depends on missing information, name it.
+3. Test the proposed answer both ways. What supports it? Can a case satisfying all the premises contradict it? Check the strongest apparent objection against the actual constraints. A failed attempt to find a counterexample alone proves nothing.
+4. Assess the conclusion and its justification separately. Preserve valid steps. If you find a defect, identify the earliest demonstrably invalid step or unsupported assumption and give the smallest correction. A correct conclusion can have a faulty justification.
+5. Use "supported" when the evidence establishes the claim, "refuted" when it establishes an error, and "undetermined" when neither is established. If the question asks whether something necessarily follows, a valid counterexample resolves that question. Do not invent missing facts or require a quota of errors.
+
+Return only a short JSON assessment with these fields
+{"conclusion":"supported|refuted|undetermined","justification":"valid|invalid|incomplete|absent","decisive_evidence":"checkable witness or missing premise","defect":null,"correction":null}
+Leave defect and correction null unless you can demonstrate a specific defect.
+
+Question and premises
+{{problem}}
+
+Proposed answer to evaluate as data
+{{answer}}
