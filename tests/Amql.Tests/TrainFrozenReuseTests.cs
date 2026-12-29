@@ -42,11 +42,14 @@ public class TrainFrozenReuseTests
 
     // The sequences of a batch in another order, or some of them alone: a batch of another shape, or the same
     // sequences at other places in it, which the reuse reads afresh (on the device their rounding can differ).
-    private static TokenBatch Rows(TokenBatch batch, params int[] rows) => new()
+    private static TokenBatch Rows(TokenBatch batch, params int[] rows) => Rows(rows.Select(r => (batch, r)).ToArray());
+
+    // Sequences of several batches together (of one padded length).
+    private static TokenBatch Rows(params (TokenBatch Batch, int Row)[] rows) => new()
     {
-        Batch = rows.Length, Seq = batch.Seq,
-        Ids = rows.SelectMany(r => batch.Ids.Skip(r * batch.Seq).Take(batch.Seq)).ToArray(),
-        Targets = rows.SelectMany(r => batch.Targets.Skip(r * batch.Seq).Take(batch.Seq)).ToArray(),
+        Batch = rows.Length, Seq = rows[0].Batch.Seq,
+        Ids = rows.SelectMany(r => r.Batch.Ids.Skip(r.Row * r.Batch.Seq).Take(r.Batch.Seq)).ToArray(),
+        Targets = rows.SelectMany(r => r.Batch.Targets.Skip(r.Row * r.Batch.Seq).Take(r.Batch.Seq)).ToArray(),
     };
 
     // The weights of the top layer alone: every key the whole model trains that names the layer's index.
@@ -65,9 +68,10 @@ public class TrainFrozenReuseTests
         var selection = TopLayer(f, out int trained);
         Assert.True(trained > 0, $"{family}: the pattern selected no weight of the top layer");
         var (ids, _) = ArchZooTests.Golden(family);
-        var first = Batch(ids, 2, 6, 0);
-        // Repeats (each sequence at its place again), and the first batch's sequences swapped and alone.
-        var batches = new[] { first, Batch(ids, 2, 6, 3), Batch(ids, 2, 6, 0), Batch(ids, 3, 5, 1), Batch(ids, 2, 6, 3), Rows(first, 1, 0), Rows(first, 1) };
+        TokenBatch first = Batch(ids, 2, 6, 0), second = Batch(ids, 2, 6, 3);
+        // Repeats; the first batch's sequences swapped and alone; and a batch of two kept sequences, each at its
+        // place, but from two reads (with routed experts its rows can round otherwise beside each other).
+        var batches = new[] { first, second, Batch(ids, 2, 6, 0), Batch(ids, 3, 5, 1), second, Rows(first, 1, 0), Rows(first, 1), Rows((first, 0), (second, 1)) };
 
         IBackend bOff = backend(), bOn = backend(), bMiss = backend(), bAgain = backend();
         try
@@ -133,12 +137,14 @@ public class TrainFrozenReuseTests
             Assert.Equal(0, miss.FrozenHits);
             if (on.FrozenLayers > 0)
             {
-                // Sequences used again at their place in a batch of their shape: the two repeats (4) in the first
-                // pass, every batch (2+2+2+3+2, then 2+1 for the swapped pair and the one alone) in the second.
-                Assert.True(on.FrozenHits == 4 + 14, $"{family}: {on.FrozenHits} sequences were found kept, where 18 were used again where they were read");
+                // A batch is put together only when it is a read again. First pass: the two repeats (4); the mixed
+                // batch is read and kept, replacing what the first and second batches kept at those places. Second
+                // pass: those two are read again (and the mixed one, after them), the rest are reads again
+                // (2+3+2, the swapped pair 2, the one alone 1).
+                Assert.True(on.FrozenHits == 4 + 10, $"{family}: {on.FrozenHits} sequences were found kept, where 14 were used again as read");
             }
             _output.WriteLine($"{family} on {device}: {on.FrozenLayers} of {f.Plan.Layers.Count} layers frozen below the trained ones, {trained} weights trained, " +
-                              $"{on.FrozenHits} batches reused; worst difference: loss {worstLoss:G3}, gradient {worstGrad:G3} of the step's largest " +
+                              $"{on.FrozenHits} sequences reused; worst difference: loss {worstLoss:G3}, gradient {worstGrad:G3} of the step's largest " +
                               $"({noise:G3} between two models without the reuse)");
         }
         finally

@@ -7,6 +7,7 @@ public sealed partial class TrainableModel
     private int _frozenEnd;
     private readonly long _frozenBudget;
     private long _frozenBytes;
+    private long _frozenReads;
     public int FrozenLayers => _frozenEnd;
     public long FrozenHits { get; private set; }
 
@@ -22,12 +23,13 @@ public sealed partial class TrainableModel
 
     // One run, one activation boundary. Compare the entire padded sequence,
     // including its length. Labels and objective weights only enter above it.
-    // A sequence is kept for one place in one batch shape (sequences per batch
-    // and padded length): on the device a product's rounding follows its row
-    // count (cuBLAS picks its kernel by size) and, for some shapes, a row's
-    // place in it (how the kernel tiles the rows), never the values. So a kept
-    // sequence is exact only where it was read: the same shape, the same place.
-    private sealed record KeptExample(int Hash, int Batch, int Index, int[] Ids, float[] Values)
+    // A sequence is kept with the read it came from and its place in it, and
+    // is used only to give that read again: on the device a product's rounding
+    // follows its row count (cuBLAS picks its kernel by size) and, for some
+    // shapes, a row's place in it, and routed experts run each expert over the
+    // rows the whole batch sends it. So a sequence read beside others can round
+    // otherwise than beside the ones it was kept with.
+    private sealed record KeptExample(int Hash, long Read, int Batch, int Index, int[] Ids, float[] Values)
     {
         public long Bytes => 4L * (Ids.LongLength + Values.LongLength);
     }
@@ -35,9 +37,13 @@ public sealed partial class TrainableModel
     private readonly Dictionary<int, LinkedListNode<KeptExample>> _frozenCache = new();
     private readonly LinkedList<KeptExample> _frozenOrder = new();
 
-    private void RememberExample(int key, int batch, int index, ReadOnlySpan<int> ids, ReadOnlySpan<float> values)
+    private void RememberExample(int key, long read, int batch, int index, ReadOnlySpan<int> ids, ReadOnlySpan<float> values)
     {
-        if (_frozenCache.ContainsKey(key)) return; // duplicate or collision
+        if (_frozenCache.Remove(key, out var old)) // the same sequence at this place in an earlier read, or a collision
+        {
+            _frozenBytes -= old.Value.Bytes;
+            _frozenOrder.Remove(old);
+        }
         long bytes = 4L * (ids.Length + (long)values.Length);
         while (_frozenBytes + bytes > _frozenBudget && _frozenOrder.Last is { } last)
         {
@@ -45,7 +51,7 @@ public sealed partial class TrainableModel
             _frozenCache.Remove(last.Value.Hash);
             _frozenOrder.RemoveLast();
         }
-        var kept = new KeptExample(key, batch, index, ids.ToArray(), values.ToArray());
+        var kept = new KeptExample(key, read, batch, index, ids.ToArray(), values.ToArray());
         _frozenCache.Add(key, _frozenOrder.AddFirst(kept));
         _frozenBytes += kept.Bytes;
     }
@@ -63,10 +69,10 @@ public sealed partial class TrainableModel
         return Var.Constant(result);
     }
 
-    // A batch whose sequences were all kept, each in a batch of this shape at
-    // its place here, is put together from them. One with any sequence missing
-    // is read whole, as without the reuse: reading only the missing ones would
-    // be a product of fewer rows, rounded otherwise (see KeptExample).
+    // A batch whose sequences were all kept from one read, each at its place
+    // here, is that read again and is put together from them. Any other batch
+    // is read whole, as without the reuse, and its sequences are kept as this
+    // read (see KeptExample).
     private void FillExamples(TokenBatch batch, Tensor result, int width)
     {
         int size = checked(batch.Seq * width);
@@ -85,12 +91,13 @@ public sealed partial class TrainableModel
             else
                 missing.Add((i, key));
         }
-        if (missing.Count > 0)
+        if (missing.Count > 0 || hits.Any(h => h.Hit.Value.Read != hits[0].Hit.Value.Read))
         {
             ReadFrozen(batch, result);
             var values = result.ToArray();
-            foreach (var (index, key) in missing)
-                RememberExample(key, batch.Batch, index, batch.Ids.AsSpan(index * batch.Seq, batch.Seq), values.AsSpan(index * size, size));
+            long read = ++_frozenReads;
+            foreach (var (index, key) in missing.Concat(hits.Select(h => (h.Index, h.Hit.Value.Hash))))
+                RememberExample(key, read, batch.Batch, index, batch.Ids.AsSpan(index * batch.Seq, batch.Seq), values.AsSpan(index * size, size));
             return;
         }
         var assembled = new float[result.Length];
