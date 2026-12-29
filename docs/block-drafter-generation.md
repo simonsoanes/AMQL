@@ -500,9 +500,10 @@ POST   /amql/models/{id}/drafter/rollback
 - *The bench is not run on the served engine.* LoRAs the served model applies are not in the child.
 
 **Known, and stated in Studio.** The engine and the trainer agreed on 87.6% of drafts at
-the last check (10,003 of 11,424), below the 97% bar, and the cause is not found. So today
-every measure fails its agreement figure and promotion is refused. The gate is not loosened
-for it.
+the last check (10,003 of 11,424), below the 97% bar. So today every measure fails its
+agreement figure and promotion is refused. The gate is not loosened for it. The cause was
+found on 2026-12-29 (section 8, "The engine-against-trainer gap found"): the two sides read
+taps from differently chunked prefills. From the same taps they agree on 97.6%.
 
 **Tested on the CPU.**
 - `DrafterRunRoutesTests`:
@@ -712,9 +713,62 @@ beside them. They took 106 and 73 minutes.
 
 **Not measured.** Run-to-run noise (one seed each). The 1,536 anchors put a step of 0.02–0.03
 in kept drafts within noise. `BlockTapSource`, `BlockDrafterRun`, `drafter score` and
-`attach --block-plain` have no unit tests; only these runs exercise them. The cause of the
-12% engine-against-trainer difference. r1's state is kept in
+`attach --block-plain` have no unit tests; only these runs exercise them. (The cause of the
+12% engine-against-trainer difference was found later; see below.) r1's state is kept in
 `D:\Temp\drafter-gen\runs\r1\state` (2.3 GB).
+
+### The engine-against-trainer gap found (2026-12-29)
+
+The gap is in the taps, not in the drafter: the trainer computes the engine's drafter. The
+engine computes the same positions' taps differently in one prefill of the whole sequence
+(what training reads) and in a prefill to each anchor (what the engine's draft reads).
+`drafter train --score --score-taps [--score-exact]` makes the engine's draft once for each
+anchor and the trainer's from four tap sets: the stored ones (whole prefill, BF16); the
+same prefill in f32; the prefill to the anchor in f32; and that prefill rounded to BF16. Run
+r1 (step 17,140), 32 held-out replies, 1,536 anchors, 10,752 drafts:
+
+| KV, prompt passes | Stored | Whole, f32 | To each anchor, f32 | To each anchor, BF16 | Taps apart |
+|---|---|---|---|---|---|
+| NVFP4, BF16 GEMMs (as trained) | 87.6% | – | – | – | – |
+| f32, BF16 GEMMs | 92.0% | 92.0% | 97.6% | 97.6% | 16.7% |
+| f32, f32 (`ExactPrefill`) | 92.0% | 98.7% | 98.8% | 98.8% | 1.6% |
+| NVFP4, f32 (`ExactPrefill`) | 87.8% | 92.9% | 97.6% | 97.7% | 11.4% |
+
+"Taps apart" is the relative RMS between the prefill to each anchor and the whole prefill,
+over the positions each anchor's window reads. The first row is the 2026-12-28 score, which
+had 34 examples. The f32-KV, BF16-GEMM row also had the two long examples (1,585 anchors).
+An exact prefill of the 3,000-token one failed in the expert kernels (`-101`, the grouping
+kernel's shared memory), so the exact rows leave both long examples out.
+
+- **Tap precision is not a cause.** BF16 against f32 taps changes nothing: 92.0% and 92.0%;
+  97.6% and 97.7%.
+- **Chunking is.** Once the trainer reads the taps the engine's draft read, agreement is
+  97.6–98.8%. With f32 KV and f32 prompt passes, every row-1 difference left has a margin
+  under 0.035: true near-ties. With NVFP4 KV the largest is 0.10 (0.23 from BF16 taps).
+  By row, NVFP4 KV and taps to each anchor, f32:
+  98.8 98.3 97.9 97.8 97.3 96.9 96.6%.
+- **Two engine numerics depend on how a sequence is cut into chunks.** Neither is a fault
+  in the trainer.
+  - Prompt GEMMs round activations to BF16 from 9 rows a chunk (`GemmFrom`); shorter chunks
+    and decode steps stay f32. The prefill to an anchor ends in a short chunk, which the
+    whole prefill does not have. `ExactPrefill` removes this part: taps apart falls from
+    16.7% to 1.6%.
+  - With NVFP4 KV, where the chunks fall decides which earlier keys a position reads
+    rounded. This part stays with `ExactPrefill` (11.4%).
+- **What the gate should follow.** The agreement check asks whether the trainer computes the
+  engine's drafter, so both sides should read the same taps: the engine's own at each
+  anchor. Read that way, r1 is at 97.6% as trained (NVFP4 KV), just over the 97% bar,
+  which is not moved. `drafter measure` still gives the trainer the stored taps, so it
+  still reports about 88% until that changes. Whether to change it is the reviewer's call.
+- **What training should read.** In serving, the drafter's context for a reply comes from
+  decode steps and verify passes: 1–8 rows, f32 products, every earlier key rounded to
+  NVFP4. Training reads taps from one large prefill with BF16 products. The two differ by
+  11–23% relative RMS. That probably costs kept drafts, but it is not measured. Tapping
+  for training the way serving taps is a separate change, and needs the `-101` above fixed
+  first.
+
+Outputs: `D:\Temp\drafter-gen\runs\score-r1-f32kv.txt`, `score-r1-taps-f32kv.txt`,
+`score-r1-taps-exact-f32kv.txt` and `score-r1-taps-exact-nvfp4kv.txt`.
 
 ## 9. Open decisions for Simon
 
