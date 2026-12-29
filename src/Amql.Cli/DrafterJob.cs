@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Amql.Hf.Datasets;
 using Amql.Inference;
+using Amql.Safetensors;
 using Amql.Train;
 using Amql.Train.Block;
 using Amql.Vindex3;
@@ -71,6 +72,12 @@ public sealed class DrafterTrainerParts : IDisposable
 public sealed record DrafterAgreement(long Same, long All, int WholeBlocks, int Blocks, double EngineKept, double TrainerKept,
     IReadOnlyDictionary<string, (int Same, int All)> ByPlace, IReadOnlyList<(int Same, int All)> ByRow,
     IReadOnlyList<(float From, float To, int Same, int All)> RowOneByMargin, int Differences, double? MarginMedian, double? MarginMax);
+
+/// <summary>The engine against the trainer from four sets of taps (<see cref="DrafterJob.TapAgreement"/>), and how far the
+/// tap sets are apart over the windows read: the stored BF16 against the whole prefill's f32, and the prefill to each
+/// anchor against the whole prefill (relative RMS, and the largest difference).</summary>
+public sealed record DrafterTapAgreement(DrafterAgreement Stored, DrafterAgreement WholeF32, DrafterAgreement AnchorF32,
+    DrafterAgreement AnchorBf16, double StoredVsWhole, double AnchorVsWhole, double AnchorVsWholeMax);
 
 /// <summary>A greedy bench: tokens a second of plain decode and with the drafter, and replies that differ.</summary>
 public sealed record DrafterBench(int Replies, int Mismatches, double Plain, double Drafted, double TokensAStep);
@@ -323,14 +330,8 @@ public static class DrafterJob
         Action<Action>? turn = null, CancellationToken cancel = default)
     {
         turn ??= a => a();
-        int drafts = policy.Block - 1, window = policy.Window, capacity = GpuEngine.BlockRingCapacity(policy) - policy.Block;
-        string Place(int s0) => s0 < window ? "under the window" : s0 < capacity ? "past the window" : "past a ring move";
-        long same = 0, all = 0;
-        int whole = 0, blocks = 0;
-        long engineKept = 0, trainerKept = 0;
-        var byPlace = new SortedDictionary<string, (int Same, int All)>(StringComparer.Ordinal);
-        var byRow = new (int Same, int All)[drafts];
-        var firstMargins = new List<(float Margin, bool Same)>();
+        int drafts = policy.Block - 1;
+        var tally = new AgreementTally(policy);
         foreach (var ex in heldOut)
         {
             var (mine, margins) = trainer.CroppedDraftsWithMargins(ex);
@@ -352,39 +353,196 @@ public static class DrafterJob
                         engine.Release(seq);
                     }
                 });
-                int rowsSame = 0;
-                for (int j = 0; j < drafts; j++)
-                {
-                    bool eq = j < got.Length && got[j] == mine[a * drafts + j];
-                    rowsSame += eq ? 1 : 0;
-                    byRow[j] = (byRow[j].Same + (eq ? 1 : 0), byRow[j].All + 1);
-                    // Row 1 depends on nothing drafted before it: its margin says whether a difference is a near-tie.
-                    if (j == 0) firstMargins.Add((margins[a * drafts], eq));
-                }
-                same += rowsSame;
-                all += drafts;
-                whole += rowsSame == drafts ? 1 : 0;
-                blocks++;
-                var place = byPlace.GetValueOrDefault(Place(s0));
-                byPlace[Place(s0)] = (place.Same + rowsSame, place.All + drafts);
-                int k = 0;
-                while (k < drafts && k < got.Length && s0 + 1 + k < ex.Tokens.Length && got[k] == ex.Tokens[s0 + 1 + k]) k++;
-                engineKept += k;
-                k = 0;
-                while (k < drafts && s0 + 1 + k < ex.Tokens.Length && mine[a * drafts + k] == ex.Tokens[s0 + 1 + k]) k++;
-                trainerKept += k;
+                tally.Add(ex.Tokens, s0, got, mine.AsSpan(a * drafts, drafts), margins[a * drafts]);
             }
         }
-        float[] edges = [0.05f, 0.1f, 0.25f, 0.5f, 1f, 2f, float.PositiveInfinity];
-        var bins = edges.Select((e, i) =>
+        return tally.Result();
+    }
+
+    /// <summary>
+    /// The engine's drafts against the trainer's from four sets of taps, to find where the two sides part
+    /// (docs/block-drafter-generation.md 7.3): the held-out set's own (one prefill of the whole sequence, rounded to
+    /// BF16 as training stores them); the same prefill's taps kept in f32; the taps of the engine's own prefill to
+    /// each anchor (the one its draft reads), in f32; and those rounded to BF16. Each anchor's engine draft is made
+    /// once. Also the relative RMS between tap sets over the positions an anchor's window reads.
+    /// </summary>
+    public static DrafterTapAgreement TapAgreement(GpuEngine engine, BlockDrafterTrainer trainer, BlockDraftPolicy policy,
+        IReadOnlyList<BlockExample> heldOut, Action<string>? log = null, CancellationToken cancel = default)
+    {
+        int drafts = policy.Block - 1, window = policy.Window, block = policy.Block;
+        var stored = new AgreementTally(policy);
+        var wholeF32 = new AgreementTally(policy);
+        var anchorF32 = new AgreementTally(policy);
+        var anchorBf16 = new AgreementTally(policy);
+        var storedVsWhole = new RmsTally();
+        var anchorVsWhole = new RmsTally();
+        int done = 0;
+        foreach (var ex in heldOut)
         {
-            float lo = i == 0 ? 0 : edges[i - 1];
-            var bin = firstMargins.Where(m => m.Margin >= lo && m.Margin < e).ToList();
-            return (lo, e, bin.Count(m => m.Same), bin.Count);
-        }).ToList();
-        var diff = firstMargins.Where(m => !m.Same).Select(m => (double)m.Margin).Order().ToList();
-        return new DrafterAgreement(same, all, whole, blocks, (double)engineKept / Math.Max(1, blocks), (double)trainerKept / Math.Max(1, blocks),
-            byPlace, byRow, bins, diff.Count, diff.Count > 0 ? diff[diff.Count / 2] : null, diff.Count > 0 ? diff[^1] : null);
+            int n = ex.Tokens.Length, width = ex.Taps.Length / n;
+            // The whole sequence's taps in f32, from the same one prefill the held-out set's taps came from.
+            var whole = new float[(long)n * width];
+            int seen = 0;
+            engine.BlockTapProbe = (position, rows, values) =>
+            {
+                Array.Copy(values, 0, whole, (long)position * width, (long)rows * width);
+                seen += rows;
+            };
+            var wseq = engine.NewSequence();
+            try
+            {
+                engine.Prefill(wseq, ex.Tokens);
+            }
+            finally
+            {
+                engine.BlockTapProbe = null;
+                engine.Release(wseq);
+            }
+            if (seen != n)
+            {
+                throw new InvalidOperationException($"the prefill tapped {seen} of {n} rows");
+            }
+            var (mine, margins) = trainer.CroppedDraftsWithMargins(ex);
+            var wholeEx = new BlockExample { Tokens = ex.Tokens, Taps = whole, Anchors = ex.Anchors, Predicted = ex.Predicted };
+            var (mineW, marginsW) = trainer.CroppedDraftsWithMargins(wholeEx);
+            for (int a = 0; a < ex.Anchors.Length; a++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                int s0 = ex.Anchors[a], from = Math.Max(0, s0 - window), to = s0 + block;
+                // The engine's own prefill to the anchor, its taps kept over the window the draft reads.
+                var part = whole.AsSpan(from * width, (to - from) * width).ToArray();
+                int got0 = 0;
+                engine.BlockTapProbe = (position, rows, values) =>
+                {
+                    for (int r = 0; r < rows; r++)
+                    {
+                        int p = position + r;
+                        if (p >= from && p < s0)
+                        {
+                            Array.Copy(values, (long)r * width, part, (long)(p - from) * width, width);
+                            got0++;
+                        }
+                    }
+                };
+                int[] got;
+                var seq = engine.NewSequence();
+                try
+                {
+                    engine.Prefill(seq, ex.Tokens[..s0]);
+                    engine.BlockTapProbe = null;
+                    got = engine.Draft(seq, ex.Tokens[s0], drafts);
+                }
+                finally
+                {
+                    engine.BlockTapProbe = null;
+                    engine.Release(seq);
+                }
+                if (got0 != s0 - from)
+                {
+                    throw new InvalidOperationException($"the prefill to {s0} tapped {got0} of the {s0 - from} rows its window reads");
+                }
+                storedVsWhole.Add(ex.Taps.AsSpan(from * width, (s0 - from) * width), whole.AsSpan(from * width, (s0 - from) * width));
+                anchorVsWhole.Add(part.AsSpan(0, (s0 - from) * width), whole.AsSpan(from * width, (s0 - from) * width));
+                var one = new BlockExample
+                {
+                    Tokens = ex.Tokens[from..to], Taps = part, Anchors = [s0 - from], Predicted = ex.Predicted?[from..to],
+                };
+                var (mineA, marginsA) = trainer.DraftsWithMargins(one);
+                var rounded = new float[part.Length];
+                for (int i = 0; i < part.Length; i++)
+                {
+                    rounded[i] = BitPattern.DecodeBf16(BitPattern.EncodeBf16(part[i]));
+                }
+                var (mineB, marginsB) = trainer.DraftsWithMargins(new BlockExample
+                {
+                    Tokens = one.Tokens, Taps = rounded, Anchors = one.Anchors, Predicted = one.Predicted,
+                });
+                stored.Add(ex.Tokens, s0, got, mine.AsSpan(a * drafts, drafts), margins[a * drafts]);
+                wholeF32.Add(ex.Tokens, s0, got, mineW.AsSpan(a * drafts, drafts), marginsW[a * drafts]);
+                anchorF32.Add(ex.Tokens, s0, got, mineA, marginsA[0]);
+                anchorBf16.Add(ex.Tokens, s0, got, mineB, marginsB[0]);
+            }
+            log?.Invoke($"taps:       {++done} of {heldOut.Count} examples; the same so far: stored {stored.Share:P1}, whole f32 {wholeF32.Share:P1}, " +
+                $"to each anchor f32 {anchorF32.Share:P1}, BF16 {anchorBf16.Share:P1}; taps apart {anchorVsWhole.Relative:E2}");
+        }
+        return new DrafterTapAgreement(stored.Result(), wholeF32.Result(), anchorF32.Result(), anchorBf16.Result(),
+            storedVsWhole.Relative, anchorVsWhole.Relative, anchorVsWhole.MaxAbs);
+    }
+
+    private sealed class RmsTally
+    {
+        private double _diff, _ref, _max;
+
+        public void Add(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
+        {
+            for (int i = 0; i < a.Length; i++)
+            {
+                double d = a[i] - b[i];
+                _diff += d * d;
+                _ref += (double)b[i] * b[i];
+                _max = Math.Max(_max, Math.Abs(d));
+            }
+        }
+
+        public double Relative => _ref > 0 ? Math.Sqrt(_diff / _ref) : 0;
+        public double MaxAbs => _max;
+    }
+
+    /// <summary>Counts the engine's drafts against the trainer's, by the anchor's place, by row, and by the trainer's
+    /// row-1 margin.</summary>
+    private sealed class AgreementTally(BlockDraftPolicy policy)
+    {
+        private readonly int _drafts = policy.Block - 1, _window = policy.Window,
+            _capacity = GpuEngine.BlockRingCapacity(policy) - policy.Block;
+        private long _same, _all, _engineKept, _trainerKept;
+        private int _whole, _blocks;
+        private readonly SortedDictionary<string, (int Same, int All)> _byPlace = new(StringComparer.Ordinal);
+        private readonly (int Same, int All)[] _byRow = new (int Same, int All)[policy.Block - 1];
+        private readonly List<(float Margin, bool Same)> _firstMargins = new();
+
+        public double Share => (double)_same / Math.Max(1, _all);
+
+        private string Place(int s0) => s0 < _window ? "under the window" : s0 < _capacity ? "past the window" : "past a ring move";
+
+        public void Add(int[] tokens, int s0, int[] got, ReadOnlySpan<int> mine, float firstMargin)
+        {
+            int drafts = _drafts, rowsSame = 0;
+            for (int j = 0; j < drafts; j++)
+            {
+                bool eq = j < got.Length && got[j] == mine[j];
+                rowsSame += eq ? 1 : 0;
+                _byRow[j] = (_byRow[j].Same + (eq ? 1 : 0), _byRow[j].All + 1);
+                // Row 1 depends on nothing drafted before it: its margin says whether a difference is a near-tie.
+                if (j == 0) _firstMargins.Add((firstMargin, eq));
+            }
+            _same += rowsSame;
+            _all += drafts;
+            _whole += rowsSame == drafts ? 1 : 0;
+            _blocks++;
+            var place = _byPlace.GetValueOrDefault(Place(s0));
+            _byPlace[Place(s0)] = (place.Same + rowsSame, place.All + drafts);
+            int k = 0;
+            while (k < drafts && k < got.Length && s0 + 1 + k < tokens.Length && got[k] == tokens[s0 + 1 + k]) k++;
+            _engineKept += k;
+            k = 0;
+            while (k < drafts && s0 + 1 + k < tokens.Length && mine[k] == tokens[s0 + 1 + k]) k++;
+            _trainerKept += k;
+        }
+
+        public DrafterAgreement Result()
+        {
+            float[] edges = [0.05f, 0.1f, 0.25f, 0.5f, 1f, 2f, float.PositiveInfinity];
+            var bins = edges.Select((e, i) =>
+            {
+                float lo = i == 0 ? 0 : edges[i - 1];
+                var bin = _firstMargins.Where(m => m.Margin >= lo && m.Margin < e).ToList();
+                return (lo, e, bin.Count(m => m.Same), bin.Count);
+            }).ToList();
+            var diff = _firstMargins.Where(m => !m.Same).Select(m => (double)m.Margin).Order().ToList();
+            return new DrafterAgreement(_same, _all, _whole, _blocks, (double)_engineKept / Math.Max(1, _blocks),
+                (double)_trainerKept / Math.Max(1, _blocks), _byPlace, _byRow, bins, diff.Count,
+                diff.Count > 0 ? diff[diff.Count / 2] : null, diff.Count > 0 ? diff[^1] : null);
+        }
     }
 
     /// <summary>Greedy decode of <paramref name="steps"/> tokens for each prompt, plainly and with the engine's drafter

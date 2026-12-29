@@ -104,7 +104,7 @@ internal static partial class Program
     //   [--selector-weight 1] [--selector-warmup 0.0005] [--selector-ramp 0.0005] [--selector-stop-gradient] (a drafter with a path selector)
     //   [--eval-every 250000] [--save-every 1000] [--buffer-gb 4] [--train-memory-gb 8] [--headroom-gb 1.5] [--seed 1] [--resume] [--write]
     //   [--write-only] (with --resume: the state's weights into the container, nothing else)
-    //   [--score [--score-long 3000,7000]] (the held-out set through the engine and the trainer, compared: the container must hold the trainer's weights)
+    //   [--score [--score-long 3000,7000] [--score-taps [--score-exact]]] (the held-out set through the engine and the trainer, compared: the container must hold the trainer's weights)
     //   (the global --gpu-memory caps the process: the model, the trainer and the steps together)
     private static int DrafterTrain(string[] args)
     {
@@ -197,6 +197,24 @@ internal static partial class Program
                     }
                 }
                 Log($"long:       {heldOut.Count} examples with the long ones, {heldOut.Sum(e => e.Anchors.Length)} anchors");
+            }
+            if (HasOption(args, "--score-taps"))
+            {
+                // --score-exact: the engine's prompt passes in f32 (as its decode steps are) for the taps compared here.
+                engine.ExactPrefill = HasOption(args, "--score-exact");
+                var t = DrafterJob.TapAgreement(engine, trainer, policy, heldOut, Log);
+                Log($"taps apart: stored BF16 against the whole prefill's f32 {t.StoredVsWhole:E2}; the prefill to each anchor against " +
+                    $"the whole prefill {t.AnchorVsWhole:E2} (relative RMS), largest {t.AnchorVsWholeMax:G4}");
+                foreach (var (name, a) in new[] { ("stored taps (whole prefill, BF16)", t.Stored), ("whole prefill, f32", t.WholeF32),
+                             ("prefill to each anchor, f32", t.AnchorF32), ("prefill to each anchor, BF16", t.AnchorBf16) })
+                {
+                    Log($"--- trainer from {name}");
+                    foreach (var line in AgreementLines(a, policy))
+                    {
+                        Log(line);
+                    }
+                }
+                return 0;
             }
             foreach (var line in AgreementLines(DrafterJob.Agreement(engine, trainer, policy, heldOut), policy))
             {
