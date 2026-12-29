@@ -381,7 +381,7 @@ public static class DrafterJob
     /// <summary>The engine's draft at <paramref name="s0"/> (the sequence prefilled to it, then
     /// <see cref="GpuEngine.Draft"/>), its prefill's taps for positions <paramref name="from"/>..<paramref name="s0"/>
     /// written into <paramref name="part"/> from its row 0.</summary>
-    private static int[] EngineDraft(GpuEngine engine, int[] tokens, int s0, int drafts, int from, int width, float[] part)
+    internal static int[] EngineDraft(GpuEngine engine, int[] tokens, int s0, int drafts, int from, int width, float[] part)
     {
         int seen = 0;
         GpuSequence? seq = null;

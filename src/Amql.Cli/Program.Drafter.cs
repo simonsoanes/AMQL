@@ -188,6 +188,14 @@ internal static partial class Program
         if (HasOption(args, "--score"))
         {
             gpu.Trim();
+            if (HasOption(args, "--study") && HasOption(args, "--study-ridge"))
+            {
+                return DrafterRidge(args, gpu, parts, o, source, heldOut, heldPrompts, dir, outDir, Log);
+            }
+            if (HasOption(args, "--study"))
+            {
+                return DrafterStudy(dir, args, engine, parts, o, source, heldOut, heldPrompts, anchors, outDir, Log);
+            }
             // Anchors far into a sequence (the held-out replies are short): greedy replies to the held-out
             // conversations run together, cut to lengths past the window and past the ring's first move.
             if (OptionValue(args, "--score-long") is { } longs)
@@ -313,13 +321,17 @@ internal static partial class Program
         $"{kept.Count} anchors, {kept.Average():F2} drafts kept a block, rows 1-{drafts} kept " +
         $"[{string.Join(" ", Enumerable.Range(0, drafts).Select(j => $"{100.0 * kept.Count(k => k > j) / kept.Count:F1}"))}] %";
 
-    // drafter score <container> --held-out <prompts.txt> [--held 32] [--max-tokens 768] [--block 8]
+    // drafter score <container> --held-out <prompts.txt> [--held 32] [--max-tokens 768] [--block 8] [--save-held <file>] [--held-tokens <file>]
     //   The container's drafter, whatever its kind, on the held-out set drafter train scores: the same prompts give the
     //   same greedy replies and anchors, scored through the engine's own drafts.
     private static int DrafterScore(string[] args)
     {
         string dir = Arg(args, 0) ?? throw new CliException("drafter score requires a container directory");
-        string heldPath = OptionValue(args, "--held-out") ?? throw new CliException("drafter score requires --held-out <prompts.txt>");
+        string? heldPath = OptionValue(args, "--held-out");
+        if (heldPath is null && OptionValue(args, "--held-tokens") is null)
+        {
+            throw new CliException("drafter score requires --held-out <prompts.txt> (or --held-tokens <file>)");
+        }
         int maxTokens = IntOption(args, "--max-tokens", 768), heldCount = IntOption(args, "--held", 32), block = IntOption(args, "--block", 8);
         var tokenizer = Tokenizer(dir);
         var template = ChatTemplate.Load(dir) ?? throw new CliException("the container has no chat template");
@@ -329,17 +341,34 @@ internal static partial class Program
         using var store = container.CreateOperandStore();
         var (session, engine, _) = DistilEngine(store, container, args);
         using var _s = session;
-        if (!engine.DraftsInBlocks)
+        List<BlockExample> heldOut;
+        if (OptionValue(args, "--held-tokens") is { } saved)
         {
-            throw new CliException("the container has no block drafter");
+            // A held-out set saved by an earlier --save-held: the same anchors for any drafter (an MTP layer too).
+            heldOut = JsonSerializer.Deserialize<List<HeldTokens>>(File.ReadAllText(saved))!
+                .Select(e => new BlockExample { Tokens = e.Tokens, Taps = [], Anchors = e.Anchors }).ToList();
         }
-        var source = new BlockTapSource(engine, block, (_, _) => throw new InvalidOperationException("greedy replies need no model choices"));
-        var heldOut = DrafterJob.HeldOut(source, Lines(heldPath).Select(l => l.Replace("\\n", "\n")).Take(heldCount).ToList(), Prompt, stop, maxTokens);
+        else
+        {
+            if (!engine.DraftsInBlocks)
+            {
+                throw new CliException("the container has no block drafter (--held-tokens scores another drafter on a saved held-out set)");
+            }
+            var source = new BlockTapSource(engine, block, (_, _) => throw new InvalidOperationException("greedy replies need no model choices"));
+            heldOut = DrafterJob.HeldOut(source, Lines(heldPath ?? throw new CliException("drafter score requires --held-out <prompts.txt>")).Select(l => l.Replace("\\n", "\n")).Take(heldCount).ToList(), Prompt, stop, maxTokens);
+            if (OptionValue(args, "--save-held") is { } save)
+            {
+                File.WriteAllText(save, JsonSerializer.Serialize(heldOut.Select(e => new HeldTokens(e.Tokens, e.Anchors)).ToList()));
+            }
+        }
         Console.WriteLine($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
         var score = EngineHeldOut(engine, heldOut, block - 1);
         Console.WriteLine($"engine:     {score.Summary}");
         return 0;
     }
+
+    /// <summary>A held-out sequence's tokens and anchors, as --save-held writes them.</summary>
+    private sealed record HeldTokens(int[] Tokens, int[] Anchors);
 
     /// <summary>A record's turns: <c>messages</c> of role and content, or <c>conversations</c> of from and value
     /// (human, gpt). Null when it has neither, or its <c>source</c> holds one of <paramref name="skips"/>.</summary>
