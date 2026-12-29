@@ -355,7 +355,7 @@ public sealed partial class TrainableModel
         string scope = Parameters.Scope;
         Parameters.Scope = FinalUnit;
         Hc(_plan.FinalMixer);
-        for (int l = 0; l < _plan.Layers.Count; l++)
+        for (int l = _loadFrom; l < _plan.Layers.Count; l++)
         {
             var layer = _plan.Layers[l];
             Parameters.Scope = LayerUnit(l);

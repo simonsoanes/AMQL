@@ -51,13 +51,24 @@ public sealed partial class TrainableModel : IDisposable
     private readonly Dictionary<string, IndexTensor> _maps = new();
     private readonly Dictionary<(int, int), IndexTensor> _positions = new();
     private readonly int _maxSeq;
+
+    // The first layer loaded at the start (TrainableModel.Loop.cs): the embedding and the layers below it are not
+    // touched then, and are read only if something runs them.
+    private readonly int _loadFrom;
+
+    private bool _disposed;
     private readonly OperandStore _store;
 
     public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
         int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false, Nvfp4NativeSettings? nvfp4Native = null,
         bool streamed = false, Func<OperandRef, int, int, bool, WeightPatchEntry?, GpuEngine.FrozenBuffer?>? borrow = null,
-        long frozenCacheBytes = 0)
+        long frozenCacheBytes = 0, int loadFrom = 0)
     {
+        if (loadFrom < 0 || loadFrom > plan.Layers.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(loadFrom), $"loading from layer {loadFrom} of {plan.Layers.Count}");
+        }
+        _loadFrom = loadFrom;
         var refusals = Unsupported(plan, store, nvfp4Native is not null);
         if (refusals.Count > 0)
         {
@@ -150,9 +161,12 @@ public sealed partial class TrainableModel : IDisposable
         var e = p.Embedding!;
         // The unit each weight belongs to under streaming (TrainableModel.Stream.cs), by where it is first touched.
         Parameters.Scope = EmbedUnit;
-        Wd(e.Table, e.VocabSize, e.HiddenSize);
-        if (e.NormWeight is { } nw) W(nw, 1, e.HiddenSize);
-        for (int l = 0; l < p.Layers.Count; l++)
+        if (_loadFrom == 0)
+        {
+            Wd(e.Table, e.VocabSize, e.HiddenSize);
+            if (e.NormWeight is { } nw) W(nw, 1, e.HiddenSize);
+        }
+        for (int l = _loadFrom; l < p.Layers.Count; l++)
         {
             Parameters.Scope = LayerUnit(l);
             LoadLayer(p.Layers[l]);
@@ -813,6 +827,11 @@ public sealed partial class TrainableModel : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;   // a caller that frees the device early (train-loop --check) and its using block
+        }
+        _disposed = true;
         foreach (var r in _ropes.Values) r.Dispose();
         foreach (var m in _maps.Values) m.Dispose();
         foreach (var p in _positions.Values) p.Dispose();

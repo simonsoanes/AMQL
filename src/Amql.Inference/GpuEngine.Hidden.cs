@@ -205,6 +205,10 @@ public sealed partial class GpuEngine
     /// <summary>The layer whose entering residual <see cref="PrefillResidualSink"/> receives.</summary>
     public int PrefillResidualLayer { get; set; }
 
+    /// <summary>With <see cref="PrefillResidualSink"/>: a multi-stream residual is handed whole, rows ×
+    /// <see cref="ResidualWidth"/> (every stream, as the layers read it), instead of being refused. Off by default.</summary>
+    public bool PrefillResidualStreams { get; set; }
+
     /// <summary>In <see cref="Forward"/> after layer <paramref name="leaving"/> (−1: after the embedding).</summary>
     private void HandResidualRows(int leaving, GpuSequence[] seqs, int rows)
     {
@@ -212,12 +216,12 @@ public sealed partial class GpuEngine
         {
             return;
         }
-        if (_streams > 1)
+        if (_streams > 1 && !PrefillResidualStreams)
         {
             throw new UnsupportedOperatorException("reading a multi-stream residual part way up");
         }
         Check(Native.amqe_sync(_engine), "residual rows");
-        var host = new float[(long)rows * _hidden];
+        var host = new float[(long)rows * (_streams > 1 ? _resWidth : _hidden)];
         Download(host, _x);
         sink(seqs[0].Position, host);
     }

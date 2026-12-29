@@ -2283,3 +2283,280 @@ AMQT_EXPORT int amqt_state_code(i64 n, float* x, void* packed, int format, const
     } else return -1001;
     return Status();
 }
+
+// ── loop adapter training (src/Amql.Train/Loop/LoopLoss.cs and LoopOps.cs; host twins in CpuBackend.Loop.cs) ──
+
+// y = x ⊙ row, the [cols] row broadcast over every row of x (accumulate: y +=).
+__global__ void k_mul_row_bcast(i64 n, int cols, const float* x, const float* row, float* y, int accumulate) {
+    GRID_STRIDE(i, n) {
+        float v = __fmul_rn(x[i], row[i % cols]);       // rounded on their own (no fused add), as the host twin
+        y[i] = accumulate ? __fadd_rn(y[i], v) : v;
+    }
+}
+
+AMQT_EXPORT int amqt_mul_row_bcast(i64 rows, int cols, const float* x, const float* row, float* y, int accumulate) { AMQL_BIND_DEVICE();
+    i64 n = rows * cols;
+    if (n == 0) return 0;
+    k_mul_row_bcast<<<Blocks(n), 256, 0, TrainStream()>>>(n, cols, x, row, y, accumulate);
+    return Status();
+}
+
+// out[c] (+)= Σ_r dy[r, c]·x[r, c], summed in double: 32 columns a block, 8 rows of threads.
+__global__ void k_column_dot(i64 rows, int cols, const float* dy, const float* x, float* out, int accumulate) {
+    __shared__ double part[8][32];
+    int c = blockIdx.x * 32 + threadIdx.x;
+    double acc = 0;
+    if (c < cols) {
+        for (i64 r = threadIdx.y; r < rows; r += 8) acc += (double)dy[r * cols + c] * x[r * cols + c];
+    }
+    part[threadIdx.y][threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.y == 0 && c < cols) {
+        double s = 0;
+        for (int j = 0; j < 8; j++) s += part[j][threadIdx.x];
+        out[c] = accumulate ? out[c] + (float)s : (float)s;
+    }
+}
+
+AMQT_EXPORT int amqt_column_dot(i64 rows, int cols, const float* dy, const float* x, float* out, int accumulate) { AMQL_BIND_DEVICE();
+    if (cols == 0) return 0;
+    k_column_dot<<<(unsigned)((cols + 31) / 32), dim3(32, 8), 0, TrainStream()>>>(rows, cols, dy, x, out, accumulate);
+    return Status();
+}
+
+// A float's bits as an unsigned key in the float's order.
+__device__ __forceinline__ unsigned int loop_order_key(float f) {
+    unsigned int u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// The row's log-sum-exp in double (the host's LoopLoss.LogSoftmax: max, then Σ exp(z − max)).
+__device__ double loop_lse(const float* row, int vocab) {
+    float mx = -INFINITY;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) mx = fmaxf(mx, row[i]);
+    mx = block_max(mx);
+    double sum = 0;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) sum += exp((double)row[i] - mx);
+    sum = block_sum(sum);
+    return mx + log(sum);
+}
+
+// One block a row of logits [rows, vocab] (blockDim a multiple of 32): the row's top k by value, ties to the lower
+// index, in that order (ids written as floats: exact below 2^24), their log-probabilities, the summed probability of
+// the stop tokens and the loss on the target (0 without one). k ≤ kPow2 ≤ 1024, kPow2 a power of two.
+// The k-th largest key by a radix select over the keys' bytes, the keys above it gathered, the ties taken in index
+// order, then the k sorted (bitonic). The host twin is LoopTeacherRow.From.
+__global__ void k_loop_teachers(int vocab, int k, int kPow2, const float* logits, const int* targets, const int* stops, int nStops,
+    float* topIds, float* topLogp, float* stopProb, float* targetNll) {
+    extern __shared__ unsigned char loopShared[];
+    unsigned int* keys = (unsigned int*)loopShared;
+    int* ids = (int*)(keys + kPow2);
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int sPrefix;
+    __shared__ int sNeed, sCount;
+    __shared__ int warpCounts[32];
+    i64 r = blockIdx.x;
+    const float* row = logits + r * vocab;
+    int tid = threadIdx.x, T = blockDim.x;
+    double lse = loop_lse(row, vocab);
+
+    unsigned int prefix = 0, mask = 0;
+    if (tid == 0) sNeed = k;
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += T) hist[i] = 0u;
+        __syncthreads();
+        for (int i = tid; i < vocab; i += T) {
+            unsigned int key = loop_order_key(row[i]);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int need = sNeed, d = 255;
+            unsigned int above = 0;
+            for (; d > 0; d--) {
+                if (above + hist[d] >= (unsigned int)need) break;
+                above += hist[d];
+            }
+            sNeed = need - (int)above;
+            sPrefix = prefix | ((unsigned int)d << shift);
+        }
+        __syncthreads();
+        prefix = sPrefix;
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    unsigned int kth = prefix;
+    int ties = sNeed;
+    if (tid == 0) sCount = 0;
+    __syncthreads();
+    for (int i = tid; i < vocab; i += T) {
+        unsigned int key = loop_order_key(row[i]);
+        if (key > kth) {
+            int p = atomicAdd(&sCount, 1);
+            keys[p] = key;
+            ids[p] = i;
+        }
+    }
+    __syncthreads();
+    int greater = sCount;
+    int lane = tid & 31, warp = tid >> 5, warps = T >> 5;
+    for (int base = 0, taken = 0; base < vocab && taken < ties; base += T) {
+        int i = base + tid;
+        int flag = i < vocab && loop_order_key(row[i]) == kth ? 1 : 0;
+        unsigned int ballot = __ballot_sync(0xffffffffu, flag);
+        if (lane == 0) warpCounts[warp] = __popc(ballot);
+        __syncthreads();
+        int before = 0, total = 0;
+        for (int w = 0; w < warps; w++) {
+            if (w < warp) before += warpCounts[w];
+            total += warpCounts[w];
+        }
+        int pos = taken + before + __popc(ballot & ((1u << lane) - 1u));
+        if (flag && pos < ties) {
+            keys[greater + pos] = kth;
+            ids[greater + pos] = i;
+        }
+        taken += total;
+        __syncthreads();
+    }
+    for (int j = k + tid; j < kPow2; j += T) {
+        keys[j] = 0u;
+        ids[j] = 0x7fffffff;
+    }
+    __syncthreads();
+    // "Before": a larger key, or an equal key and a lower index.
+    for (int size = 2; size <= kPow2; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int t = tid; t < kPow2; t += T) {
+                int partner = t ^ stride;
+                if (partner > t) {
+                    unsigned int ka = keys[t], kb = keys[partner];
+                    int ia = ids[t], ib = ids[partner];
+                    bool aFirst = ka > kb || (ka == kb && ia < ib);
+                    bool swap = (t & size) == 0 ? !aFirst : aFirst;
+                    if (swap) {
+                        keys[t] = kb; keys[partner] = ka;
+                        ids[t] = ib; ids[partner] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int j = tid; j < k; j += T) {
+        int id = ids[j];
+        topIds[r * k + j] = (float)id;
+        topLogp[r * k + j] = (float)((double)row[id] - lse);
+    }
+    if (tid == 0) {
+        double sp = 0;
+        for (int s = 0; s < nStops; s++) sp += exp((double)row[stops[s]] - lse);
+        stopProb[r] = (float)sp;
+        int t = targets[r];
+        targetNll[r] = t >= 0 ? (float)(lse - (double)row[t]) : 0.f;
+    }
+}
+
+AMQT_EXPORT int amqt_loop_teachers(i64 rows, int vocab, int k, const float* logits, const int* targets, const int* stops, int nStops,
+    float* topIds, float* topLogp, float* stopProb, float* targetNll) { AMQL_BIND_DEVICE();
+    if (k < 1 || k > 1024 || k > vocab || vocab >= (1 << 24)) return -2001;
+    if (rows == 0) return 0;
+    int kPow2 = 1;
+    while (kPow2 < k) kPow2 <<= 1;
+    size_t shared = (size_t)kPow2 * 8;
+    k_loop_teachers<<<(unsigned)rows, 512, shared, TrainStream()>>>(vocab, k, kPow2, logits, targets, stops, nStops,
+        topIds, topLogp, stopProb, targetNll);
+    return Status();
+}
+
+// One block a row: the loop adapter's loss parts at the row (cross-entropy, top-k KL with the rest as one bucket,
+// stop hazard) into parts[r·3 ..], and with grad the row's logits overwritten by its share of ∂L/∂logits. scales[r·5]:
+// the CE, KL and hazard scales (the row's weight over its total, times λ), whether the row has a teacher, whether the
+// hazard applies. targets[r] < 0: no CE. The formulas and floors are LoopLoss.Row's (its host twin), in double.
+__global__ void k_loop_loss(int vocab, int k, float* logits, const int* targets, const int* top, const float* topLogp,
+    const float* stopProb, const int* stops, int nStops, const float* scales, float* parts, int grad) {
+    extern __shared__ double loopLossShared[];
+    double* pTop = loopLossShared;
+    double* pStop = loopLossShared + k;
+    i64 r = blockIdx.x;
+    float* row = logits + r * vocab;
+    int tid = threadIdx.x, T = blockDim.x;
+    const float* sc = scales + r * 5;
+    double ceS = sc[0], klS = sc[1], stopS = sc[2];
+    bool teacher = sc[3] != 0.f, stopOn = teacher && sc[4] != 0.f && nStops > 0;
+    int target = targets[r];
+    double lse = loop_lse(row, vocab);
+    double ceLoss = target >= 0 ? lse - (double)row[target] : 0.0;
+
+    double sumT = 0, sumS = 0, kl = 0;
+    if (teacher) {
+        for (int j = tid; j < k; j += T) {
+            int id = top[r * k + j];
+            double lt = topLogp[r * k + j], pt = exp(lt), lp = (double)row[id] - lse, p = exp(lp);
+            pTop[j] = p;
+            sumT += pt;
+            sumS += p;
+            kl += pt * (lt - lp);
+        }
+    }
+    sumT = block_sum(sumT);
+    sumS = block_sum(sumS);
+    kl = block_sum(kl);
+    double restT = fmax(0.0, 1.0 - sumT), restRaw = 1.0 - sumS, rest = fmax(restRaw, 1e-6);
+    bool bucket = teacher && restT > 1e-12;
+    if (bucket) kl += restT * (log(restT) - log(rest));
+
+    double raw = 0;
+    if (stopOn) {
+        for (int s = tid; s < nStops; s += T) {
+            double p = exp((double)row[stops[s]] - lse);
+            pStop[s] = p;
+            raw += p;
+        }
+    }
+    raw = block_sum(raw);
+    double q = 0, pc = 0, hazard = 0;
+    if (stopOn) {
+        q = fmin(fmax((double)stopProb[r], 1e-7), 1 - 1e-7);
+        pc = fmin(fmax(raw, 1e-7), 1 - 1e-7);
+        hazard = q * (log(q) - log(pc)) + (1 - q) * (log(1 - q) - log(1 - pc));
+    }
+    if (tid == 0) {
+        parts[r * 3] = (float)ceLoss;
+        parts[r * 3 + 1] = teacher ? (float)kl : 0.f;
+        parts[r * 3 + 2] = (float)hazard;
+    }
+    if (!grad) return;
+
+    bool klOn = teacher && klS != 0;
+    bool restLive = bucket && restRaw >= 1e-6;
+    double offK = sumT + (restLive ? restT * (1 - 1 / rest) : 0), onK = sumT + (restLive ? restT : 0);
+    bool stopG = stopOn && stopS != 0 && raw == pc;
+    double off = stopG ? (q - pc) / (1 - pc) : 0, on = stopG ? 1 - q / pc : 0;
+    double base = (target >= 0 ? ceS : 0) + (klOn ? klS * offK : 0) + (stopG ? stopS * off : 0);
+    __syncthreads();
+    for (int i = tid; i < vocab; i += T) row[i] = (float)(exp((double)row[i] - lse) * base);
+    __syncthreads();
+    if (klOn) {
+        for (int j = tid; j < k; j += T) {
+            row[top[r * k + j]] += (float)(klS * pTop[j] * (onK - offK) - klS * exp((double)topLogp[r * k + j]));
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        if (stopG) for (int s = 0; s < nStops; s++) row[stops[s]] += (float)(stopS * pStop[s] * (on - off));
+        if (target >= 0 && ceS != 0) row[target] -= (float)ceS;
+    }
+}
+
+AMQT_EXPORT int amqt_loop_loss(i64 rows, int vocab, int k, float* logits, const int* targets, const int* top, const float* topLogp,
+    const float* stopProb, const int* stops, int nStops, const float* scales, float* parts, int grad) { AMQL_BIND_DEVICE();
+    if (k < 0 || k > 1024 || nStops < 0 || nStops > 1024) return -2002;
+    if (rows == 0) return 0;
+    size_t shared = (size_t)(k + nStops) * 8;
+    if (shared == 0) shared = 8;
+    k_loop_loss<<<(unsigned)rows, 512, shared, TrainStream()>>>(vocab, k, logits, targets, top, topLogp, stopProb, stops, nStops,
+        scales, parts, grad);
+    return Status();
+}

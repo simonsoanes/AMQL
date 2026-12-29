@@ -251,7 +251,7 @@ internal static partial class Program
         CliProgress.Configure(args[0], progress, verbose);
         // A training run is not killed at its time limit: it pauses at a safe point and saves.
         s_maxMinutes = maxMinutes;
-        if (args[0] != "train")
+        if (args[0] is not ("train" or "train-loop"))
         {
             StartWatchdog(args[0], maxMinutes);
         }
@@ -319,6 +319,7 @@ internal static partial class Program
                 "distil" or "distill" => Distil(args[1..]),
                 "block-data" => BlockData(args[1..]),
                 "train-block" => TrainBlock(args[1..]),
+                "train-loop" => TrainLoop(args[1..]),
                 "drafter" => Drafter(args[1..]),
                 "bake-patch" => BakePatch(args[1..]),
                 "lora-train" => LoraTrain(args[1..]),
@@ -3378,6 +3379,11 @@ internal static partial class Program
                               [a loop adapter: a range of layers run N times, N chosen by each request ("loop": N); off otherwise]
               amql-cli loop-check <container-dir> [--loop-adapter <name>] [--passes 1,2,3] [--rows <rows.jsonl>] [--max-tokens N] [--prompt-tokens N] [--steps N]
                               [generate and bench take --loop N]
+              amql-cli train-loop <container-dir> --name <name> --data <path> [--holdout <path>] [--loop-start L] [--loop-end L] [--mixers L,L|none]
+                              [--entry-rank R] [--mixer-rank R] [--slots N] [--passes 2,3] [--steps N] [--lr X] [--seq N] [--accumulate N]
+                              [--kl X] [--stop X] [--top-k K] [--focal G] [--eval-every N] [--abort-step N] [--abort-gain X] [--out <dir>] [--run <dir>] [--resume]
+                              [--check] [--stream [--stream-vram GB] [--stream-ram GB] [--stream-disk DIR]] [--trainer-anchors]
+                              [trains a loop adapter over the frozen model; docs/loop-adapter-training.md has every option. Exit 3: the abort rule stopped it; 4: paused]
                               adds a drafter (Gemma 4's assistant), a checkpoint's vision tower, or Entail adapters
                               built for the model (a server runs them unless its config names others)
                               --mtp replaces the weights of the drafter the model ships with by a later revision's
