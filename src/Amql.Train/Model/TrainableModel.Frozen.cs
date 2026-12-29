@@ -22,7 +22,12 @@ public sealed partial class TrainableModel
 
     // One run, one activation boundary. Compare the entire padded sequence,
     // including its length. Labels and objective weights only enter above it.
-    private sealed record KeptExample(int Hash, int[] Ids, float[] Values)
+    // A sequence is kept for one place in one batch shape (sequences per batch
+    // and padded length): on the device a product's rounding follows its row
+    // count (cuBLAS picks its kernel by size) and, for some shapes, a row's
+    // place in it (how the kernel tiles the rows), never the values. So a kept
+    // sequence is exact only where it was read: the same shape, the same place.
+    private sealed record KeptExample(int Hash, int Batch, int Index, int[] Ids, float[] Values)
     {
         public long Bytes => 4L * (Ids.LongLength + Values.LongLength);
     }
@@ -30,7 +35,7 @@ public sealed partial class TrainableModel
     private readonly Dictionary<int, LinkedListNode<KeptExample>> _frozenCache = new();
     private readonly LinkedList<KeptExample> _frozenOrder = new();
 
-    private void RememberExample(int key, ReadOnlySpan<int> ids, ReadOnlySpan<float> values)
+    private void RememberExample(int key, int batch, int index, ReadOnlySpan<int> ids, ReadOnlySpan<float> values)
     {
         if (_frozenCache.ContainsKey(key)) return; // duplicate or collision
         long bytes = 4L * (ids.Length + (long)values.Length);
@@ -40,7 +45,7 @@ public sealed partial class TrainableModel
             _frozenCache.Remove(last.Value.Hash);
             _frozenOrder.RemoveLast();
         }
-        var kept = new KeptExample(key, ids.ToArray(), values.ToArray());
+        var kept = new KeptExample(key, batch, index, ids.ToArray(), values.ToArray());
         _frozenCache.Add(key, _frozenOrder.AddFirst(kept));
         _frozenBytes += kept.Bytes;
     }
@@ -58,51 +63,43 @@ public sealed partial class TrainableModel
         return Var.Constant(result);
     }
 
+    // A batch whose sequences were all kept, each in a batch of this shape at
+    // its place here, is put together from them. One with any sequence missing
+    // is read whole, as without the reuse: reading only the missing ones would
+    // be a product of fewer rows, rounded otherwise (see KeptExample).
     private void FillExamples(TokenBatch batch, Tensor result, int width)
     {
         int size = checked(batch.Seq * width);
         var missing = new List<(int Index, int Hash)>();
-        float[]? assembled = null;
+        var hits = new List<(int Index, LinkedListNode<KeptExample> Hit)>();
         for (int i = 0; i < batch.Batch; i++)
         {
             var ids = batch.Ids.AsSpan(i * batch.Seq, batch.Seq);
             var hash = new HashCode();
+            hash.Add(batch.Batch);
+            hash.Add(i);
             hash.AddBytes(System.Runtime.InteropServices.MemoryMarshal.AsBytes(ids));
             int key = hash.ToHashCode();
-            if (!_frozenCache.TryGetValue(key, out var hit) || !ids.SequenceEqual(hit.Value.Ids))
-            {
+            if (_frozenCache.TryGetValue(key, out var hit) && hit.Value.Batch == batch.Batch && hit.Value.Index == i && ids.SequenceEqual(hit.Value.Ids))
+                hits.Add((i, hit));
+            else
                 missing.Add((i, key));
-                continue;
-            }
-            _frozenOrder.Remove(hit);
-            _frozenOrder.AddFirst(hit);
-            assembled ??= new float[result.Length];
-            hit.Value.Values.CopyTo(assembled, i * size);
-            FrozenHits++;
         }
-        if (assembled is null)
+        if (missing.Count > 0)
         {
             ReadFrozen(batch, result);
             var values = result.ToArray();
             foreach (var (index, key) in missing)
-                RememberExample(key, batch.Ids.AsSpan(index * batch.Seq, batch.Seq), values.AsSpan(index * size, size));
+                RememberExample(key, batch.Batch, index, batch.Ids.AsSpan(index * batch.Seq, batch.Seq), values.AsSpan(index * size, size));
             return;
         }
-        if (missing.Count > 0)
+        var assembled = new float[result.Length];
+        foreach (var (index, hit) in hits)
         {
-            int[] ids = new int[missing.Count * batch.Seq];
-            for (int j = 0; j < missing.Count; j++)
-                Array.Copy(batch.Ids, missing[j].Index * batch.Seq, ids, j * batch.Seq, batch.Seq);
-            using var part = _b.Alloc(ids.Length, width);
-            ReadFrozen(new TokenBatch { Batch = missing.Count, Seq = batch.Seq, Ids = ids, Targets = Array.Empty<int>() }, part);
-            var values = part.ToArray();
-            for (int j = 0; j < missing.Count; j++)
-            {
-                var (index, key) = missing[j];
-                var value = values.AsSpan(j * size, size);
-                value.CopyTo(assembled.AsSpan(index * size));
-                RememberExample(key, ids.AsSpan(j * batch.Seq, batch.Seq), value);
-            }
+            _frozenOrder.Remove(hit);
+            _frozenOrder.AddFirst(hit);
+            hit.Value.Values.CopyTo(assembled, index * size);
+            FrozenHits++;
         }
         _b.Upload(result, assembled);
     }

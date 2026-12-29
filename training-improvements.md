@@ -46,6 +46,8 @@ Resume restores the overlay before the mutable tensors and optimiser moments. A 
 
 ## Work log
 
+- **#10 made exact (2026-12-29).** On the RTX 5090 a frozen layer's output for one sequence changed in its last bits with the batch's row count (cuBLAS picks its kernel by size; F32: a batch of 1 against 2 at seq 16, 2 against 3 at seq 8) and, for some shapes, with the sequence's place in the batch (BF16: place 2 of 4 at seq 30, up to 0.125 at its last tokens), never with the other sequences' values. #10 reused a sequence across both and read a mixed batch's misses as a smaller batch, so a hot run over 3 frozen layers trained a patch 1.1e-3 (of a largest change 0.595) away from the same run without the reuse. A sequence is now kept for its batch shape and place, and a batch with any miss is read whole: 20 example hits in that run and a patch equal value for value. A batch rearranged or reshaped does not reuse.
+
 - Four checkpoint writer tests passed in a separate CPU run. Stopped the independent whole Qwen4 35B comparison under concurrent GPU load after 19 of 80 expert stacks spilled to host memory. No conclusion from that run. Repeat on an idle 5090 for independent confirmation of the earlier full-model results below.
 
 - **Release validation on RTX 5090.** 136 focused tests passed, including frozen reuse, native and streamed resume, concurrent serving, retention and rollback, patch swapping, KV paging and prefix storage. The four-layer Qwen4 expert generation check passed against a fresh load with mapping disabled and enabled (12 mapped stacks per engine when enabled). Eight local split-read cases passed. Local split reads exercise sequence reconstruction without measuring inter-node behaviour.
