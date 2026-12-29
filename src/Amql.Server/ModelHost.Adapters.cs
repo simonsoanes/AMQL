@@ -23,6 +23,15 @@ public sealed record AdapterChange(string Kind, string Name, bool Replaced, Weig
 
 public sealed partial class ModelHost
 {
+    private RequestAdapterPool? _requestAdapters;
+
+    /// <summary>The adapters loaded because a request named them (RequestAdapters.cs).</summary>
+    internal RequestAdapterPool RequestAdapters => LazyInitializer.EnsureInitialized(ref _requestAdapters, () => new RequestAdapterPool(this));
+
+    /// <summary>The registry's entry for this model, which lists the adapters it has and does not run; set when the
+    /// entry takes this host.</summary>
+    internal ServedModel? Served { get; set; }
+
     // The LoRAs in the weights now, in the order they were added; changed only under _loraLock.
     private List<(LoraAdapter Adapter, double Weight)> _loras = new();
     private readonly object _loraLock = new();

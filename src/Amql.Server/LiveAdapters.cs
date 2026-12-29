@@ -37,6 +37,23 @@ internal sealed class SharedAdapter
     /// <summary>Taken while the set's lock is held, so a removal cannot free it meanwhile.</summary>
     public void Retain() => Interlocked.Increment(ref _refs);
 
+    /// <summary>Another reference, unless the last one has gone (the root is freed then): for a holder that may race the
+    /// last release.</summary>
+    public bool TryRetain()
+    {
+        int refs = Volatile.Read(ref _refs);
+        while (refs > 0)
+        {
+            int seen = Interlocked.CompareExchange(ref _refs, refs + 1, refs);
+            if (seen == refs)
+            {
+                return true;
+            }
+            refs = seen;
+        }
+        return false;
+    }
+
     /// <summary>Lets one reference go; the last frees the root.</summary>
     public void Release()
     {

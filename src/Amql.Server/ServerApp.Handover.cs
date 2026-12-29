@@ -33,7 +33,7 @@ public static partial class ServerApp
         ReplyPeers.Seat? seat, Action<JsonElement>? finished = null)
     {
         // A bake's own sample request stays here: its reply goes to that bake.
-        if (seat is null || models.ReplyPeers is not { } replies || !(model.Settings.Flag("share_replies") ?? true) || turn.Dynamic?.Sampling == true ||
+        if (seat is null || models.ReplyPeers is not { } replies || !(model.Settings.Flag("share_replies") ?? true) || turn.Dynamic?.Sampling == true || turn.Adapters is not null ||
             model.Generator?.Batch is not { } batch || turn.Params.Lora is not null || turn.Params.Passes > 1 || turn.Params.Memory is not null ||
             // The peer must choose the same model.
             !body.TryGetProperty("model", out var name) || name.ValueKind != JsonValueKind.String || name.GetString() != model.Id ||

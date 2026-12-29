@@ -268,6 +268,7 @@ public static partial class ServerApp
             // A spoken reply does not think first: its thinking would be heard as silence.
             var turn = Turn(host, doc.RootElement, settings, messages.ToList(), null, maxTokens, "none", null, null);
             using var dynamicUse = turn.Dynamic;
+            using var adapterUse = turn.Adapters;
             var (_, reply) = await Locked(host, cancel, () => Run(host, turn, e =>
             {
                 if (e is ReplyEvent.Content c)
@@ -297,6 +298,7 @@ public static partial class ServerApp
             int maxTokens = options.MaxTokens ?? MaxTokens(host, settings);
             var turn = Turn(host, doc.RootElement, settings, messages.ToList(), null, maxTokens, "none", null, null);
             using var dynamicUse = turn.Dynamic;
+            using var adapterUse = turn.Adapters;
             // The prompt's read keeps the model's state where the speech generator reads it.
             var read = speaker.Capture(turn.Prompt);
             turn = turn with { Params = turn.Params with { Residual = read } };

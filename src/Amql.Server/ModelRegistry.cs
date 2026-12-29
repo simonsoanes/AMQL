@@ -130,7 +130,20 @@ public sealed class ServedModel
     public string? Error { get; internal set; }
 
     /// <summary>Its engines while loaded (or unloading, for the requests still in flight).</summary>
-    public ModelHost? Host { get; internal set; }
+    public ModelHost? Host
+    {
+        get => _host;
+        internal set
+        {
+            _host = value;
+            if (value is not null)
+            {
+                value.Served = this;
+            }
+        }
+    }
+
+    private ModelHost? _host;
 
     /// <summary>Weights trained in the server and not saved, held while the model is not loaded (an unload, a
     /// reload to put them in): its next load builds its weights with them, over the same container. Under

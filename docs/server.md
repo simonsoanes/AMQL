@@ -2156,6 +2156,41 @@ away and on sends it again. A dynamic adapter's versions are switched with [thei
 curl -X PUT localhost:8000/v1/models/qwen/adapters/facts/enabled -d '{"enabled": false}'
 ```
 
+#### Adapters chosen per request
+
+A chat request (`/v1/chat/completions`, `/v1/responses`, the realtime routes) may name the adapters it runs in its
+`amql` object. A request that names none runs what every request runs: the model's switched-on adapters, the
+[Entail router's](entail-self-train.md#serving-the-router) choice and its prompt's [dynamic adapter](#dynamic-adapters).
+
+```json
+{"model": "qwen", "messages": [...], "amql": {"lora": "facts", "entail": ["calculator", "calendar"], "keep_defaults": true}}
+```
+
+| Field | What |
+|---|---|
+| `lora` | One LoRA the reply runs on the device beside the weights, for this request alone. |
+| `entail` | The Entail adapters the reply runs, in the model's order and then in the order named. `[]` runs none. The router is not asked. |
+| `keep_defaults` | With `entail`: `true` runs what the request would run anyway (all the switched-on ones, or the router's choice) and adds the named ones after them. `false` (the default) runs only those named. |
+
+A name may be one the model runs, or one it has and does not run (`inactive` in the [list](#switching-an-adapter-off-and-on)).
+An inactive one is loaded the first time a request names it and kept for the next requests that name it, at most 8
+LoRAs and 16 Entail adapters. It never runs for a request that does not name it. When one is kept no longer, because
+the cap is passed or a new upload of its name replaces it, it is freed once no reply runs it.
+
+A LoRA switched on is merged into the weights and runs for every request. Naming it is accepted and changes nothing.
+A sequence runs one LoRA beside the weights, so a request that names an inactive LoRA does not run its prompt's
+dynamic adapter, and its prompt is read in full. Such a LoRA must sit on the FFN down-projections, as the trainer's do
+(`LoraSites`). It needs the batch scheduler on the GPU, and a model run by visit (a loop adapter) or split over nodes
+is refused. A request that names adapters is served on the node it reached, never handed to a [free peer](#replies-on-a-free-server).
+
+A named LoRA does not run with a loop adapter's further passes (`"loop"` over 1 is 400), and a reply that runs one is not
+[contrasted](#contrastive-context-decoding). `"entail"` needs the batch scheduler too: a model served one request at a time runs every Entail
+adapter it was loaded with. To run the defaults, leave `entail` out: `[]` runs none.
+
+An unknown name is 400 `adapter_not_found`, with the names the model has; one that cannot run this way is 400
+`adapter_unavailable`, with why. The reply's `X-Amql-Adapters` header says what was named, as it ran, e.g.
+`lora=facts; entail=calculator,calendar +defaults`.
+
 #### Where added adapters are kept
 
 In the container, all under `adapters/`:

@@ -827,6 +827,7 @@ public sealed partial class ModelHost : IDisposable
         }
         Free(() => NGram?.Dispose());
         Free(() => _dynamic?.Dispose());
+        Free(() => _requestAdapters?.Clear());
         InSituTraining? stillTraining = null;
         Free(() => stillTraining = StopInSitu());
         Free(StopHotTraining);
@@ -1142,6 +1143,10 @@ public sealed record GenerationParams(
     /// <summary>The Entail adapters, by name, this reply runs (null: every one in the live set). The routing step
     /// (<see cref="EntailRouter"/>) sets it to the one program a request needs, or to none.</summary>
     public IReadOnlySet<string>? EntailOnly { get; init; }
+
+    /// <summary>Entail adapters outside the live set that this reply runs after those of the set: the ones a request
+    /// named (<see cref="RequestAdapters"/>), whose references the request holds until it ends.</summary>
+    internal SharedAdapter[]? EntailExtra { get; init; }
 }
 
 /// <summary>An image made ready, and what the tower made of it once it has been read.</summary>
@@ -2060,6 +2065,9 @@ internal sealed partial class GenerationRun
 
     /// <summary>The Entail adapters this reply runs, by name (null: all; see <see cref="GenerationParams.EntailOnly"/>).</summary>
     public IReadOnlySet<string>? EntailOnly => _p.EntailOnly;
+
+    /// <summary>The Entail adapters outside the live set it runs (see <see cref="GenerationParams.EntailExtra"/>).</summary>
+    internal SharedAdapter[]? EntailExtra => _p.EntailExtra;
 
     /// <summary>The conversation the request says it belongs to (hashed), if it does.</summary>
     public string? Session => _p.Session;
@@ -4268,6 +4276,22 @@ internal sealed partial class BatchScheduler : IDisposable
                 var keep = job.Held.Where(a => only.Contains(a.Name)).ToArray();
                 LiveAdapters.Release(job.Held.Where(a => !only.Contains(a.Name)).ToArray());
                 job.Held = keep;
+            }
+            if (job.Run.EntailExtra is { Length: > 0 } extra)
+            {
+                // Named by the request (RequestAdapters.cs): the reply holds them as it holds the set's, to its end. The
+                // request's own reference may have gone with a client that left, and the pool's with it: refused then.
+                var taken = new List<SharedAdapter>(extra.Length);
+                foreach (var a in extra)
+                {
+                    if (!a.TryRetain())
+                    {
+                        LiveAdapters.Release([.. taken]);
+                        throw new InvalidOperationException($"the Entail adapter '{a.Name}' the request named was unloaded before it ran");
+                    }
+                    taken.Add(a);
+                }
+                job.Held = [.. job.Held, .. taken];
             }
             job.Adapters = job.Held.Select(a => a.Root.Sibling()).ToArray();
             double[]? prior = null;

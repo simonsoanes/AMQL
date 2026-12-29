@@ -155,6 +155,12 @@ docs before clearing `obj/`).
   both cases (the peer takes the prompt, or it is read beside the reply).
 - [ ] **Log where each prompt is read** (node, split or not, handed over or not),
   so cluster timings can be read without guessing.
+- [ ] **More than one LoRA beside the weights for one request.** `"amql": {"lora": "<name>"}` picks one LoRA a
+  request runs on the device beside the weights. Each sequence runs one such LoRA (`GpuEngine.SetLora`), so a named
+  LoRA takes the place of the prompt's dynamic adapter for that request. Wanted: a list
+  (`"amql": {"loras": [...]}`, or the dynamic adapter plus a named one), each with its own scale. Kept sequences must
+  be keyed by the whole set of LoRAs, and the down-projection kernel must add each one's addend.
+  Done: replies with two LoRAs match the weights with both merged, and requests that run one LoRA are no slower.
 - [ ] **The Entail router's question cannot be cancelled** (`EntailRouter.Route` is
   called with no cancellation token). Bounded to 2,048 tokens since 589f44b9, so it
   is short; pass the request's token through `Turn`.

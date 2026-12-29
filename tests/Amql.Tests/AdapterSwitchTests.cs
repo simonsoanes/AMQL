@@ -22,7 +22,7 @@ namespace Amql.Tests;
 /// AdapterHotSwapTests' do. And a prompt traced on a server ("Tracing a prompt"), on the CPU.
 /// </summary>
 [Collection("AMQL_CLI")]
-public sealed class AdapterSwitchTests : IDisposable
+public sealed partial class AdapterSwitchTests : IDisposable
 {
     private readonly TempDir _dir = new();
 

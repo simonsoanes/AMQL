@@ -1018,6 +1018,11 @@ public static partial class ServerApp
         {
             ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
         }
+        using var adapterUse = turn.Adapters;   // the adapters it named (RequestAdapters.cs), held until it ends
+        if (turn.Adapters is { } heldAdapters)
+        {
+            ctx.Response.Headers["X-Amql-Adapters"] = heldAdapters.Header();
+        }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
         if (ahead)
         {
@@ -1263,6 +1268,11 @@ public static partial class ServerApp
         if (turn.Route is { } routed)
         {
             ctx.Response.Headers["X-Amql-Entail-Route"] = routed;
+        }
+        using var adapterUse = turn.Adapters;   // the adapters it named (RequestAdapters.cs), held until it ends
+        if (turn.Adapters is { } heldAdapters)
+        {
+            ctx.Response.Headers["X-Amql-Adapters"] = heldAdapters.Header();
         }
         using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
         if (ahead)
@@ -1675,7 +1685,7 @@ public static partial class ServerApp
     /// read the reply.</summary>
     private sealed record ChatTurn(int[] Prompt, GenerationParams Params, IReadOnlyList<JsonElement>? Tools, bool Parallel,
         LineDecoration? Decoration = null, IReadOnlySet<string>? Stale = null, StallVerdict? Stall = null, CheckRelation? Check = null,
-        DynamicTurn? Dynamic = null, string? Route = null);
+        DynamicTurn? Dynamic = null, string? Route = null, RequestAdapters? Adapters = null);
 
     /// <summary>The stall rule's streak (<c>--stall-rule K</c>): once K calls in a row have brought
     /// nothing new, the tools they used are withheld; at 2K, calls close. 0 (the default) is off.</summary>
@@ -1960,13 +1970,30 @@ public static partial class ServerApp
         // version it may run that version with the baked tools' schemas left out of its prompt. Everything but the
         // prompt's render keeps the full tools: the call grammar, the reply's reading and the agent rules.
         int passes = LoopRequest.Read(body, model);   // LoopRequest.cs: a loop adapter's, for this request
-        DynamicTurn? dynamic = null;
-        if (tools is { Count: > 0 } && format is null && forced is null && prefill is null && contrast is null &&
-            passes == 1 && AnswerVote.Read(body, settings.Vote) is null && !messages.Any(m => m.Parts?.Any(x => x.Text is null) == true) &&
-            model.DynamicAdapters(settings) is { } dynamicHost)
+        // Adapters the request names ("amql": {"lora", "entail", "keep_defaults"}; RequestAdapters.cs). A LoRA it runs beside
+        // the weights takes the place of the dynamic adapter: a sequence runs one.
+        var namedAdapters = RequestAdapterChoice.Read(body) is { } adapterChoice ? model.RequestAdapters.Plan(adapterChoice, model.Served) : null;
+        if (namedAdapters?.Lora is not null && passes > 1)
         {
-            dynamic = dynamicHost.Plan(messages, tools, thinking, variables, Sampling(body, maxTokens, settings, model.Defaults).Stop.Count, affinity, self,
-                body.TryGetProperty(DynamicAdapterHost.SampleField, out var sample) && sample.ValueKind == JsonValueKind.String ? sample.GetString() : null);
+            namedAdapters.Dispose();
+            throw new ApiException(400, "a LoRA beside the weights does not run with a loop adapter's further passes: name no LoRA, or ask for one pass",
+                code: "adapter_unavailable", param: "amql.lora");
+        }
+        DynamicTurn? dynamic = null;
+        try
+        {
+            if (namedAdapters?.Lora is null && tools is { Count: > 0 } && format is null && forced is null && prefill is null && contrast is null &&
+                passes == 1 && AnswerVote.Read(body, settings.Vote) is null && !messages.Any(m => m.Parts?.Any(x => x.Text is null) == true) &&
+                model.DynamicAdapters(settings) is { } dynamicHost)
+            {
+                dynamic = dynamicHost.Plan(messages, tools, thinking, variables, Sampling(body, maxTokens, settings, model.Defaults).Stop.Count, affinity, self,
+                    body.TryGetProperty(DynamicAdapterHost.SampleField, out var sample) && sample.ValueKind == JsonValueKind.String ? sample.GetString() : null);
+            }
+        }
+        catch
+        {
+            namedAdapters?.Dispose();
+            throw;
         }
         // A request planned to run a version counts as running it until it ends (ChatTurn.Dynamic is disposed then);
         // one that fails before it is sent releases it here.
@@ -2007,15 +2034,23 @@ public static partial class ServerApp
             // runs (none for clarify, all for normal). "entail_route": false in the body turns it off for the request.
             string? route = null;
             IReadOnlySet<string>? entailOnly = null;
-            if (lastUser >= 0 && !(body.TryGetProperty("entail_route", out var er) && er.ValueKind == JsonValueKind.False) &&
+            bool namesEntail = namedAdapters?.EntailLive is not null, keepDefaults = namedAdapters?.Choice.KeepDefaults == true;
+            if ((!namesEntail || keepDefaults) && lastUser >= 0 && !(body.TryGetProperty("entail_route", out var er) && er.ValueKind == JsonValueKind.False) &&
                 model.Router is { } router && model.AdapterNames.Count > 0)
             {
                 route = router.Route(generator, messages[lastUser].Content ?? "", CancellationToken.None) ?? "unknown";
                 entailOnly = router.AdaptersFor(route == "unknown" ? null : route, model.AdapterNames);
             }
+            if (namedAdapters?.EntailLive is { } namedLive)
+            {
+                // Only those named run; with keep_defaults, those the request runs anyway (all, or the router's) as well.
+                entailOnly = !keepDefaults ? namedLive
+                    : entailOnly is null ? null
+                    : new HashSet<string>(entailOnly.Concat(namedLive), StringComparer.Ordinal);
+            }
             var p = Sampling(body, maxTokens, settings, model.Defaults) with
             {
-                EntailOnly = entailOnly,
+                EntailOnly = entailOnly, EntailExtra = namedAdapters?.EntailExtra,
                 Forced = forced, Thinking = thinking, ThinkOpened = thinkOpened, Images = images, Audio = clips, Json = format?.Schema, Tools = tools,
                 Recent = string.Join("\n", since.Where(m => m.Role == "user").Select(m => m.Content)),
                 RecentResults = string.Join("\n", since.Where(m => m.Role == "tool").Select(m => m.Content)),
@@ -2027,17 +2062,18 @@ public static partial class ServerApp
                 Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
                     without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),
                 Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
-                Lora = dynamic?.Lora, Session = session, Passes = passes,
+                Lora = namedAdapters?.Lora ?? dynamic?.Lora, Session = session, Passes = passes,
             };
             if (ServerStats.Current is { } trace)
             {
                 trace.PreparationMs = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds, 3);
             }
-            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic, route);
+            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic, route, namedAdapters);
         }
         catch
         {
             dynamic?.Dispose();
+            namedAdapters?.Dispose();
             throw;
         }
     }
