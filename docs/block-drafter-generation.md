@@ -767,6 +767,27 @@ kernel's shared memory), so the exact rows leave both long examples out.
   for training the way serving taps is a separate change, and needs the `-101` above fixed
   first.
 
+**Decided and built (2026-12-29).**
+- **The gate compares from the engine's taps.** `DrafterJob.Agreement` gives the trainer the taps of
+  the engine's prefill to each anchor, the ones its draft read. It also reports how far the taps
+  of one prompt pass over the whole sequence (training's with `--taps whole`) are from them:
+  `taps_apart` in `measure.json` (with `taps_apart_from: "whole"`), and a `taps:` line in the CLI.
+  That figure is shown, not gated, whatever taps the run trained on. The 97% bar is unchanged.
+- **Where training's taps come from** is `--taps` (`BlockTapMode`):
+  - `whole`, as before;
+  - `exact`, one prefill with f32 products;
+  - `serving`: the prompt's taps from its prefill as served, a greedy reply's from its own
+    decode steps (`GpuEngine.BlockStepTapProbe`), and a text's reply from passes of a verify's
+    rows. This is free for greedy replies and slow for texts, which need many small passes. The
+    prompt pass is a plain prefill: on a node serving with 4-bit prompts (`prompt_precision`), or
+    with the chunk tuner, it is close to what serving does but not exactly it.
+- **The `-101` is fixed.** An f32 prompt chunk longer than one expert grouping now runs as pieces
+  of rows (`amql_moe.cu`).
+- **Not measured yet: whether serving taps train a better drafter.** The A/B is two 500K-token
+  runs from the MTP start with the same seed, greedy replies only, one on `whole` taps and one on
+  `serving`, each scored by the engine's drafts kept a block. It is scripted in
+  `D:\Temp\drafter-gen\ab\run-ab.sh` to run overnight.
+
 Outputs: `D:\Temp\drafter-gen\runs\score-r1-f32kv.txt`, `score-r1-taps-f32kv.txt`,
 `score-r1-taps-exact-f32kv.txt` and `score-r1-taps-exact-nvfp4kv.txt`.
 
