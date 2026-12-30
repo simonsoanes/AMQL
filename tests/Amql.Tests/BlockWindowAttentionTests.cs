@@ -184,6 +184,40 @@ public class BlockWindowAttentionTests
         }
     }
 
+    [Theory]
+    [InlineData(1, 5, 3, 4, 2, 8)]
+    [InlineData(2, 4, 4, 2, 2, 16)]
+    [InlineData(3, 9, 2, 3, 1, 40)]   // a head wider than a warp: two warps a channel row
+    public void The_Device_Kernel_Matches_The_Cpu_And_Repeats_Bit_For_Bit(int seed, int window, int block, int qHeads, int kvHeads, int d)
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;   // no device: nothing to compare
+        }
+        var c = Make(seed, n: 30, window: window, block: block, qHeads: qHeads, kvHeads: kvHeads, d: d, anchors: [1, 2, 5, 11, 12, 20, 30 - block]);
+        using var cpu = new CpuBackend(threads: 2);
+        var (wantO, wantG) = Run(cpu, c, fused: true);
+        (float[] O, float[][] Grads) first;
+        try
+        {
+            first = Run(gpu, c, fused: true);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return;   // a native library from before amql_block_attention.cu
+        }
+        var second = Run(gpu, c, fused: true);
+        Close(wantO, first.O, 1e-5, "o");
+        string[] names = ["q", "kc", "vc", "kb", "vb"];
+        for (int g = 0; g < names.Length; g++)
+        {
+            Close(wantG[g], first.Grads[g], 1e-4, names[g]);
+            Assert.Equal(first.Grads[g], second.Grads[g]);   // no atomics: the same order every run
+        }
+        Assert.Equal(first.O, second.O);
+    }
+
     [Fact]
     public void Refuses_A_Block_Longer_Than_The_Window_And_An_Anchor_Out_Of_Range()
     {
