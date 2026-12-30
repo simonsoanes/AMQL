@@ -183,11 +183,14 @@ internal static partial class Program
                 rows.Add((problem.Family, a));
                 detail = new JsonObject
                 {
-                    ["id"] = n, ["category"] = problem.Family, ["prompt"] = problem.Prompt, ["answer"] = expected,
+                    ["id"] = n, ["case"] = problem.Id, ["category"] = problem.Family, ["prompt"] = problem.Prompt, ["answer"] = expected,
                     ["outcome"] = a.Outcome.ToString().ToLowerInvariant(), ["given"] = a.Answer,
                     ["tokens"] = a.Tokens, ["thinking_tokens"] = a.ThinkingTokens,
                     ["loop_at"] = a.LoopAt, ["found_at"] = a.FoundAt,
-                    ["reply"] = text,
+                    ["hit_budget"] = hitBudget,
+                    // The exact text that was prefilled and the exact text that came back, so a
+                    // sampled reply can be trained on as it was seen (rejection sampling).
+                    ["rendered"] = rendered, ["thinking"] = thinking, ["reply"] = text,
                 };
                 Console.Error.WriteLine($"[{n + 1}/{cases.Count}] {problem.Family,-15} {a.Outcome,-10} " +
                     $"{a.Tokens,5} tokens  expected {expected}, gave {a.Answer ?? "-"}");
