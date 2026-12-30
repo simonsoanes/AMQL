@@ -41,7 +41,8 @@ public sealed class BlockRunOptions
     /// cosine and the clip count optimiser steps, not pieces.</summary>
     public int Accumulate { get; init; } = 1;
 
-    /// <summary>When above 0, a step is this many whole sequences with every anchor each has, in place of
+    /// <summary>When above 0, a step is this many whole sequences with every anchor each has (every anchor the anchor
+    /// share kept when the sequence was made: this does not by itself mean a share of 1), in place of
     /// <see cref="Anchors"/> × <see cref="Accumulate"/> drawn across sequences: each sequence's context is made once
     /// and its anchors run against it <see cref="Anchors"/> at a time (<see cref="BlockDrafterTrainer.RunSequence"/>).
     /// <see cref="PerSequence"/> and <see cref="Accumulate"/> do not apply.</summary>

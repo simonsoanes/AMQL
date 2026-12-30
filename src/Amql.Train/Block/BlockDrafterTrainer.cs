@@ -346,7 +346,10 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// anchors at a time against one context: the sequence's taps go through <c>fc</c> and each layer's keys and values
     /// once, every chunk's blocks attend to them, and their gradients are gathered and run back through the context
     /// once. Each chunk's loss is its own mean, counted by its share of the anchors (as a step counts its examples);
-    /// the result is that mean. <see cref="LastRowLosses"/> and the like are the last chunk's.
+    /// the result is that mean. <see cref="LastRowLosses"/> and the like are the last chunk's. It equals the chunks run
+    /// apart (each by <see cref="Run(BlockExample, bool, float)"/> with the same shares); it equals one Run over every
+    /// anchor only when each anchor's row weights add up alike, which masked rows (the agreement mask, or a weighting by
+    /// the weight left) need not, since each chunk is normalised over its own rows.
     /// </summary>
     public double RunSequence(BlockExample ex, int chunk, float scale = 1f)
     {
