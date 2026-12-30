@@ -699,6 +699,40 @@ public class BlockDrafterTrainerTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_Fused_Attention_Gives_The_Same_Loss_Drafts_And_Gradients(bool selector)
+    {
+        var s = selector ? WithSelector(Make(gated: true, seed: 8), 9) : Make(gated: true, seed: 8);
+        using var b = new CpuBackend(threads: 2);
+        BlockDrafterTrainer Make_(bool fused) => new(b, s.Policy, Hidden, Taps, s.W, s.Head, Vocab, 1.5, null,
+            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
+        { Decay = 3.0, SelectorWeight = selector ? 0.5 : 0, FusedAttention = fused };
+        using var batched = Make_(false);
+        using var fused = Make_(true);
+        foreach (var chunk in new[] { 0, 2 })
+        {
+            double lb = chunk == 0 ? batched.Run(s.Ex, backward: true) : batched.RunSequence(s.Ex, chunk);
+            double lf = chunk == 0 ? fused.Run(s.Ex, backward: true) : fused.RunSequence(s.Ex, chunk);
+            Assert.Equal(lb, lf, 5);
+            foreach (var (pb, pf) in batched.Parameters.Zip(fused.Parameters))
+            {
+                var gb = pb.Var.Grad!.ToArray();
+                var gf = pf.Var.Grad!.ToArray();
+                double scale = Math.Max(1e-6, gb.Max(x => Math.Abs((double)x)));
+                for (int i = 0; i < gb.Length; i++)
+                {
+                    Assert.True(Math.Abs(gb[i] - gf[i]) <= 1e-4 * scale, $"chunk {chunk}, {pb.Name}[{i}]: fused {gf[i]}, batched {gb[i]}");
+                }
+            }
+            batched.ZeroGrads();
+            fused.ZeroGrads();
+        }
+        Assert.Equal(batched.Drafts(s.Ex), fused.Drafts(s.Ex));
+        Assert.Equal(batched.Evaluate(s.Ex).Kept, fused.Evaluate(s.Ex).Kept);
+    }
+
     [Fact]
     public void An_Adamw_Run_Matches_A_Double_Reference_Over_Several_Steps()
     {

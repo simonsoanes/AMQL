@@ -395,3 +395,30 @@ public static partial class Ops
         return y;
     }
 }
+
+public static partial class Ops
+{
+    /// <summary>
+    /// A block drafter's attention over whole sequences (<see cref="BlockAttentionShape"/>): each anchor's block queries
+    /// against the context keys its window reaches and its block's own keys, read in place from <paramref name="kc"/>,
+    /// <paramref name="vc"/> (row = position) and <paramref name="kb"/>, <paramref name="vb"/>. It keeps each row and
+    /// head's log-sum-exp for the backward, not the probabilities.
+    /// </summary>
+    public static Var BlockAttention(Tape tape, Var q, Var kc, Var vc, Var kb, Var vb, IndexTensor anchors, BlockAttentionShape s)
+    {
+        var b = tape.Backend;
+        var o = tape.Output(b.Alloc(q.Rows, s.QDim), Any(q, kc, vc, kb, vb));
+        var lse = b.Alloc(q.Rows, s.QHeads);
+        b.BlockAttentionForward(s, q.Value, kc.Value, vc.Value, kb.Value, vb.Value, anchors, o.Value, lse);
+        tape.StoreActivation(o.Value);
+        if (!Keeps(tape, o))
+        {
+            lse.Dispose();
+            return o;
+        }
+        tape.Record(o, () => b.BlockAttentionBackward(s, q.Value, kc.Value, vc.Value, kb.Value, vb.Value, anchors, o.Value, lse, o.Grad!,
+            GradOrScratch(tape, q), GradOrScratch(tape, kc), GradOrScratch(tape, vc), GradOrScratch(tape, kb), GradOrScratch(tape, vb)),
+            new[] { lse });
+        return o;
+    }
+}

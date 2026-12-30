@@ -489,7 +489,7 @@ public sealed class BlockDrafterTrainer : IDisposable
             // Each anchor's attention: its block's queries against the keys and values of its last
             // window of context, then of its block, from a table of the context's rows then the block's.
             var byContext = Enumerable.Range(0, a).GroupBy(i => Math.Min(ex.Anchors[i], window)).OrderBy(g => g.Key).ToList();
-            var plans = byContext.Select(g =>
+            var plans = (FusedAttention ? [] : byContext).Select(g =>
             {
                 int c = g.Key, len = c + block;
                 var members = g.ToArray();
@@ -511,6 +511,7 @@ public sealed class BlockDrafterTrainer : IDisposable
             }).ToList();
             var ctxRows = context.Rows;
             var blockInTable = Idx(Enumerable.Range(n, rows).ToArray());
+            var anchorIdx = FusedAttention ? Idx(ex.Anchors) : null;
 
             Var Kv(Var keys) => Ops.KvRound(tape, keys, KvFormat, _p.KvHeads, _hd);
 
@@ -533,17 +534,27 @@ public sealed class BlockDrafterTrainer : IDisposable
                 q = Ops.Rope(tape, Rms(q, p + "self_attn.q_norm.weight", _hd), _rope, posB, _p.Heads);
                 var kb = Kv(Ops.Rope(tape, Rms(Ops.Linear(tape, hc, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, posB, _p.KvHeads));
                 var vb = Kv(Ops.Linear(tape, hc, W(p + "self_attn.v_proj.weight")));
-                var kTable = Ops.ScatterRows(tape, [(kc, ctxRows), (kb, blockInTable)], n + rows, _kvDim);
-                var vTable = Ops.ScatterRows(tape, [(vc, ctxRows), (vb, blockInTable)], n + rows, _kvDim);
-                var parts = new List<(Var, IndexTensor)>();
-                foreach (var plan in plans)
+                Var ctx;
+                if (FusedAttention)
                 {
-                    var shape = new AttentionShape(plan.Count, plan.Len, _p.Heads, _p.KvHeads, _hd,
-                        (float)(_p.ScoreScale ?? 1.0 / Math.Sqrt(_hd)), 0f, true, window) { Queries = block };
-                    var o = Ops.Attention(tape, Ops.Rows(tape, q, plan.Rows), Ops.Rows(tape, kTable, plan.K), Ops.Rows(tape, vTable, plan.K), shape);
-                    parts.Add((o, plan.Rows));
+                    // Read in place from the context's rows and the blocks' (IBackend.BlockAttention.cs).
+                    ctx = Ops.BlockAttention(tape, q, kc, vc, kb, vb, anchorIdx!,
+                        new BlockAttentionShape(_p.Heads, _p.KvHeads, _hd, (float)(_p.ScoreScale ?? 1.0 / Math.Sqrt(_hd)), window, block));
                 }
-                var ctx = Ops.ScatterRows(tape, parts, rows, _qDim);
+                else
+                {
+                    var kTable = Ops.ScatterRows(tape, [(kc, ctxRows), (kb, blockInTable)], n + rows, _kvDim);
+                    var vTable = Ops.ScatterRows(tape, [(vc, ctxRows), (vb, blockInTable)], n + rows, _kvDim);
+                    var parts = new List<(Var, IndexTensor)>();
+                    foreach (var plan in plans)
+                    {
+                        var shape = new AttentionShape(plan.Count, plan.Len, _p.Heads, _p.KvHeads, _hd,
+                            (float)(_p.ScoreScale ?? 1.0 / Math.Sqrt(_hd)), 0f, true, window) { Queries = block };
+                        var o = Ops.Attention(tape, Ops.Rows(tape, q, plan.Rows), Ops.Rows(tape, kTable, plan.K), Ops.Rows(tape, vTable, plan.K), shape);
+                        parts.Add((o, plan.Rows));
+                    }
+                    ctx = Ops.ScatterRows(tape, parts, rows, _qDim);
+                }
                 if (_p.OutputGate)
                 {
                     ctx = Ops.Mul(tape, ctx, Ops.Act(tape, ActKind.Sigmoid, Ops.GatherCols(tape, qf, _gateCols)));
@@ -1208,6 +1219,12 @@ public sealed class BlockDrafterTrainer : IDisposable
     public double RowanTrust { get; init; } = 0.01;
 
     private bool _rowanReady;
+
+    /// <summary>The block attention read in place from the context's and the blocks' rows (<see cref="Ops.BlockAttention"/>),
+    /// keeping a log-sum-exp a row and head, in place of gathering each anchor's window and keeping its probabilities.
+    /// The same values to float summation order. Off by default: the device kernel is not built yet, so it runs on the
+    /// CPU backend only.</summary>
+    public bool FusedAttention { get; init; }
 
     /// <summary>Tensors a Rowan run steps with AdamW although they are matrices: those with an all-zero row when the
     /// optimiser was prepared (or as the loaded state says). Empty under AdamW or before preparing.</summary>
