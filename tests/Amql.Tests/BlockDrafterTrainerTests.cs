@@ -1167,6 +1167,8 @@ public class BlockDrafterTrainerTests
         Assert.Equal(0, sn);
         Assert.Equal(dl + 0.25 * sl, light.Run(s.Ex, false), 9);   // Run still trains on the sum
         Assert.Equal(kl, kh);
+        Assert.StartsWith("the backend's", light.SelectorTopKPath());
+        using (var plain = Trainer(b, Make(gated: true, seed: 21))) Assert.Null(plain.SelectorTopKPath());
         Assert.Equal(sl, SelectorReference(s, 1.0, out _) - SelectorReference(s, 0, out _), 4);
         Assert.Equal(dl, SelectorReference(s, 0, out _), 4);
     }

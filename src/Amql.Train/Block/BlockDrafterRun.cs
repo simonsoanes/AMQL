@@ -90,7 +90,7 @@ public sealed record BlockEval(long Tokens, long Anchors, int Step, double Loss,
     public double MakingTokensPerSecond { get; init; }
 
     /// <summary>The selector's held-out loss, apart from <see cref="Loss"/> (the drafter's own) and before its weight;
-    /// 0 without a selector. Saves from before it was kept apart have Loss with the selector's term in it at the
+    /// 0 without a selector, and 0 while its weight is 0 (the warm-up), when it is not computed. Saves from before it was kept apart have Loss with the selector's term in it at the
     /// weight it then stood at.</summary>
     public double SelectorLoss { get; init; }
 }

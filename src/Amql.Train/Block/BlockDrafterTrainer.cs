@@ -787,6 +787,23 @@ public sealed class BlockDrafterTrainer : IDisposable
     // Off once the native library is found without the top-k kernel (an older build): the host's top-k then.
     private bool _deviceTopK = true;
 
+    /// <summary>Which top-k the selector uses, and why: tries the backend's kernel on a one-row block, so a caller can
+    /// say it in a run's first lines (the host's fall-back downloads every row's logits). Null without a selector.</summary>
+    public string? SelectorTopKPath()
+    {
+        if (_p.Rank <= 0)
+        {
+            return null;
+        }
+        int k = _p.TopK;
+        using var logits = _b.Zeros(1, k + 1);
+        var ids = new int[k];
+        var values = new float[k];
+        return _deviceTopK && DeviceTopCandidates(logits, k, ids, values, 0)
+            ? $"the backend's ({_b.Kind}): only the top {k} ids and values come back"
+            : $"the host's: the native library has no top-k kernel (amqt_loop_teachers, from ef93f9b8 on), so every row's {_vocab:N0} logits are downloaded";
+    }
+
     /// <summary>Each row's top k by the backend's top-k (<see cref="IBackend.LoopTeachers"/>, ties to the lower index):
     /// only [rows, k] ids and log-probabilities come back, not the rows' logits. False when the native library has no
     /// such kernel.</summary>
@@ -1005,6 +1022,10 @@ public sealed class BlockDrafterTrainer : IDisposable
             }
             // The few candidate gradients scattered into a zeroed device block (no dense host buffer, no upload of
             // it): the block seen as one column, each value added at its row's offset plus its token.
+            if ((long)cn * _vocab > int.MaxValue)
+            {
+                throw new InvalidOperationException($"the selector's scatter indexes {cn} rows x {_vocab} tokens, past an int: a smaller chunk is needed");
+            }
             using var gt = _b.Zeros(cn, _vocab);
             var at = new List<int>(mine.Count * k);
             var vals = new List<float>(mine.Count * k);

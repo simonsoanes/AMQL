@@ -72,6 +72,10 @@ internal static class ServedDrafterDevice
             c.Log($"resumed:    step {trainer.Steps}");
         }
         trainer.PrepareOptimizer();
+        if (o.SelectorWeight > 0 && trainer.SelectorTopKPath() is { } topK)
+        {
+            c.Log($"selector:   top-k on {topK}");
+        }
         if (trainer.RowanExempt.Count > 0)
         {
             c.Log($"optimiser:  Rowan, with AdamW for {string.Join(", ", trainer.RowanExempt)} (an all-zero row when the optimiser was prepared)");

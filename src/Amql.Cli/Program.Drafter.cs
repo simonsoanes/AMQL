@@ -172,6 +172,10 @@ internal static partial class Program
             Log($"resumed:    step {trainer.Steps}");
         }
         trainer.PrepareOptimizer();
+        if (o.SelectorWeight > 0 && trainer.SelectorTopKPath() is { } topK)
+        {
+            Log($"selector:   top-k on {topK}");
+        }
         if (trainer.RowanExempt.Count > 0)
         {
             Log($"optimiser:  Rowan, with AdamW for {string.Join(", ", trainer.RowanExempt)} (an all-zero row when the optimiser was prepared)");
