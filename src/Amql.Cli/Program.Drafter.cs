@@ -121,7 +121,7 @@ internal static partial class Program
 
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor, --anchors at a time)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor, --anchors at a time)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
     //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
     //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)
@@ -153,6 +153,16 @@ internal static partial class Program
         var gpu = CudaBackend.TryCreate(out string? why) ?? throw new CliException($"drafter train runs on the GPU ({why})");
         using var _g = gpu;
         gpu.CapBytes = ComputeBudget.GpuMemoryBytes is > 0 and var cap ? cap : null;
+        // --precision bf16: the trainer's products on the tensor cores in BF16 with f32 accumulation, its tape's
+        // activations held as BF16 (the full trainer's switch); the weights, gradients and optimiser stay f32.
+        // --tf32: the f32 products on the tensor cores as TF32.
+        gpu.Bf16 = (OptionValue(args, "--precision") ?? "f32") switch
+        {
+            "f32" => false,
+            "bf16" => true,
+            var other => throw new CliException($"--precision {other}: f32 or bf16"),
+        };
+        gpu.Tf32 = HasOption(args, "--tf32");
         using var parts = DrafterJob.OpenTrainer(dir, gpu, o);
         var trainer = parts.Trainer;
         var policy = parts.Policy;

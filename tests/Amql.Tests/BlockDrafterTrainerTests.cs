@@ -780,6 +780,54 @@ public class BlockDrafterTrainerTests
     }
 
     [Fact]
+    public void Bf16_Products_On_Cuda_Stay_Close_To_F32()
+    {
+        // The full trainer's BF16 switch under the drafter: products in BF16 with f32 accumulation, the tape's
+        // activations held as BF16. Not equal, but close: the loss to 2% and each tensor's gradient pointing the same
+        // way (cosine above 0.99), while differing at all (the switch is on).
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;   // no device or no kernels: the CPU tests stand alone
+        }
+        var s = Make(gated: true, seed: 5);
+        using var f32 = Trainer(gpu, s);
+        double a = f32.RunSequence(s.Ex, 2);
+        var want = f32.Parameters.ToDictionary(p => p.Name, p => p.Var.Grad!.ToArray());
+        gpu.Bf16 = true;
+        try
+        {
+            using var bf16 = Trainer(gpu, s);
+            double b = bf16.RunSequence(s.Ex, 2);
+            Assert.True(Math.Abs(a - b) < 0.02 * Math.Max(1, Math.Abs(a)), $"f32 {a}, bf16 {b}");
+            bool differs = a != b;
+            foreach (var p in bf16.Parameters)
+            {
+                var g = p.Var.Grad!.ToArray();
+                var w = want[p.Name];
+                double dot = 0, nw = 0, ng = 0;
+                for (int i = 0; i < g.Length; i++)
+                {
+                    dot += (double)g[i] * w[i];
+                    nw += (double)w[i] * w[i];
+                    ng += (double)g[i] * g[i];
+                    differs |= g[i] != w[i];
+                }
+                if (nw > 1e-20)
+                {
+                    double cos = dot / Math.Sqrt(nw * ng);
+                    Assert.True(cos > 0.99, $"{p.Name}: cosine {cos:F4}");
+                }
+            }
+            Assert.True(differs, "BF16 made exactly the f32 numbers: the switch did nothing");
+        }
+        finally
+        {
+            gpu.Bf16 = false;
+        }
+    }
+
+    [Fact]
     public void A_Plain_Start_Is_Plain_DFlash_At_Step_Zero()
     {
         // The convolutions as attach --block-plain makes them (base [stage][tap: own, previous][C]: each stage's own
