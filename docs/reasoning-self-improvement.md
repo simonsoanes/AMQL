@@ -1,13 +1,14 @@
 # Reasoning self-improvement: training Qwen4 on its own verified reasoning
 
-Status (2026-12-30): **measured; not deployed.** The suite is `entail bench --suite expert`
+Status (2026-12-30): **measured; nothing deployed.** The suite is `entail bench --suite expert`
 (`src/Amql.Inference/Reasoning/ExpertProblems.cs`, two levels, answers checked by independent
 solvers in `tests/Amql.Tests/ExpertProblemsTests.cs`), the pipeline is `entail rft`
 (`src/Amql.Cli/Program.EntailRft.cs`), and both take the template's reasoning effort. A LoRA on one
 layer's shared expert, trained on the model's own correct replies without reasoning, scores 89 and 83
 of 120 held-out cases under two training seeds against a baseline of 80 in that mode — and loses five
-cases of forty at each thinking effort. It helps only where it was trained and hurts where the model
-reasons, so it is not installed. Every number below comes from a saved report under `obj/intel/`.
+cases of forty at each thinking effort. The counterpart, trained on replies sampled *with* reasoning,
+loses four of forty on both held-out seeds in that mode. Nothing is installed. Every number below
+comes from a saved report under `obj/intel/`.
 
 ## The question
 
@@ -356,7 +357,40 @@ register steps, ten to twelve people, eight seats, ten towns, eleven or twelve t
 variables, twelve items, counts to 900), since at `high` the baseline already answers 34 of the
 level-1 weak cases.
 
-_(a LoRA trained on reasoning-mode replies: not yet measured)_
+### A LoRA trained on replies sampled with reasoning
+
+`entail rft --effort high --level 2 --weight "logic=12,counting=12" --rows logic,counting
+--layers 39 --rank 8 --alpha 16 --steps 80 --lr 5e-4 --seed 7`: 24 level-2 problems answered
+twice at `high` (18 solved at least once), 17 rows of 54,702 supervised tokens — the whole
+reasoning trace and the answer — and the same one-layer site. Loss on its rows 0.254 → 0.205
+over 80 steps; the one dev row flat. Held out at `high` on level 2, seeds 101 and 303:
+
+| Seed | Family | Base | Trained on reasoning replies |
+|---|---|---:|---:|
+| 101 | routes | 9/10 | 9/10 |
+| 101 | logic | 4/10 | 3/10 |
+| 101 | swaps | 8/10 | 8/10 |
+| 101 | counting | 7/10 | 4/10 |
+| 101 | overall | 28/40 | 24/40 (won 3, lost 7) |
+| 303 | routes | 10/10 | 9/10 |
+| 303 | logic | 4/10 | 3/10 |
+| 303 | swaps | 9/10 | 9/10 |
+| 303 | counting | 6/10 | 4/10 |
+| 303 | overall | 29/40 | 25/40 (won 3, lost 7) |
+
+**Also negative, and consistently: −4 of 40 on both seeds**, `counting` 13 → 8 of 20 and `logic`
+8 → 6. (Level 2 at `high` does have headroom: the baseline answers 28–29 of 40, with `logic` at
+40%.) Imitating seventeen of its own correct reasoning traces made the model worse at reasoning
+on those families, in the mode the traces came from. The likeliest reasons, none tested: the
+rows are sampled at temperature 0.8, so they are correct but meandering traces, and fitting
+them moves the model's reasoning toward that noise; seventeen traces are too few to average it
+out; and the shared expert of layer 39 may be a poor site for reasoning behaviour altogether,
+since every patch placed there has cost something.
+
+That is two negatives for rejection sampling at this site, one in each mode, and they close the
+question this document set out to answer for this recipe: a small LoRA on the shared experts,
+trained on a handful of the model's own verified replies, does not make Qwen4 better at relating
+things, with or without reasoning.
 
 ## What this says, and what to do next
 
@@ -381,6 +415,9 @@ _(a LoRA trained on reasoning-mode replies: not yet measured)_
   mode, which was not measured at all. The checker-selected best of several samples, measured
   here only as a ceiling (pass@2 88% on training problems against 80%/67% for single passes),
   is the other way to spend compute on these families, and needs no training.
+- **Update, later the same day:** the thinking-on counterpart was measured and is negative (see
+  above), so the first three suggestions above are moot for this site; the one that remains is
+  the checker-selected best of several samples, and it needs no training.
 - **Measuring is now cheap.** The batched bench made each held-out evaluation of 40 cases about
   two minutes; a full variant (sample, train, three seeds) is about twelve minutes.
 
