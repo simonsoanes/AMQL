@@ -15,8 +15,9 @@ internal static class TrainNativeBlockAttention
 
 /// <summary>
 /// The block attention (IBackend.BlockAttention.cs) on the device: amql_block_attention.cu. Each gradient element is
-/// written by one thread block in a fixed order, so a run repeats bit for bit. The anchors' range (1 … n − 1) is the
-/// caller's to keep: the kernel does not check positions it reads from the device.
+/// written by one thread block in a fixed order, so a run repeats bit for bit. The anchors' range (1 … n − 1) is
+/// checked on the host before each launch, from the range noted when they were uploaded: the kernel reads them from
+/// the device unchecked.
 /// </summary>
 public sealed partial class CudaBackend
 {
@@ -28,6 +29,11 @@ public sealed partial class CudaBackend
         {
             throw new ArgumentException($"block attention of {anchors.Length} anchors of {s.Block} ({s.QHeads}/{s.KvHeads} heads of {s.HeadDim}, " +
                 $"window {s.Window}): q {q.Rows}x{q.Cols}, context {kc.Rows}x{kc.Cols}, blocks {kb.Rows}x{kb.Cols}");
+        }
+        var range = anchors.Range ?? throw new ArgumentException("block attention: the anchors' range was not noted at upload");
+        if (range.Min < 1 || range.Max >= kc.Rows)
+        {
+            throw new ArgumentException($"block attention: anchors {range.Min} … {range.Max} outside 1 … {kc.Rows - 1}");
         }
     }
 

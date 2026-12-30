@@ -208,6 +208,14 @@ public class BlockWindowAttentionTests
             return;   // a native library from before amql_block_attention.cu
         }
         var second = Run(gpu, c, fused: true);
+        // An anchor past the context is refused on the host, before any launch.
+        // (The same number of anchors, so the shapes pass and only the range is wrong.)
+        var past = c.Anchors.ToArray();
+        past[^1] = c.N;
+        var zero = c.Anchors.ToArray();
+        zero[0] = 0;
+        Assert.Contains("outside", Assert.Throws<ArgumentException>(() => Run(gpu, c with { Anchors = past }, fused: true)).Message);
+        Assert.Contains("outside", Assert.Throws<ArgumentException>(() => Run(gpu, c with { Anchors = zero }, fused: true)).Message);
         Close(wantO, first.O, 1e-5, "o");
         string[] names = ["q", "kc", "vc", "kb", "vb"];
         for (int g = 0; g < names.Length; g++)

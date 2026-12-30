@@ -460,7 +460,13 @@ public sealed partial class CudaBackend : IBackend
         {
             Check(TrainNative.amqt_upload(p, src, (long)values.Length * 4), "upload");
         }
-        return new IndexTensor(this, values.Length, null, p);
+        int min = int.MaxValue, max = int.MinValue;
+        foreach (int v in values)
+        {
+            min = Math.Min(min, v);
+            max = Math.Max(max, v);
+        }
+        return new IndexTensor(this, values.Length, null, p) { Range = values.Length > 0 ? (min, max) : null };
     }
 
     public void Release(Tensor t)

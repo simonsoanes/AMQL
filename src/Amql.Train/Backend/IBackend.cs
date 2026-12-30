@@ -121,6 +121,11 @@ public sealed class IndexTensor : IDisposable
     public int Length { get; }
     internal int[]? Host { get; }
     internal IntPtr Device { get; }
+
+    /// <summary>The lowest and highest index, noted at upload where the values pass through the host (a device
+    /// backend keeps no host copy), so a kernel's caller can check a range without reading the device back.
+    /// Null where the backend did not note them.</summary>
+    internal (int Min, int Max)? Range { get; init; }
     private bool _disposed;
 
     public void Dispose()
