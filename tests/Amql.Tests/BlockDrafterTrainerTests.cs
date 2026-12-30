@@ -644,6 +644,99 @@ public class BlockDrafterTrainerTests
             ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
         { Decay = 3.0, Optimizer = BlockOptimizer.Rowan, RowanTrust = trust };
 
+    [Fact]
+    public void An_Adamw_Run_Matches_A_Double_Reference_Over_Several_Steps()
+    {
+        // Past step 1 the moments carry: m = β₁m + (1−β₁)g, v = β₂v + (1−β₂)g², W −= lr·(m/(1−β₁ᵗ))/(√(v/(1−β₂ᵗ)) + ε),
+        // with the learning rate changing each step (as warm-up and the cosine change it) and no decay.
+        var s = Make(gated: true, seed: 5);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = Trainer(b, s);
+        const float b1 = 0.9f, b2 = 0.95f, eps = 1e-8f;
+        var m = trainer.Parameters.ToDictionary(p => p.Name, p => new double[p.Var.Value.Length]);
+        var v = trainer.Parameters.ToDictionary(p => p.Name, p => new double[p.Var.Value.Length]);
+        float[] rates = [1e-2f, 6e-3f, 3e-3f, 1e-3f, 5e-4f];
+        for (int t = 1; t <= rates.Length; t++)
+        {
+            trainer.Run(s.Ex, backward: true);
+            var before = trainer.Parameters.ToDictionary(p => p.Name, p => (W: p.Var.Value.ToArray(), G: p.Var.Grad!.ToArray()));
+            float lr = rates[t - 1];
+            trainer.Update(lr, clip: 0, beta1: b1, beta2: b2, eps: eps);
+            double bias1 = 1 - Math.Pow(b1, t), bias2 = 1 - Math.Pow(b2, t);
+            foreach (var p in trainer.Parameters)
+            {
+                var (w, g) = before[p.Name];
+                var got = p.Var.Value.ToArray();
+                var pm = m[p.Name];
+                var pv = v[p.Name];
+                for (int i = 0; i < w.Length; i++)
+                {
+                    pm[i] = b1 * pm[i] + (1 - b1) * (double)g[i];
+                    pv[i] = b2 * pv[i] + (1 - b2) * (double)g[i] * g[i];
+                    double want = w[i] - lr * (pm[i] / bias1) / (Math.Sqrt(pv[i] / bias2) + eps);
+                    double step = Math.Max(1e-7, Math.Abs(w[i] - want));
+                    Assert.True(Math.Abs(got[i] - want) <= 2e-3 * step + 1e-7, $"step {t}, {p.Name}[{i}]: {got[i]}, reference {want}");
+                }
+            }
+        }
+        Assert.Equal(rates.Length, trainer.Steps);
+    }
+
+    [Fact]
+    public void A_Zero_Matrix_Row_Moves_Under_Rowan_Only_At_The_Floor_Rate_At_First()
+    {
+        // A fresh drafter has zero rows (the selector's successor codebook). Rowan caps a row's step at
+        // τ(‖w‖ + ω√n): for a zero row τω√n, against AdamW's first step of about lr√n (each element lr·g/|g|). So a zero
+        // row starts at τω/lr of AdamW's rate (1/6 at the recipe's lr 6e-4, τ 0.01, ω 0.01) and gains about τ of its own
+        // norm a step after that. Pinned here so the effect is known; it is why Rowan is not used on a fresh drafter
+        // until zero-initialised tensors are handled (AdamW for them, or a floor that matches AdamW's first step).
+        const int cols = 256;
+        const float lr = 6e-4f, trust = 0.01f, b1 = 0.9f, b2 = 0.95f, eps = 1e-8f;
+        using var b = new CpuBackend(threads: 1);
+        var r = new Random(4);
+        var grad = Enumerable.Range(0, 2 * cols).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
+        var start = new float[2 * cols];
+        for (int c = 0; c < cols; c++) start[cols + c] = (float)(0.02 * (r.NextDouble() * 2 - 1));   // row 1 initialised, row 0 zero
+        Tensor Host(float[] values)
+        {
+            var t = b.Alloc(2, cols);
+            b.Upload(t, values);
+            return t;
+        }
+        using var pr = Host(start);
+        using var pa = Host(start);
+        using var g = Host(grad);
+        using var mr = b.Zeros(2, cols);
+        using var ma = b.Zeros(2, cols);
+        using var va = b.Zeros(2, cols);
+        using var rowV = b.Zeros(1, 2);
+        using var rowW = b.Zeros(1, 2);
+        b.RowSquares(pr, rowW);
+        double RowNorm(Tensor t, int row) => Math.Sqrt(t.ToArray().Skip(row * cols).Take(cols).Sum(x => (double)x * x));
+        var rowanNorms = new List<double>();
+        var adamNorms = new List<double>();
+        for (int t = 1; t <= 200; t++)
+        {
+            float bias1 = (float)(1 - Math.Pow(b1, t)), bias2 = (float)(1 - Math.Pow(b2, t));
+            b.RowanStep(pr, g, mr, rowV, rowW, lr, b1, b2, bias1, bias2, eps, trust, Rowan.RmsFloor, 1f);
+            b.AdamW(pa, g, ma, va, lr, b1, b2, eps, 0f, bias1, bias2);
+            rowanNorms.Add(RowNorm(pr, 0));
+            adamNorms.Add(RowNorm(pa, 0));
+        }
+        double floorStep = trust * Rowan.RmsFloor * Math.Sqrt(cols);
+        Assert.Equal(floorStep, rowanNorms[0], 6);                      // the zero row's first step is the floor's
+        Assert.Equal(lr * Math.Sqrt(cols), adamNorms[0], 6);            // AdamW's is lr per element
+        Assert.Equal(trust * Rowan.RmsFloor / lr, rowanNorms[0] / adamNorms[0], 3);   // 1/6
+        Assert.True(rowanNorms[1] > rowanNorms[0]);                     // it moves, and grows
+        // With a constant gradient AdamW's row grows by lr√n a step; Rowan's by τ(‖w‖ + ω√n), about 1% compound from
+        // the floor, so its step reaches AdamW's only once ‖w‖ passes lr√n/τ − ω√n (0.8 here), after about
+        // ln(1 + 0.8/0.16)/τ ≈ 180 steps; by then its row has gone about half as far.
+        Assert.True(rowanNorms[49] < 0.3 * adamNorms[49], $"step 50: Rowan {rowanNorms[49]:G4}, AdamW {adamNorms[49]:G4}");
+        double rowanStep = rowanNorms[^1] - rowanNorms[^2], adamStep = adamNorms[^1] - adamNorms[^2];
+        Assert.True(Math.Abs(rowanStep - adamStep) < 0.1 * adamStep, $"step 200: Rowan's step {rowanStep:G4}, AdamW's {adamStep:G4}");
+        Assert.InRange(rowanNorms[^1] / adamNorms[^1], 0.4, 0.6);
+    }
+
     [Theory]
     [InlineData(0.0)]
     [InlineData(0.01)]

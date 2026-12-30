@@ -429,6 +429,24 @@ public class BlockDrafterRunTests
     }
 
     [Fact]
+    public void The_Learning_Rate_Warms_Up_Straight_Then_Follows_A_Cosine_To_A_Tenth()
+    {
+        var o = new BlockRunOptions { LearningRate = 6e-4, Warmup = 4 };
+        Assert.Equal(1.5e-4, o.RateAt(1, 0), 12);
+        Assert.Equal(4.5e-4, o.RateAt(3, 0.9), 12);         // warm-up counts steps, whatever the progress
+        Assert.Equal(6e-4, o.RateAt(4, 0), 12);
+        Assert.Equal(6e-4, o.RateAt(5, 0), 12);             // the cosine's top
+        Assert.Equal(6e-4 * (0.1 + 0.45), o.RateAt(50, 0.5), 12);
+        Assert.Equal(6e-4 * (0.1 + 0.45 * (1 + Math.Cos(Math.PI * 0.25))), o.RateAt(50, 0.25), 12);
+        Assert.Equal(6e-5, o.RateAt(50, 1), 12);            // the floor, a tenth
+        Assert.Equal(6e-5, o.RateAt(50, 1.4), 12);          // and held there past the schedule
+        var constant = new BlockRunOptions { LearningRate = 6e-4, Warmup = 4, ConstantRate = true };
+        Assert.Equal(3e-4, constant.RateAt(2, 0.7), 12);
+        Assert.Equal(6e-4, constant.RateAt(9, 0.7), 12);
+        Assert.Equal(6e-4, new BlockRunOptions { LearningRate = 6e-4, Warmup = 0 }.RateAt(1, 0), 12);
+    }
+
+    [Fact]
     public void A_Step_Is_Cut_Into_Pieces_Of_Its_Size_Keeping_Every_Anchor_In_Order()
     {
         BlockExample Ex(params int[] anchors) => new() { Tokens = new int[20], Taps = [], Anchors = anchors };

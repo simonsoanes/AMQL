@@ -25,6 +25,15 @@ public sealed class BlockRunOptions
     /// <summary>Hold the learning rate after warm-up instead of decaying it.</summary>
     public bool ConstantRate { get; init; }
 
+    /// <summary>The learning rate of optimiser step <paramref name="step"/> (from 1) at <paramref name="progress"/>, the
+    /// share of the schedule's tokens made: a straight warm-up to <see cref="LearningRate"/> over <see cref="Warmup"/>
+    /// steps, then a cosine from it down to a tenth of it at progress 1 (held there after), or held at it under
+    /// <see cref="ConstantRate"/>.</summary>
+    public double RateAt(int step, double progress) =>
+        step <= Warmup ? LearningRate * step / Math.Max(1, Warmup)
+        : ConstantRate ? LearningRate
+        : LearningRate * (0.1 + 0.9 * 0.5 * (1 + Math.Cos(Math.PI * Math.Clamp(progress, 0, 1))));
+
     /// <summary>Make sequences while fewer than this many steps' anchors are waiting.</summary>
     public int AheadSteps { get; init; } = 4;
 
@@ -402,9 +411,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             trainer.SelectorWeight = o.SelectorWeightAt(progress);
             double loss = 0;
             int step = Step + 1;
-            double rate = step <= o.Warmup ? o.LearningRate * step / Math.Max(1, o.Warmup)
-                : o.ConstantRate ? o.LearningRate
-                : o.LearningRate * (0.1 + 0.9 * 0.5 * (1 + Math.Cos(Math.PI * progress)));
+            double rate = o.RateAt(step, progress);
             _training.Start();
             // A device turn a piece (a server's requests go between them), the optimiser's step in the last piece's.
             for (int k = 0; k < pieces.Count; k++)
