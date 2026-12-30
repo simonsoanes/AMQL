@@ -26,6 +26,7 @@ internal static partial class Program
         string weights = OptionValue(args, "--weights") ?? "stored";
         string suite = OptionValue(args, "--suite") ?? "expert";
         int trainSeed = IntOption(args, "--train-seed", 202);
+        int level = IntOption(args, "--level", 1);
         string outDir = OptionValue(args, "--out") ?? "obj/intel/rft";
         string stage = OptionValue(args, "--stage") ?? "all";
         bool force = HasOption(args, "--force");
@@ -72,11 +73,15 @@ internal static partial class Program
         int samples = IntOption(args, "--samples", 2);
         string temperature = OptionValue(args, "--temperature") ?? "0.8";
         int maxTokens = IntOption(args, "--max-tokens", 3072);
-        bool think = HasOption(args, "--think");
+        // --effort is the template's reasoning effort; "off" is thinking off.
+        string? effort = OptionValue(args, "--effort");
+        bool think = HasOption(args, "--think") || (effort is not null && effort != "off");
         int perProblem = IntOption(args, "--per-problem", 1);
         // Every pass through the bench decodes several cases at once; base and LoRA runs take the
-        // same lanes, so the two are measured the same way.
-        string[] benchCommon = ["--batch", Math.Clamp(IntOption(args, "--batch", GpuEngine.MaxBatch), 1, GpuEngine.MaxBatch).ToString()];
+        // same lanes and the same effort, so the two are measured the same way.
+        string[] benchCommon = ["--batch", Math.Clamp(IntOption(args, "--batch", GpuEngine.MaxBatch), 1, GpuEngine.MaxBatch).ToString(),
+            .. (effort is null ? Array.Empty<string>() : ["--effort", effort]),
+            .. (level == 1 ? Array.Empty<string>() : ["--level", level.ToString()])];
 
         string loraDir = Path.Combine(outDir, "lora");
         string casesPath = Path.Combine(outDir, "train-cases.jsonl");
@@ -94,7 +99,7 @@ internal static partial class Program
                 foreach (string family in known.Keys)
                 {
                     int i = 0;
-                    foreach (var p in ProblemSuite.Generate(trainSeed, counts[family], [family], suite))
+                    foreach (var p in ProblemSuite.Generate(trainSeed, counts[family], [family], suite, level))
                     {
                         lines.Add(new JsonObject
                         {
@@ -224,7 +229,7 @@ internal static partial class Program
             foreach (int seed in seeds)
             {
                 string cases = Path.Combine(outDir, $"eval-cases-{seed}.jsonl");
-                File.WriteAllLines(cases, ProblemSuite.Generate(seed, evalPer, evalFamilies, suite).Select((p, i) => new JsonObject
+                File.WriteAllLines(cases, ProblemSuite.Generate(seed, evalPer, evalFamilies, suite, level).Select((p, i) => new JsonObject
                 {
                     ["id"] = $"{p.Family}-{i}", ["category"] = p.Family, ["prompt"] = p.Prompt + ProblemSuite.AnswerLine, ["answer"] = p.Answer.ToString(),
                 }.ToJsonString()));
@@ -251,7 +256,7 @@ internal static partial class Program
                 }
             }
             lines.Add("");
-            lines.Add($"Thinking {(think ? "on" : "off")}; sampling at {temperature} temperature, {samples} samples; rows from {string.Join(", ", rowsFamilies)}, " +
+            lines.Add($"Thinking {(think ? "on" : "off")}{(effort is null ? "" : $" (effort {effort})")}; sampling at {temperature} temperature, {samples} samples; rows from {string.Join(", ", rowsFamilies)}, " +
                 $"{perProblem} a problem; LoRA at layers {OptionValue(args, "--layers") ?? "36,37,38,39"}, rank {IntOption(args, "--rank", 16)}, " +
                 $"lr {OptionValue(args, "--lr") ?? "0.001"}, {IntOption(args, "--steps", 80)} steps; patch: {Path.GetFileName(patch)}; " +
                 $"bench passes {benchCommon[1]} at a time");

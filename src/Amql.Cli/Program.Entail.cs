@@ -411,7 +411,8 @@ internal static partial class Program
         }
     }
 
-    private static string EntailPrompt(string prompt, ChatTemplate? template, bool chat, bool think)
+    private static string EntailPrompt(string prompt, ChatTemplate? template, bool chat, bool think,
+        IReadOnlyDictionary<string, JsonElement>? variables = null)
     {
         if (!chat)
         {
@@ -421,7 +422,9 @@ internal static partial class Program
         {
             throw new CliException("this model has no chat template");
         }
-        return template.Apply(prompt, null, think);
+        return variables is null
+            ? template.Apply(prompt, null, think)
+            : template.Apply([new ChatMessage("user", prompt)], think, null, variables);
     }
 
     /// <summary>Decodes one prompt with a partner and its adapters, marking

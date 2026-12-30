@@ -55,16 +55,21 @@ public static class ProblemSuite
     public static IReadOnlyDictionary<string, Func<Random, Problem>> ExpertFamilies => ExpertProblems.Families;
 
     /// <summary><paramref name="per"/> problems of each family, in family order;
-    /// <paramref name="suite"/> is <c>reasoning</c>, <c>hard</c> or <c>expert</c>.</summary>
-    public static List<Problem> Generate(int seed, int per, IEnumerable<string>? families = null, string suite = "reasoning")
+    /// <paramref name="suite"/> is <c>reasoning</c>, <c>hard</c> or <c>expert</c>; the expert
+    /// suite has a second, harder <paramref name="level"/> for a model that reasons at length.</summary>
+    public static List<Problem> Generate(int seed, int per, IEnumerable<string>? families = null, string suite = "reasoning", int level = 1)
     {
         var known = suite switch
         {
             "reasoning" => Families,
             "hard" => HardFamilies,
-            "expert" => ExpertFamilies,
+            "expert" => level == 1 ? ExpertFamilies : ExpertProblems.FamiliesAt(level),
             _ => throw new ArgumentException($"unknown suite '{suite}': use reasoning, hard or expert"),
         };
+        if (level != 1 && suite != "expert")
+        {
+            throw new ArgumentException($"--level {level}: only the expert suite has levels");
+        }
         var r = new Random(seed);
         var problems = new List<Problem>();
         foreach (string name in families ?? known.Keys)

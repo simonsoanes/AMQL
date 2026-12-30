@@ -1,14 +1,13 @@
 # Reasoning self-improvement: training Qwen4 on its own verified reasoning
 
-Status (2026-12-30): **measured: a small, variable gain, recorded with its variance.** The suite is
-`entail bench --suite expert` (`src/Amql.Inference/Reasoning/ExpertProblems.cs`, its answers checked
-by independent solvers in `tests/Amql.Tests/ExpertProblemsTests.cs`), the pipeline is `entail rft`
-(`src/Amql.Cli/Program.EntailRft.cs`), and the bench decodes several cases at once (`--batch`).
-A LoRA on one layer's shared expert, trained on seven of the model's own correct replies to logic
-problems, scores 89 and 83 of 120 held-out cases under two training seeds against a baseline of
-80, with every `distil check` unchanged and the strong families within one case. Nothing is
-installed; the recipe is one command. Every number below comes from a saved report under
-`obj/intel/`.
+Status (2026-12-30): **measured; not deployed.** The suite is `entail bench --suite expert`
+(`src/Amql.Inference/Reasoning/ExpertProblems.cs`, two levels, answers checked by independent
+solvers in `tests/Amql.Tests/ExpertProblemsTests.cs`), the pipeline is `entail rft`
+(`src/Amql.Cli/Program.EntailRft.cs`), and both take the template's reasoning effort. A LoRA on one
+layer's shared expert, trained on the model's own correct replies without reasoning, scores 89 and 83
+of 120 held-out cases under two training seeds against a baseline of 80 in that mode — and loses five
+cases of forty at each thinking effort. It helps only where it was trained and hurts where the model
+reasons, so it is not installed. Every number below comes from a saved report under `obj/intel/`.
 
 ## The question
 
@@ -334,6 +333,31 @@ single training run anywhere from −3 to +4 cases on a seed. That is the honest
 small gain on average, real enough to reproduce its direction, not large or certain enough to
 call the model smarter without saying "on these families, by this much".
 
+### The patch at the model's reasoning efforts
+
+Qwen4's template has four efforts (`xhigh`, `high`, `low`, `off`); the patch was trained on replies
+written at `off`. Seed 101, the weak families, 40 cases, batched, 8,192-token budget:
+
+| Effort | Mean reasoning tokens | Base | Patched | |
+|---|---:|---:|---:|---|
+| off | 0 | 26/40 | 28/40 | +2 (logic +3, routes +2, counting +2, swaps −1) |
+| low | 1,316 | 32/40 | 27/40 | −5 (logic 6 → 3, counting 9 → 7, routes 10 → 9) |
+| high | 1,943 | 34/40 | 29/40 | −5 (logic 7 → 3, swaps 9 → 7, counting 8 → 9) |
+
+**Not viable as an installed adapter.** Whatever it learned from replies without reasoning, it
+unlearns when the model reasons: at both thinking efforts the patch costs five cases, `logic`
+among them. It helps only in the mode it was trained in, where the gain is small; so it is not
+deployed. The decision is unambiguous across two efforts and `xhigh` was not run.
+
+What this leaves open is the obvious counterpart: rows sampled *with* reasoning
+(`entail rft --effort high …`), trained the same way, measured at the same effort — for which
+the pipeline now takes an effort, and the suite now has a harder level (`--level 2`: 40–48
+register steps, ten to twelve people, eight seats, ten towns, eleven or twelve tasks, seven
+variables, twelve items, counts to 900), since at `high` the baseline already answers 34 of the
+level-1 weak cases.
+
+_(a LoRA trained on reasoning-mode replies: not yet measured)_
+
 ## What this says, and what to do next
 
 - **Rejection sampling moves skills, and the site decides what else moves.** Fed only logic
@@ -345,8 +369,9 @@ call the model smarter without saying "on these families, by this much".
   care in enumeration (`counting`, `logic`); directed search (`routes`) stops being damaged at
   the smaller site but does not improve. Nothing here changes what the model is; it changes how
   reliably it executes a method it already had.
-- **Not shipped as an adapter.** The recipe is one command, and the patch it produces is
-  regenerated in about eight minutes on one RTX 5090:
+- **Not shipped.** The patch helps only in the mode it was trained in, by a few cases, and costs
+  five of forty at each thinking effort; an installed adapter has to survive every mode a request
+  may use. The recipe remains one command for the mode it fits:
   `amql-cli --gpu entail rft containers/Qwen4-35B-A3B-nvfp4-gptq --weight logic=12 --rows logic --layers 39 --rank 8 --alpha 16 --steps 80 --lr 0.0005 --seed 7 --eval-seeds 101,303,404 --eval-families routes,logic,swaps,counting --out obj/intel/rft-logic-l39`
   (the patch is `lora/patch.safetensors` under `--out`). A patch's binary is not committed: it
   is the recipe's output, and the recipe is in the repository.

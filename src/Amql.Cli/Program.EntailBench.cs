@@ -28,7 +28,11 @@ internal static partial class Program
         var tokenizer = Tokenizer(tokenizerDir);
         var stop = ResolveStopTokens(tokenizerDir, tokenizer);
         var template = ChatTemplate.Load(tokenizerDir);
-        bool think = !args.Contains("--no-think");
+        // --effort names a template's reasoning effort (Qwen4's: xhigh, high, low, off); "off"
+        // is the model without reasoning, so the reply is read as a plain one.
+        string? effort = OptionValue(args, "--effort");
+        bool think = !args.Contains("--no-think") && effort != "off";
+        var effortVariables = EffortVariables(args);
         // The token that closes reasoning in this model's own template: </think>, Gemma 4's <channel|>.
         // Where the close is several tokens (<|end_message|><|message_model|><|content_text|>),
         // its last: the answer starts after it, as {mark:think_close} reads it.
@@ -88,7 +92,7 @@ internal static partial class Program
             {
                 throw new CliException("--batch runs without --adapter, --watch, --score tools and --simulate");
             }
-            return EntailBenchBatched(args, containerDir, tokenizer, stop, template, think, thinkClose, maxTokens, reportPath, cases, sampling, sampleSeed, batch,
+            return EntailBenchBatched(args, containerDir, tokenizer, stop, template, think, thinkClose, maxTokens, reportPath, cases, sampling, sampleSeed, batch, effortVariables,
                 OptionValue(args, "--patch") is { } batchPatchPath ? WeightPatch.Load(batchPatchPath) : null, comparePath: OptionValue(args, "--compare"));
         }
 
@@ -122,7 +126,7 @@ internal static partial class Program
         {
             var problem = cases[n];
             bool thinking = problem.Think ?? think;
-            string rendered = problem.Raw ? problem.Prompt : EntailPrompt(problem.Prompt, template, chat: true, thinking);
+            string rendered = problem.Raw ? problem.Prompt : EntailPrompt(problem.Prompt, template, chat: true, thinking, effortVariables);
             session.Reset();
             session.Prefill(tokenizer.EncodeToIds(rendered).ToArray());
             var reply = new List<int>();
@@ -234,7 +238,7 @@ internal static partial class Program
         }
         var report = new JsonObject
         {
-            ["think"] = think, ["max_tokens"] = maxTokens, ["score"] = score,
+            ["think"] = think, ["effort"] = effort, ["max_tokens"] = maxTokens, ["score"] = score,
             ["temperature"] = temperature, ["top_p"] = sampling.TopP, ["top_k"] = sampling.TopK, ["sample_seed"] = sampleSeed,
             ["adapters"] = OptionValue(args, "--adapter") ?? string.Empty,
             ["summary"] = summary, ["cases"] = details,
@@ -272,7 +276,7 @@ internal static partial class Program
         var families = OptionValue(args, "--families")?.Split(',', StringSplitOptions.RemoveEmptyEntries);
         try
         {
-            var problems = ProblemSuite.Generate(IntOption(args, "--seed", 7), IntOption(args, "--per", 10), families, suite);
+            var problems = ProblemSuite.Generate(IntOption(args, "--seed", 7), IntOption(args, "--per", 10), families, suite, IntOption(args, "--level", 1));
             // The hard and expert suites always ask for an answer line. The first suite's prompts
             // stay as its published results had them unless it is asked for.
             return suite is "hard" or "expert" || args.Contains("--answer-line")
@@ -395,7 +399,7 @@ internal static partial class Program
     /// </summary>
     private static int EntailBenchBatched(string[] args, string containerDir, HfTokenizer tokenizer, IReadOnlySet<int> stop, ChatTemplate? template,
         bool think, string thinkClose, int maxTokens, string? reportPath, List<Problem> cases, SamplingConfig sampling, int sampleSeed,
-        int lanes, WeightPatch? patch, string? comparePath)
+        int lanes, IReadOnlyDictionary<string, JsonElement>? effortVariables, WeightPatch? patch, string? comparePath)
     {
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
@@ -414,7 +418,7 @@ internal static partial class Program
             while (running.Count < lanes && waiting.TryDequeue(out var next))
             {
                 bool thinking = next.Problem.Think ?? think;
-                string rendered = next.Problem.Raw ? next.Problem.Prompt : EntailPrompt(next.Problem.Prompt, template, chat: true, thinking);
+                string rendered = next.Problem.Raw ? next.Problem.Prompt : EntailPrompt(next.Problem.Prompt, template, chat: true, thinking, effortVariables);
                 var seq = engine.NewSequence();
                 running.Add((next.Index, new BatchRun(next.Problem, rendered, thinking, seq,
                     engine.Prefill(seq, tokenizer.EncodeToIds(rendered).ToArray()), new Random(sampleSeed * 100003 + next.Index))));
@@ -470,7 +474,7 @@ internal static partial class Program
         Console.WriteLine($"{allTokens} tokens in {seconds:F0}s ({allTokens / Math.Max(seconds, 1e-9):F0} tokens/s, batch of {lanes})");
         var report = new JsonObject
         {
-            ["think"] = think, ["max_tokens"] = maxTokens, ["score"] = "answer", ["batch"] = lanes,
+            ["think"] = think, ["effort"] = OptionValue(args, "--effort"), ["max_tokens"] = maxTokens, ["score"] = "answer", ["batch"] = lanes,
             ["temperature"] = sampling.Temperature, ["top_p"] = sampling.TopP, ["top_k"] = sampling.TopK, ["sample_seed"] = sampleSeed,
             ["adapters"] = string.Empty,
             ["summary"] = summary, ["cases"] = new JsonArray(details),

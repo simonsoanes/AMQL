@@ -6,34 +6,52 @@ namespace Amql.Inference.Reasoning;
 /// cases. Every answer is a non-negative whole number computed by brute force or direct
 /// evaluation. The families:
 /// <list type="bullet">
-/// <item><c>registers</c>: twenty-two to thirty updates on six registers, a third of them conditional.</item>
-/// <item><c>chain</c>: people's ages through shuffled relations, three to five hops from the one given.</item>
-/// <item><c>seating</c>: seven people through five to ten clues that admit one arrangement.</item>
-/// <item><c>routes</c>: the cheapest one-way route between nine towns, at least four roads long.</item>
+/// <item><c>registers</c>: many updates on six registers, a third of them conditional.</item>
+/// <item><c>chain</c>: people's ages through shuffled relations, several hops from the one given.</item>
+/// <item><c>seating</c>: people through clues that admit one arrangement.</item>
+/// <item><c>routes</c>: the cheapest one-way route between towns, several roads long.</item>
 /// <item><c>schedule</c>: tasks through durations and precedence; the critical path.</item>
-/// <item><c>logic</c>: how many assignments of six variables satisfy eight to ten disjunctions.</item>
-/// <item><c>swaps</c>: nine items through fourteen to eighteen rearrangements.</item>
+/// <item><c>logic</c>: how many assignments of the variables satisfy a set of disjunctions.</item>
+/// <item><c>swaps</c>: items through many rearrangements.</item>
 /// <item><c>counting</c>: a count under divisibility and digit constraints.</item>
 /// </list>
-/// Each family has a second solver in the tests that reads the prompt text back with its own
-/// parser, so a rule mis-stated in the text cannot pass as a right answer.
+/// Level 1 is the measured suite. Level 2 is for a model reasoning at length, which saturates
+/// level 1: more steps, people, seats, towns, items, variables and larger counts. Each family
+/// has a second solver in the tests that reads the prompt text back with its own parser, so a
+/// rule mis-stated in the text cannot pass as a right answer.
 /// </summary>
 internal static class ExpertProblems
 {
+    private sealed record Level(int Registers, int ChainPeople, int MinDepth, int AgeCap, int Seats, int Towns, int Tasks, int Preds, int Vars, int Items, int CountMax, int MinHops);
+
+    private static readonly Level One = new(22, 7, 3, 400, 7, 9, 7, 2, 6, 9, 400, 4);
+    private static readonly Level Two = new(40, 10, 4, 800, 8, 10, 11, 3, 7, 12, 900, 5);
+
     private static readonly string[] Names = ["Ava", "Ben", "Cleo", "Dev", "Eli", "Fay", "Gus", "Hana", "Ivo", "Jun", "Kai", "Lena", "Mira", "Ned", "Ora", "Pim"];
 
-    public static readonly IReadOnlyDictionary<string, Func<Random, Problem>> Families =
-        new Dictionary<string, Func<Random, Problem>>(StringComparer.Ordinal)
+    public static IReadOnlyDictionary<string, Func<Random, Problem>> Families => FamiliesAt(1);
+
+    /// <summary>The families at a difficulty level: 1 (measured) or 2 (for a reasoning model).</summary>
+    public static IReadOnlyDictionary<string, Func<Random, Problem>> FamiliesAt(int level)
+    {
+        Level L = level switch
         {
-            ["registers"] = Registers,
-            ["chain"] = Chain,
-            ["seating"] = Seating,
-            ["routes"] = Routes,
-            ["schedule"] = Schedule,
-            ["logic"] = Logic,
-            ["swaps"] = Swaps,
-            ["counting"] = Counting,
+            1 => One,
+            2 => Two,
+            _ => throw new ArgumentException($"unknown expert level '{level}': use 1 or 2"),
         };
+        return new Dictionary<string, Func<Random, Problem>>(StringComparer.Ordinal)
+        {
+            ["registers"] = r => Registers(r, L),
+            ["chain"] = r => Chain(r, L),
+            ["seating"] = r => Seating(r, L),
+            ["routes"] = r => Routes(r, L),
+            ["schedule"] = r => Schedule(r, L),
+            ["logic"] = r => Logic(r, L),
+            ["swaps"] = r => Swaps(r, L),
+            ["counting"] = r => Counting(r, L),
+        };
+    }
 
     private static T Pick<T>(Random r, IReadOnlyList<T> items) => items[r.Next(items.Count)];
 
@@ -61,14 +79,20 @@ internal static class ExpertProblems
 
     private static string JoinNames(string[] names) => names.Length == 1 ? names[0] : string.Join(" and ", names);
 
-    private static Problem Registers(Random r)
+    private static string Word(int n) => n switch
+    {
+        6 => "six", 7 => "seven", 8 => "eight", 9 => "nine", 10 => "ten", 11 => "eleven", 12 => "twelve",
+        _ => n.ToString(),
+    };
+
+    private static Problem Registers(Random r, Level L)
     {
         string[] keys = ["p", "q", "r", "s", "t", "u"];
         while (true)
         {
             var v = keys.ToDictionary(k => k, _ => (long)r.Next(2, 10));
             var lines = new List<string> { string.Join(", ", keys.Select(k => $"{k} = {v[k]}")) + "." };
-            for (int i = 0, steps = r.Next(22, 31); i < steps; i++)
+            for (int i = 0, steps = r.Next(L.Registers, L.Registers + 9); i < steps; i++)
             {
                 string a = Pick(r, keys);
                 string b = Pick(r, keys.Where(k => k != a).ToArray());
@@ -100,9 +124,9 @@ internal static class ExpertProblems
         }
     }
 
-    private static Problem Chain(Random r)
+    private static Problem Chain(Random r, Level L)
     {
-        string[] names = Shuffled(r, Names).Take(r.Next(7, 10)).ToArray();
+        string[] names = Shuffled(r, Names).Take(r.Next(L.ChainPeople, L.ChainPeople + 3)).ToArray();
         string root = names[0];
         for (int attempt = 0; attempt < 40; attempt++)
         {
@@ -128,7 +152,7 @@ internal static class ExpertProblems
                         case 3: a = age[parent] / 2; text = $"{name} is half as old as {parent}."; break;
                         default: a = age[parent] + 2L * n; text = $"{name} is {2 * n} years older than {parent}."; break;
                     }
-                    if (a > 0 && a < 400 && (kind != 3 || age[parent] % 2 == 0))
+                    if (a > 0 && a < L.AgeCap && (kind != 3 || age[parent] % 2 == 0))
                     {
                         age[name] = a; depth[name] = depth[parent] + 1; stmts.Add(text); found = true;
                     }
@@ -142,7 +166,7 @@ internal static class ExpertProblems
             {
                 continue;
             }
-            var askable = names.Where(n => depth[n] >= 3).ToArray();
+            var askable = names.Where(n => depth[n] >= L.MinDepth).ToArray();
             if (askable.Length == 0)
             {
                 continue;
@@ -153,12 +177,12 @@ internal static class ExpertProblems
         throw new InvalidOperationException("chain: no problem after 40 attempts");
     }
 
-    // Every arrangement of seven people in seven seats that passes the tests (at most 5,040).
-    private static int CountSeatings(IReadOnlyList<string> people, IReadOnlyList<Func<Dictionary<string, int>, bool>> tests)
+    // Every arrangement of the people in the seats that passes the tests (at most 8! = 40,320).
+    private static int CountSeatings(IReadOnlyList<string> people, int seats, IReadOnlyList<Func<Dictionary<string, int>, bool>> tests)
     {
         int count = 0;
         var at = new List<int>();
-        var remaining = new List<int> { 1, 2, 3, 4, 5, 6, 7 };
+        var remaining = Enumerable.Range(1, seats).ToList();
         void Place()
         {
             if (at.Count == people.Count)
@@ -182,13 +206,14 @@ internal static class ExpertProblems
         return count;
     }
 
-    private static Problem Seating(Random r)
+    private static Problem Seating(Random r, Level L)
     {
+        int seats = L.Seats;
         for (int attempt = 0; attempt < 40; attempt++)
         {
-            string[] people = Shuffled(r, Names).Take(7).ToArray();
-            int[] seats = Shuffled(r, Enumerable.Range(1, 7)).ToArray();
-            var at = people.Select((p, i) => (p, s: seats[i])).ToDictionary(x => x.p, x => x.s);
+            string[] people = Shuffled(r, Names).Take(seats).ToArray();
+            int[] taken = Shuffled(r, Enumerable.Range(1, seats)).ToArray();
+            var at = people.Select((p, i) => (p, s: taken[i])).ToDictionary(x => x.p, x => x.s);
             var candidates = new List<(string Text, string[] Who, Func<Dictionary<string, int>, bool> Test)>();
             foreach (string p in people)
             {
@@ -199,7 +224,7 @@ internal static class ExpertProblems
                 }
                 if (r.NextDouble() < 0.25)
                 {
-                    int seat = Pick(r, Enumerable.Range(1, 7).Where(s => s != at[p]).ToArray());
+                    int seat = Pick(r, Enumerable.Range(1, seats).Where(s => s != at[p]).ToArray());
                     candidates.Add(($"{p} is not in seat {seat}.", [p], a => a[p] != seat));
                 }
             }
@@ -224,26 +249,26 @@ internal static class ExpertProblems
                 }
             }
             var chosen = new List<(string Text, Func<Dictionary<string, int>, bool> Test)>();
-            int count = CountSeatings(people, []);
+            int count = CountSeatings(people, seats, []);
             foreach (var c in Shuffled(r, candidates))
             {
                 if (count == 1)
                 {
                     break;
                 }
-                int n = CountSeatings(people, chosen.Select(x => x.Test).Append(c.Test).ToArray());
+                int n = CountSeatings(people, seats, chosen.Select(x => x.Test).Append(c.Test).ToArray());
                 if (n < count)
                 {
                     chosen.Add((c.Text, c.Test)); count = n;
                 }
             }
-            if (count != 1 || chosen.Count < 5 || chosen.Count > 10)
+            if (count != 1 || chosen.Count < seats - 2 || chosen.Count > seats + 3)
             {
                 continue;
             }
             var (qx, qy) = Pick(r, Pairs(people).ToArray());
             bool bySeat = r.NextDouble() < 0.5;
-            return new("seating", $"Seven people, {string.Join(", ", people)}, sit in a row of seven seats numbered 1 to 7 from left to right. " +
+            return new("seating", $"{char.ToUpperInvariant(Word(seats)[0])}{Word(seats)[1..]} people, {string.Join(", ", people)}, sit in a row of {Word(seats)} seats numbered 1 to {seats} from left to right. " +
                 $"{string.Join(" ", chosen.Select(c => c.Text))} " +
                 (bySeat ? $"How many seats are between {qx} and {qy}?" : $"In which seat, counting from the left (seat 1 is the leftmost), does {qx} sit?"),
                 bySeat ? Math.Abs(at[qx] - at[qy]) - 1 : at[qx]);
@@ -251,12 +276,10 @@ internal static class ExpertProblems
         throw new InvalidOperationException("seating: no problem after 40 attempts");
     }
 
-    private static Problem Routes(Random r)
+    private static Problem Routes(Random r, Level L)
     {
-        const int n = 9;
-        string[] towns = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
-        // A cheapest route of four roads or more is the point of the family, and at this density
-        // it comes up in about one attempt in forty: enough attempts make a seed never fail.
+        int n = L.Towns;
+        string[] towns = "ABCDEFGHIJKL"[..n].Select(c => c.ToString()).ToArray();
         for (int attempt = 0; attempt < 1000; attempt++)
         {
             var cost = new int[n, n];
@@ -305,24 +328,24 @@ internal static class ExpertProblems
                     hops++;
                 }
             }
-            if (dist[n - 1] < long.MaxValue / 4 && hops is >= 4 and <= n)
+            if (dist[n - 1] < long.MaxValue / 4 && hops >= L.MinHops && hops <= n)
             {
-                return new("routes", $"One-way roads between nine towns have these costs: {string.Join("; ", Shuffled(r, roads))}. " +
-                    $"What is the lowest total cost of travelling from A to I?", dist[n - 1]);
+                return new("routes", $"One-way roads between {Word(n)} towns have these costs: {string.Join("; ", Shuffled(r, roads))}. " +
+                    $"What is the lowest total cost of travelling from {towns[0]} to {towns[^1]}?", dist[n - 1]);
             }
         }
         throw new InvalidOperationException("routes: no problem after 1000 attempts");
     }
 
-    private static Problem Schedule(Random r)
+    private static Problem Schedule(Random r, Level L)
     {
-        string[] all = ["A", "B", "C", "D", "E", "F", "G", "H"];
-        string[] tasks = all[..r.Next(7, 9)];
+        string[] all = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"];
+        string[] tasks = all[..r.Next(L.Tasks, L.Tasks + 2)];
         var dur = tasks.ToDictionary(t => t, _ => (long)r.Next(2, 10));
         var preds = new Dictionary<string, string[]> { [tasks[0]] = [] };
         for (int i = 1; i < tasks.Length; i++)
         {
-            preds[tasks[i]] = Shuffled(r, tasks[..i]).Take(r.Next(1, Math.Min(2, i) + 1)).ToArray();
+            preds[tasks[i]] = Shuffled(r, tasks[..i]).Take(r.Next(1, Math.Min(L.Preds, i) + 1)).ToArray();
         }
         // With unlimited workers the fewest hours is the longest chain of durations.
         var finish = new Dictionary<string, long>();
@@ -342,13 +365,13 @@ internal static class ExpertProblems
             $"With as many workers as needed, what is the fewest hours in which every task can be finished?", makespan);
     }
 
-    private static Problem Logic(Random r)
+    private static Problem Logic(Random r, Level L)
     {
-        string[] vars = ["p", "q", "r", "s", "t", "u"];
+        string[] vars = "pqrstuv"[..L.Vars].Select(c => c.ToString()).ToArray();
         long Count(IReadOnlyList<string[]> clauses)
         {
             long total = 0;
-            for (int mask = 0; mask < 64; mask++)
+            for (int mask = 0; mask < 1 << vars.Length; mask++)
             {
                 bool all = true;
                 foreach (var clause in clauses)
@@ -381,33 +404,34 @@ internal static class ExpertProblems
         for (int attempt = 0; attempt < 60; attempt++)
         {
             var clauses = new List<string[]>();
-            for (int i = 0, k = r.Next(8, 11); i < k; i++)
+            for (int i = 0, k = r.Next(vars.Length + 2, vars.Length + 5); i < k; i++)
             {
                 clauses.Add(Shuffled(r, vars).Take(r.Next(2, 4)).Select(v => (r.NextDouble() < 0.4 ? "not " : "") + v).ToArray());
             }
             long total = Count(clauses);
-            if (total is < 2 or > 40)
+            if (total < 2 || total > (L.Vars == 6 ? 40 : 100))
             {
                 continue;
             }
             string statements = string.Join("; ", clauses.Select(c => $"at least one of {string.Join(", ", c)} is true"));
             return new("logic", $"Each of {string.Join(", ", vars)} is either true or false. The following statements must all be true: " +
                 $"{char.ToUpperInvariant(statements[0])}{statements[1..]}. " +
-                $"How many different assignments of true and false to the six variables make every statement true?", total);
+                $"How many different assignments of true and false to the {Word(vars.Length)} variables make every statement true?", total);
         }
         throw new InvalidOperationException("logic: no problem after 60 attempts");
     }
 
-    private static Problem Swaps(Random r)
+    private static Problem Swaps(Random r, Level L)
     {
+        int items = L.Items;
         for (int attempt = 0; attempt < 40; attempt++)
         {
-            var row = Enumerable.Range(1, 10).Take(9).ToList();
+            var row = Enumerable.Range(1, items).ToList();
             var ops = new List<string>();
-            for (int i = 0, n = r.Next(14, 19); i < n; i++)
+            for (int i = 0, n = r.Next(items + 5, items + 10); i < n; i++)
             {
-                int a = r.Next(1, 10);
-                int b = Pick(r, Enumerable.Range(1, 9).Where(p => p != a).ToArray());
+                int a = r.Next(1, items + 1);
+                int b = Pick(r, Enumerable.Range(1, items).Where(p => p != a).ToArray());
                 switch (r.Next(5))
                 {
                     case 0:
@@ -417,11 +441,11 @@ internal static class ExpertProblems
                         ops.Add($"Move the item in position {a} to position {b}.");
                         int x = row[a - 1]; row.RemoveAt(a - 1); row.Insert(b - 1, x); break;
                     case 2:
-                        int lo = r.Next(1, 8), hi = r.Next(lo + 2, 10);
+                        int lo = r.Next(1, items - 1), hi = r.Next(lo + 2, items + 1);
                         ops.Add($"Reverse the order of the items in positions {lo} through {hi}.");
                         row = row.Take(lo - 1).Concat(row.Skip(lo - 1).Take(hi - lo + 1).Reverse()).Concat(row.Skip(hi)).ToList(); break;
                     case 3:
-                        int k = r.Next(1, 9);
+                        int k = r.Next(1, items);
                         ops.Add($"Rotate the row to the left by {k} places.");
                         row = row.Skip(k).Concat(row.Take(k)).ToList(); break;
                     default:
@@ -431,8 +455,8 @@ internal static class ExpertProblems
                 }
             }
             bool byPosition = r.NextDouble() < 0.5;
-            int p = r.Next(1, 10);
-            return new("swaps", "Nine items numbered 1 to 9 sit in a row, in order from left to right. Apply these operations one at a time: " +
+            int p = r.Next(1, items + 1);
+            return new("swaps", $"{char.ToUpperInvariant(Word(items)[0])}{Word(items)[1..]} items numbered 1 to {items} sit in a row, in order from left to right. Apply these operations one at a time: " +
                 $"{string.Join(" ", ops)} " +
                 (byPosition ? $"Which number is in position {p} (counting from the left) afterwards?" : $"In which position (counting from the left) is the number {row[p - 1]} afterwards?"),
                 byPosition ? row[p - 1] : p);
@@ -440,9 +464,9 @@ internal static class ExpertProblems
         throw new InvalidOperationException("swaps: no problem after 40 attempts");
     }
 
-    private static Problem Counting(Random r)
+    private static Problem Counting(Random r, Level L)
     {
-        int n = r.Next(150, 401);
+        int n = r.Next(L.CountMax * 3 / 8, L.CountMax + 1);
         int a = r.Next(3, 10);
         int b = Pick(r, new[] { 4, 5, 6, 7, 8, 9, 10, 11, 12 }.Where(x => x != a).ToArray());
         int c = Pick(r, new[] { 5, 6, 7, 8, 9, 10, 11, 12, 13 }.Where(x => x != a && x != b).ToArray());

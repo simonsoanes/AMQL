@@ -14,8 +14,11 @@ public class ExpertProblemsTests
 {
     private const int Seeds = 12;
 
-    private static IEnumerable<Problem> Of(string family) =>
-        Enumerable.Range(1, Seeds).Select(s => ProblemSuite.Generate(s * 7919 + family.Length, 1, [family], "expert")[0]);
+    private static IEnumerable<Problem> Of(string family, int seeds = Seeds, int level = 1) =>
+        Enumerable.Range(1, seeds).Select(s => ProblemSuite.Generate(s * 7919 + family.Length + level * 104729, 1, [family], "expert", level)[0]);
+
+    // Every solver at the harder level too, where the sizes differ: eight seats, ten towns, twelve items.
+    private static IEnumerable<Problem> Both(string family) => Of(family).Concat(Of(family, 6, 2));
 
     private static string[] Sentences(string body) =>
         Regex.Split(body, @"(?<=\.)\s+").Where(s => s.Length > 0).ToArray();
@@ -29,12 +32,17 @@ public class ExpertProblemsTests
         Assert.NotEqual(a, ProblemSuite.Generate(102, 10, suite: "expert"));
         Assert.Throws<ArgumentException>(() => ProblemSuite.Generate(1, 1, suite: "impossible"));
         Assert.Throws<ArgumentException>(() => ProblemSuite.Generate(1, 1, ["plan"], "expert"));
+        var harder = ProblemSuite.Generate(101, 10, suite: "expert", level: 2);
+        Assert.Equal(harder, ProblemSuite.Generate(101, 10, suite: "expert", level: 2));
+        Assert.NotEqual(a, harder);
+        Assert.Throws<ArgumentException>(() => ProblemSuite.Generate(1, 1, suite: "expert", level: 3));
+        Assert.Throws<ArgumentException>(() => ProblemSuite.Generate(1, 1, suite: "hard", level: 2));
     }
 
     [Fact]
     public void Every_Answer_Is_A_Non_Negative_Whole_Number()
     {
-        foreach (var p in ProblemSuite.Generate(9, 6, suite: "expert"))
+        foreach (var p in ProblemSuite.Generate(9, 6, suite: "expert").Concat(ProblemSuite.Generate(9, 6, suite: "expert", level: 2)))
         {
             Assert.True(p.Answer >= 0, $"{p.Family}: {p.Answer}\n{p.Prompt}");
         }
@@ -43,7 +51,7 @@ public class ExpertProblemsTests
     [Fact]
     public void Registers_Replay_From_The_Text()
     {
-        foreach (var p in Of("registers"))
+        foreach (var p in Both("registers"))
         {
             var m = Regex.Match(p.Prompt, @"^Run these steps in order\. (.+) What is the final value of (\w)\?$");
             Assert.True(m.Success, p.Prompt);
@@ -87,7 +95,7 @@ public class ExpertProblemsTests
     [Fact]
     public void Chain_Solves_By_Fixpoint_Over_The_Facts()
     {
-        foreach (var p in Of("chain"))
+        foreach (var p in Both("chain"))
         {
             var m = Regex.Match(p.Prompt, @"^Here are facts about the ages of several people: (.+) How old is (\w+)\?$");
             Assert.True(m.Success, p.Prompt);
@@ -122,22 +130,23 @@ public class ExpertProblemsTests
     [Fact]
     public void Seating_Is_Unique_Under_A_Backtracking_Search()
     {
-        foreach (var p in Of("seating"))
+        foreach (var p in Both("seating"))
         {
-            var m = Regex.Match(p.Prompt, @"^Seven people, (.+?), sit in a row of seven seats numbered 1 to 7 from left to right\. (.+?) (?:How many seats|In which seat)");
+            var m = Regex.Match(p.Prompt, @"^\w+ people, (.+?), sit in a row of \w+ seats numbered 1 to (\d+) from left to right\. (.+?) (?:How many seats|In which seat)");
             Assert.True(m.Success, p.Prompt);
             string[] people = m.Groups[1].Value.Split(", ");
+            int seats = int.Parse(m.Groups[2].Value);
             var tests = new List<(string[] Who, Func<Dictionary<string, int>, bool> Test)>();
-            foreach (var s in Sentences(m.Groups[2].Value))
+            foreach (var s in Sentences(m.Groups[3].Value))
             {
                 Match x;
-                if ((x = Regex.Match(s, @"^(\w+) is in seat (\d)\.$")).Success) { string n = x.Groups[1].Value; int seat = int.Parse(x.Groups[2].Value); tests.Add(([n], a => a[n] == seat)); }
-                else if ((x = Regex.Match(s, @"^(\w+) is not in seat (\d)\.$")).Success) { string n = x.Groups[1].Value; int seat = int.Parse(x.Groups[2].Value); tests.Add(([n], a => a[n] != seat)); }
+                if ((x = Regex.Match(s, @"^(\w+) is in seat (\d+)\.$")).Success) { string n = x.Groups[1].Value; int seat = int.Parse(x.Groups[2].Value); tests.Add(([n], a => a[n] == seat)); }
+                else if ((x = Regex.Match(s, @"^(\w+) is not in seat (\d+)\.$")).Success) { string n = x.Groups[1].Value; int seat = int.Parse(x.Groups[2].Value); tests.Add(([n], a => a[n] != seat)); }
                 else if ((x = Regex.Match(s, @"^(\w+) sits somewhere to the left of (\w+)\.$")).Success) { string l = x.Groups[1].Value, r = x.Groups[2].Value; tests.Add(([l, r], a => a[l] < a[r])); }
                 else if ((x = Regex.Match(s, @"^(\w+) sits immediately to the right of (\w+)\.$")).Success) { string r = x.Groups[1].Value, l = x.Groups[2].Value; tests.Add(([r, l], a => a[r] == a[l] + 1)); }
                 else if ((x = Regex.Match(s, @"^(\w+) and (\w+) sit next to each other\.$")).Success) { string a_ = x.Groups[1].Value, b_ = x.Groups[2].Value; tests.Add(([a_, b_], a => Math.Abs(a[a_] - a[b_]) == 1)); }
                 else if ((x = Regex.Match(s, @"^There is exactly one seat between (\w+) and (\w+)\.$")).Success) { string a_ = x.Groups[1].Value, b_ = x.Groups[2].Value; tests.Add(([a_, b_], a => Math.Abs(a[a_] - a[b_]) == 2)); }
-                else Assert.Fail("clue not understood: " + s);
+                else Assert.Fail("clue not understood: " + s + "\n" + p.Prompt);
             }
             var solutions = new List<Dictionary<string, int>>();
             var at = new Dictionary<string, int>();
@@ -153,7 +162,7 @@ public class ExpertProblemsTests
                     solutions.Add(new Dictionary<string, int>(at));
                     return;
                 }
-                for (int seat = 1; seat <= 7 && solutions.Count < 2; seat++)
+                for (int seat = 1; seat <= seats && solutions.Count < 2; seat++)
                 {
                     if (used.Add(seat))
                     {
@@ -175,13 +184,13 @@ public class ExpertProblemsTests
     [Fact]
     public void Routes_Are_Cheapest_By_Dijkstra()
     {
-        foreach (var p in Of("routes"))
+        foreach (var p in Both("routes"))
         {
             var list = Regex.Match(p.Prompt, @"have these costs: (.+)\. What is the lowest total cost").Groups[1].Value;
             var edges = new Dictionary<string, Dictionary<string, long>>();
             foreach (var road in list.Split("; "))
             {
-                var x = Regex.Match(road, @"^([A-I]) to ([A-I]) costs (\d+)$");
+                var x = Regex.Match(road, @"^([A-L]) to ([A-L]) costs (\d+)$");
                 Assert.True(x.Success, road);
                 (edges.TryGetValue(x.Groups[1].Value, out var to) ? to : edges[x.Groups[1].Value] = new()) [x.Groups[2].Value] = long.Parse(x.Groups[3].Value);
             }
@@ -206,15 +215,17 @@ public class ExpertProblemsTests
                     }
                 }
             }
-            Assert.True(dist.ContainsKey("I"), p.Prompt);
-            Assert.Equal(dist["I"], p.Answer);
+            var asked = Regex.Match(p.Prompt, @"travelling from ([A-L]) to ([A-L])\?");
+            Assert.True(asked.Success, p.Prompt);
+            Assert.True(dist.ContainsKey(asked.Groups[2].Value), p.Prompt);
+            Assert.Equal(dist[asked.Groups[2].Value], p.Answer);
         }
     }
 
     [Fact]
     public void Schedule_Is_The_Longest_Path_By_Depth_First_Search()
     {
-        foreach (var p in Of("schedule"))
+        foreach (var p in Both("schedule"))
         {
             var body = Regex.Match(p.Prompt, @"^A project has these tasks: (.+) With as many workers").Groups[1].Value;
             var dur = new Dictionary<string, long>();
@@ -243,7 +254,7 @@ public class ExpertProblemsTests
     [Fact]
     public void Logic_Counts_By_Shannon_Expansion()
     {
-        foreach (var p in Of("logic"))
+        foreach (var p in Both("logic"))
         {
             string[] vars = Regex.Match(p.Prompt, @"^Each of (.+?) is either true or false\.").Groups[1].Value.Split(", ");
             var body = Regex.Match(p.Prompt, @"must all be true: (.+?)\. How many different assignments").Groups[1].Value;
@@ -276,21 +287,22 @@ public class ExpertProblemsTests
     [Fact]
     public void Swaps_Track_Each_Item_s_Position()
     {
-        foreach (var p in Of("swaps"))
+        foreach (var p in Both("swaps"))
         {
             var body = Regex.Match(p.Prompt, @"Apply these operations one at a time: (.+?) (?:Which number|In which position)").Groups[1].Value;
-            var pos = Enumerable.Range(1, 10).ToDictionary(item => (long)item, item => (long)item);
+            int items = int.Parse(Regex.Match(p.Prompt, @"items numbered 1 to (\d+) sit in a row").Groups[1].Value);
+            var pos = Enumerable.Range(1, items + 1).ToDictionary(item => (long)item, item => (long)item);
             long At(int position) => pos.First(kv => kv.Value == position).Key;
             long[] Between(long lo, long hi) => pos.Keys.Where(item => pos[item] >= lo && pos[item] <= hi).ToArray();
             foreach (var op in Sentences(body))
             {
                 Match x;
-                if ((x = Regex.Match(op, @"^Swap the items in positions (\d) and (\d)\.$")).Success)
+                if ((x = Regex.Match(op, @"^Swap the items in positions (\d+) and (\d+)\.$")).Success)
                 {
                     long a_ = At(int.Parse(x.Groups[1].Value)), b_ = At(int.Parse(x.Groups[2].Value));
                     pos[a_] = int.Parse(x.Groups[2].Value); pos[b_] = int.Parse(x.Groups[1].Value);
                 }
-                else if ((x = Regex.Match(op, @"^Move the item in position (\d) to position (\d)\.$")).Success)
+                else if ((x = Regex.Match(op, @"^Move the item in position (\d+) to position (\d+)\.$")).Success)
                 {
                     long from = int.Parse(x.Groups[1].Value), to = int.Parse(x.Groups[2].Value), moved = At((int)from);
                     foreach (long item in Between(Math.Min(from, to), Math.Max(from, to)))
@@ -302,7 +314,7 @@ public class ExpertProblemsTests
                     }
                     pos[moved] = to;
                 }
-                else if ((x = Regex.Match(op, @"^Reverse the order of the items in positions (\d) through (\d)\.$")).Success)
+                else if ((x = Regex.Match(op, @"^Reverse the order of the items in positions (\d+) through (\d+)\.$")).Success)
                 {
                     long lo = int.Parse(x.Groups[1].Value), hi = int.Parse(x.Groups[2].Value);
                     foreach (long item in Between(lo, hi))
@@ -310,31 +322,31 @@ public class ExpertProblemsTests
                         pos[item] = lo + hi - pos[item];
                     }
                 }
-                else if ((x = Regex.Match(op, @"^Rotate the row to the left by (\d) places\.$")).Success)
+                else if ((x = Regex.Match(op, @"^Rotate the row to the left by (\d+) places\.$")).Success)
                 {
                     long k = int.Parse(x.Groups[1].Value);
                     foreach (long item in pos.Keys.ToArray())
                     {
-                        pos[item] = (pos[item] - 1 - k + 18) % 9 + 1;
+                        pos[item] = (pos[item] - 1 - k + 2 * items) % items + 1;
                     }
                 }
-                else if ((x = Regex.Match(op, @"^Swap the items numbered (\d) and (\d)\.$")).Success)
+                else if ((x = Regex.Match(op, @"^Swap the items numbered (\d+) and (\d+)\.$")).Success)
                 {
                     long a_ = int.Parse(x.Groups[1].Value), b_ = int.Parse(x.Groups[2].Value);
                     (pos[a_], pos[b_]) = (pos[b_], pos[a_]);
                 }
-                else Assert.Fail("operation not understood: " + op);
+                else Assert.Fail("operation not understood: " + op + "\n" + p.Prompt);
             }
-            var q = Regex.Match(p.Prompt, @"Which number is in position (\d)");
-            long expected = q.Success ? At(int.Parse(q.Groups[1].Value)) : pos[int.Parse(Regex.Match(p.Prompt, @"is the number (\d)").Groups[1].Value)];
-            Assert.Equal(expected, p.Answer);
+            var q = Regex.Match(p.Prompt, @"Which number is in position (\d+)");
+            long expected = q.Success ? At(int.Parse(q.Groups[1].Value)) : pos[int.Parse(Regex.Match(p.Prompt, @"is the number (\d+)").Groups[1].Value)];
+            Assert.True(expected == p.Answer, $"{p.Prompt}\nthe text says {expected}, the generator says {p.Answer}");
         }
     }
 
     [Fact]
     public void Counting_Enumerates_Multiples_And_Filters_The_Union()
     {
-        foreach (var p in Of("counting"))
+        foreach (var p in Both("counting"))
         {
             var m = Regex.Match(p.Prompt, @"^How many whole numbers from 1 to (\d+) are divisible by (\d+) or by (\d+), are not divisible by (\d+), and do not contain the digit (\d)\?");
             Assert.True(m.Success, p.Prompt);
