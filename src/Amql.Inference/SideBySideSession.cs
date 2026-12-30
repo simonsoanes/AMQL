@@ -30,7 +30,9 @@ public sealed class EntailAdapterRunner : IEntailAdapter
     public static IEntailAdapter Load(string dir, string partnerTokenizerDir) =>
         File.Exists(Path.Combine(dir, EntailSparseAdapter.ProgramFile))
             ? EntailSparseAdapter.Open(dir, partnerTokenizerDir)
-            : Open(dir, partnerTokenizerDir);
+            : File.Exists(Path.Combine(dir, EntailGroundingAdapter.ConfigFile))
+                ? EntailGroundingAdapter.Open(dir, partnerTokenizerDir)
+                : Open(dir, partnerTokenizerDir);
 
     public static EntailAdapterRunner Open(string containerDir, string partnerTokenizerDir)
     {

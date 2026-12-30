@@ -1,0 +1,9 @@
+{
+  "program": "grounding/records-only",
+  "tables": [
+    { "name": "roads", "pattern": "[A-Z] to [A-Z] costs [0-9]+", "key": "[A-Z] to [A-Z]" }
+  ],
+  "lanes": [
+    { "table": "roads", "mode": "only", "open": "[A-Z] to$" }
+  ]
+}

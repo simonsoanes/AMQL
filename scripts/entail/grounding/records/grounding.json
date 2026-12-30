@@ -1,0 +1,13 @@
+{
+  "program": "grounding/records",
+  "tables": [
+    { "name": "roads", "pattern": "[A-Z] to [A-Z] costs [0-9]+", "key": "[A-Z] to [A-Z]" },
+    { "name": "seats", "pattern": "[A-Z][a-z]+ is in seat [0-9]+" },
+    { "name": "ages", "pattern": "[A-Z][a-z]+ is [0-9]+ years old" }
+  ],
+  "lanes": [
+    { "table": "roads", "mode": "prefer", "margin": 2.0, "open": "[A-Z] to$" },
+    { "table": "seats", "mode": "prefer", "margin": 2.0, "open": "[A-Z][a-z]+ is in seat$" },
+    { "table": "ages", "mode": "prefer", "margin": 2.0, "open": "[A-Z][a-z]+ is$" }
+  ]
+}

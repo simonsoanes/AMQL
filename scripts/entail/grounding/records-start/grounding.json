@@ -1,0 +1,9 @@
+{
+  "program": "grounding/records-start",
+  "tables": [
+    { "name": "roads", "pattern": "[A-Z] to [A-Z] costs [0-9]+", "key": "[A-Z] to [A-Z]" }
+  ],
+  "lanes": [
+    { "table": "roads", "mode": "prefer", "margin": 2.0, "open": "(?:^|\\n|\\* |- |\\d+\\. )[ ]*[A-Z] to$" }
+  ]
+}

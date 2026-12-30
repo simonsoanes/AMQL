@@ -162,10 +162,25 @@ public sealed class EntailVerdict
     public IReadOnlyList<(int Token, double Threshold, bool TimesPrior, bool Strict)> Prefers => _prefers;
     private readonly List<(int Token, double Threshold, bool TimesPrior, bool Strict)> _prefers = new();
 
+    /// <summary>Tokens to prefer when the best of them lies within a margin of the partner's own
+    /// choice: a near tie falls to them, a clear choice stays the partner's. Nothing is forced.</summary>
+    public IReadOnlyList<(int Token, float Margin)> Near => _near;
+    private readonly List<(int Token, float Margin)> _near = new();
+
     /// <summary>Two adapters demanded different tokens. The first one listed won.</summary>
     public bool Conflict { get; private set; }
 
-    public bool Silent => Say is null && Allowed is null && Banned.Count == 0 && _prefers.Count == 0;
+    public bool Silent => Say is null && Allowed is null && Banned.Count == 0 && _prefers.Count == 0 && _near.Count == 0;
+
+    /// <summary>Prefers each of <paramref name="tokens"/> when it comes within <paramref name="margin"/>
+    /// logits of the partner's own choice.</summary>
+    public void PreferNear(IEnumerable<int> tokens, float margin)
+    {
+        foreach (int t in tokens)
+        {
+            _near.Add((t, margin));
+        }
+    }
 
     /// <summary>Reads an adapter's logits. Emits are in program order and the
     /// first set one counts, as in the interpreter; every set mask applies.</summary>
@@ -229,6 +244,7 @@ public sealed class EntailVerdict
                 merged.Allow(allowed);
             }
             merged._prefers.AddRange(v._prefers);
+            merged._near.AddRange(v._near);
             merged.Ban(v.Banned);
         }
         return merged;
@@ -308,6 +324,25 @@ public sealed class EntailVerdict
                 }
             }
         }
+        // A near tie: when the partner's own choice is not itself preferred, the best preferred
+        // token takes it if it lies within its margin of that choice.
+        if (_near.Count > 0 && held >= 0)
+        {
+            int best = -1;
+            float margin = 0;
+            foreach (var (t, m) in _near)
+            {
+                if (t >= 0 && t < n && Kept(t) && (best < 0 || logits[t] > logits[best]))
+                {
+                    best = t;
+                    margin = m;
+                }
+            }
+            if (best >= 0 && !_near.Any(e => e.Token == held) && logits[best] >= logits[held] - margin)
+            {
+                held = best;
+            }
+        }
         // Rules that leave nothing can't be kept, so the partner goes free.
         if (held < 0)
         {
@@ -347,7 +382,21 @@ public sealed class EntailVerdict
                 }
             }
         }
+        Tilt(masked);
         return (sample(masked), narrowed ? EntailTokenSource.Narrowed : EntailTokenSource.Partner);
+    }
+
+    /// <summary>For sampling, a near preference is a tilt: the preferred tokens' logits gain
+    /// their margin, as the greedy rule lets them win within it.</summary>
+    private void Tilt(float[] masked)
+    {
+        foreach (var (t, m) in _near)
+        {
+            if (t >= 0 && t < masked.Length && masked[t] > float.NegativeInfinity)
+            {
+                masked[t] += m;
+            }
+        }
     }
 
     /// <summary>The index of the largest logit, the first of equals, as a scalar
@@ -448,7 +497,8 @@ public sealed class EntailVerdict
 
     public bool Permits(int token) => (Allowed is null || Allowed.Contains(token)) && !Banned.Contains(token);
 
-    private void Allow(IEnumerable<int> tokens)
+    /// <summary>Only these tokens may come next (intersected with any earlier allowance).</summary>
+    public void Allow(IEnumerable<int> tokens)
     {
         var set = tokens.ToHashSet();
         if (Allowed is not null)
