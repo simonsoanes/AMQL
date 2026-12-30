@@ -118,7 +118,7 @@ internal static partial class Program
             var tally = new RowTally(drafts);
             foreach (var ex in examples)
             {
-                var (loss, kept) = trainer.Evaluate(ex);
+                var (loss, _, kept) = trainer.Evaluate(ex);
                 tally.Add(loss, kept, trainer.LastRowLosses!, trainer.LastRowCounted!);
             }
             losses[name] = tally.Result();
@@ -130,7 +130,7 @@ internal static partial class Program
                 var plain = new RowTally(drafts);
                 foreach (var ex in examples)
                 {
-                    var (loss, kept) = trainer.Evaluate(ex);
+                    var (loss, _, kept) = trainer.Evaluate(ex);
                     plain.Add(loss, kept, trainer.LastRowLosses!, trainer.LastRowCounted!);
                 }
                 trainer.DraftWithSelector = true;
@@ -214,13 +214,13 @@ internal static partial class Program
                         Predicted = ex.Predicted?[lo..to], Hidden = ex.Hidden is { } h ? h.AsSpan(lo * (h.Length / ex.Tokens.Length), (to - lo) * (h.Length / ex.Tokens.Length)).ToArray() : null,
                     };
                     var full = Cropped(from);
-                    var (loss, kept) = trainer.Evaluate(full);
+                    var (loss, _, kept) = trainer.Evaluate(full);
                     trainerTally.Add(loss, kept, trainer.LastRowLosses!, trainer.LastRowCounted!);
                     int plainKept = kept[0];
                     if (selector)
                     {
                         trainer.DraftWithSelector = false;
-                        var (l0, k0) = trainer.Evaluate(full);
+                        var (l0, _, k0) = trainer.Evaluate(full);
                         plainTally.Add(l0, k0, trainer.LastRowLosses!, trainer.LastRowCounted!);
                         plainKept = k0[0];
                         trainer.DraftWithSelector = true;
@@ -228,7 +228,7 @@ internal static partial class Program
                     var byWindow = new Dictionary<string, int>();
                     foreach (int w in windows)
                     {
-                        var (lw, kw) = trainer.Evaluate(Cropped(Math.Max(from, s0 - w)));
+                        var (lw, _, kw) = trainer.Evaluate(Cropped(Math.Max(from, s0 - w)));
                         windowTallies[w].Add(lw, kw, trainer.LastRowLosses!, trainer.LastRowCounted!);
                         byWindow[w.ToString()] = kw[0];
                     }

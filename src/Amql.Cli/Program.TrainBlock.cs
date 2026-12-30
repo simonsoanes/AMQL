@@ -147,7 +147,7 @@ internal static partial class Program
             foreach (var (seq, seed) in evalSet)
             {
                 var ex = Example(seq, anchors, new Random(seed));
-                var (l, k) = trainer.Evaluate(ex);
+                var (l, _, k) = trainer.Evaluate(ex);
                 loss += l;
                 kept += k.Sum();
                 blocks += k.Length;

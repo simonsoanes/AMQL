@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Amql.Safetensors;
 using Amql.Train;
 using Amql.Train.Block;
@@ -379,6 +380,52 @@ public class BlockDrafterRunTests
         Assert.Null(over.Saved.Records);
         Assert.Contains(0L, over.Made.Skip(1));
         Assert.True(Largest(over.Weights, onWeights) > 1e-3);
+    }
+
+    [Fact]
+    public void A_Resume_Leaves_Out_A_Torn_Last_Line_Of_The_Scores_And_Carries_On()
+    {
+        var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 3);
+        int width = s.Ex.Taps.Length / s.Ex.Tokens.Length;
+        string dir = Temp();
+        try
+        {
+            using var b = new CpuBackend();
+            using (var trainer = BlockDrafterTrainerTests.Trainer_(b, s))
+            {
+                using var pause = new CancellationTokenSource();
+                int turns = 0;
+                var run = new BlockDrafterRun(trainer, new BlockStream(1L << 30, width), Producer(s), [s.Ex], Quiet, dir)
+                {
+                    DeviceTurn = work =>
+                    {
+                        work();
+                        if (++turns == 3)
+                        {
+                            pause.Cancel();
+                        }
+                    },
+                };
+                Assert.Equal(BlockRunEnd.Paused, run.Run(new Random(1), pause.Token));
+            }
+            string evals = Path.Combine(dir, "evals.jsonl");
+            File.AppendAllText(evals, "{\"Tokens\":12,\"Anch");   // a stop mid-write
+            using (var trainer = BlockDrafterTrainerTests.Trainer_(b, s))
+            {
+                trainer.LoadState(Path.Combine(dir, "state"));
+                var run = new BlockDrafterRun(trainer, new BlockStream(1L << 30, width), Producer(s), [s.Ex], Quiet, dir);
+                run.Restore(BlockRunProgress.Read(Path.Combine(dir, "state"))!);
+                Assert.Single(run.Evals);
+                Assert.Equal(BlockRunEnd.Finished, run.Run(new Random(2)));
+            }
+            var lines = File.ReadAllLines(evals);
+            Assert.Equal(2, lines.Length);   // the start and the end, each a whole line
+            Assert.All(lines, l => JsonSerializer.Deserialize<BlockEval>(l));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
     }
 
     [Fact]

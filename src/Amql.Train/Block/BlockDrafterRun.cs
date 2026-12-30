@@ -79,6 +79,11 @@ public sealed record BlockEval(long Tokens, long Anchors, int Step, double Loss,
     public double[] RowConditional { get; init; } = [];
     public double TrainerAnchorsPerSecond { get; init; }
     public double MakingTokensPerSecond { get; init; }
+
+    /// <summary>The selector's held-out loss, apart from <see cref="Loss"/> (the drafter's own) and before its weight;
+    /// 0 without a selector. Saves from before it was kept apart have Loss with the selector's term in it at the
+    /// weight it then stood at.</summary>
+    public double SelectorLoss { get; init; }
 }
 
 /// <summary>Where a run stood at its last save, beside the trainer's state (<c>progress.json</c>): enough to carry on
@@ -228,13 +233,31 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         string evals = Path.Combine(folder, "evals.jsonl");
         if (File.Exists(evals))
         {
-            Evals.AddRange(File.ReadAllLines(evals).Where(l => l.Length > 0).Select(l => JsonSerializer.Deserialize<BlockEval>(l)!));
+            // A torn line (a stop mid-write) is left out, as the routes' reader does, and the file rewritten without it
+            // so the next score starts a line of its own.
+            bool torn = false;
+            foreach (var line in File.ReadAllLines(evals).Where(l => l.Length > 0))
+            {
+                try
+                {
+                    Evals.Add(JsonSerializer.Deserialize<BlockEval>(line)!);
+                }
+                catch (JsonException)
+                {
+                    torn = true;
+                }
+            }
+            if (torn)
+            {
+                log?.Invoke("resume:     a torn line in evals.jsonl left out");
+                File.WriteAllLines(evals, Evals.Select(e => JsonSerializer.Serialize(e)));
+            }
         }
     }
 
     public BlockEval Evaluate(double seconds)
     {
-        double loss = 0;
+        double loss = 0, selector = 0;
         long kept = 0, blocks = 0;
         int block = trainer.Block;
         var held = new long[block];
@@ -242,8 +265,9 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         {
             Turn(() =>
             {
-                var (l, k) = trainer.Evaluate(ex);
+                var (l, sl, k) = trainer.Evaluate(ex);
                 loss += l;
+                selector += sl;
                 kept += k.Sum();
                 blocks += k.Length;
                 foreach (int x in k)
@@ -259,10 +283,11 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             RowConditional = conditional,
             TrainerAnchorsPerSecond = _training.Elapsed.TotalSeconds > 0 ? _trainedHere / _training.Elapsed.TotalSeconds : 0,
             MakingTokensPerSecond = _making.Elapsed.TotalSeconds > 0 ? _madeHere / _making.Elapsed.TotalSeconds : 0,
+            SelectorLoss = selector / Math.Max(1, heldOut.Count),
         };
         Evals.Add(e);
         File.AppendAllText(Path.Combine(folder, "evals.jsonl"), JsonSerializer.Serialize(e) + "\n");
-        log?.Invoke($"eval: {e.Tokens:N0} tokens made, {e.Anchors:N0} anchors trained, step {e.Step}: loss {e.Loss:F3}, " +
+        log?.Invoke($"eval: {e.Tokens:N0} tokens made, {e.Anchors:N0} anchors trained, step {e.Step}: loss {e.Loss:F3}{(e.SelectorLoss > 0 ? $" (selector {e.SelectorLoss:F3} apart)" : "")}, " +
                     $"{e.KeptABlock:F2} drafts kept a block [{string.Join(" ", rows.Select(r => $"{100 * r:F0}"))}], " +
                     $"given the row before [{string.Join(" ", conditional.Select(r => $"{100 * r:F0}"))}]");
         return e;

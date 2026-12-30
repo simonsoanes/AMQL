@@ -1001,6 +1001,28 @@ public class BlockDrafterTrainerTests
             ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
         { Decay = 3.0, SelectorWeight = weight, SelectorStopGradient = stop };
 
+    [Fact]
+    public void Evaluate_Keeps_The_Selector_Loss_Apart_From_The_Drafter_Loss_Whatever_Its_Weight()
+    {
+        var s = WithSelector(Make(gated: true, seed: 21), 22);
+        using var b = new CpuBackend();
+        using var light = SelectorTrainer(b, s, 0.25);
+        using var heavy = SelectorTrainer(b, s, 4.0);
+        using var none = SelectorTrainer(b, s, 0.0);
+        var (dl, sl, kl) = light.Evaluate(s.Ex);
+        var (dh, sh, kh) = heavy.Evaluate(s.Ex);
+        var (dn, sn, _) = none.Evaluate(s.Ex);
+        Assert.True(sl > 0);
+        Assert.Equal(sl, sh, 9);
+        Assert.Equal(dl, dh, 9);                           // the drafter's own loss does not move with the weight
+        Assert.Equal(dn, dl, 9);                           // and is the loss with no selector term at all
+        Assert.Equal(0, sn);
+        Assert.Equal(dl + 0.25 * sl, light.Run(s.Ex, false), 9);   // Run still trains on the sum
+        Assert.Equal(kl, kh);
+        Assert.Equal(sl, SelectorReference(s, 1.0, out _) - SelectorReference(s, 0, out _), 4);
+        Assert.Equal(dl, SelectorReference(s, 0, out _), 4);
+    }
+
     /// <summary>The block's final-normed rows 1 … block − 1 for the anchor at s0, from the reference forward.</summary>
     private static double[][] ReferenceRows(Setup s, int s0)
     {

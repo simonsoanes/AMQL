@@ -113,6 +113,10 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <inheritdoc cref="LastRowLosses"/>
     public bool[]? LastRowCounted { get; private set; }
 
+    /// <summary>The last run's selector loss: its weighted cross-entropy over the candidates, before
+    /// <see cref="SelectorWeight"/>; 0 when the selector was not trained in it.</summary>
+    public double LastSelectorLoss { get; private set; }
+
     /// <summary>Whether a row counts only while the model agreed with the text at every row before it (the
     /// default); off, every row is scored against the model's choice there, given the text before it.</summary>
     public bool MaskAfterMismatch { get; set; } = true;
@@ -238,14 +242,17 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// </summary>
     public double Run(BlockExample ex, bool backward, float scale = 1f) => Run(ex, backward, scale, null, null);
 
-    /// <summary>The loss, as <see cref="Run(BlockExample, bool, float)"/> without a gradient, and for
-    /// each anchor how many of its drafts (each row's best token) match the model's own choices
-    /// before the first that does not: what a verify would keep.</summary>
-    public (double Loss, int[] Kept) Evaluate(BlockExample ex)
+    /// <summary>The drafter's own loss (as <see cref="Run(BlockExample, bool, float)"/> without a gradient, less the
+    /// selector's term), the selector's loss apart (<see cref="LastSelectorLoss"/>, unweighted, 0 without a selector),
+    /// and for each anchor how many of its drafts (each row's best token) match the model's own choices before the
+    /// first that does not: what a verify would keep. Apart, so a held-out curve means one thing whatever
+    /// <see cref="SelectorWeight"/> stands at.</summary>
+    public (double Loss, double Selector, int[] Kept) Evaluate(BlockExample ex)
     {
         var kept = new int[ex.Anchors.Length];
         double loss = Run(ex, false, 1f, kept, null);
-        return (loss, kept);
+        double selector = LastSelectorLoss;
+        return (loss - SelectorWeight * selector, selector, kept);
     }
 
     /// <summary>Each anchor's drafts: the best token of each row after the block's first, [anchors, block − 1].</summary>
@@ -315,6 +322,7 @@ public sealed class BlockDrafterTrainer : IDisposable
 
     private double Run(BlockExample ex, bool backward, float scale, int[]? kept, int[]? drafts = null)
     {
+        LastSelectorLoss = 0;
         if (ex.Anchors.Length == 0)
         {
             return 0;
@@ -648,7 +656,9 @@ public sealed class BlockDrafterTrainer : IDisposable
                 }
                 if (SelectorWeight > 0)
                 {
-                    loss += SelectorWeight * SelectorLoss(y.Value, cand, unary, ex, targets, valid, weights, each, backward, scale, dy);
+                    double selector = SelectorLoss(y.Value, cand, unary, ex, targets, valid, weights, each, backward, scale, dy);
+                    LastSelectorLoss += selector;
+                    loss += SelectorWeight * selector;
                 }
             }
             if (best is not null)

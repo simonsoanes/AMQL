@@ -640,6 +640,7 @@ internal static class DrafterRunRoutes
         ["anchors"] = e.Anchors,
         ["step"] = e.Step,
         ["loss"] = Math.Round(e.Loss, 4),
+        ["selector_loss"] = Math.Round(e.SelectorLoss, 4),
         ["kept_a_block"] = Math.Round(e.KeptABlock, 3),
         ["rows_kept"] = new JsonArray(e.RowHeld.Select(x => (JsonNode)Math.Round(x, 4)).ToArray()),
         ["rows_given_previous"] = new JsonArray(e.RowConditional.Select(x => (JsonNode)Math.Round(x, 4)).ToArray()),
