@@ -200,9 +200,12 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
     /// <summary>The producer's place in its data (<see cref="BlockProducerCursor"/>): kept in each save, and on a resume
     /// the producer passes over the records already made into sequences before making more. The sequences the stream
     /// held at the save are made again (their tokens are taken off the saved counts). Made by whole sequences
-    /// (<see cref="BlockRunOptions.SequencesAStep"/>) a resumed run then makes the same steps as one that ran on; drawn
-    /// by anchors, the anchors already drawn from a sequence held at the save are drawn again. Null keeps no place: a
-    /// resume starts the data's walk over.</summary>
+    /// (<see cref="BlockRunOptions.SequencesAStep"/>) a resumed run then makes the same steps as one that ran on. Drawn
+    /// by anchors it is close, not the same: the anchors already drawn from a sequence held at the save are drawn
+    /// again, and a newer sequence whose anchors were all drawn (gone from the stream while an older one was still
+    /// held) is made and trained again with its tokens counted twice. Passing over the records reads each one through
+    /// the producer's sampler, so a Hub dataset reads its row groups again. Null keeps no place: a resume starts the
+    /// data's walk over.</summary>
     public BlockProducerCursor? Cursor { get; init; }
 
     /// <summary>Tokens made and anchors trained in this sitting, and the seconds each side took alone.</summary>
@@ -233,7 +236,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         {
             cursor.Skip = p.Records ?? 0;
             log?.Invoke(p.Records is { } r
-                ? $"resume:     the data carries on after its first {r:N0} records"
+                ? $"resume:     the data carries on after its first {r:N0} records (read again to pass over them: a Hub dataset reads those row groups again)"
                 : "resume:     the save keeps no place in the data: its walk starts over, and records already trained come back");
         }
         _nextEval = p.NextEval;

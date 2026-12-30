@@ -1188,10 +1188,21 @@ public sealed class BlockDrafterTrainer : IDisposable
 
     private bool _rowanReady;
 
+    /// <summary>Tensors a Rowan run steps with AdamW although they are matrices: those with an all-zero row when the
+    /// optimiser was prepared (or as the loaded state says). Empty under AdamW or before preparing.</summary>
+    public IReadOnlyList<string> RowanExempt => _rowanExempt;
+
+    private readonly List<string> _rowanExempt = [];
+
     /// <summary>Under Rowan, each matrix weight (two dimensions, each at least 2: <see cref="Rowan.IsMatrix"/>'s rule)
     /// trades its second moment for Rowan's two rows: the row second moment, zero, and the rows' sums of squares of
-    /// the weights; every other tensor keeps AdamW's moments and is stepped by AdamW, as the full trainer splits them.</summary>
-    private void PrepareOptimizer()
+    /// the weights; every other tensor keeps AdamW's moments and is stepped by AdamW, as the full trainer splits them.
+    /// A matrix with any all-zero row (a fresh selector's successor codebook) is stepped by AdamW too: Rowan's trust
+    /// region would hold such a row to τω√n a step, a sixth of AdamW's at the recipe's settings, and it would take
+    /// about 180 steps to catch up. Decided once, here, from the weights as they stand, and kept in the saved state
+    /// (<see cref="LoadState"/> takes the state's choice); <see cref="RowanExempt"/> names the tensors it caught. Runs
+    /// on its own before the first update; call it to log the choice first.</summary>
+    public void PrepareOptimizer()
     {
         if (Optimizer != BlockOptimizer.Rowan || _rowanReady)
         {
@@ -1199,13 +1210,34 @@ public sealed class BlockDrafterTrainer : IDisposable
         }
         foreach (var p in _params.Where(p => p.IsMatrix))
         {
-            p.V?.Dispose();
-            p.V = null;
-            p.RowV = _b.Zeros(1, p.Var.Value.Rows);
-            p.RowW = _b.Alloc(1, p.Var.Value.Rows);
-            _b.RowSquares(p.Var.Value, p.RowW);
+            using var rows = _b.Alloc(1, p.Var.Value.Rows);
+            _b.RowSquares(p.Var.Value, rows);
+            UseRowan(p, rows.ToArray().All(x => x > 0));
         }
         _rowanReady = true;
+    }
+
+    /// <summary>Sets <paramref name="p"/> up for Rowan's step (its rows) or AdamW's (its second moment).</summary>
+    private void UseRowan(BlockParameter p, bool rowan)
+    {
+        if (!rowan)
+        {
+            p.RowV?.Dispose();
+            p.RowW?.Dispose();
+            p.RowV = p.RowW = null;
+            p.V ??= _b.Zeros(p.Var.Value.Rows, p.Var.Value.Cols);
+            if (p.IsMatrix && !_rowanExempt.Contains(p.Name))
+            {
+                _rowanExempt.Add(p.Name);
+            }
+            return;
+        }
+        p.V?.Dispose();
+        p.V = null;
+        p.RowV ??= _b.Zeros(1, p.Var.Value.Rows);
+        p.RowW ??= _b.Alloc(1, p.Var.Value.Rows);
+        _b.RowSquares(p.Var.Value, p.RowW);
+        _rowanExempt.Remove(p.Name);
     }
 
     /// <summary>One optimiser step (<see cref="Optimizer"/>) from the gradients collected, then the gradients
@@ -1301,7 +1333,6 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <summary>Reads what <see cref="SaveState"/> wrote; the drafter's shape and the optimiser must be the same.</summary>
     public void LoadState(string folder)
     {
-        PrepareOptimizer();
         using var r = new BinaryReader(File.OpenRead(Path.Combine(folder, "drafter-state.bin")));
         string format = r.ReadString();
         string want = Optimizer == BlockOptimizer.Rowan ? RowanStateFormat : AdamWStateFormat;
@@ -1320,9 +1351,15 @@ public sealed class BlockDrafterTrainer : IDisposable
         {
             string name = r.ReadString();
             var p = _byName.TryGetValue(name, out var found) ? found : throw new InvalidDataException($"the drafter has no tensor '{name}'");
-            if (Optimizer == BlockOptimizer.Rowan && r.ReadBoolean() != (p.RowV is not null))
+            if (Optimizer == BlockOptimizer.Rowan)
             {
-                throw new InvalidDataException($"'{name}' is stepped otherwise in the state than in the drafter");
+                // The state's choice stands (made once, when that run prepared its optimiser).
+                bool rowan = r.ReadBoolean();
+                if (rowan && !p.IsMatrix)
+                {
+                    throw new InvalidDataException($"'{name}' is Rowan-stepped in the state but is not a matrix");
+                }
+                UseRowan(p, rowan);
             }
             foreach (var t in p.State)
             {
@@ -1337,6 +1374,7 @@ public sealed class BlockDrafterTrainer : IDisposable
             }
         }
         _step = step;
+        _rowanReady = Optimizer == BlockOptimizer.Rowan;
     }
 
     /// <summary>The drafter's tensors as trained, by name.</summary>

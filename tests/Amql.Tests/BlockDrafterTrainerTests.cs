@@ -645,6 +645,61 @@ public class BlockDrafterTrainerTests
         { Decay = 3.0, Optimizer = BlockOptimizer.Rowan, RowanTrust = trust };
 
     [Fact]
+    public void Under_Rowan_A_Matrix_With_An_All_Zero_Row_Takes_Adamw_And_A_Resume_Keeps_That_Choice()
+    {
+        var s = WithSelector(Make(gated: true, seed: 3), 4);
+        var w = new Dictionary<string, float[]>(s.W);
+        var codebook = (float[])w[BlockDrafterTrainer.SelectorSuccessors].Clone();
+        Array.Clear(codebook, 0, Rank);   // its first row zero
+        w[BlockDrafterTrainer.SelectorSuccessors] = codebook;
+        using var b = new CpuBackend(threads: 2);
+        string dir = Path.Combine(Path.GetTempPath(), "amql-rowan-exempt-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Dictionary<string, float[]> after;
+            using (var trainer = new BlockDrafterTrainer(b, s.Policy, Hidden, Taps, w, s.Head, Vocab, 1.5, null,
+                       ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
+                   { Decay = 3.0, Optimizer = BlockOptimizer.Rowan, RowanTrust = 0.01, SelectorWeight = 1.0 })
+            {
+                trainer.PrepareOptimizer();
+                Assert.Equal([BlockDrafterTrainer.SelectorSuccessors], trainer.RowanExempt);
+                var exempt = trainer.Parameters.Single(p => p.Name == BlockDrafterTrainer.SelectorSuccessors);
+                Assert.Null(exempt.RowV);
+                Assert.NotNull(exempt.V);
+                Assert.NotNull(trainer.Parameters.Single(p => p.Name == BlockDrafterTrainer.SelectorPredecessors).RowV);
+
+                // AdamW's first step on it: W −= lr·g/(|g| + ε), so the zero row moves by lr per element at once.
+                trainer.RunSequence(s.Ex, 2);
+                var g = exempt.Var.Grad!.ToArray();
+                trainer.Update(1e-2f, clip: 0);
+                var got = exempt.Var.Value.ToArray();
+                for (int i = 0; i < codebook.Length; i++)
+                {
+                    double want = codebook[i] - 1e-2 * g[i] / (Math.Abs(g[i]) + 1e-8);
+                    Assert.True(Math.Abs(got[i] - want) <= 1e-5, $"[{i}]: {got[i]}, AdamW {want}");
+                }
+                trainer.SaveState(dir);
+                after = trainer.Weights();
+            }
+            // Loaded into a trainer whose weights have no zero row: the state's choice stands.
+            using var resumed = RowanTrainer(b, s, 0.01);
+            resumed.LoadState(dir);
+            Assert.Equal([BlockDrafterTrainer.SelectorSuccessors], resumed.RowanExempt);
+            foreach (var (name, values) in resumed.Weights()) Assert.Equal(after[name], values);
+            resumed.RunSequence(s.Ex, 2);
+            resumed.Update(1e-2f, clip: 0);
+            // And a trainer prepared from those non-zero weights uses Rowan for every matrix.
+            using var fresh = RowanTrainer(b, s, 0.01);
+            fresh.PrepareOptimizer();
+            Assert.Empty(fresh.RowanExempt);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
     public void An_Adamw_Run_Matches_A_Double_Reference_Over_Several_Steps()
     {
         // Past step 1 the moments carry: m = β₁m + (1−β₁)g, v = β₂v + (1−β₂)g², W −= lr·(m/(1−β₁ᵗ))/(√(v/(1−β₂ᵗ)) + ε),

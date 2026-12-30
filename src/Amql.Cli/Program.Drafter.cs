@@ -171,6 +171,11 @@ internal static partial class Program
             trainer.LoadState(Path.Combine(outDir, "state"));
             Log($"resumed:    step {trainer.Steps}");
         }
+        trainer.PrepareOptimizer();
+        if (trainer.RowanExempt.Count > 0)
+        {
+            Log($"optimiser:  Rowan, with AdamW for {string.Join(", ", trainer.RowanExempt)} (an all-zero row when the optimiser was prepared)");
+        }
         if (HasOption(args, "--write-only"))
         {
             // The trainer's weights (from --resume) into the container, and nothing else: for scoring them on the engine.

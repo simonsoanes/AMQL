@@ -71,6 +71,11 @@ internal static class ServedDrafterDevice
             trainer.LoadState(c.State);
             c.Log($"resumed:    step {trainer.Steps}");
         }
+        trainer.PrepareOptimizer();
+        if (trainer.RowanExempt.Count > 0)
+        {
+            c.Log($"optimiser:  Rowan, with AdamW for {string.Join(", ", trainer.RowanExempt)} (an all-zero row when the optimiser was prepared)");
+        }
         long held = gpu.AllocatedBytes;
         var (fit, anchors) = DrafterJob.Anchors(parts, share - held + parts.Memory.FixedBytes, o);
         var memory = new JsonObject
