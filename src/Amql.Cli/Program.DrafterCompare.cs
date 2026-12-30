@@ -1,0 +1,149 @@
+using System.Diagnostics;
+using Amql.Train;
+using Amql.Train.Block;
+
+namespace Amql.Cli;
+
+internal static partial class Program
+{
+    /// <summary>
+    /// <c>drafter train ... --compare-bf16 N [--compare-steps 60]</c>: BF16 products against f32 on the same
+    /// sequences, cheaply. N sequences are made once (the model's prefill paid once) and kept. Then (1) each sequence's
+    /// forward and backward under f32 and under BF16, no optimiser step: the loss difference, and for each weight tensor
+    /// the cosine and the relative norm difference of the two gradients summed over the sequences; (2) only when every
+    /// cosine is above 0.99, <c>--compare-steps</c> optimiser steps each from the same start on the same sequences,
+    /// <c>--sequences-a-step</c> a step in turn, at the run's learning rate after its warm-up, comparing the losses and
+    /// the anchors a second. Nothing is written past the log.
+    /// </summary>
+    private static int DrafterCompareBf16(string[] args, CudaBackend gpu, DrafterTrainerParts parts, Func<Random, BlockSequence?> produce,
+        int tapWidth, int chunk, DrafterJobOptions o, Random rng, string outDir, Action<string> log)
+    {
+        var trainer = parts.Trainer;
+        var policy = parts.Policy;
+        int count = IntOption(args, "--compare-bf16", 16), steps = IntOption(args, "--compare-steps", 60);
+        int perStep = Math.Max(1, o.SequencesAStep > 0 ? o.SequencesAStep : 8);
+        var made = Stopwatch.StartNew();
+        var examples = new List<BlockExample>();
+        while (examples.Count < count && produce(rng) is { } s)
+        {
+            if (s.AnchorsLeft > 0)
+            {
+                examples.Add(s.Take(s.AnchorsLeft, tapWidth));
+            }
+        }
+        if (examples.Count == 0)
+        {
+            throw new CliException("--compare-bf16: no sequences made");
+        }
+        long anchorsAll = examples.Sum(e => (long)e.Anchors.Length), tokensAll = examples.Sum(e => (long)e.Tokens.Length);
+        // Products a sequence costs a forward and backward, from the shapes: the context's rows through fc and each
+        // layer's keys and values, each block's 8 rows through the rest of the trained weights (6 flops a weight a row),
+        // the 7 drafted rows through the frozen head (4: forward and the gradient to its input), and the attention
+        // (8 queries against the anchor's window, scores and values, forward and backward).
+        long Weights(Func<string, bool> pick) => trainer.Parameters.Where(p => pick(p.Name)).Sum(p => (long)p.Var.Value.Length);
+        long fc = Weights(n => n == "fc.weight"), kv = Weights(n => n.EndsWith("k_proj.weight") || n.EndsWith("v_proj.weight"));
+        long blockWeights = Weights(n => !n.StartsWith("candidate_selector.") && n != "fc.weight");
+        int qDim = policy.Heads * policy.HeadDim;
+        double Flops(BlockExample e) =>
+            6.0 * e.Tokens.Length * (fc + kv) + 6.0 * 8 * e.Anchors.Length * blockWeights + 4.0 * 7 * e.Anchors.Length * parts.Hidden * (double)parts.Vocab
+            + 6.0 * 2 * 8 * parts.Layers * qDim * e.Anchors.Sum(a => (double)Math.Min(a, policy.Window) + policy.Block);
+        double flopsAll = examples.Sum(Flops);
+        log($"compare:    {examples.Count} sequences made once in {made.Elapsed.TotalSeconds:F0} s: {tokensAll:N0} tokens, {anchorsAll:N0} anchors");
+
+        var start = Path.Combine(outDir, "compare-start");
+        trainer.SaveState(start);
+
+        // (1) One forward and backward a sequence, no step, each way.
+        Dictionary<string, float[]> Gradients(bool bf16, out double loss, out double seconds)
+        {
+            gpu.Bf16 = bf16;
+            trainer.ZeroGrads();
+            var watch = Stopwatch.StartNew();
+            loss = 0;
+            foreach (var ex in examples)
+            {
+                float share = (float)ex.Anchors.Length / anchorsAll;
+                loss += share * trainer.RunSequence(ex, chunk, share);
+            }
+            gpu.Synchronize();
+            seconds = watch.Elapsed.TotalSeconds;
+            var g = trainer.Parameters.ToDictionary(p => p.Name, p => p.Var.Grad!.ToArray(), StringComparer.Ordinal);
+            trainer.ZeroGrads();
+            return g;
+        }
+        var f32 = Gradients(false, out double lossF, out double secF);
+        var bf = Gradients(true, out double lossB, out double secB);
+        gpu.Bf16 = false;
+        log($"compare:    loss f32 {lossF:F5}, bf16 {lossB:F5} (apart {Math.Abs(lossB - lossF) / Math.Max(1e-12, Math.Abs(lossF)):P3}); " +
+            $"forward and backward {anchorsAll / secF:F0} anchors/s f32 ({flopsAll / secF / 1e12:F1} TFLOPS est.), {anchorsAll / secB:F0} bf16 ({flopsAll / secB / 1e12:F1})");
+        double worst = 1;
+        foreach (var (name, gf) in f32)
+        {
+            var gb = bf[name];
+            double dot = 0, nf = 0, nb = 0, nd = 0;
+            for (int i = 0; i < gf.Length; i++)
+            {
+                dot += (double)gf[i] * gb[i];
+                nf += (double)gf[i] * gf[i];
+                nb += (double)gb[i] * gb[i];
+                nd += ((double)gb[i] - gf[i]) * ((double)gb[i] - gf[i]);
+            }
+            if (nf <= 0)
+            {
+                log($"gradient:   {name}: zero under f32{(nb > 0 ? $", |bf16| {Math.Sqrt(nb):E2}" : "")}");
+                continue;
+            }
+            double cos = nb > 0 ? dot / Math.Sqrt(nf * nb) : 0;
+            worst = Math.Min(worst, cos);
+            log($"gradient:   {name}: cosine {cos:F5}, norm apart {Math.Sqrt(nd / nf):P2}, |f32| {Math.Sqrt(nf):E3}");
+        }
+        log($"compare:    lowest cosine {worst:F5}");
+        if (worst <= 0.99)
+        {
+            log("compare:    a cosine at or below 0.99: no steps run");
+            return 0;
+        }
+
+        // (2) The same steps from the same start, each way.
+        float rate = (float)o.LearningRate;
+        (List<double> Losses, double AnchorsPerSecond, double Tflops) Steps(bool bf16)
+        {
+            trainer.LoadState(start);
+            gpu.Bf16 = bf16;
+            var losses = new List<double>();
+            long trained = 0;
+            double flops = 0;
+            var watch = Stopwatch.StartNew();
+            for (int step = 0; step < steps; step++)
+            {
+                var batch = Enumerable.Range(0, perStep).Select(k => examples[(step * perStep + k) % examples.Count]).ToList();
+                long anchors = batch.Sum(e => (long)e.Anchors.Length);
+                double loss = 0;
+                foreach (var ex in batch)
+                {
+                    float share = (float)ex.Anchors.Length / anchors;
+                    loss += share * trainer.RunSequence(ex, chunk, share);
+                }
+                float lr = step < o.Warmup ? rate * (step + 1) / Math.Max(1, o.Warmup) : rate;
+                trainer.Update(lr, 1f, (float)o.Beta1, (float)o.Beta2);
+                trained += anchors;
+                flops += batch.Sum(Flops);
+                losses.Add(loss);
+            }
+            gpu.Synchronize();
+            double secondsAll = watch.Elapsed.TotalSeconds;
+            gpu.Bf16 = false;
+            return (losses, trained / secondsAll, flops / secondsAll / 1e12);
+        }
+        var a = Steps(false);
+        var b = Steps(true);
+        for (int i = 0; i < steps; i += Math.Max(1, steps / 12))
+        {
+            log($"steps:      {i + 1}: loss f32 {a.Losses[i]:F4}, bf16 {b.Losses[i]:F4}");
+        }
+        log($"steps:      {steps}: loss f32 {a.Losses[^1]:F4}, bf16 {b.Losses[^1]:F4}; mean of the last 10 f32 {a.Losses.TakeLast(10).Average():F4}, bf16 {b.Losses.TakeLast(10).Average():F4}");
+        log($"steps:      {a.AnchorsPerSecond:F0} anchors/s f32 ({a.Tflops:F1} TFLOPS est.), {b.AnchorsPerSecond:F0} bf16 ({b.Tflops:F1}) ({perStep} sequences a step, {chunk} anchors a chunk, {o.Optimizer})");
+        trainer.LoadState(start);
+        return 0;
+    }
+}

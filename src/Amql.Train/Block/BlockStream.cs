@@ -28,6 +28,9 @@ public sealed class BlockSequence
     /// <summary>Anchor positions not yet drawn, in a random order.</summary>
     internal List<int> Unused { get; } = [];
 
+    /// <summary>Anchors not yet drawn.</summary>
+    public int AnchorsLeft => Unused.Count;
+
     public long Bytes => Tokens.LongLength * 4 + Taps.LongLength * 2 + (Predicted?.LongLength ?? 0) * 4 + (Hidden?.LongLength ?? 0) * 2;
 
     /// <summary>Anchors from <paramref name="from"/> to the last position with a block's tokens after it,
