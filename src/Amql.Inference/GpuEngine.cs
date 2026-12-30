@@ -80,6 +80,18 @@ public sealed partial class GpuEngine : IDisposable
 
     private readonly ComponentOpPlan _plan;
     private readonly IntPtr _engine;
+    /// <summary>A private low-priority stream for a dense, local, prompt-only engine.</summary>
+    public bool BackgroundReads { get; }
+
+    private static bool TryBackgroundReads(ComponentOpPlan plan, out IntPtr engine)
+    {
+        engine = IntPtr.Zero;
+        if (!plan.ReadsOnly || TakesVisitPath(plan) || plan.Layers.Any(l => l.Ffn?.Routed is not null)
+            || Environment.GetEnvironmentVariable("AMQL_BACKGROUND_READS") == "0")
+            return false;
+        try { return Native.amqe_create_background(out engine) == 0; }
+        catch (EntryPointNotFoundException) { return false; } // older library
+    }
     private readonly List<IntPtr> _allocations = new();
     private readonly Dictionary<(string, string), DeviceMatrix> _matrixCache = new();
     private readonly Dictionary<(string, string), IntPtr> _vectorCache = new();
@@ -234,7 +246,9 @@ public sealed partial class GpuEngine : IDisposable
         _hidden = plan.HiddenSize;
         DeviceBudget.NoteStart();   // before this engine allocates: the base an estimate of what the process holds counts from
         DeviceBudget.ShareCap();
-        Check(Native.amqe_create(out _engine), "create");
+        BackgroundReads = build == WeightBuild.Serving && shard is null && previous is null &&
+            TryBackgroundReads(plan, out _engine);
+        if (!BackgroundReads) Check(Native.amqe_create(out _engine), "create");
         WeightsVersion = weights.Version;
         _adopt = adopt is null ? null : new Queue<(IntPtr, long)>(adopt);
         _recordingWeights = true;
@@ -5986,6 +6000,7 @@ public sealed partial class GpuEngine : IDisposable
         private const string Lib = "amql_cuda";
 
         [DllImport(Lib)] public static extern int amqe_create(out IntPtr engine);
+        [DllImport(Lib)] public static extern int amqe_create_background(out IntPtr engine);
         [DllImport(Lib)] public static extern int amqe_dense_cache_cap(IntPtr engine, long bytes);
         [DllImport(Lib)] public static extern void amqe_destroy(IntPtr engine);
         [DllImport(Lib)] public static extern int amqe_alloc(out IntPtr ptr, nuint bytes);

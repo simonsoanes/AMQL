@@ -60,7 +60,10 @@ public sealed partial class ModelHost : IDisposable
     private string? _containerFolder;
     public Capability Capabilities { get; private set; }
     public long Created { get; }
-    public SemaphoreSlim Gate { get; }
+    private readonly SemaphoreSlim _gate;
+    // Prepare resolves the engine once, before the first turn (also with --no-warm).
+    public SemaphoreSlim Gate => Decisions is ISharedDecisionEngine { Independent: true }
+        ? DecisionQueue.Gate : _gate;
 
     /// <summary>Requests a batching model accepts at once: a batch running and
     /// the rest waiting their turn inside the scheduler.</summary>
@@ -72,30 +75,37 @@ public sealed partial class ModelHost : IDisposable
     /// On the CPU each model has its own gate and different models run in parallel.</summary>
     public static SemaphoreSlim DeviceGate { get; } = new(1, 1);
 
-    // All Nomic hosts share the native encoder's private scratch and graph cache.
-    private static readonly SemaphoreSlim NomicGate = new(1, 1);
-    internal bool IndependentEmbedding => ReferenceEquals(Gate, NomicGate);
-    private static long _nextEmbedding;
-
-    // NomicGate is held. Admit isolated requests immediately, but keep a
-    // sustained stream of embeddings from eating decode memory bandwidth.
-    // Recheck during long pauses so the limit goes away when replies end.
-    internal static async Task PaceEmbedding(CancellationToken cancel)
+    // One queue per independent execution path. The gate protects its deadline.
+    // Isolated requests go immediately. Under sustained traffic leave time
+    // for decode, checking frequently so the delay ends when replies stop.
+    private sealed class BackgroundQueue(int rest, int capMs)
     {
-        while (GpuGovernor.Shared.HasForegroundWork || DeviceTurns.ScheduledWithin(StepGapSeconds))
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        private long _next;
+
+        public async Task Pace(CancellationToken cancel)
         {
-            double ms = (_nextEmbedding - System.Diagnostics.Stopwatch.GetTimestamp())
-                * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            if (ms < 1) break;
-            await Task.Delay((int)Math.Min(ms, 10), cancel);
+            while (GpuGovernor.Shared.HasForegroundWork || DeviceTurns.ScheduledWithin(StepGapSeconds))
+            {
+                double ms = (_next - System.Diagnostics.Stopwatch.GetTimestamp())
+                    * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                if (ms < 1) break;
+                await Task.Delay((int)Math.Min(ms, 10), cancel);
+            }
+        }
+
+        public void Note(long started)
+        {
+            long end = System.Diagnostics.Stopwatch.GetTimestamp();
+            _next = end + Math.Min((end - started) * rest, System.Diagnostics.Stopwatch.Frequency * capMs / 1000);
         }
     }
 
-    internal static void NoteEmbedding(long started)
-    {
-        long end = System.Diagnostics.Stopwatch.GetTimestamp();
-        _nextEmbedding = end + Math.Min((end - started) * 24, System.Diagnostics.Stopwatch.Frequency / 10);
-    }
+    private static readonly BackgroundQueue EmbeddingQueue = new(24, 100);
+    private static readonly BackgroundQueue DecisionQueue = new(24, 1000);
+    internal bool IndependentEmbedding => ReferenceEquals(Gate, EmbeddingQueue.Gate);
+    internal static Task PaceEmbedding(CancellationToken cancel) => EmbeddingQueue.Pace(cancel);
+    internal static void NoteEmbedding(long started) => EmbeddingQueue.Note(started);
 
     /// <summary><see cref="DeviceGate"/> as the batch scheduler and a cluster's engines take it: it
     /// knows which thread holds it, so a distributed engine lets it go while it waits on a link
@@ -120,6 +130,21 @@ public sealed partial class ModelHost : IDisposable
     /// someone is listening for it, while a chat model's reply only pauses between its steps or prompt slices.</summary>
     public async Task EnterAsync(CancellationToken cancel)
     {
+        if (ReferenceEquals(Gate, DecisionQueue.Gate))
+        {
+            await DecisionQueue.Gate.WaitAsync(cancel);
+            try
+            {
+                await DecisionQueue.Pace(cancel);
+                _turnStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            catch
+            {
+                DecisionQueue.Gate.Release();
+                throw;
+            }
+            return;
+        }
         if (Rest() is var rest && rest > TimeSpan.Zero)
         {
             await Task.Delay(rest, cancel);
@@ -154,6 +179,8 @@ public sealed partial class ModelHost : IDisposable
     /// <summary>Gives back what <see cref="EnterAsync"/> took.</summary>
     public void Exit()
     {
+        if (ReferenceEquals(Gate, DecisionQueue.Gate))
+            DecisionQueue.Note(_turnStarted);
         if (SharesDevice)
         {
             Interlocked.Exchange(ref _demand, null)?.Dispose();
@@ -274,8 +301,8 @@ public sealed partial class ModelHost : IDisposable
                        (embedder is null ? Capability.None : Capability.Embeddings) |
                        (classifier is null ? Capability.None : Capability.Classification);
         Created = new DateTimeOffset(Directory.GetCreationTimeUtc(path)).ToUnixTimeSeconds();
-        Gate = generator?.Concurrency > 1 ? new SemaphoreSlim(BatchQueue, BatchQueue)
-            : embedder?.Independent == true ? NomicGate
+        _gate = generator?.Concurrency > 1 ? new SemaphoreSlim(BatchQueue, BatchQueue)
+            : embedder?.Independent == true ? EmbeddingQueue.Gate
             : CudaShim.Enabled ? DeviceGate : new SemaphoreSlim(1, 1);
         DecisionTurns = decisions is ISharedDecisionEngine shared
             ? new SharedTurns<PreparedDecision>(EnterAsync, Exit, shared.Read, d => d.Prompts.Count, GpuEngine.MaxBatch)
@@ -625,7 +652,7 @@ public sealed partial class ModelHost : IDisposable
             // question is one read of its prompt, scored over the option labels.
             if (Tev1DecisionEngine.Serves(path))
             {
-                var decisionSession = Session(plan.ForReading(), store);
+                var decisionSession = openingSession = Session(plan.ForReading(), store);
                 var decisions = new Tev1DecisionEngine(decisionSession, tokenizer, template,
                     (int)(surface?.ContextLength ?? int.MaxValue), container.Index.Model, DecisionLayout.Load(path));
                 notes.Add("decision model: /v1/decisions and /v1/systemone answer typed questions; no chat surface");
@@ -743,11 +770,12 @@ public sealed partial class ModelHost : IDisposable
     public void Warm()
     {
         Generator?.Warm();
+        if (Decisions is ISharedDecisionEngine shared) shared.Warm();
         if (IndependentEmbedding)
         {
-            NomicGate.Wait();
+            EmbeddingQueue.Gate.Wait();
             try { Embedder!.Warm(); }
-            finally { NomicGate.Release(); }
+            finally { EmbeddingQueue.Gate.Release(); }
         }
         else Embedder?.Warm();
         Recognizer?.Warm();
@@ -928,9 +956,9 @@ public sealed partial class ModelHost : IDisposable
             Free(store.Dispose);
             Free(container.Dispose);
         }
-        if (!SharesDevice && !IndependentEmbedding)
+        if (!ReferenceEquals(_gate, DeviceGate) && !ReferenceEquals(_gate, EmbeddingQueue.Gate))
         {
-            Free(Gate.Dispose);
+            Free(_gate.Dispose);
         }
     }
 }

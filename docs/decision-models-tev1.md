@@ -109,14 +109,38 @@ attention to PyTorch. d3-mini's own runtime has not been run beside AMQL's; its 
 ## Requests together
 
 A request is checked, written out and tokenised before it waits. When the model's turn comes, everything that
-waits is read in the same passes, up to 8 prompts a turn (a request with more questions goes alone), in the order
-it came. What the questions of one request share is still read once for that request.
+waits is read in the same passes, up to 8 prompts a turn, in arrival order. A larger request rejoins
+the queue after each group of 8. Rendering still sees every question, and answers keep their
+original order. Cancellation between groups prevents the next group from running.
 
 - A pass holds 2,048 tokens unless the container's `prompt_chunk` setting says otherwise.
 - No draft layer or attached drafter is loaded, whatever the `drafter` setting: nothing is generated.
 - Up to 9 sequences' buffers stay for the next requests, those that grew past 8,192 tokens excepted.
-- A decision goes ahead of the language models waiting for the GPU. While one of them is replying or reading, the
-  next decision turn starts no sooner than a quarter of the last one's time after it.
+- The server opens the decision engine once and warms the readout and sequence pool before serving.
+  With `--no-warm`, simultaneous first requests share one initialisation.
+- Local dense prompt-only engines on CUDA devices with stream priorities have their own
+  low-priority non-blocking stream and cuBLAS handle. Eligibility depends on the execution
+  plan. Distributed, routed and visit-based engines use the shared scheduling path.
+  See [server scheduling](server.md) for pacing and the opt-out.
+
+For shared decision engines the HTTP `Server-Timing` header reports preparation, queueing,
+prefix planning (`cache`, with the number of reused tokens), forward passes (`gpu` or `cpu`)
+and answer construction. Durations are in milliseconds. GPU time is host elapsed time around
+the forward calls, including synchronisation. Requests in one batch see the same shared pass
+time. A request spanning turns sums its times. Cached tokens count a verified prefix once
+per prompt that reuses a previously stored sequence.
+
+In `GET /amql/status`, completed requests include `queue_ms`, `cached_tokens` and a
+`decision` object with `device`, `independent`, `prepare_ms`, `cache_ms`, `forward_ms`
+and `answer_ms`. If CUDA is enabled but the engine falls back to CPU, the server logs
+the reason once when opening it.
+
+For a local interference check, run `python benchmarks/decision_scheduling.py SERVER READER GENERATOR --require-background`
+with the server executable, a choice-capable decision container and a chat container.
+The script starts a loopback server, compares greedy output and throughput with and without
+decision traffic, and checks the ordering of 17 answers. Use `--cold` to exercise concurrent
+initialisation. To compare shared scheduling, set `AMQL_BACKGROUND_READS=0` and omit
+`--require-background`.
 
 ## Measured
 

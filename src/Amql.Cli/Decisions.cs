@@ -28,6 +28,11 @@ public interface IDecisionEngine
 /// <see cref="PreparedDecision.Answer"/> need no turn on the device; <see cref="Read"/> does.</summary>
 public interface ISharedDecisionEngine : IDecisionEngine
 {
+    /// <summary>After preparation, whether reads can run outside the shared device gate.</summary>
+    bool Independent => false;
+    bool OnDevice => false;
+    void Warm() { }
+
     /// <summary>A request checked, written out and tokenised.</summary>
     PreparedDecision Prepare(JsonElement request);
 
@@ -38,9 +43,9 @@ public interface ISharedDecisionEngine : IDecisionEngine
 /// <summary>A decision request between its prompts and its answer.</summary>
 public sealed class PreparedDecision
 {
-    private readonly Func<PreparedDecision, JsonObject> _answer;
+    private readonly Func<PreparedDecision, JsonObject>? _answer;
 
-    internal PreparedDecision(List<int[]> prompts, Func<PreparedDecision, JsonObject> answer)
+    internal PreparedDecision(List<int[]> prompts, Func<PreparedDecision, JsonObject>? answer = null)
     {
         Prompts = prompts;
         _answer = answer;
@@ -55,11 +60,43 @@ public sealed class PreparedDecision
 
     public int Tokens => Prompts.Sum(p => p.Length);
 
+    public int CachedTokens { get; internal set; }
+    public TimeSpan CacheTime { get; internal set; }
+    public TimeSpan ForwardTime { get; internal set; }
+
+    /// <summary>Rejoin the queue between passes of a large request, keeping the
+    /// original rendered questions, their order and the single response.</summary>
+    public async Task ReadInTurns(int limit, Func<PreparedDecision, Task> run)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        if (Prompts.Count <= limit)
+        {
+            await run(this);
+            return;
+        }
+        Rows = new float[]?[Prompts.Count];
+        CachedTokens = 0;
+        CacheTime = ForwardTime = TimeSpan.Zero;
+        int offset = 0;
+        foreach (var chunk in Prompts.Chunk(limit))
+        {
+            var part = new PreparedDecision(chunk.ToList())
+                { StatePrefix = StatePrefix, Reading = Reading };
+            await run(part);
+            part.Rows.CopyTo(Rows, offset);
+            offset += chunk.Length;
+            CachedTokens += part.CachedTokens;
+            CacheTime += part.CacheTime;
+            ForwardTime += part.ForwardTime;
+        }
+    }
+
     /// <summary>The logits after each prompt, once read.</summary>
     internal float[]?[] Rows { get; set; } = [];
 
     /// <summary>The response, once <see cref="ISharedDecisionEngine.Read"/> has read the request.</summary>
-    public JsonObject Answer() => _answer(this);
+    public JsonObject Answer() => _answer?.Invoke(this)
+        ?? throw new InvalidOperationException("Only a complete decision request has an answer.");
 }
 
 /// <summary>

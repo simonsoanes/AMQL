@@ -331,6 +331,22 @@ public sealed class RequestTrace
     }
 
     private double? _queued, _queueSeconds;
+    private JsonObject? _decision;
+
+    internal void DecisionTiming(double prepare, double queue, double cache, double forward, double answer,
+        string device, bool independent)
+    {
+        _queueSeconds = queue / 1000;
+        _decision = new JsonObject
+        {
+            ["device"] = device,
+            ["independent"] = independent,
+            ["prepare_ms"] = Math.Round(prepare, 3),
+            ["cache_ms"] = Math.Round(cache, 3),
+            ["forward_ms"] = Math.Round(forward, 3),
+            ["answer_ms"] = Math.Round(answer, 3),
+        };
+    }
     internal string? CacheGeneration { get; private set; }
     internal void Queued() => _queued = _clock.Elapsed.TotalSeconds;
     internal void Admitted(string generation)
@@ -453,6 +469,7 @@ public sealed class RequestTrace
             ["cached_tokens"] = CachedTokens,
             ["finish_reason"] = FinishReason,
         };
+        if (_decision is not null) metrics["decision"] = _decision.DeepClone();
         if (HandedTo is not null)
         {
             metrics["handed_to"] = HandedTo;

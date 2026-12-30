@@ -95,16 +95,46 @@ int gPdlWanted = 1;
 /// captured graph keeps what it was captured with).
 AMQE_EXPORT void amqe_set_pdl(int on) { AMQL_BIND_DEVICE(); gPdlWanted = on ? 1 : 0; }
 
-AMQE_EXPORT int amqe_create(Engine** out)
+static int create_engine(Engine** out, bool background)
 { AMQL_BIND_DEVICE();
     auto* e = new Engine();
-    if (amql_serving_stream(&e->stream) != cudaSuccess) { delete e; return -1; }
+    if (background)
+    {
+        int least, greatest;
+        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
+            least == greatest ||
+            cudaStreamCreateWithPriority(&e->stream, cudaStreamNonBlocking, least) != cudaSuccess)
+        {
+            cudaGetLastError();
+            delete e;
+            return -1;
+        }
+    }
+    else if (amql_serving_stream(&e->stream) != cudaSuccess) { delete e; return -1; }
     if (cublasCreate(&e->blas) != CUBLAS_STATUS_SUCCESS) { cudaStreamDestroy(e->stream); delete e; return -2; }
-    cublasSetStream(e->blas, e->stream);
+    if (cublasSetStream(e->blas, e->stream) != CUBLAS_STATUS_SUCCESS)
+    {
+        AmqlNoCapture quiet;
+        cublasDestroy(e->blas);
+        cudaStreamDestroy(e->stream);
+        delete e;
+        return -3;
+    }
     // Plain FP32 SGEMM: no TF32 down-conversion.
     cublasSetMathMode(e->blas, CUBLAS_DEFAULT_MATH);
     *out = e;
     return 0;
+}
+
+AMQE_EXPORT int amqe_create(Engine** out) { return create_engine(out, false); }
+
+AMQE_EXPORT int amqe_create_background(Engine** out)
+{
+#ifdef AMQL_HIP
+    return -1;
+#else
+    return create_engine(out, true);
+#endif
 }
 
 AMQE_EXPORT void amqe_destroy(Engine* e)
@@ -1493,8 +1523,10 @@ static void dense_cache_evict(DenseCache* c, size_t pick)
 
 static DenseCache* dense_cache(Engine* e)
 {
-    static long long budgetMb = -1;
-    if (budgetMb < 0) { const char* v = getenv("AMQE_DENSE_CACHE_MB"); budgetMb = v ? atoll(v) : 4096; }
+    static const long long budgetMb = [] {
+        const char* v = getenv("AMQE_DENSE_CACHE_MB");
+        return v ? atoll(v) : 4096LL;
+    }();
     if (budgetMb <= 0) return nullptr;
     std::lock_guard<std::mutex> lock(gDenseMutex);
     auto it = gDense.find(e);
@@ -1683,9 +1715,12 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
         }
         __nv_bfloat16* wb = reinterpret_cast<__nv_bfloat16*>(e->widen);
         bool decode = true;
+        // Another engine can need memory between lookup and submission.
+        // Keep its eviction barrier behind the GEMM that consumes this copy.
+        std::unique_lock<std::mutex> pin(gDenseMutex, std::defer_lock);
         if (DenseCache* cache = dense_cache(e))
         {
-            std::lock_guard<std::mutex> lock(gDenseMutex);
+            pin.lock();
             auto it = cache->byWeight.find(w);
             if (it != cache->byWeight.end())
             {
@@ -1709,6 +1744,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
                 }
             }
         }
+        if (wb == reinterpret_cast<__nv_bfloat16*>(e->widen) && pin.owns_lock()) pin.unlock();
         if (decode)
         {
             if (wType == 2) launch(dequant_fp4_kernel<Fp4Nv, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp4Nv*)w, wScales, (const float*)nullptr, k, count, wb);

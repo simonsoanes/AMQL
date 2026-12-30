@@ -738,22 +738,41 @@ public static partial class ServerApp
 
     /// <summary>One request's answer. Its prompts are written before its turn, so all that waits when the turn
     /// comes is read in shared passes (<see cref="SharedTurns{T}"/>).</summary>
-    private static async Task<JsonObject> Decide(ModelHost model, JsonElement request, CancellationToken cancel)
+    private static async Task<JsonObject> Decide(ModelHost model, JsonElement request, HttpContext ctx)
     {
+        var cancel = ctx.RequestAborted;
         if (model.DecisionTurns is not { } turns)
         {
             return await Locked(model, cancel, () => model.Decisions!.Decide(request));
         }
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         var trace = ServerStats.Current;
-        var prepared = ((ISharedDecisionEngine)model.Decisions!).Prepare(request);
-        if (trace is not null)
+        var engine = (ISharedDecisionEngine)model.Decisions!;
+        var prepared = engine.Prepare(request);
+        double prepare = clock.Elapsed.TotalMilliseconds, queue = 0;
+        int tokens = prepared.Tokens;
+        if (trace is not null) trace.PromptTokens += tokens;
+        await prepared.ReadInTurns(GpuEngine.MaxBatch, async part =>
         {
-            trace.PromptTokens += prepared.Tokens;
-            prepared.Reading = () => trace.ReadStarted(prepared.Tokens);
-        }
-        await turns.Run(prepared, cancel);
-        trace?.Read(prepared.Tokens);
-        return prepared.Answer();
+            double queued = clock.Elapsed.TotalMilliseconds;
+            part.Reading = () =>
+            {
+                queue += clock.Elapsed.TotalMilliseconds - queued;
+                trace?.ReadStarted(tokens);
+            };
+            await turns.Run(part, cancel);
+            trace?.Cached(part.CachedTokens);
+            trace?.Read(part.Tokens - part.CachedTokens);
+        });
+        double before = clock.Elapsed.TotalMilliseconds;
+        var answer = prepared.Answer();
+        double scoring = clock.Elapsed.TotalMilliseconds - before;
+        string device = engine.OnDevice ? "gpu" : "cpu";
+        double cache = prepared.CacheTime.TotalMilliseconds, forward = prepared.ForwardTime.TotalMilliseconds;
+        trace?.DecisionTiming(prepare, queue, cache, forward, scoring, device, engine.Independent);
+        ctx.Response.Headers["Server-Timing"] = FormattableString.Invariant(
+            $"prepare;dur={prepare:F3}, queue;dur={queue:F3}, cache;dur={cache:F3};desc=\"{prepared.CachedTokens} cached tokens\", {device};dur={forward:F3}, answer;dur={scoring:F3}");
+        return answer;
     }
 
     private static async Task<IResult> Decisions(HttpContext ctx, ModelRegistry models, bool envelope)
@@ -772,7 +791,7 @@ public static partial class ServerApp
             var model = await Route(ctx, models, doc.RootElement, Capability.Decisions, lenientName: true);
             try
             {
-                var response = await Decide(model, doc.RootElement, ctx.RequestAborted);
+                var response = await Decide(model, doc.RootElement, ctx);
                 return Results.Json(envelope ? new JsonObject { ["code"] = 0, ["message"] = "ok", ["data"] = response } : response, Json);
             }
             catch (DecisionRequestException e)

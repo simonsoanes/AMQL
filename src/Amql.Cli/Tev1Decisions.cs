@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Hf;
@@ -65,6 +66,11 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
     private readonly string[] _labels;
     private readonly int[] _letterIds;
     private readonly int _contextLength;
+    // Prepare may run concurrently before any request has taken a turn. The
+    // decision session has fixed weights for the lifetime of its sequence pool.
+    private readonly Lazy<GpuEngine?> _device;
+    public bool OnDevice => _device.IsValueCreated && _device.Value is not null;
+    public bool Independent => _device.IsValueCreated && _device.Value is { BackgroundReads: true };
     private SequencePool? _pool;
     private bool _labelsOnly;   // the device engine scores the labels alone: a row is theirs, in order
 
@@ -78,6 +84,13 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
         int contextLength, string modelId, DecisionLayout? layout = null)
     {
         _session = session;
+        _device = new(() =>
+        {
+            var engine = session.DeviceEngine();
+            if (engine is null && CudaShim.Enabled)
+                Console.Error.WriteLine($"Decision engine {modelId} using CPU: {session.GpuRefusal ?? "GPU unavailable"}");
+            return engine;
+        });
         _tokenizer = tokenizer;
         _template = template;
         _contextLength = contextLength;
@@ -87,6 +100,17 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
     }
 
     public void Dispose() => _session.Dispose();
+
+    public void Warm()
+    {
+        // Exercise the normal readout and pool without adding a state to the cache.
+        if (_device.Value is { } device)
+        {
+            // A single token takes the vector path and leaves prompt GEMMs cold.
+            int length = Math.Min(32, Math.Min(_contextLength, device.LongestPrompt ?? int.MaxValue));
+            Read([new PreparedDecision([new int[length]])]);
+        }
+    }
 
     /// <summary>One scored option: its letter, the semantic key the answer
     /// reports, and the description the prompt carries.</summary>
@@ -107,7 +131,7 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
         var asked = _layout.Render(state, questions, _template, _labels);
         var prompts = new List<int[]>(asked.Count);
         long inputTokens = 0;
-        int longest = Math.Min(_contextLength, _session.DeviceEngine()?.LongestPrompt ?? int.MaxValue);
+        int longest = Math.Min(_contextLength, _device.Value?.LongestPrompt ?? int.MaxValue);
         foreach (var q in asked)
         {
             int[] prompt = _tokenizer.EncodeToIds(q.Text).ToArray();
@@ -225,17 +249,21 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
         foreach (var request in requests)
         {
             request.Rows = new float[]?[request.Prompts.Count];
+            request.CachedTokens = 0;
+            request.CacheTime = request.ForwardTime = TimeSpan.Zero;
             request.Reading?.Invoke();
         }
-        if (_session.DeviceEngine() is not { } engine)
+        if (_device.Value is not { } engine)
         {
             foreach (var request in requests)
             {
+                long start = Stopwatch.GetTimestamp();
                 for (int i = 0; i < request.Prompts.Count; i++)
                 {
                     _session.Reset();
                     request.Rows[i] = _session.Prefill(request.Prompts[i]).Row(0).ToArray();
                 }
+                request.ForwardTime = Stopwatch.GetElapsedTime(start);
             }
             return;
         }
@@ -256,9 +284,16 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
             held.Remove(seq);
             pool.Give(seq);
         }
-        float[][] Pass(List<GpuSequence> seqs, List<int[]> prompts, bool logits) => seqs.Count == 1
-            ? [engine.PrefillSlice(seqs[0], prompts[0], logits)]
-            : engine.PrefillMany(seqs, prompts, produceLogits: logits);
+        TimeSpan forward = TimeSpan.Zero;
+        float[][] Pass(List<GpuSequence> seqs, List<int[]> prompts, bool logits)
+        {
+            long start = Stopwatch.GetTimestamp();
+            float[][] rows = seqs.Count == 1
+                ? [engine.PrefillSlice(seqs[0], prompts[0], logits)]
+                : engine.PrefillMany(seqs, prompts, produceLogits: logits);
+            forward += Stopwatch.GetElapsedTime(start);
+            return rows;
+        }
         try
         {
             bool causal = !_session.Runtime.Plan.ReadsWhole && engine.CanVerify && !engine.IsDistributed;
@@ -270,7 +305,17 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
                 foreach (var request in set)
                     for (int i = 0; i < request.Prompts.Count; i++)
                         group.Questions.Add((request, i));
-                if (causal) PlanGroup(group, set.Key.Item1);
+                if (causal)
+                {
+                    long start = Stopwatch.GetTimestamp();
+                    PlanGroup(group, set.Key.Item1);
+                    var elapsed = Stopwatch.GetElapsedTime(start);
+                    foreach (var request in set)
+                    {
+                        request.CacheTime = elapsed;
+                        if (group.Cached) request.CachedTokens = group.Shared * request.Prompts.Count;
+                    }
+                }
                 groups.Add(group);
             }
             foreach (var some in groups.Where(g => g.Shared > 0 && g.Start is null).Chunk(GpuEngine.MaxBatch))
@@ -292,6 +337,7 @@ public sealed class Tev1DecisionEngine : ISharedDecisionEngine, IDisposable
                     Give(seqs[j]);
                 }
             }
+            foreach (var request in requests) request.ForwardTime = forward;
             // Publish after all readers have finished. A miss cannot evict
             // another group's source while that group still needs it.
             foreach (var g in groups)
