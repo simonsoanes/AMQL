@@ -416,7 +416,7 @@ public static partial class Ops
             lse.Dispose();
             return o;
         }
-        tape.Record(o, () => b.BlockAttentionBackward(s, q.Value, kc.Value, vc.Value, kb.Value, vb.Value, anchors, o.Value, lse, o.Grad!,
+        tape.Record(o, () => b.BlockAttentionBackward(s, q.Value, kc.Value, vc.Value, kb.Value, vb.Value, anchors, lse, o.Grad!,
             GradOrScratch(tape, q), GradOrScratch(tape, kc), GradOrScratch(tape, vc), GradOrScratch(tape, kb), GradOrScratch(tape, vb)),
             new[] { lse });
         return o;

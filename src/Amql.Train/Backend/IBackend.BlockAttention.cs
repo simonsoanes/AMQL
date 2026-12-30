@@ -30,8 +30,9 @@ public partial interface IBackend
 
     /// <summary>The block attention's backward: the gradients of q, the context's and the blocks' keys and values from
     /// <paramref name="dO"/>, the probabilities rebuilt from <paramref name="lse"/>; each ADDED to its target, as every
-    /// backward kernel does (a context row read by several anchors collects them all).</summary>
+    /// backward kernel does (a context row read by several anchors collects them all). D = Σ p·(dO·v) is taken from the
+    /// keys, not from the forward's output, so a row's score gradients sum to zero however the output was stored.</summary>
     void BlockAttentionBackward(BlockAttentionShape s, Tensor q, Tensor kc, Tensor vc, Tensor kb, Tensor vb, IndexTensor anchors,
-        Tensor o, Tensor lse, Tensor dO, Tensor dq, Tensor dkc, Tensor dvc, Tensor dkb, Tensor dvb) =>
+        Tensor lse, Tensor dO, Tensor dq, Tensor dkc, Tensor dvc, Tensor dkb, Tensor dvb) =>
         throw new NotSupportedException($"{Describe()}: no block attention kernel");
 }

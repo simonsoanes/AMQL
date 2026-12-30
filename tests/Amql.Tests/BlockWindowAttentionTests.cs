@@ -154,6 +154,37 @@ public class BlockWindowAttentionTests
     }
 
     [Fact]
+    public void Each_Rows_Score_Gradients_Sum_To_Zero()
+    {
+        // D taken from the keys (Σ p·(dO·v)) makes Σ_k dS_k = scale·(Σ p·dP − D·Σ p) = 0 for every row and head.
+        var c = Make(6);
+        var s = c.Shape;
+        using var b = new CpuBackend(threads: 1);
+        using var q = T(b, c.Q, c.Rows, s.QDim);
+        using var kc = T(b, c.Kc, c.N, s.KvDim);
+        using var vc = T(b, c.Vc, c.N, s.KvDim);
+        using var kb = T(b, c.Kb, c.Rows, s.KvDim);
+        using var vb = T(b, c.Vb, c.Rows, s.KvDim);
+        using var at = b.Indices(c.Anchors);
+        using var o = b.Alloc(c.Rows, s.QDim);
+        using var lse = b.Alloc(c.Rows, s.QHeads);
+        b.BlockAttentionForward(s, q, kc, vc, kb, vb, at, o, lse);
+        var p = new double[s.Window + s.Block];
+        var dS = new double[s.Window + s.Block];
+        for (int r = 0; r < c.Rows; r++)
+        {
+            for (int h = 0; h < s.QHeads; h++)
+            {
+                int keys = CpuBackend.BlockRowGradients(s, c.Q, c.Kc, c.Vc, c.Kb, c.Vb, c.Anchors, lse.ToArray(), c.R, r, h, p, dS);
+                Assert.Equal(1.0, p.Take(keys).Sum(), 5);
+                double sum = dS.Take(keys).Sum(), size = dS.Take(keys).Sum(Math.Abs);
+                // Within the rounding of the f32 log-sum-exp (the probabilities sum to 1 only to it).
+                Assert.True(Math.Abs(sum) <= 1e-5 * Math.Max(size, 1e-9), $"row {r}, head {h}: Σ dS {sum:E2} of Σ|dS| {size:E2}");
+            }
+        }
+    }
+
+    [Fact]
     public void Refuses_A_Block_Longer_Than_The_Window_And_An_Anchor_Out_Of_Range()
     {
         using var b = new CpuBackend(threads: 1);
