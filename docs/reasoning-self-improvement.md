@@ -1,12 +1,14 @@
 # Reasoning self-improvement: training Qwen4 on its own verified reasoning
 
-Status (2026-12-30): **measured, no improvement to ship.** The suite is `entail bench --suite expert`
-(`src/Amql.Inference/Reasoning/ExpertProblems.cs`, its answers checked by independent solvers in
-`tests/Amql.Tests/ExpertProblemsTests.cs`), and the pipeline is `entail rft`
-(`src/Amql.Cli/Program.EntailRft.cs`). The baseline, two rejection-sampling training runs and two
-held-out seeds were measured on the local Qwen4-35B-A3B. The LoRA raises one family (`logic`) and
-lowers another (`routes`) by about as much, so it is recorded, not kept. Every number below comes
-from a saved report under `obj/intel/`.
+Status (2026-12-30): **measured: a small, variable gain, recorded with its variance.** The suite is
+`entail bench --suite expert` (`src/Amql.Inference/Reasoning/ExpertProblems.cs`, its answers checked
+by independent solvers in `tests/Amql.Tests/ExpertProblemsTests.cs`), the pipeline is `entail rft`
+(`src/Amql.Cli/Program.EntailRft.cs`), and the bench decodes several cases at once (`--batch`).
+A LoRA on one layer's shared expert, trained on seven of the model's own correct replies to logic
+problems, scores 89 and 83 of 120 held-out cases under two training seeds against a baseline of
+80, with every `distil check` unchanged and the strong families within one case. Nothing is
+installed; the recipe is one command. Every number below comes from a saved report under
+`obj/intel/`.
 
 ## The question
 
@@ -107,6 +109,18 @@ answer rather than the last number of an explanation.
   `amql-cli --gpu entail rft containers/Qwen4-35B-A3B-nvfp4-gptq --weight "routes=8,logic=8,swaps=8,counting=8,registers=2,chain=2,seating=2,schedule=2" --samples 2 --steps 80 --lr 0.0005 --out obj/intel/rft`.
 
 ## Results
+
+### Measuring faster: the bench with several cases at once
+
+`entail bench --batch 8` decodes up to eight cases at once through the engine's batched step,
+the way `entail settle` runs a suite; `entail rft` uses it for every pass. On the C# suite's
+seed-101 weak families (40 cases, 60,733 reply tokens) the batched bench ran at **531 tokens/s
+against 123 one case at a time**, 114 s instead of about eight minutes. The single-lane path is
+unchanged and keeps adapters, `--watch`, tool scoring and simulation. A batched step's GEMMs are
+shaped for eight rows where the single lane's are shaped for one, so a near-tie token can fall
+either way; the two runs of the same 40 cases below say how much that moves outcomes on its own.
+
+_(the single-lane comparison, the training variants and their evaluations: being measured)_
 
 ### Baseline: Qwen4-35B-A3B (NVFP4), thinking off, greedy, 3,072-token budget, seed 101
 
@@ -219,35 +233,141 @@ ways; drift, the KL over the first 16 reply tokens of 32 everyday prompts, 0.012
 limit of 0.1. The LoRA leaves what this gate measures where it was; what it moved is the
 search skills measured above.
 
+### Run 3: rows from `logic` alone, to ask whether the damage is the rows' or the site's
+
+`entail rft --weight logic=12 --rows logic --samples 2 --steps 80 --lr 5e-4` on the C# suite: 12
+logic problems, two samples each, 8 solved at least once, 7 training rows and 1 dev row, none
+about any other family. The same site as run 2 (layers 36–39, rank 16). Held out on the C#
+suite's seeds 101 and 303, the four weak families, 40 cases each, every pass batched:
+
+| Seed | Family | Base | Run 3 |
+|---|---|---:|---:|
+| 101 | routes | 6/10 | 4/10 |
+| 101 | logic | 5/10 | 6/10 |
+| 101 | swaps | 10/10 | 9/10 |
+| 101 | counting | 5/10 | 4/10 |
+| 303 | routes | 8/10 | 5/10 |
+| 303 | logic | 5/10 | 8/10 |
+| 303 | swaps | 8/10 | 8/10 |
+| 303 | counting | 4/10 | 6/10 |
+| **both** | | **51/80** | **50/80** |
+
+Over the two seeds `logic` is 10 → 14 of 20 and `routes` is 14 → 9 of 20, with the other two
+families within one case either way. **The `routes` loss does not need `routes` rows**: a LoRA
+fed nothing but logic problems moves directed search down as much as run 2 did. What the rows
+choose is the direction the model moves in; how much it moves, and what else moves with it, is
+the site's. (The dev loss rose over the 80 steps while the train loss fell, as with so few rows;
+the held-out logic gain held anyway.) The baseline here is the C# suite's own (26/40 and 25/40
+on the weak families), not the first form's.
+
+### Run 4 and run 5: the same rows, less of the model moved
+
+Two ways of touching less, on run 3's rows. Run 4 scales run 3's trained patch (`--scale 0.5`:
+every delta halved, no further training). Run 5 trains the same seven rows at a quarter of the
+site (`--layers 39 --rank 8 --alpha 16`, 80 steps; train loss 0.151 → 0.103 against the full
+site's 0.129 → 0.083). Seeds 101 and 303, the weak families, 80 cases:
+
+| Both seeds | Base | Full site (run 3) | Run 4: patch × 0.5 | Run 5: one layer, rank 8 |
+|---|---:|---:|---:|---:|
+| logic | 10/20 | 14 | 12 | **14** |
+| routes | 14/20 | 9 | **16** | **14** |
+| swaps | 18/20 | 17 | 19 | 19 |
+| counting | 9/20 | 10 | 8 | 10 |
+| **overall** | **51/80** | 50 | **55** | **57** |
+| cases won / lost against the base | | 15 / 16 | 13 / 9 | 15 / 9 |
+
+(seeds 101 and 303 separately: run 4 wins 7 loses 6, then wins 6 loses 3; run 5 wins 7 loses 5,
+then wins 8 loses 4.)
+
+**Less of the model moved keeps the gain and loses the damage.** One layer at rank 8 holds the
+whole `logic` gain (+4 of 20) with `routes` exactly where it was, and wins more cases than it
+loses on both seeds; halving the full-site patch keeps two-thirds of the gain and lifts `routes`
+above the baseline. Neither is a large number — six cases in eighty — and run 5's is confirmed on
+a third seed and against the edit checks below before it is called anything.
+
+### Run 5 on a third seed, and the checks around it
+
+Seed 404, the weak families, 40 cases:
+
+| Seed 404 | Base | Run 5 (one layer, rank 8) | Run 4 (full-site patch × 0.5) |
+|---|---:|---:|---:|
+| routes | 6/10 | 8/10 | 7/10 |
+| logic | 9/10 | 8/10 | 3/10 |
+| swaps | 9/10 | 8/10 | 5/10 |
+| counting | 5/10 | 8/10 | 6/10 |
+| **overall** | **29/40** | **32/40** (won 7, lost 4) | 21/40 (won 7, lost 15) |
+
+Over the three held-out seeds, 120 cases:
+
+| | Base | Run 5 |
+|---|---:|---:|
+| logic | 19/30 | 22/30 |
+| routes | 20/30 | 22/30 |
+| swaps | 28/30 | 27/30 |
+| counting | 14/30 | 18/30 |
+| **overall** | **80/120** | **89/120** (+9; by seed +2, +4, +3) |
+
+Run 4's halved patch, +4 on two seeds, loses 8 on the third (`logic` 9 → 3): a scaled copy of
+the full-site LoRA is not a stable thing to keep, and is dropped. Run 5 is positive on every
+seed, and its gain is spread over three families rather than concentrated in the one trained.
+
+With run 5's patch: `distil check` passes all five checks (copy 40/40, everyday 32/32, harmful
+refused 23/24 as before, the first reasoning suite 16/16, drift 0.029 against a limit of 0.1 —
+more than the full site's 0.012, well inside). The four strong families at seed 101, 40 cases
+batched: 40/40 → 39/40 (one `chain` case lost). Nothing else moved that these checks see.
+
+### The same rows and site under a second training seed
+
+`--seed 8`, everything else as run 5, evaluated on the same three held-out seeds:
+
+| | Base | Run 5 (seed 7) | Replicate (seed 8) |
+|---|---:|---:|---:|
+| seed 101 | 26/40 | 28 | 29 |
+| seed 303 | 25/40 | 29 | 28 |
+| seed 404 | 29/40 | 32 | 26 |
+| **three seeds** | **80/120** | **89 (+9)** | **83 (+3)** |
+
+Both patches gain on seeds 101 and 303 and differ on 404; `counting` gains under both (+3 and
++6 over the three seeds), `routes` is 20 → 22 and 20 → 19, `logic` 19 → 22 and 19 → 20. Over the
+two training seeds and 240 case evaluations the recipe is 160 → 172, about +7.5 points, with a
+single training run anywhere from −3 to +4 cases on a seed. That is the honest size of it: a
+small gain on average, real enough to reproduce its direction, not large or certain enough to
+call the model smarter without saying "on these families, by this much".
+
 ## What this says, and what to do next
 
-- **Rejection sampling on the model's own correct replies can move a specific skill of this
-  model in the low-reasoning mode** (+5 of 20 on two held-out seeds for `logic`), with a LoRA on
-  the shared experts of the top four layers, from 53 rows in three minutes. That is the part
-  worth keeping.
-- **The same LoRA costs other skills** (−4 of 20 on `routes`), so trained this way it is not an
-  improvement, and it is not committed as one. The next experiment is already shaped by the
-  numbers: the rows are the model's own, so what they teach is care in execution; and `routes`
-  had the most rows of any family and still fell, so quantity is not the lever. `entail rft`
-  has a flag for each thing worth varying, in this order:
-  1. `--rows logic` — train on the one family that gained, nothing else: if `routes` still
-     falls, the damage comes from the site (the shared experts of layers 36–39), not the rows;
-     if it holds, the rows were the problem and the families can be trained one at a time.
-  2. `--layers 39 --rank 8` — a smaller site, the same rows: how much of the logic gain survives
-     when a quarter of the model's LoRA capacity is touched.
-  3. `--scale 0.5` — the trained patch with its deltas halved, scored on the same held-out seeds:
-     whether most of the gain and little of the damage lie at half strength.
-  4. `--lr 0.0002 --steps 40` — a gentler fit, if the above say the damage tracks the step size.
-  Each variant is one command and about half an hour of GPU on one RTX 5090.
+- **Rejection sampling moves skills, and the site decides what else moves.** Fed only logic
+  problems, a LoRA on the shared experts of the top four layers raised `logic` and lowered
+  `routes` by about as much; the same rows on one layer at rank 8 kept most of the gain and left
+  `routes` alone. The rows set the direction, the site sets the collateral.
+- **The gain is small and variable.** Seven rows from 12 problems, three minutes of training,
+  two training seeds: +9 and +3 cases over three held-out seeds. The most consistent effect is
+  care in enumeration (`counting`, `logic`); directed search (`routes`) stops being damaged at
+  the smaller site but does not improve. Nothing here changes what the model is; it changes how
+  reliably it executes a method it already had.
+- **Not shipped as an adapter.** The recipe is one command, and the patch it produces is
+  regenerated in about eight minutes on one RTX 5090:
+  `amql-cli --gpu entail rft containers/Qwen4-35B-A3B-nvfp4-gptq --weight logic=12 --rows logic --layers 39 --rank 8 --alpha 16 --steps 80 --lr 0.0005 --seed 7 --eval-seeds 101,303,404 --eval-families routes,logic,swaps,counting --out obj/intel/rft-logic-l39`
+  (the patch is `lora/patch.safetensors` under `--out`). A patch's binary is not committed: it
+  is the recipe's output, and the recipe is in the repository.
+- **What would make it worth shipping:** more rows at the small site (`--weight "logic=12,counting=12"`), a
+  training seed chosen on a dev *seed* of problems rather than the first try (the pipeline
+  takes `--seed`; select on a seed that is not one of the held-out ones), and the thinking-on
+  mode, which was not measured at all. The checker-selected best of several samples, measured
+  here only as a ceiling (pass@2 88% on training problems against 80%/67% for single passes),
+  is the other way to spend compute on these families, and needs no training.
+- **Measuring is now cheap.** The batched bench made each held-out evaluation of 40 cases about
+  two minutes; a full variant (sample, train, three seeds) is about twelve minutes.
+
 - **Where the headroom is.** At this budget the model tracks (registers, chain, schedule at
   100%) and searches badly: a third of `routes`, half of `logic`, a third of `counting` wrong.
   Sampling found a correct reply for 88% of the training problems in two tries, so the
   capability is present more often than greedy reaches it; selecting among tries with a
   checker (not trained here) would recover it where a checker exists, and the model has none
   for these problems as posed.
-- **Not measured:** thinking on (the mode Ariadne uses for hard problems); a LoRA at one layer;
-  more than two seeds of training; the third sampling pass; seeds 303 and 404 in full; the
-  behaviour of the LoRA on tool calls, the task the low-reasoning mode is said to miss most.
+- **Not measured:** thinking on (the mode Ariadne uses for hard problems); more than two training
+  seeds of any recipe; rows from more than one family at the small site; the behaviour of the
+  LoRA on tool calls, the task the low-reasoning mode is said to miss most.
 
 ## Not done / risks
 
@@ -257,4 +377,5 @@ search skills measured above.
 - The rows are the model's own replies: a reply that reaches the right answer by a slip of luck
   is kept. Per-problem caps keep easy problems from dominating; the held-out seeds say whether
   the slips mattered.
-- One seed per training run; the sampling seeds and the training seed are recorded.
+- Two training seeds of the final recipe, both reported; the sampling seeds, the training seed
+  and the held-out seeds are recorded with each table, and the reports hold every prompt.

@@ -255,7 +255,9 @@ internal static class ExpertProblems
     {
         const int n = 9;
         string[] towns = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
-        for (int attempt = 0; attempt < 60; attempt++)
+        // A cheapest route of four roads or more is the point of the family, and at this density
+        // it comes up in about one attempt in forty: enough attempts make a seed never fail.
+        for (int attempt = 0; attempt < 1000; attempt++)
         {
             var cost = new int[n, n];
             var roads = new List<string>();
@@ -309,7 +311,7 @@ internal static class ExpertProblems
                     $"What is the lowest total cost of travelling from A to I?", dist[n - 1]);
             }
         }
-        throw new InvalidOperationException("routes: no problem after 60 attempts");
+        throw new InvalidOperationException("routes: no problem after 1000 attempts");
     }
 
     private static Problem Schedule(Random r)

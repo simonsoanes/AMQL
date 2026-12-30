@@ -37,9 +37,11 @@ internal static partial class Program
             _ => throw new CliException($"unknown suite '{suite}': use reasoning, hard or expert"),
         };
 
-        // Which families train, and how many problems each: --weight "logic=8,routes=8" over --per.
+        // Which families train, and how many problems each: --weight "logic=8,routes=8" names the
+        // families and their counts; without it, --per of every family of the suite.
         int per = IntOption(args, "--per", 8);
-        var counts = known.Keys.ToDictionary(f => f, f => per, StringComparer.Ordinal);
+        bool weighted = OptionValue(args, "--weight") is not null;
+        var counts = known.Keys.ToDictionary(f => f, f => weighted ? 0 : per, StringComparer.Ordinal);
         foreach (string part in (OptionValue(args, "--weight") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
         {
             var kv = part.Split('=');
@@ -53,8 +55,12 @@ internal static partial class Program
             }
             counts[kv[0]] = n;
         }
+        if (counts.Values.All(n => n <= 0))
+        {
+            throw new CliException($"no problems to sample: --weight names no family of the {suite} suite with a count");
+        }
         string[] rowsFamilies = (OptionValue(args, "--rows") ?? "all") == "all"
-            ? [.. known.Keys]
+            ? [.. counts.Keys.Where(f => counts[f] > 0)]
             : OptionValue(args, "--rows")!.Split(',', StringSplitOptions.RemoveEmptyEntries);
         foreach (string f in rowsFamilies)
         {
@@ -68,6 +74,9 @@ internal static partial class Program
         int maxTokens = IntOption(args, "--max-tokens", 3072);
         bool think = HasOption(args, "--think");
         int perProblem = IntOption(args, "--per-problem", 1);
+        // Every pass through the bench decodes several cases at once; base and LoRA runs take the
+        // same lanes, so the two are measured the same way.
+        string[] benchCommon = ["--batch", Math.Clamp(IntOption(args, "--batch", GpuEngine.MaxBatch), 1, GpuEngine.MaxBatch).ToString()];
 
         string loraDir = Path.Combine(outDir, "lora");
         string casesPath = Path.Combine(outDir, "train-cases.jsonl");
@@ -106,7 +115,7 @@ internal static partial class Program
                 }
                 int code = EntailBench([container, "--weights", weights, "--cases", casesPath, "--max-tokens", maxTokens.ToString(),
                     "--temperature", temperature, "--top-p", "0.95", "--top-k", "20", "--sample-seed", s.ToString(),
-                    .. noThink, "--report", report]);
+                    .. noThink, .. benchCommon, "--report", report]);
                 if (code != ExitOk)
                 {
                     return code;
@@ -221,7 +230,7 @@ internal static partial class Program
                 }.ToJsonString()));
                 string before = Path.Combine(outDir, $"eval-{seed}-base.json");
                 string after = Path.Combine(outDir, $"eval-{seed}-rft.json");
-                string[] common = [container, "--weights", weights, "--cases", cases, "--max-tokens", maxTokens.ToString(), .. noThink];
+                string[] common = [container, "--weights", weights, "--cases", cases, "--max-tokens", maxTokens.ToString(), .. noThink, .. benchCommon];
                 if ((force || !File.Exists(before)) && EntailBench([.. common, "--report", before]) != ExitOk)
                 {
                     return ExitNegativeResult;
@@ -244,7 +253,8 @@ internal static partial class Program
             lines.Add("");
             lines.Add($"Thinking {(think ? "on" : "off")}; sampling at {temperature} temperature, {samples} samples; rows from {string.Join(", ", rowsFamilies)}, " +
                 $"{perProblem} a problem; LoRA at layers {OptionValue(args, "--layers") ?? "36,37,38,39"}, rank {IntOption(args, "--rank", 16)}, " +
-                $"lr {OptionValue(args, "--lr") ?? "0.001"}, {IntOption(args, "--steps", 80)} steps; patch: {Path.GetFileName(patch)}");
+                $"lr {OptionValue(args, "--lr") ?? "0.001"}, {IntOption(args, "--steps", 80)} steps; patch: {Path.GetFileName(patch)}; " +
+                $"bench passes {benchCommon[1]} at a time");
             File.WriteAllLines(Path.Combine(outDir, "summary.md"), lines);
             Console.WriteLine("\n" + string.Join('\n', lines));
             return ExitOk;

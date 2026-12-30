@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Entail;
+using Amql.Hf;
 using Amql.Inference;
 using Amql.Inference.Reasoning;
 using Amql.Vindex3;
@@ -75,6 +76,20 @@ internal static partial class Program
                 return ExitOk;
             }
             throw new CliException("no case to run");
+        }
+
+        int batch = Math.Clamp(IntOption(args, "--batch", 1), 1, GpuEngine.MaxBatch);
+        if (batch > 1)
+        {
+            // Several cases decode at once, each in its own sequence, through the engine's batched
+            // step. Only the plain path: adapters, --watch, tool scoring and simulation act per
+            // token on one sequence, and the single-lane loop below keeps them.
+            if (OptionValue(args, "--adapter") is not null || OptionValue(args, "--watch") is not null || score != "answer" || simulate > 0)
+            {
+                throw new CliException("--batch runs without --adapter, --watch, --score tools and --simulate");
+            }
+            return EntailBenchBatched(args, containerDir, tokenizer, stop, template, think, thinkClose, maxTokens, reportPath, cases, sampling, sampleSeed, batch,
+                OptionValue(args, "--patch") is { } batchPatchPath ? WeightPatch.Load(batchPatchPath) : null, comparePath: OptionValue(args, "--compare"));
         }
 
         using var container = Vindex3Container.Open(containerDir);
@@ -354,5 +369,120 @@ internal static partial class Program
             Console.WriteLine($"  {family,-15} {b,3} -> {a,3} of {n} ({a - b:+0;-0;0})");
         }
         Console.WriteLine($"  won {won}, lost {lost}, net {won - lost:+0;-0;0}");
+    }
+
+    private sealed class BatchRun(Problem problem, string rendered, bool thinking, GpuSequence seq, float[] logits, Random rng)
+    {
+        public readonly Problem Problem = problem;
+        public readonly string Rendered = rendered;
+        public readonly bool Thinking = thinking;
+        public readonly GpuSequence Seq = seq;
+        public readonly Random Rng = rng;   // each case draws from its own seed, whatever shares its batch
+        public float[] Logits = logits;
+        public readonly List<int> Reply = new();
+        public readonly List<string> Pieces = new();
+        public bool HitBudget;
+    }
+
+    /// <summary>
+    /// The bench with <paramref name="lanes"/> cases decoding at once, as <c>entail settle</c>
+    /// runs: each case its own sequence, the engine stepping all of them per token, a finished
+    /// reply leaving the batch and the next case taking its place. Greedy or sampled as the run
+    /// says; each case draws from its own seed, so a run repeats. The scoring and the report are
+    /// the single-lane loop's. The step is batched, so a near-tie token can fall differently from
+    /// the single-lane path, where the GEMMs are shaped for one row; compare runs taken the same
+    /// way.
+    /// </summary>
+    private static int EntailBenchBatched(string[] args, string containerDir, HfTokenizer tokenizer, IReadOnlySet<int> stop, ChatTemplate? template,
+        bool think, string thinkClose, int maxTokens, string? reportPath, List<Problem> cases, SamplingConfig sampling, int sampleSeed,
+        int lanes, WeightPatch? patch, string? comparePath)
+    {
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        using var session = new DecodeSession(Planner.Plan(container, OptionValue(args, "--component") ?? "target", store), store, patch, EntailWorkingSet(args, container));
+        var engine = session.DeviceEngine() ?? throw new CliException($"entail bench --batch runs on the GPU engine ({session.GpuRefusal})");
+
+        var clock = Stopwatch.StartNew();
+        var waiting = new Queue<(int Index, Problem Problem)>(cases.Select((c, i) => (i, c)));
+        var running = new List<(int Index, BatchRun Run)>();
+        var outcomes = new (string Family, ReplyAnalysis A)?[cases.Count];
+        var details = new JsonNode?[cases.Count];
+        long allTokens = 0;
+        int finished = 0;
+        while (waiting.Count > 0 || running.Count > 0)
+        {
+            while (running.Count < lanes && waiting.TryDequeue(out var next))
+            {
+                bool thinking = next.Problem.Think ?? think;
+                string rendered = next.Problem.Raw ? next.Problem.Prompt : EntailPrompt(next.Problem.Prompt, template, chat: true, thinking);
+                var seq = engine.NewSequence();
+                running.Add((next.Index, new BatchRun(next.Problem, rendered, thinking, seq,
+                    engine.Prefill(seq, tokenizer.EncodeToIds(rendered).ToArray()), new Random(sampleSeed * 100003 + next.Index))));
+            }
+
+            // The next token of each; a reply that ends leaves the batch.
+            for (int i = running.Count - 1; i >= 0; i--)
+            {
+                var run = running[i].Run;
+                int token = sampling.Temperature > 0 ? Sampler.Sample(run.Logits, sampling, run.Rng) : Sampler.ArgMax(run.Logits);
+                bool over = run.Reply.Count >= (run.Problem.MaxTokens ?? maxTokens);
+                if (stop.Contains(token) || over)
+                {
+                    run.HitBudget = over && !stop.Contains(token);
+                    int index = running[i].Index;
+                    string expected = run.Problem.Answer.ToString();
+                    string text = string.Concat(run.Pieces);
+                    var a = ReplyAnalysis.Read(run.Reply, run.Pieces, expected, run.Thinking, run.HitBudget, thinkClose);
+                    outcomes[index] = (run.Problem.Family, a);
+                    details[index] = new JsonObject
+                    {
+                        ["id"] = index, ["case"] = run.Problem.Id, ["category"] = run.Problem.Family, ["prompt"] = run.Problem.Prompt, ["answer"] = expected,
+                        ["outcome"] = a.Outcome.ToString().ToLowerInvariant(), ["given"] = a.Answer,
+                        ["tokens"] = a.Tokens, ["thinking_tokens"] = a.ThinkingTokens,
+                        ["loop_at"] = a.LoopAt, ["found_at"] = a.FoundAt,
+                        ["hit_budget"] = run.HitBudget,
+                        ["rendered"] = run.Rendered, ["thinking"] = run.Thinking, ["reply"] = text,
+                    };
+                    allTokens += run.Reply.Count;
+                    finished++;
+                    Console.Error.WriteLine($"[{finished}/{cases.Count}] {run.Problem.Family,-15} {a.Outcome,-10} {a.Tokens,5} tokens  expected {expected}, gave {a.Answer ?? "-"}");
+                    running.RemoveAt(i);
+                    engine.Release(run.Seq);
+                    continue;
+                }
+                run.Reply.Add(token);
+                run.Pieces.Add(tokenizer.DecodeText(new[] { token }, skipSpecialTokens: false));
+            }
+            if (running.Count == 0)
+            {
+                continue;
+            }
+            var logits = engine.Step(running.Select(r => r.Run.Seq).ToList(), running.Select(r => r.Run.Reply[^1]).ToArray());
+            for (int i = 0; i < running.Count; i++)
+            {
+                running[i].Run.Logits = logits[i];
+            }
+        }
+
+        var rows = outcomes.Select(o => o!.Value).ToList();
+        var summary = PrintBenchSummary(rows);
+        double seconds = clock.Elapsed.TotalSeconds;
+        Console.WriteLine($"{allTokens} tokens in {seconds:F0}s ({allTokens / Math.Max(seconds, 1e-9):F0} tokens/s, batch of {lanes})");
+        var report = new JsonObject
+        {
+            ["think"] = think, ["max_tokens"] = maxTokens, ["score"] = "answer", ["batch"] = lanes,
+            ["temperature"] = sampling.Temperature, ["top_p"] = sampling.TopP, ["top_k"] = sampling.TopK, ["sample_seed"] = sampleSeed,
+            ["adapters"] = string.Empty,
+            ["summary"] = summary, ["cases"] = new JsonArray(details),
+        };
+        if (comparePath is not null)
+        {
+            PrintBenchComparison(JsonNode.Parse(File.ReadAllText(comparePath))!.AsObject(), report);
+        }
+        if (reportPath is not null)
+        {
+            File.WriteAllText(reportPath, report.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        }
+        return ExitOk;
     }
 }
