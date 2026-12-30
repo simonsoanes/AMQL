@@ -315,11 +315,85 @@ public sealed class BlockDrafterTrainer : IDisposable
 
     private double Run(BlockExample ex, bool backward, float scale, int[]? kept, int[]? drafts = null)
     {
-        int n = ex.Tokens.Length, a = ex.Anchors.Length, block = _p.Block, rows = a * block, window = _p.Window;
+        if (ex.Anchors.Length == 0)
+        {
+            return 0;
+        }
+        Check(ex);
+        var own = new List<IDisposable>();
+        try
+        {
+            using var contextTape = new Tape(_b) { Recording = backward };
+            var context = Context(contextTape, ex, own);
+            double loss = Blocks(contextTape, context, ex, backward, scale, kept, drafts);
+            if (backward)
+            {
+                contextTape.BackwardFromGrads();
+            }
+            return loss;
+        }
+        finally
+        {
+            foreach (var d in own)
+            {
+                d.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Run(BlockExample, bool, float)"/> with a gradient for a sequence's anchors, <paramref name="chunk"/>
+    /// anchors at a time against one context: the sequence's taps go through <c>fc</c> and each layer's keys and values
+    /// once, every chunk's blocks attend to them, and their gradients are gathered and run back through the context
+    /// once. Each chunk's loss is its own mean, counted by its share of the anchors (as a step counts its examples);
+    /// the result is that mean. <see cref="LastRowLosses"/> and the like are the last chunk's.
+    /// </summary>
+    public double RunSequence(BlockExample ex, int chunk, float scale = 1f)
+    {
+        int a = ex.Anchors.Length;
         if (a == 0)
         {
             return 0;
         }
+        if (chunk < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(chunk), chunk, "a chunk is at least one anchor");
+        }
+        Check(ex);
+        var own = new List<IDisposable>();
+        try
+        {
+            using var contextTape = new Tape(_b);
+            var context = Context(contextTape, ex, own);
+            double loss = 0;
+            for (int a0 = 0; a0 < a; a0 += chunk)
+            {
+                var part = new BlockExample
+                {
+                    Tokens = ex.Tokens, Taps = ex.Taps, Anchors = ex.Anchors[a0..Math.Min(a, a0 + chunk)], Predicted = ex.Predicted, Hidden = ex.Hidden,
+                };
+                float share = (float)part.Anchors.Length / a;
+                loss += share * Blocks(contextTape, context, part, true, scale * share, null, null);
+            }
+            contextTape.BackwardFromGrads();
+            return loss;
+        }
+        finally
+        {
+            foreach (var d in own)
+            {
+                d.Dispose();
+            }
+        }
+    }
+
+    /// <summary>A sequence's context as every layer reads it: the taps through <c>fc</c> and the hidden norm, and each
+    /// layer's keys and values over its positions.</summary>
+    private sealed record BlockContext(Var[] Keys, Var[] Values, IndexTensor Rows);
+
+    private void Check(BlockExample ex)
+    {
+        int n = ex.Tokens.Length, block = _p.Block;
         if (ex.Taps.LongLength != (long)n * _tapWidth)
         {
             throw new ArgumentException($"the example's taps are {ex.Taps.LongLength} values, not {n} x {_tapWidth}");
@@ -335,6 +409,43 @@ public sealed class BlockDrafterTrainer : IDisposable
                 throw new ArgumentException($"anchor {s} needs context before it and {block - 1} tokens after it in a sequence of {n}");
             }
         }
+    }
+
+    private BlockContext Context(Tape tape, BlockExample ex, List<IDisposable> own)
+    {
+        int n = ex.Tokens.Length;
+        IndexTensor Idx(int[] v)
+        {
+            var t = _b.Indices(v);
+            own.Add(t);
+            return t;
+        }
+        float eps = (float)_p.NormEps;
+        Var Rms(Var x, string weight, int width) => Ops.Norm(tape, x, NormKind.Rms, width, W(weight), 0f, null, eps);
+
+        // Every position's taps, through fc and the hidden norm.
+        var tapsT = _b.Alloc(n, _tapWidth);
+        _b.Upload(tapsT, ex.Taps);
+        var u = Rms(Ops.Linear(tape, tape.Leaf(tapsT, false), W("fc.weight")), "hidden_norm.weight", _h);
+        var ctxPos = Idx(Enumerable.Range(0, n).ToArray());
+        var keys = new Var[_layers];
+        var values = new Var[_layers];
+        for (int l = 0; l < _layers; l++)
+        {
+            string p = $"layers.{l}.";
+            keys[l] = Ops.KvRound(tape, Ops.Rope(tape, Rms(Ops.Linear(tape, u, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, ctxPos, _p.KvHeads),
+                KvFormat, _p.KvHeads, _hd);
+            values[l] = Ops.KvRound(tape, Ops.Linear(tape, u, W(p + "self_attn.v_proj.weight")), KvFormat, _p.KvHeads, _hd);
+        }
+        return new BlockContext(keys, values, ctxPos);
+    }
+
+    /// <summary>The blocks of <paramref name="ex"/>'s anchors against <paramref name="context"/>, on a tape whose
+    /// gradients for the context's values are gathered on <paramref name="contextTape"/>: the loss, and with
+    /// <paramref name="backward"/> the gradients (times <paramref name="scale"/>) run back as far as the context.</summary>
+    private double Blocks(Tape contextTape, BlockContext context, BlockExample ex, bool backward, float scale, int[]? kept, int[]? drafts)
+    {
+        int n = ex.Tokens.Length, a = ex.Anchors.Length, block = _p.Block, rows = a * block, window = _p.Window;
         var own = new List<IDisposable>();
         IndexTensor Idx(int[] v)
         {
@@ -344,15 +455,9 @@ public sealed class BlockDrafterTrainer : IDisposable
         }
         try
         {
-            using var tape = new Tape(_b) { Recording = backward };
+            using var tape = new Tape(_b) { Recording = backward, Parent = contextTape };
             float eps = (float)_p.NormEps;
             Var Rms(Var x, string weight, int width) => Ops.Norm(tape, x, NormKind.Rms, width, W(weight), 0f, null, eps);
-
-            // The context: every position's taps, through fc and the hidden norm.
-            var tapsT = _b.Alloc(n, _tapWidth);
-            _b.Upload(tapsT, ex.Taps);
-            var u = Rms(Ops.Linear(tape, tape.Leaf(tapsT, false), W("fc.weight")), "hidden_norm.weight", _h);
-            var ctxPos = Idx(Enumerable.Range(0, n).ToArray());
 
             // The block: the anchor's token then mask tokens, at the anchor's position on.
             var tokens = new int[rows];
@@ -393,7 +498,7 @@ public sealed class BlockDrafterTrainer : IDisposable
                 }
                 return (Count: members.Length, Len: len, K: Idx(kIds), Rows: Idx(blockRows));
             }).ToList();
-            var ctxRows = Idx(Enumerable.Range(0, n).ToArray());
+            var ctxRows = context.Rows;
             var blockInTable = Idx(Enumerable.Range(n, rows).ToArray());
 
             Var Kv(Var keys) => Ops.KvRound(tape, keys, KvFormat, _p.KvHeads, _hd);
@@ -404,9 +509,9 @@ public sealed class BlockDrafterTrainer : IDisposable
             for (int l = 0; l < _layers; l++)
             {
                 string p = $"layers.{l}.";
-                // The context's keys and values for this layer.
-                var kc = Kv(Ops.Rope(tape, Rms(Ops.Linear(tape, u, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, ctxPos, _p.KvHeads));
-                var vc = Kv(Ops.Linear(tape, u, W(p + "self_attn.v_proj.weight")));
+                // The context's keys and values for this layer (made once, on the context's tape).
+                var kc = context.Keys[l];
+                var vc = context.Values[l];
 
                 // The attention, between the two halves of its convolution.
                 var h1 = Rms(x, p + "input_layernorm.weight", _h);

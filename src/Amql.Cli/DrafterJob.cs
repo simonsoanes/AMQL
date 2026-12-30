@@ -64,6 +64,9 @@ public sealed class DrafterJobOptions
     /// what fits, and the optimiser steps once over them all.</summary>
     public int Accumulate { get; init; } = 1;
 
+    /// <summary>Whole sequences a step (<see cref="BlockRunOptions.SequencesAStep"/>), 0 for anchors drawn across sequences.</summary>
+    public int SequencesAStep { get; init; }
+
     public double Beta1 { get; init; } = 0.9;
     public double Beta2 { get; init; } = 0.95;
 
@@ -210,7 +213,7 @@ public static class DrafterJob
         Tokens = o.Tokens, Anchors = anchors, PerSequence = o.PerSequence, LearningRate = o.LearningRate, Warmup = o.Warmup,
         ScheduleTokens = o.ScheduleTokens, ConstantRate = o.ConstantRate, SelectorCoefficient = o.SelectorWeight,
         SelectorWarmup = o.SelectorWarmup, SelectorRamp = o.SelectorRamp, EvalEvery = o.EvalEvery, SaveEvery = o.SaveEvery,
-        Accumulate = o.Accumulate, Beta1 = (float)o.Beta1, Beta2 = (float)o.Beta2,
+        Accumulate = o.Accumulate, SequencesAStep = o.SequencesAStep, Beta1 = (float)o.Beta1, Beta2 = (float)o.Beta2,
     };
 
     /// <summary>A row weighting by name (decay, dpace, dpace-cumulative, dpace-continuation); throws <see cref="ArgumentException"/>.</summary>

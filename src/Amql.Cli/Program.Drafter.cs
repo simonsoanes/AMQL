@@ -85,6 +85,7 @@ internal static partial class Program
             Temperature = DoubleOption(args, "--temperature", 0) is var t and >= 0 and <= 10 ? t : throw new CliException("--temperature is from 0 to 10"),
             AllRows = HasOption(args, "--all-rows"), OwnTargets = HasOption(args, "--own-targets"),
             Accumulate = IntOption(args, "--accumulate", 1) is var k and >= 1 and <= 4096 ? k : throw new CliException("--accumulate is from 1 to 4096"),
+            SequencesAStep = IntOption(args, "--sequences-a-step", 0) is var sq and >= 0 and <= 4096 ? sq : throw new CliException("--sequences-a-step is from 0 to 4096"),
             Beta1 = DoubleOption(args, "--beta1", 0.9) is var b1 and >= 0 and < 1 ? b1 : throw new CliException("--beta1 is from 0 to below 1"),
             Beta2 = DoubleOption(args, "--beta2", 0.95) is var b2 and >= 0 and < 1 ? b2 : throw new CliException("--beta2 is from 0 to below 1"),
             Decay = DoubleOption(args, "--decay", 7.0) is var dc and > 0 and <= 1000 ? dc : throw new CliException("--decay is above 0"),
@@ -113,7 +114,7 @@ internal static partial class Program
 
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor, --anchors at a time)] [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
     //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
     //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)

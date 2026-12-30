@@ -85,6 +85,9 @@ public sealed class BlockStream(long limitBytes, int tapWidth)
 
     public long Bytes { get; private set; }
 
+    /// <summary>Sequences held (each with anchors not yet drawn).</summary>
+    public int Held => _held.Count;
+
     /// <summary>The size limit: past it, the oldest sequence goes.</summary>
     public long LimitBytes => limitBytes;
 
@@ -133,6 +136,30 @@ public sealed class BlockStream(long limitBytes, int tapWidth)
             Waiting -= old.Unused.Count;
             Dropped += old.Unused.Count;
         }
+    }
+
+    /// <summary>Up to <paramref name="count"/> whole sequences, each with every anchor it has not given yet, from the
+    /// oldest on; each is then dropped.</summary>
+    public List<BlockExample> DrawSequences(int count)
+    {
+        var examples = new List<BlockExample>();
+        var node = _held.First;
+        while (examples.Count < count && node is not null)
+        {
+            var next = node.Next;
+            var s = node.Value;
+            if (s.Unused.Count > 0)
+            {
+                var ex = s.Take(s.Unused.Count, tapWidth);
+                Waiting -= ex.Anchors.Length;
+                Drawn += ex.Anchors.Length;
+                examples.Add(ex);
+            }
+            _held.Remove(node);
+            Bytes -= s.Bytes;
+            node = next;
+        }
+        return examples;
     }
 
     /// <summary>Examples whose anchors add up to <paramref name="anchors"/> (fewer when the stream holds fewer):

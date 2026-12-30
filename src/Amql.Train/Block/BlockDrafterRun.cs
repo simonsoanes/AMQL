@@ -41,6 +41,12 @@ public sealed class BlockRunOptions
     /// cosine and the clip count optimiser steps, not pieces.</summary>
     public int Accumulate { get; init; } = 1;
 
+    /// <summary>When above 0, a step is this many whole sequences with every anchor each has, in place of
+    /// <see cref="Anchors"/> × <see cref="Accumulate"/> drawn across sequences: each sequence's context is made once
+    /// and its anchors run against it <see cref="Anchors"/> at a time (<see cref="BlockDrafterTrainer.RunSequence"/>).
+    /// <see cref="PerSequence"/> and <see cref="Accumulate"/> do not apply.</summary>
+    public int SequencesAStep { get; init; }
+
     /// <summary>AdamW's moment decays (<see cref="BlockDrafterTrainer.Update"/>).</summary>
     public float Beta1 { get; init; } = 0.9f;
     public float Beta2 { get; init; } = 0.95f;
@@ -285,7 +291,9 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                 Save(finished: false, Seconds());
                 return BlockRunEnd.Paused;
             }
-            while (producing && stream.Waiting < (long)o.AheadSteps * o.Anchors * Math.Max(1, o.Accumulate) && !pause.IsCancellationRequested && !stop.IsCancellationRequested)
+            bool whole = o.SequencesAStep > 0;
+            bool Short() => whole ? stream.Held < o.AheadSteps * o.SequencesAStep : stream.Waiting < (long)o.AheadSteps * o.Anchors * Math.Max(1, o.Accumulate);
+            while (producing && Short() && !pause.IsCancellationRequested && !stop.IsCancellationRequested)
             {
                 if (stream.Tokens >= o.Tokens)
                 {
@@ -317,8 +325,11 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             {
                 continue;
             }
-            // The step's anchors drawn as one piece of their size would be, then cut into pieces that each fit.
-            var pieces = Pieces(stream.Draw(o.Anchors * Math.Max(1, o.Accumulate), o.PerSequence), o.Anchors);
+            // The step's anchors drawn as one piece of their size would be, then cut into pieces that each fit; or, by
+            // whole sequences, a sequence a piece (its anchors run in chunks against its context).
+            var pieces = whole
+                ? stream.DrawSequences(o.SequencesAStep).Select(ex => new List<BlockExample> { ex }).ToList()
+                : Pieces(stream.Draw(o.Anchors * Math.Max(1, o.Accumulate), o.PerSequence), o.Anchors);
             int anchors = pieces.Sum(p => p.Sum(e => e.Anchors.Length));
             if (anchors == 0)
             {
@@ -343,7 +354,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                     {
                         // Each example's loss is its own mean; a step's is the mean over all its pieces' anchors.
                         float share = (float)ex.Anchors.Length / anchors;
-                        loss += share * trainer.Run(ex, backward: true, scale: share);
+                        loss += share * (whole ? trainer.RunSequence(ex, o.Anchors, share) : trainer.Run(ex, backward: true, scale: share));
                     }
                     if (last)
                     {
@@ -361,7 +372,8 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             if (Step % 50 == 0)
             {
                 log?.Invoke($"step {Step}: loss {running:F3}, lr {rate:E2}, {stream.Tokens:N0} tokens made ({string.Join(", ", stream.TokensBySource.Select(kv => $"{kv.Key} {kv.Value:N0}"))}), " +
-                            $"{stream.Drawn:N0} anchors trained, {stream.Waiting:N0} waiting, {stream.Bytes / 1e9:F2} GB held, {Seconds() / 60:F1} min");
+                            $"{stream.Drawn:N0} anchors trained, {stream.Waiting:N0} waiting, {stream.Bytes / 1e9:F2} GB held, {Seconds() / 60:F1} min; " +
+                            $"this step {anchors:N0} anchors from {pieces.SelectMany(p => p).Select(e => e.Tokens).Distinct().Count()} sequences");
             }
             if (stream.Tokens >= _nextEval)
             {

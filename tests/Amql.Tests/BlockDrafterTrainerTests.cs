@@ -557,6 +557,88 @@ public class BlockDrafterTrainerTests
         Assert.True(differs, "the model's choices never differ from the tokens: the targets are not being tested");
     }
 
+    [Theory]
+    [InlineData(BlockTokenLoss.CrossEntropy, false, 1)]
+    [InlineData(BlockTokenLoss.CrossEntropy, false, 2)]
+    [InlineData(BlockTokenLoss.CrossEntropy, true, 1)]
+    [InlineData(BlockTokenLoss.Kl, false, 2)]
+    public void A_Sequence_In_Chunks_Against_One_Context_Matches_Its_Anchors_Run_Apart(BlockTokenLoss loss, bool selector, int chunk)
+    {
+        // Today's trainer runs each piece's anchors with the sequence's context made again; RunSequence makes the
+        // context once and gathers every chunk's gradient into it. Over the same anchors, counted by the same shares,
+        // the loss and every gradient are the same (to float summation order). All rows count, so each anchor's row
+        // weights add up alike and the whole sequence in one Run is the same again.
+        var s = Make(gated: true, seed: 11);
+        if (selector)
+        {
+            s = WithSelector(s, 13);
+        }
+        using var b = new CpuBackend(threads: 2);
+        BlockDrafterTrainer New() => selector
+            ? SelectorTrainer(b, s, 0.5)
+            : Trainer(b, s, BlockWeighting.Decay, loss);
+        using var apart = New();
+        using var chunked = New();
+        using var whole = New();
+        foreach (var t in new[] { apart, chunked, whole })
+        {
+            t.MaskAfterMismatch = false;
+        }
+        int a = s.Ex.Anchors.Length;
+        double want = 0;
+        for (int a0 = 0; a0 < a; a0 += chunk)
+        {
+            var part = new BlockExample
+            {
+                Tokens = s.Ex.Tokens, Taps = s.Ex.Taps, Anchors = s.Ex.Anchors[a0..Math.Min(a, a0 + chunk)], Predicted = s.Ex.Predicted, Hidden = s.Ex.Hidden,
+            };
+            float share = (float)part.Anchors.Length / a;
+            want += share * apart.Run(part, backward: true, scale: share);
+        }
+        double got = chunked.RunSequence(s.Ex, chunk);
+        double one = whole.Run(s.Ex, backward: true);
+        Assert.True(Math.Abs(got - want) < 1e-6 * Math.Max(1, Math.Abs(want)), $"chunked {got}, apart {want}");
+        Assert.True(Math.Abs(one - want) < 1e-5 * Math.Max(1, Math.Abs(want)), $"whole {one}, apart {want}");
+        foreach (var ((pa, pc), pw) in apart.Parameters.Zip(chunked.Parameters).Zip(whole.Parameters))
+        {
+            var ga = pa.Var.Grad!.ToArray();
+            var gc = pc.Var.Grad!.ToArray();
+            var gw = pw.Var.Grad!.ToArray();
+            double scale = Math.Max(1e-6, ga.Max(v => Math.Abs((double)v)));
+            for (int i = 0; i < ga.Length; i++)
+            {
+                Assert.True(Math.Abs(ga[i] - gc[i]) < 1e-5 * scale, $"{pa.Name}[{i}]: apart {ga[i]}, chunked {gc[i]}");
+                Assert.True(Math.Abs(ga[i] - gw[i]) < 1e-5 * scale, $"{pa.Name}[{i}]: apart {ga[i]}, whole {gw[i]}");
+            }
+        }
+    }
+
+    [Fact]
+    public void A_Sequence_In_Chunks_On_Cuda_Matches_Cpu()
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;   // no device or no kernels: the CPU tests stand alone
+        }
+        var s = Make(gated: true, seed: 5);
+        using var cpu = new CpuBackend(threads: 2);
+        using var onCpu = Trainer(cpu, s);
+        using var onGpu = Trainer(gpu, s);
+        double a = onCpu.RunSequence(s.Ex, 2), b = onGpu.RunSequence(s.Ex, 2);
+        Assert.True(Math.Abs(a - b) < 1e-4 * Math.Max(1, Math.Abs(a)), $"CPU {a}, CUDA {b}");
+        foreach (var (pc, pg) in onCpu.Parameters.Zip(onGpu.Parameters))
+        {
+            var gc = pc.Var.Grad!.ToArray();
+            var gg = pg.Var.Grad!.ToArray();
+            double scale = Math.Max(1e-3, gc.Max(v => Math.Abs((double)v)));
+            for (int i = 0; i < gc.Length; i++)
+            {
+                Assert.True(Math.Abs(gc[i] - gg[i]) < 2e-3 * scale, $"{pc.Name}[{i}]: CPU {gc[i]}, CUDA {gg[i]}");
+            }
+        }
+    }
+
     [Fact]
     public void A_Plain_Start_Is_Plain_DFlash_At_Step_Zero()
     {

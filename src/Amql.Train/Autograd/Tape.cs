@@ -176,6 +176,23 @@ public sealed class Tape : IDisposable
         {
             Backend.Fill(g, seed);
         }
+        RunBackward(root);
+    }
+
+    /// <summary>Back-propagates from the gradients already collected on this tape's values (by tapes whose
+    /// <see cref="Parent"/> it is), with no root of its own: a shared prefix computed once, its gradient gathered
+    /// from several later segments, then run back once.</summary>
+    public void BackwardFromGrads()
+    {
+        if (!Recording)
+        {
+            throw new InvalidOperationException("a tape that did not record cannot run backward");
+        }
+        RunBackward(null);
+    }
+
+    private void RunBackward(Var? root)
+    {
         for (int i = _entries.Count - 1; i >= 0; i--)
         {
             var entry = _entries[i];

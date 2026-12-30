@@ -230,6 +230,38 @@ public class BlockDrafterRunTests
     }
 
     [Fact]
+    public void Whole_Sequences_A_Step_Make_The_Same_Steps_As_Drawing_Those_Sequences_Whole()
+    {
+        // Sequences of 9 anchors. Two whole sequences a step, their anchors 4 at a time against one context each,
+        // against today's draw taking all 9 anchors of each of two sequences into one piece of 18: the same anchors
+        // each step, so the same gradient norms and weights (to float summation order).
+        var drawn = Finished(new BlockRunOptions
+        {
+            Tokens = 400, Anchors = 18, PerSequence = 9, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2, Clip = 0,
+        });
+        var whole = Finished(new BlockRunOptions
+        {
+            Tokens = 400, Anchors = 4, SequencesAStep = 2, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2, Clip = 0,
+        });
+        Assert.True(drawn.Steps >= 5, $"only {drawn.Steps} steps");
+        Assert.Equal(drawn.Steps, whole.Steps);
+        for (int i = 0; i < drawn.Norms.Count; i++)
+        {
+            Assert.True(Math.Abs(drawn.Norms[i] - whole.Norms[i]) <= 1e-5 * drawn.Norms[i], $"step {i + 1}: norm {whole.Norms[i]:G8} against {drawn.Norms[i]:G8}");
+        }
+        double apart = Largest(whole.Weights, drawn.Weights);
+        Assert.True(apart < 1e-4, $"weights apart by {apart:E2}");
+
+        // One sequence a step is a different run: the comparison can tell them apart.
+        var single = Finished(new BlockRunOptions
+        {
+            Tokens = 400, Anchors = 4, SequencesAStep = 1, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2, Clip = 0,
+        });
+        Assert.True(single.Steps > drawn.Steps);
+        Assert.True(Largest(single.Weights, drawn.Weights) > 1e-3);
+    }
+
+    [Fact]
     public void A_Step_Is_Cut_Into_Pieces_Of_Its_Size_Keeping_Every_Anchor_In_Order()
     {
         BlockExample Ex(params int[] anchors) => new() { Tokens = new int[20], Taps = [], Anchors = anchors };
