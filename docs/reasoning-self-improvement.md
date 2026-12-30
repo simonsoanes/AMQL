@@ -1,11 +1,12 @@
 # Reasoning self-improvement: training Qwen4 on its own verified reasoning
 
-Status (2026-12-30): **measured, no improvement to ship.** The suite
-(`scripts/intel/expert_suite.mjs`) is built and its answers are checked by independent solvers;
-the baseline, two rejection-sampling training runs and two held-out seeds were measured on the
-local Qwen4-35B-A3B. The LoRA raises one family (`logic`) and lowers another (`routes`) by about
-as much, so it is recorded, not kept. Every number below comes from a saved report under
-`obj/intel/`.
+Status (2026-12-30): **measured, no improvement to ship.** The suite is `entail bench --suite expert`
+(`src/Amql.Inference/Reasoning/ExpertProblems.cs`, its answers checked by independent solvers in
+`tests/Amql.Tests/ExpertProblemsTests.cs`), and the pipeline is `entail rft`
+(`src/Amql.Cli/Program.EntailRft.cs`). The baseline, two rejection-sampling training runs and two
+held-out seeds were measured on the local Qwen4-35B-A3B. The LoRA raises one family (`logic`) and
+lowers another (`routes`) by about as much, so it is recorded, not kept. Every number below comes
+from a saved report under `obj/intel/`.
 
 ## The question
 
@@ -53,8 +54,8 @@ Why this and not the alternatives considered:
 
 ## The benchmark: eight families with headroom
 
-`scripts/intel/expert_suite.mjs` generates problems from a seed. Each family is about relating
-things, and each answer is a non-negative whole number computed by brute force:
+`entail bench --suite expert` generates problems from a seed (`ExpertProblems.cs`). Each family
+is about relating things, and each answer is a non-negative whole number computed by brute force:
 
 | Family | What is related | Size |
 |---|---|---|
@@ -69,9 +70,13 @@ things, and each answer is a non-negative whole number computed by brute force:
 
 Each family has a second solver that reads the prompt text back with its own parser and
 representation (Dijkstra against Bellman–Ford, a backtracking search against a full enumeration,
-an item-to-position map against a row, and so on); `--self-test` runs both over many seeds and
-fails on any disagreement. Three generator bugs were caught that way before any model ran.
+an item-to-position map against a row, and so on); `ExpertProblemsTests` runs both over twelve
+seeds a family and fails on any disagreement. That check caught three generator bugs before any
+model ran, and one more when the suite was ported from its first (Node) form into C#.
 
+The measured numbers below were produced by that first form, a Node script with the same
+families and the same text but a different random stream, so its seeds give different problems
+from the C# suite's; the exact prompts of every case are in the reports under `obj/intel/`.
 Prompts end with the same `Answer: N` line the hard suite uses, so the scorer reads the committed
 answer rather than the last number of an explanation.
 
@@ -96,8 +101,10 @@ answer rather than the last number of an explanation.
   on the device engine. The recipe was fixed before the held-out evaluation ran.
 - **Success** is a gain of at least 8 points on the held-out seed, confirmed on a second seed,
   with the repository's edit checks (`distil check`) no worse than their tolerances.
-- **Every number** comes from a `--report` JSON under `obj/intel/`, produced by the commands
-  in `scripts/intel/rft.mjs`, which re-run the whole experiment from seeds.
+- **Every number** comes from a `--report` JSON under `obj/intel/`. `entail rft` re-runs the whole
+  experiment from seeds (sample, filter, train, evaluate), one stage or all, and skips a stage
+  whose output exists:
+  `amql-cli --gpu entail rft containers/Qwen4-35B-A3B-nvfp4-gptq --weight "routes=8,logic=8,swaps=8,counting=8,registers=2,chain=2,seating=2,schedule=2" --samples 2 --steps 80 --lr 0.0005 --out obj/intel/rft`.
 
 ## Results
 
@@ -220,11 +227,18 @@ search skills measured above.
   worth keeping.
 - **The same LoRA costs other skills** (−4 of 20 on `routes`), so trained this way it is not an
   improvement, and it is not committed as one. The next experiment is already shaped by the
-  numbers: the rows are the model's own, so what they teach is care in execution; a site that
-  touches less of the model (one layer, or a lower rank), a lower rate, or rows mixed with
-  anchors from the families that regressed (`routes` had the most rows of any family and still
-  fell, so quantity is not the lever) are the first things to try. The pipeline re-runs a
-  variant end to end in about half an hour of GPU on one RTX 5090.
+  numbers: the rows are the model's own, so what they teach is care in execution; and `routes`
+  had the most rows of any family and still fell, so quantity is not the lever. `entail rft`
+  has a flag for each thing worth varying, in this order:
+  1. `--rows logic` — train on the one family that gained, nothing else: if `routes` still
+     falls, the damage comes from the site (the shared experts of layers 36–39), not the rows;
+     if it holds, the rows were the problem and the families can be trained one at a time.
+  2. `--layers 39 --rank 8` — a smaller site, the same rows: how much of the logic gain survives
+     when a quarter of the model's LoRA capacity is touched.
+  3. `--scale 0.5` — the trained patch with its deltas halved, scored on the same held-out seeds:
+     whether most of the gain and little of the damage lie at half strength.
+  4. `--lr 0.0002 --steps 40` — a gentler fit, if the above say the damage tracks the step size.
+  Each variant is one command and about half an hour of GPU on one RTX 5090.
 - **Where the headroom is.** At this budget the model tracks (registers, chain, schedule at
   100%) and searches badly: a third of `routes`, half of `logic`, a third of `counting` wrong.
   Sampling found a correct reply for 88% of the training problems in two tries, so the

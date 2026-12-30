@@ -17,7 +17,7 @@ internal static partial class Program
     private static int EntailCommand(string[] args)
     {
         string verb = Arg(args, 0) ?? throw new CliException(
-            "entail requires a verb: check | run | compile | graft | adapter | side | eval | bench | find | extract | optimise | review | accept | self-train | author | expr");
+            "entail requires a verb: check | run | compile | graft | adapter | side | eval | bench | find | extract | optimise | review | accept | self-train | rft | author | expr");
         var rest = args[1..];
         return verb switch
         {
@@ -42,6 +42,7 @@ internal static partial class Program
             "review" => EntailReview(rest),
             "accept" => EntailAccept(rest),
             "self-train" => EntailSelfTrainCommand(rest),
+            "rft" => EntailRft(rest),
             "author" => EntailAuthorCommand(rest),
             "expr" => EntailExprCommand(rest),
             _ => throw new CliException($"unknown entail verb '{verb}'"),

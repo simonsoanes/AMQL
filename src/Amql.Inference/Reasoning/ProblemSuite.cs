@@ -50,15 +50,20 @@ public static class ProblemSuite
     /// <summary>The second suite: the same traits with more steps and constraints.</summary>
     public static IReadOnlyDictionary<string, Func<Random, Problem>> HardFamilies => HardProblems.Families;
 
+    /// <summary>The third suite, for a model that saturates the second: longer tracking, and
+    /// searches (enumeration, directed paths, constrained counts) that need a method.</summary>
+    public static IReadOnlyDictionary<string, Func<Random, Problem>> ExpertFamilies => ExpertProblems.Families;
+
     /// <summary><paramref name="per"/> problems of each family, in family order;
-    /// <paramref name="suite"/> is <c>reasoning</c> or <c>hard</c>.</summary>
+    /// <paramref name="suite"/> is <c>reasoning</c>, <c>hard</c> or <c>expert</c>.</summary>
     public static List<Problem> Generate(int seed, int per, IEnumerable<string>? families = null, string suite = "reasoning")
     {
         var known = suite switch
         {
             "reasoning" => Families,
             "hard" => HardFamilies,
-            _ => throw new ArgumentException($"unknown suite '{suite}': use reasoning or hard"),
+            "expert" => ExpertFamilies,
+            _ => throw new ArgumentException($"unknown suite '{suite}': use reasoning, hard or expert"),
         };
         var r = new Random(seed);
         var problems = new List<Problem>();
