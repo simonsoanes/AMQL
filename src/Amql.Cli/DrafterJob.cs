@@ -67,6 +67,10 @@ public sealed class DrafterJobOptions
     /// <summary>Whole sequences a step (<see cref="BlockRunOptions.SequencesAStep"/>), 0 for anchors drawn across sequences.</summary>
     public int SequencesAStep { get; init; }
 
+    /// <summary>The optimiser (<see cref="BlockDrafterTrainer.Optimizer"/>) and Rowan's trust region.</summary>
+    public BlockOptimizer Optimizer { get; init; } = BlockOptimizer.AdamW;
+    public double RowanTrust { get; init; } = 0.01;
+
     public double Beta1 { get; init; } = 0.9;
     public double Beta2 { get; init; } = 0.95;
 
@@ -194,6 +198,7 @@ public static class DrafterJob
         {
             KvFormat = kvFormat, Weighting = o.Weighting, WeightAlpha = o.DpaceAlpha,
             TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient, MaskAfterMismatch = !o.AllRows, Decay = o.Decay,
+            Optimizer = o.Optimizer, RowanTrust = o.RowanTrust,
         };
         var memory = BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
             output.LogitSoftcapping is not null, bf16Head: true);

@@ -1099,10 +1099,43 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <summary>The square root of Σ‖gradient‖².</summary>
     public double GradNorm() => Math.Sqrt(_params.Sum(p => _b.SumSquares(p.Var.Grad!)));
 
-    /// <summary>One AdamW step from the gradients collected, then the gradients cleared. A gradient
-    /// whose norm is over <paramref name="clip"/> (when positive) is scaled down to it first.</summary>
+    /// <summary>The optimiser <see cref="Update"/> steps with: AdamW unless set. Set before the first update or
+    /// <see cref="LoadState"/>; a run keeps the one it started with.</summary>
+    public BlockOptimizer Optimizer { get; init; } = BlockOptimizer.AdamW;
+
+    /// <summary>Rowan's per-row trust region τ (docs/rowan.md; 0 turns the cap off).</summary>
+    public double RowanTrust { get; init; } = 0.01;
+
+    private bool _rowanReady;
+
+    /// <summary>Under Rowan, each matrix weight (two dimensions, each at least 2: <see cref="Rowan.IsMatrix"/>'s rule)
+    /// trades its second moment for Rowan's two rows: the row second moment, zero, and the rows' sums of squares of
+    /// the weights; every other tensor keeps AdamW's moments and is stepped by AdamW, as the full trainer splits them.</summary>
+    private void PrepareOptimizer()
+    {
+        if (Optimizer != BlockOptimizer.Rowan || _rowanReady)
+        {
+            return;
+        }
+        foreach (var p in _params.Where(p => p.IsMatrix))
+        {
+            p.V?.Dispose();
+            p.V = null;
+            p.RowV = _b.Zeros(1, p.Var.Value.Rows);
+            p.RowW = _b.Alloc(1, p.Var.Value.Rows);
+            _b.RowSquares(p.Var.Value, p.RowW);
+        }
+        _rowanReady = true;
+    }
+
+    /// <summary>One optimiser step (<see cref="Optimizer"/>) from the gradients collected, then the gradients
+    /// cleared. A gradient whose norm is over <paramref name="clip"/> (when positive) is scaled down to it first. Under
+    /// Rowan the matrix weights take one fused Rowan step each (the standard Nesterov bias correction, the trust
+    /// region <see cref="RowanTrust"/>, the RMS floor <see cref="Rowan.RmsFloor"/>, decoupled decay) and the rest
+    /// AdamW with the same moment decays.</summary>
     public void Update(float lr, float clip = 1f, float beta1 = 0.9f, float beta2 = 0.95f, float eps = 1e-8f, float weightDecay = 0f)
     {
+        PrepareOptimizer();
         _step++;
         double norm = GradNorm();
         if (clip > 0 && norm > clip)
@@ -1114,12 +1147,21 @@ public sealed class BlockDrafterTrainer : IDisposable
             }
         }
         float bias1 = (float)(1 - Math.Pow(beta1, _step)), bias2 = (float)(1 - Math.Pow(beta2, _step));
+        float decay = 1f - lr * weightDecay;
         foreach (var p in _params)
         {
             // A selector left out of the loss stays as it is (SpecForge's coefficient 0 freezes it).
             if (SelectorWeight > 0 || !p.Name.StartsWith("candidate_selector.", StringComparison.Ordinal))
             {
-                _b.AdamW(p.Var.Value, p.Var.Grad!, p.M, p.V, lr, beta1, beta2, eps, weightDecay, bias1, bias2);
+                if (p.RowV is { } rowV)
+                {
+                    _b.RowanStep(p.Var.Value, p.Var.Grad!, p.M, rowV, p.RowW!, lr, beta1, beta2, bias1, bias2, eps,
+                        (float)RowanTrust, Rowan.RmsFloor, decay);
+                }
+                else
+                {
+                    _b.AdamW(p.Var.Value, p.Var.Grad!, p.M, p.V!, lr, beta1, beta2, eps, weightDecay, bias1, bias2);
+                }
             }
             _b.Fill(p.Var.Grad!, 0f);
         }
@@ -1140,22 +1182,29 @@ public sealed class BlockDrafterTrainer : IDisposable
     public int Steps => _step;
 
     /// <summary>
-    /// Writes every tensor's value and AdamW moments and the step count to <paramref name="folder"/>
-    /// (one file, replaced whole), so a run can resume at a step boundary (<see cref="LoadState"/>).
+    /// Writes every tensor's value and optimiser state and the step count to <paramref name="folder"/> (one file,
+    /// replaced whole), so a run can resume at a step boundary (<see cref="LoadState"/>). AdamW's state is the value
+    /// and both moments of each tensor (the format before Rowan, unchanged); Rowan's names itself and holds, a tensor
+    /// at a time, the value, the moment, then either the second moment (AdamW-stepped) or Rowan's two rows.
     /// </summary>
     public void SaveState(string folder)
     {
+        PrepareOptimizer();
         Directory.CreateDirectory(folder);
         string path = Path.Combine(folder, "drafter-state.bin");
         using (var w = new BinaryWriter(File.Create(path + ".new")))
         {
-            w.Write("amql-block-drafter-state-1");
+            w.Write(Optimizer == BlockOptimizer.Rowan ? RowanStateFormat : AdamWStateFormat);
             w.Write(_step);
             w.Write(_params.Count);
             foreach (var p in _params)
             {
                 w.Write(p.Name);
-                foreach (var t in new[] { p.Var.Value, p.M, p.V })
+                if (Optimizer == BlockOptimizer.Rowan)
+                {
+                    w.Write(p.RowV is not null);
+                }
+                foreach (var t in p.State)
                 {
                     var values = t.ToArray();
                     w.Write(values.LongLength);
@@ -1166,13 +1215,21 @@ public sealed class BlockDrafterTrainer : IDisposable
         File.Move(path + ".new", path, overwrite: true);
     }
 
-    /// <summary>Reads what <see cref="SaveState"/> wrote; the drafter's shape must be the same.</summary>
+    private const string AdamWStateFormat = "amql-block-drafter-state-1";
+    private const string RowanStateFormat = "amql-block-drafter-state-rowan-1";
+
+    /// <summary>Reads what <see cref="SaveState"/> wrote; the drafter's shape and the optimiser must be the same.</summary>
     public void LoadState(string folder)
     {
+        PrepareOptimizer();
         using var r = new BinaryReader(File.OpenRead(Path.Combine(folder, "drafter-state.bin")));
-        if (r.ReadString() != "amql-block-drafter-state-1")
+        string format = r.ReadString();
+        string want = Optimizer == BlockOptimizer.Rowan ? RowanStateFormat : AdamWStateFormat;
+        if (format != want)
         {
-            throw new InvalidDataException("not a block drafter state");
+            throw new InvalidDataException(format is AdamWStateFormat or RowanStateFormat
+                ? $"the state was saved by a run under {(format == RowanStateFormat ? "Rowan" : "AdamW")}, this one is {Optimizer}: a run keeps the optimiser it started with"
+                : "not a block drafter state");
         }
         int step = r.ReadInt32(), count = r.ReadInt32();
         if (count != _params.Count)
@@ -1183,7 +1240,11 @@ public sealed class BlockDrafterTrainer : IDisposable
         {
             string name = r.ReadString();
             var p = _byName.TryGetValue(name, out var found) ? found : throw new InvalidDataException($"the drafter has no tensor '{name}'");
-            foreach (var t in new[] { p.Var.Value, p.M, p.V })
+            if (Optimizer == BlockOptimizer.Rowan && r.ReadBoolean() != (p.RowV is not null))
+            {
+                throw new InvalidDataException($"'{name}' is stepped otherwise in the state than in the drafter");
+            }
+            foreach (var t in p.State)
             {
                 long n = r.ReadInt64();
                 if (n != t.Length)
@@ -1216,19 +1277,40 @@ public sealed class BlockDrafterTrainer : IDisposable
     }
 }
 
-/// <summary>One trained tensor of a block drafter, its gradient and its optimiser moments.</summary>
+/// <summary>One trained tensor of a block drafter, its gradient and its optimiser state: AdamW's two moments, or under
+/// Rowan for a matrix weight the moment and Rowan's two rows (<see cref="RowV"/>, <see cref="RowW"/>) in place of the
+/// second moment.</summary>
 public sealed class BlockParameter : IDisposable
 {
     public required string Name { get; init; }
     public required Var Var { get; init; }
     public required Tensor M { get; init; }
-    public required Tensor V { get; init; }
+    public Tensor? V { get; set; }
+    public Tensor? RowV { get; set; }
+    public Tensor? RowW { get; set; }
+
+    /// <summary>Whether Rowan steps it: two dimensions as stored, each at least 2.</summary>
+    public bool IsMatrix => Var.Value.Rows >= 2 && Var.Value.Cols >= 2;
+
+    /// <summary>The value and the optimiser state, in the order a saved state holds them.</summary>
+    internal Tensor[] State => RowV is { } rowV ? [Var.Value, M, rowV, RowW!] : [Var.Value, M, V!];
 
     public void Dispose()
     {
         Var.Value.Dispose();
         Var.Grad?.Dispose();
         M.Dispose();
-        V.Dispose();
+        V?.Dispose();
+        RowV?.Dispose();
+        RowW?.Dispose();
     }
+}
+
+/// <summary>The optimiser a block drafter's run steps with.</summary>
+public enum BlockOptimizer
+{
+    AdamW,
+
+    /// <summary>Rowan (docs/rowan.md) on the matrix weights, AdamW on the rest.</summary>
+    Rowan,
 }

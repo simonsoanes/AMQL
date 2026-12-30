@@ -639,6 +639,146 @@ public class BlockDrafterTrainerTests
         }
     }
 
+    private static BlockDrafterTrainer RowanTrainer(IBackend b, Setup s, double trust) =>
+        new(b, s.Policy, Hidden, Taps, s.W, s.Head, Vocab, 1.5, null,
+            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
+        { Decay = 3.0, Optimizer = BlockOptimizer.Rowan, RowanTrust = trust };
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(0.01)]
+    public void A_Rowan_Step_Matches_The_Reference_On_Matrices_And_Adamw_On_The_Rest(double trust)
+    {
+        // Step 1 from the docs/rowan.md formula in double: M = (1−β₁)G, U = (β₁M + (1−β₁)G)/(1−β₁), r = (1−β₂)·mean(G²),
+        // denom = √(r/(1−β₂)) + ε, λ = min(1, τ(√h + ω√n)/(lr‖U‖/denom)) with h the row's Σw² before the step,
+        // W −= lr·λ·U/denom. A one-row or one-column tensor (a norm's weight) takes AdamW's step 1 instead:
+        // W −= lr·G/(|G| + ε) to within ε.
+        var s = Make(gated: true, seed: 3);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = RowanTrainer(b, s, trust);
+        trainer.RunSequence(s.Ex, 2);
+        var before = trainer.Parameters.ToDictionary(p => p.Name, p => (W: p.Var.Value.ToArray(), G: p.Var.Grad!.ToArray(), p.Var.Value.Rows, p.Var.Value.Cols));
+        const float lr = 1e-2f, b1 = 0.9f, b2 = 0.95f, eps = 1e-8f;
+        trainer.Update(lr, clip: 0, beta1: b1, beta2: b2, eps: eps);
+        int matrices = 0, others = 0;
+        foreach (var p in trainer.Parameters)
+        {
+            var (w, g, rows, cols) = before[p.Name];
+            var got = p.Var.Value.ToArray();
+            if (rows >= 2 && cols >= 2)
+            {
+                matrices++;
+                for (int j = 0; j < rows; j++)
+                {
+                    double sq = 0, h = 0, uu = 0;
+                    var u = new double[cols];
+                    for (int c = 0; c < cols; c++)
+                    {
+                        double gi = g[j * cols + c], m = (1 - b1) * gi;
+                        u[c] = (b1 * m + (1 - b1) * gi) / (1 - b1);
+                        sq += gi * gi;
+                        h += (double)w[j * cols + c] * w[j * cols + c];
+                        uu += u[c] * u[c];
+                    }
+                    double r = (1 - b2) * sq / cols, denom = Math.Sqrt(r / (1 - b2)) + eps;
+                    double lambda = trust > 0 && uu > 0 ? Math.Min(1, trust * (Math.Sqrt(h) + Rowan.RmsFloor * Math.Sqrt(cols)) / (lr * Math.Sqrt(uu) / denom)) : 1;
+                    for (int c = 0; c < cols; c++)
+                    {
+                        double want = denom > 0 ? w[j * cols + c] - lr * lambda * u[c] / denom : w[j * cols + c];
+                        double step = Math.Max(1e-7, Math.Abs(w[j * cols + c] - want));
+                        Assert.True(Math.Abs(got[j * cols + c] - want) <= 1e-3 * step + 1e-7, $"{p.Name}[{j},{c}]: {got[j * cols + c]}, reference {want}");
+                    }
+                }
+                Assert.NotNull(p.RowV);
+                Assert.Null(p.V);
+            }
+            else
+            {
+                others++;
+                for (int i = 0; i < w.Length; i++)
+                {
+                    double want = w[i] - lr * g[i] / (Math.Abs(g[i]) + eps);
+                    Assert.True(Math.Abs(got[i] - want) <= 1e-5, $"{p.Name}[{i}]: {got[i]}, AdamW step 1 {want}");
+                }
+                Assert.NotNull(p.V);
+                Assert.Null(p.RowV);
+            }
+        }
+        Assert.True(matrices > 5 && others > 0, $"{matrices} matrices, {others} others");
+    }
+
+    [Fact]
+    public void A_Rowan_Run_Resumes_From_Its_State_And_Refuses_An_Adamw_State()
+    {
+        var s = Make(gated: true, seed: 4);
+        string dir = Path.Combine(Path.GetTempPath(), "amql-rowan-state-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var b = new CpuBackend(threads: 2);
+            using var first = RowanTrainer(b, s, 0.01);
+            for (int i = 0; i < 2; i++)
+            {
+                first.RunSequence(s.Ex, 2);
+                first.Update(1e-2f);
+            }
+            first.SaveState(dir);
+            using var resumed = RowanTrainer(b, s, 0.01);
+            resumed.LoadState(dir);
+            Assert.Equal(first.Steps, resumed.Steps);
+            foreach (var t in new[] { first, resumed })
+            {
+                t.RunSequence(s.Ex, 2);
+                t.Update(1e-2f);
+            }
+            foreach (var (pa, pb) in first.Parameters.Zip(resumed.Parameters))
+            {
+                Assert.Equal(pa.Var.Value.ToArray(), pb.Var.Value.ToArray());
+            }
+
+            using var adamw = Trainer(b, s);
+            Assert.Throws<InvalidDataException>(() => adamw.LoadState(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+
+    [Fact]
+    public void A_Rowan_Step_On_Cuda_Matches_Cpu()
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;   // no device or no kernels: the CPU tests stand alone
+        }
+        var s = Make(gated: true, seed: 5);
+        using var cpu = new CpuBackend(threads: 2);
+        using var onCpu = RowanTrainer(cpu, s, 0.01);
+        using var onGpu = RowanTrainer(gpu, s, 0.01);
+        foreach (var t in new[] { onCpu, onGpu })
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                t.RunSequence(s.Ex, 2);
+                t.Update(1e-2f);
+            }
+        }
+        foreach (var (pc, pg) in onCpu.Parameters.Zip(onGpu.Parameters))
+        {
+            var wc = pc.Var.Value.ToArray();
+            var wg = pg.Var.Value.ToArray();
+            double scale = Math.Max(1e-3, wc.Max(v => Math.Abs((double)v)));
+            for (int i = 0; i < wc.Length; i++)
+            {
+                Assert.True(Math.Abs(wc[i] - wg[i]) < 1e-3 * scale, $"{pc.Name}[{i}]: CPU {wc[i]}, CUDA {wg[i]}");
+            }
+        }
+    }
+
     [Fact]
     public void A_Plain_Start_Is_Plain_DFlash_At_Step_Zero()
     {
