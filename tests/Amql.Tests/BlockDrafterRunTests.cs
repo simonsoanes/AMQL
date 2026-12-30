@@ -261,6 +261,126 @@ public class BlockDrafterRunTests
         Assert.True(Largest(single.Weights, drawn.Weights) > 1e-3);
     }
 
+    /// <summary>A producer over numbered records, as the CLI's: each record's sequence from its own index alone, and the
+    /// cursor's records passed over first.</summary>
+    private static Func<Random, BlockSequence?> RecordProducer(BlockDrafterTrainerTests.Setup s, BlockProducerCursor cursor, List<long> made, int records = 60)
+    {
+        int width = s.Ex.Taps.Length / s.Ex.Tokens.Length;
+        return _ =>
+        {
+            while (cursor.Records < cursor.Skip && cursor.Records < records)
+            {
+                cursor.Records++;
+            }
+            while (cursor.Records < records)
+            {
+                long index = cursor.Records++;
+                var r = BlockProducerCursor.RecordRandom(11, index);
+                if (index % 5 == 3)
+                {
+                    continue;   // a record left out (a held-out prompt, one too long)
+                }
+                int length = 10 + r.Next(6);
+                var tokens = Enumerable.Range(0, length).Select(_ => r.Next(10)).ToArray();
+                var taps = Enumerable.Range(0, length * width).Select(_ => BitPattern.EncodeBf16((float)(r.NextDouble() * 2 - 1))).ToArray();
+                made.Add(index);
+                return new BlockSequence { Tokens = tokens, Taps = taps, Source = "text", Record = index }.WithAnchors(1, s.Policy.Block, r);
+            }
+            return null;
+        };
+    }
+
+    [Fact]
+    public void A_Paused_Run_With_A_Cursor_Resumes_To_The_Same_Sequences_And_Steps_As_One_That_Ran_On()
+    {
+        var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 7);
+        int width = s.Ex.Taps.Length / s.Ex.Tokens.Length;
+        var o = new BlockRunOptions { Tokens = 500, Anchors = 4, SequencesAStep = 2, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2, Clip = 0 };
+        using var b = new CpuBackend();
+
+        // Ran on: every record made once, in order.
+        var onMade = new List<long>();
+        Dictionary<string, float[]> onWeights;
+        long onTokens;
+        int onSteps;
+        string onDir = Temp();
+        try
+        {
+            using var trainer = BlockDrafterTrainerTests.Trainer_(b, s);
+            var stream = new BlockStream(1L << 30, width);
+            var cursor = new BlockProducerCursor();
+            var run = new BlockDrafterRun(trainer, stream, RecordProducer(s, cursor, onMade), [s.Ex], o, onDir) { Cursor = cursor };
+            Assert.Equal(BlockRunEnd.Finished, run.Run(new Random(5)));
+            (onWeights, onTokens, onSteps) = (trainer.Weights(), stream.Tokens, run.Step);
+        }
+        finally
+        {
+            Directory.Delete(onDir, true);
+        }
+        Assert.True(onSteps >= 8, $"only {onSteps} steps");
+        Assert.Equal(onMade.Distinct().Count(), onMade.Count);
+
+        (Dictionary<string, float[]> Weights, long Tokens, int Steps, List<long> Made, BlockRunProgress Saved) Resumed(bool keepPlace)
+        {
+            string dir = Temp();
+            var made = new List<long>();
+            try
+            {
+                using (var trainer = BlockDrafterTrainerTests.Trainer_(b, s))
+                {
+                    using var pause = new CancellationTokenSource();
+                    int turns = 0;
+                    var cursor = new BlockProducerCursor();
+                    var run = new BlockDrafterRun(trainer, new BlockStream(1L << 30, width), RecordProducer(s, cursor, made), [s.Ex], o, dir)
+                    {
+                        Cursor = keepPlace ? cursor : null,
+                        DeviceTurn = work =>
+                        {
+                            work();
+                            if (++turns == 1 + 2 * 4)   // the first held-out score, then four steps of two sequences
+                            {
+                                pause.Cancel();
+                            }
+                        },
+                    };
+                    Assert.Equal(BlockRunEnd.Paused, run.Run(new Random(5), pause.Token));
+                }
+                var saved = BlockRunProgress.Read(Path.Combine(dir, "state"))!;
+                using (var trainer = BlockDrafterTrainerTests.Trainer_(b, s))
+                {
+                    trainer.LoadState(Path.Combine(dir, "state"));
+                    var stream = new BlockStream(1L << 30, width);
+                    var cursor = new BlockProducerCursor();
+                    var run = new BlockDrafterRun(trainer, stream, RecordProducer(s, cursor, made), [s.Ex], o, dir) { Cursor = keepPlace ? cursor : null };
+                    run.Restore(saved);
+                    Assert.Equal(BlockRunEnd.Finished, run.Run(new Random(6)));
+                    return (trainer.Weights(), stream.Tokens, run.Step, made, saved);
+                }
+            }
+            finally
+            {
+                Directory.Delete(dir, true);
+            }
+        }
+
+        var kept = Resumed(keepPlace: true);
+        // The save rewound to the oldest sequence the stream still held: those are made again, and nothing else is.
+        Assert.True(kept.Saved.Records is > 0);
+        var firstSitting = kept.Made.TakeWhile((_, i) => i == 0 || kept.Made[i] > kept.Made[i - 1]).ToList();
+        var secondSitting = kept.Made.Skip(firstSitting.Count).ToList();
+        Assert.Equal(onMade.Where(r => r >= kept.Saved.Records).ToList(), secondSitting);
+        Assert.Equal(onSteps, kept.Steps);
+        Assert.Equal(onTokens, kept.Tokens);
+        double apart = Largest(kept.Weights, onWeights);
+        Assert.True(apart < 1e-5, $"weights apart by {apart:E2}");
+
+        // Without a cursor the walk starts over: records already trained come back, and the run ends elsewhere.
+        var over = Resumed(keepPlace: false);
+        Assert.Null(over.Saved.Records);
+        Assert.Contains(0L, over.Made.Skip(1));
+        Assert.True(Largest(over.Weights, onWeights) > 1e-3);
+    }
+
     [Fact]
     public void A_Step_Is_Cut_Into_Pieces_Of_Its_Size_Keeping_Every_Anchor_In_Order()
     {

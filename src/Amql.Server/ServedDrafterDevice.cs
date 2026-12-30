@@ -116,12 +116,17 @@ internal static class ServedDrafterDevice
         }
         c.Log($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors");
         source.AnchorShare = o.AnchorShare;
-        var rng = new Random(o.Seed + trainer.Steps);
+        // The record order comes from the seed alone, and the cursor kept in each save passes over the records already
+        // made, so a resumed run carries on its walk through the data.
+        var rng = new Random(o.Seed);
         var counts = new DrafterDataCounts();
-        var produce = DrafterJob.Producer(c.Container, source, files, o, new HashSet<string>(prompts, StringComparer.Ordinal), rng, counts, gpu.Trim, pause.Token);
+        var progress = BlockRunProgress.Read(c.State);
+        DrafterJob.CountsFrom(counts, progress);
+        var cursor = new BlockProducerCursor();
+        var produce = DrafterJob.Producer(c.Container, source, files, o, new HashSet<string>(prompts, StringComparer.Ordinal), rng, counts, gpu.Trim, pause.Token, cursor);
         var stream = new BlockStream((long)(o.BufferGb * (1L << 30)), source.TapWidth);
-        var run = new BlockDrafterRun(trainer, stream, produce, heldOut, DrafterJob.RunOptions(o, anchors), c.Dir, c.Log) { DeviceTurn = turn };
-        if (BlockRunProgress.Read(c.State) is { Finished: false } progress)
+        var run = new BlockDrafterRun(trainer, stream, produce, heldOut, DrafterJob.RunOptions(o, anchors), c.Dir, c.Log) { DeviceTurn = turn, Cursor = cursor };
+        if (progress is { Finished: false })
         {
             run.Restore(progress);
         }

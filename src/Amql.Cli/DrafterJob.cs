@@ -126,6 +126,13 @@ public sealed record DrafterBench(int Replies, int Mismatches, double Plain, dou
 /// <summary>Counts of the data a run's stream read.</summary>
 public sealed class DrafterDataCounts
 {
+    /// <summary>The greedy and text token counts a resumed run carries on from (they set the greedy share's next choice).</summary>
+    internal void From(BlockRunProgress p)
+    {
+        Greedy = p.TokensBySource.GetValueOrDefault("greedy");
+        Text = p.TokensBySource.Where(kv => kv.Key.StartsWith("text", StringComparison.Ordinal)).Sum(kv => kv.Value);
+    }
+
     public long Greedy, Text, Skipped;
     public int Files;
     public long Rows;
@@ -326,21 +333,43 @@ public static class DrafterJob
     /// at a time), a share of them answered greedily by the model on <paramref name="source"/>'s engine, the rest the
     /// data's own replies through the chat template. Prompts in <paramref name="held"/> are left out. Null once the data
     /// has run out. <paramref name="before"/> runs before each sequence is made (the CLI trims the trainer's cache there).
+    /// The record order is fixed by <paramref name="rng"/> alone, and each record's randomness (its anchors, a sampled
+    /// reply) by <see cref="BlockProducerCursor.RecordRandom"/>, not by the random source the run passes in: so
+    /// <paramref name="cursor"/>, kept by the run's saves, can pass over the records already made on a resume, and a
+    /// record made again makes the same sequence.
     /// </summary>
+    /// <summary>Carries <paramref name="counts"/> on from a resumed run's save (nothing for a fresh run or a finished one).</summary>
+    public static void CountsFrom(DrafterDataCounts counts, BlockRunProgress? p)
+    {
+        if (p is { Finished: false })
+        {
+            counts.From(p);
+        }
+    }
+
     public static Func<Random, BlockSequence?> Producer(string dir, BlockTapSource source, IReadOnlyList<string> files, DrafterJobOptions o,
-        IReadOnlySet<string> held, Random rng, DrafterDataCounts counts, Action? before = null, CancellationToken cancel = default)
+        IReadOnlySet<string> held, Random rng, DrafterDataCounts counts, Action? before = null, CancellationToken cancel = default,
+        BlockProducerCursor? cursor = null)
     {
         var (prompt, stop, tokenizer, endOfTurn) = Program.DrafterPrompter(dir);
         int block = source.Block;
         var sampler = new RecordSampler(files, new Random(rng.Next()));
+        int recordSeed = rng.Next();
+        var place = cursor ?? new BlockProducerCursor();
         counts.Files = files.Count;
         counts.Rows = sampler.RowsKnown;
         counts.GroupsRead = () => sampler.GroupsRead;
-        return r =>
+        return _ =>
         {
             before?.Invoke();
+            while (place.Records < place.Skip && !cancel.IsCancellationRequested && sampler.Next() is not null)
+            {
+                place.Records++;
+            }
             while (!cancel.IsCancellationRequested && sampler.Next() is { } record)
             {
+                long index = place.Records++;
+                var r = BlockProducerCursor.RecordRandom(recordSeed, index);
                 var messages = Program.DrafterConversation(record, o.Skips);
                 int u = messages?.FindIndex(m => m.Role == "user") ?? -1;
                 if (messages is null || u < 0 || held.Contains(messages[u].Content))
@@ -371,6 +400,7 @@ public static class DrafterJob
                     if (s is not null)
                     {
                         counts.Greedy += s.Tokens.Length;
+                        s.Record = index;
                         return s;
                     }
                     continue;
@@ -397,6 +427,7 @@ public static class DrafterJob
                 if (source.Text(all, ids.Length, r, o.OwnTargets) is { } t)
                 {
                     counts.Text += t.Tokens.Length;
+                    t.Record = index;
                     return t;
                 }
             }

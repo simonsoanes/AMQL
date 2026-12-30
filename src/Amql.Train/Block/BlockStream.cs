@@ -25,6 +25,10 @@ public sealed class BlockSequence
     /// <summary>Where the source came from ("greedy", "text"), for the log.</summary>
     public required string Source { get; init; }
 
+    /// <summary>The index of the data record it was made from (<see cref="BlockProducerCursor"/>); -1 when the producer
+    /// keeps no place.</summary>
+    public long Record { get; set; } = -1;
+
     /// <summary>Anchor positions not yet drawn, in a random order.</summary>
     internal List<int> Unused { get; } = [];
 
@@ -121,6 +125,26 @@ public sealed class BlockStream(long limitBytes, int tapWidth)
         {
             TokensBySource[k] = v;
         }
+    }
+
+    /// <summary>What a save rewinds to (<see cref="BlockProducerCursor"/>): the oldest record index among the sequences
+    /// held, and the tokens and sequences those held sequences added (made again after a resume, so taken off the saved
+    /// counts). Record is -1 when nothing is held or a held sequence keeps no record.</summary>
+    public (long Record, long Sequences, long Tokens, Dictionary<string, long> TokensBySource) HeldSince()
+    {
+        long record = long.MaxValue, tokens = 0;
+        var bySource = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var s in _held)
+        {
+            if (s.Record < 0)
+            {
+                return (-1, 0, 0, new Dictionary<string, long>(StringComparer.Ordinal));
+            }
+            record = Math.Min(record, s.Record);
+            tokens += s.Tokens.Length;
+            bySource[s.Source] = bySource.GetValueOrDefault(s.Source) + s.Tokens.Length;
+        }
+        return _held.Count == 0 ? (-1, 0, 0, bySource) : (record, _held.Count, tokens, bySource);
     }
 
     public void Add(BlockSequence s)

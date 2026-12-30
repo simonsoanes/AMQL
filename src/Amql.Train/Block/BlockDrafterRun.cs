@@ -88,6 +88,10 @@ public sealed record BlockRunProgress(int Step, long Sequences, long Tokens, lon
 {
     public const string File = "progress.json";
 
+    /// <summary>The producer's place in its data (<see cref="BlockProducerCursor"/>): records to pass over on a resume.
+    /// Null in a save made without a cursor, or before cursors were kept: such a resume walks the data from its start.</summary>
+    public long? Records { get; init; }
+
     public static BlockRunProgress? Read(string folder)
     {
         string path = Path.Combine(folder, File);
@@ -179,6 +183,14 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
     /// engine it serves from, so requests go first. Null runs it in place.</summary>
     public Action<Action>? DeviceTurn { get; init; }
 
+    /// <summary>The producer's place in its data (<see cref="BlockProducerCursor"/>): kept in each save, and on a resume
+    /// the producer passes over the records already made into sequences before making more. The sequences the stream
+    /// held at the save are made again (their tokens are taken off the saved counts). Made by whole sequences
+    /// (<see cref="BlockRunOptions.SequencesAStep"/>) a resumed run then makes the same steps as one that ran on; drawn
+    /// by anchors, the anchors already drawn from a sequence held at the save are drawn again. Null keeps no place: a
+    /// resume starts the data's walk over.</summary>
+    public BlockProducerCursor? Cursor { get; init; }
+
     /// <summary>Tokens made and anchors trained in this sitting, and the seconds each side took alone.</summary>
     public (long Tokens, double Seconds) Making => (_madeHere, _making.Elapsed.TotalSeconds);
     public (long Anchors, double Seconds) Training => (_trainedHere, _training.Elapsed.TotalSeconds);
@@ -203,6 +215,13 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
     {
         Step = p.Step;
         stream.Restore(p.Sequences, p.Tokens, p.Anchors, p.Dropped, p.TokensBySource);
+        if (Cursor is { } cursor)
+        {
+            cursor.Skip = p.Records ?? 0;
+            log?.Invoke(p.Records is { } r
+                ? $"resume:     the data carries on after its first {r:N0} records"
+                : "resume:     the save keeps no place in the data: its walk starts over, and records already trained come back");
+        }
         _nextEval = p.NextEval;
         _before = p.Seconds;
         _resumed = true;
@@ -264,8 +283,26 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
     private void Save(bool finished, double seconds)
     {
         trainer.SaveState(StateFolder);
-        new BlockRunProgress(Step, stream.Sequences, stream.Tokens, stream.Drawn, stream.Dropped, _nextEval,
-            new Dictionary<string, long>(stream.TokensBySource), seconds, finished).Write(StateFolder);
+        long sequences = stream.Sequences, tokens = stream.Tokens;
+        var bySource = new Dictionary<string, long>(stream.TokensBySource);
+        long? records = null;
+        if (Cursor is { } cursor)
+        {
+            // Rewound to the oldest sequence still held: it and those after it are made again on a resume.
+            var held = stream.HeldSince();
+            records = held.Record >= 0 ? held.Record : cursor.Records;
+            if (held.Record >= 0)
+            {
+                sequences -= held.Sequences;
+                tokens -= held.Tokens;
+                foreach (var (k, v) in held.TokensBySource)
+                {
+                    bySource[k] -= v;
+                }
+            }
+        }
+        new BlockRunProgress(Step, sequences, tokens, stream.Drawn, stream.Dropped, _nextEval, bySource, seconds, finished) { Records = records }
+            .Write(StateFolder);
     }
 
     /// <summary>Trains until the budget is used up, <paramref name="pause"/> (the state written at a step boundary) or

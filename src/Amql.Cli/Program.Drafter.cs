@@ -274,7 +274,10 @@ internal static partial class Program
         // random order); a share of them answered by the model.
         var files = DrafterJob.Files(o.Data, Log);
         var counts = new DrafterDataCounts();
-        var produce = DrafterJob.Producer(dir, source, files, o, new HashSet<string>(heldPrompts, StringComparer.Ordinal), rng, counts, gpu.Trim);
+        var cursor = new BlockProducerCursor();
+        var resumeFrom = HasOption(args, "--resume") ? BlockRunProgress.Read(Path.Combine(outDir, "state")) : null;
+        DrafterJob.CountsFrom(counts, resumeFrom);
+        var produce = DrafterJob.Producer(dir, source, files, o, new HashSet<string>(heldPrompts, StringComparer.Ordinal), rng, counts, gpu.Trim, cursor: cursor);
         if (OptionValue(args, "--compare-bf16") is not null)
         {
             return DrafterCompareBf16(args, gpu, parts, produce, source.TapWidth, anchors, o, rng, outDir, Log);
@@ -282,8 +285,8 @@ internal static partial class Program
         var stream = new BlockStream((long)(o.BufferGb * (1L << 30)), source.TapWidth);
         Log($"training:   {o.Tokens:N0} tokens, {100 * o.GreedyShare:F0}% greedy replies, the rest the data's replies; {files.Count} files, " +
             $"{counts.Rows:N0} rows{(o.Skips.Count > 0 ? $", sources holding {string.Join(", ", o.Skips)} left out" : "")}");
-        var run = new BlockDrafterRun(trainer, stream, produce, heldOut, DrafterJob.RunOptions(o, anchors), outDir, Log);
-        if (HasOption(args, "--resume") && BlockRunProgress.Read(run.StateFolder) is { Finished: false } progress)
+        var run = new BlockDrafterRun(trainer, stream, produce, heldOut, DrafterJob.RunOptions(o, anchors), outDir, Log) { Cursor = cursor };
+        if (resumeFrom is { Finished: false } progress)
         {
             run.Restore(progress);
             Log($"resumed:    {progress.Tokens:N0} tokens made and {progress.Anchors:N0} anchors trained before");
