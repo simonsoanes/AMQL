@@ -71,8 +71,24 @@ internal static partial class Program
             trainer.ZeroGrads();
             return g;
         }
+        // The selector's held-out loss over every anchor, a chunk at a time (a whole sequence at once would not fit).
+        double SelectorLoss()
+        {
+            double sum = 0;
+            foreach (var ex in examples)
+            {
+                for (int at = 0; at < ex.Anchors.Length; at += chunk)
+                {
+                    var part = new BlockExample { Tokens = ex.Tokens, Taps = ex.Taps, Anchors = ex.Anchors[at..Math.Min(ex.Anchors.Length, at + chunk)], Predicted = ex.Predicted, Hidden = ex.Hidden };
+                    sum += trainer.Evaluate(part).Selector * part.Anchors.Length;
+                }
+            }
+            return sum / anchorsAll;
+        }
         var f32 = Gradients(false, out double lossF, out double secF);
+        double selF = SelectorLoss();
         var bf = Gradients(true, out double lossB, out double secB);
+        double selB = SelectorLoss();
         gpu.Bf16 = false;
         log($"compare:    loss f32 {lossF:F5}, bf16 {lossB:F5} (apart {Math.Abs(lossB - lossF) / Math.Max(1e-12, Math.Abs(lossF)):P3}); " +
             $"forward and backward {anchorsAll / secF:F0} anchors/s f32 ({flopsAll / secF / 1e12:F1} TFLOPS est.), {anchorsAll / secB:F0} bf16 ({flopsAll / secB / 1e12:F1})");
@@ -97,7 +113,11 @@ internal static partial class Program
             worst = Math.Min(worst, cos);
             log($"gradient:   {name}: cosine {cos:F5}, norm apart {Math.Sqrt(nd / nf):P2}, |f32| {Math.Sqrt(nf):E3}");
         }
-        log($"compare:    lowest cosine {worst:F5}");
+        log($"compare:    lowest cosine {worst:F5}; selector weight {trainer.SelectorWeight}, selector loss f32 {selF:F5}, bf16 {selB:F5}");
+        if (steps <= 0)
+        {
+            return 0;
+        }
         if (worst <= 0.99)
         {
             log("compare:    a cosine at or below 0.99: no steps run");
