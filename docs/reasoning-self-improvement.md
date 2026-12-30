@@ -392,12 +392,55 @@ question this document set out to answer for this recipe: a small LoRA on the sh
 trained on a handful of the model's own verified replies, does not make Qwen4 better at relating
 things, with or without reasoning.
 
+## Attention-side changes: sharpening the softmax heads, keeping the linear state longer
+
+The wrong no-reasoning replies quote the relevant fact and then misuse it: every wrong `routes`
+reply gives a cost *below* the true cheapest (possible only by using a road against its
+direction), and three of four mention a road that exists only in reverse. At `high` effort the
+same model binds direction perfectly (10 of 10). So the failure looked like a binding failure,
+and the model has two attention mechanisms to bind with: ten softmax layers (16 heads over 2 KV
+heads, with per-dimension query and key norm weights that multiply the logits) and thirty gated
+linear-attention layers whose state decays at a learned per-head rate
+(`g = −exp(A_log)·softplus(a + dt_bias)`). `amql-cli attention-patch` builds a weight patch over
+those small full-precision tensors and nothing else: `--sharpen S` scales the query-norm weights
+so the softmax logits grow S-fold (heads commit harder to their best match); `--retain R` shifts
+`A_log` by −ln R so the linear state decays R times more slowly (a fact written earlier survives
+longer). No training is involved; each patch is 7–11 KB.
+
+Seed 101, the weak families, thinking off, against a baseline of 26/40 (routes 6, logic 5,
+swaps 10, counting 5):
+
+| Patch | routes | logic | swaps | counting | won / lost | net |
+|---|---:|---:|---:|---:|---:|---:|
+| sharpen q × 1.1, all 10 softmax layers | 5 | **7** | 10 | 3 | 6 / 7 | −1 |
+| sharpen q × 1.25, all 10 | 6 | 3 | **4** | 6 | 3 / 10 | −7 |
+| sharpen q × 1.15, the last 3 layers (31, 35, 39) | 6 | 5 | 9 | 4 | 4 / 6 | −2 |
+| retain 1.5×, all 30 linear layers | **7** | 3 | 9 | 3 | 3 / 7 | −4 |
+| retain 3×, all 30 | **7** | 4 | **6** | 2 | 3 / 10 | −7 |
+
+**No global attention setting improves the no-reasoning mode.** Mild sharpening helps `logic`
+(+2) and costs `counting`; stronger sharpening destroys `swaps` (10 → 4), which needs attention
+spread over many positions to track items; keeping the linear state longer lifts `routes` by one
+every time and costs the enumeration families more. Every uniform shift trades one family for
+another, exactly as the trained LoRAs did. The model's attention balance is already tuned to its
+own behaviour, and the link it misses is not a global gain or decay: it is *which* fact to bind
+at a given step, and at the reasoning efforts the model already gets that right.
+
 ## What this says, and what to do next
 
 - **Rejection sampling moves skills, and the site decides what else moves.** Fed only logic
   problems, a LoRA on the shared experts of the top four layers raised `logic` and lowered
   `routes` by about as much; the same rows on one layer at rank 8 kept most of the gain and left
-  `routes` alone. The rows set the direction, the site sets the collateral.
+  `routes` alone. The rows set the direction, the site sets the collateral. In the reasoning
+  modes the same site is negative whichever mode its rows came from.
+- **The attention's own settings are not the lever either.** Sharpening the softmax heads or
+  keeping the linear-attention state longer, over all layers or the last few, trades one family
+  for another at every strength tried (above). The model's misses are not a global gain, decay
+  or write-strength problem.
+- **Where the model does bind correctly is in its reasoning mode.** At `high` effort it answers
+  34 of 40 level-1 weak cases and 10 of 10 routes, and the suite's level 2 exists to measure
+  beyond that. The lever the stack already has for these problems is the reasoning mode and its
+  Entail adapters (think budgets, stop-circling, checkpoint), not a weight change to attention.
 - **The gain is small and variable.** Seven rows from 12 problems, three minutes of training,
   two training seeds: +9 and +3 cases over three held-out seeds. The most consistent effect is
   care in enumeration (`counting`, `logic`); directed search (`routes`) stops being damaged at

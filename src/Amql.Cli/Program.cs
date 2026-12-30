@@ -348,6 +348,7 @@ internal static partial class Program
                 "optimise" or "optimize" => Optimise(args[1..]),
                 "convert-mixer" => ConvertMixerCommand(args[1..]),
                 "weights" => Weights(args[1..]),
+                "attention-patch" => AttentionPatch(args[1..]),
                 _ => throw new CliException($"unknown command '{args[0]}'"),
             };
         }
@@ -3426,6 +3427,8 @@ internal static partial class Program
                                          projections and trained to reproduce them (attention transfer), optionally distilled
               amql-cli weights <container-dir> [list] [--object <id>] [--match <text>]   every tensor: dtype, shape, bytes (headers only)
               amql-cli weights <container-dir> stats|show|dump <object> <tensor> [--rows a:b] [--count n] [--out f.npy] [--raw] [--chunk-mb 16]
+              amql-cli attention-patch <container-dir> --out <patch.safetensors> [--sharpen S --sharpen-k K [--sharpen-layers all|3,7]] [--retain R [--retain-layers all|2]] [--dt-shift D] [--object <id>] [--norm-offset 1]
+                              a weight patch over the attention's own small tensors: --sharpen scales the softmax layers' query (and key) norm weights so the logits grow S-fold; --retain shifts every gated-linear-attention layer's A_log by -ln R, so its state decays R times more slowly
                                          read one tensor a chunk of rows at a time (memory stays at one chunk)
               amql-cli verify <container-dir>                     integrity + readiness
               amql-cli graph upgrade <container-dir> [--out <dir>] [--dry-run]
