@@ -755,7 +755,9 @@ public sealed class BlockDrafterTrainer : IDisposable
     }
 
     /// <summary>Each row's top <see cref="BlockDraftPolicy.TopK"/> tokens by the drafter's logits (as the head gives
-    /// them), best first, and those logits: [rows × k] each.</summary>
+    /// them), best first, and their log-probabilities under those logits: [rows × k] each. Log-probabilities, not the
+    /// logits: they differ by a constant a row, which neither the selector's softmax over a row's candidates, its walk
+    /// nor a margin sees. The top-k runs on the backend; only the ids and values come back.</summary>
     private (int[] Ids, float[] Values) TopCandidates(Tensor hidden)
     {
         int n = hidden.Rows, k = _p.TopK;
@@ -766,35 +768,86 @@ public sealed class BlockDrafterTrainer : IDisposable
         {
             int cn = Math.Min(chunk, n - r0);
             var (logits, capped) = HeadLogits(hidden, r0, cn);
-            var z = logits.ToArray();
-            logits.Dispose();
-            capped?.Dispose();
-            int start = r0;
-            Parallel.For(0, cn, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, ComputeBudget.Cores) }, i =>
+            try
             {
-                var topV = new float[k];
-                var topI = new int[k];
-                Array.Fill(topV, float.NegativeInfinity);
-                Array.Fill(topI, -1);
-                for (int v = 0; v < _vocab; v++)
+                if (!(_deviceTopK && DeviceTopCandidates(logits, k, ids, values, r0 * k)))
                 {
-                    float x = z[(long)i * _vocab + v];
-                    if (x <= topV[k - 1]) continue;
-                    int at = k - 1;
-                    while (at > 0 && x > topV[at - 1])
-                    {
-                        topV[at] = topV[at - 1];
-                        topI[at] = topI[at - 1];
-                        at--;
-                    }
-                    topV[at] = x;
-                    topI[at] = v;
+                    HostTopCandidates(logits, k, ids, values, r0 * k);
                 }
-                Array.Copy(topV, 0, values, (start + i) * k, k);
-                Array.Copy(topI, 0, ids, (start + i) * k, k);
-            });
+            }
+            finally
+            {
+                logits.Dispose();
+                capped?.Dispose();
+            }
         }
         return (ids, values);
+    }
+
+    // Off once the native library is found without the top-k kernel (an older build): the host's top-k then.
+    private bool _deviceTopK = true;
+
+    /// <summary>Each row's top k by the backend's top-k (<see cref="IBackend.LoopTeachers"/>, ties to the lower index):
+    /// only [rows, k] ids and log-probabilities come back, not the rows' logits. False when the native library has no
+    /// such kernel.</summary>
+    private bool DeviceTopCandidates(Tensor logits, int k, int[] ids, float[] values, int at)
+    {
+        int cn = logits.Rows;
+        try
+        {
+            using var none = _b.Indices(Enumerable.Repeat(-1, cn).ToArray());
+            using var topIds = _b.Alloc(cn, k);
+            using var topLogp = _b.Alloc(cn, k);
+            using var stop = _b.Alloc(cn, 1);
+            using var nll = _b.Alloc(cn, 1);
+            _b.LoopTeachers(logits, none, null, k, topIds, topLogp, stop, nll);
+            var fi = topIds.ToArray();
+            topLogp.ToArray().CopyTo(values, at);
+            for (int j = 0; j < fi.Length; j++)
+            {
+                ids[at + j] = (int)fi[j];
+            }
+            return true;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _deviceTopK = false;
+            return false;
+        }
+    }
+
+    private static void HostTopCandidates(Tensor logits, int k, int[] ids, float[] values, int at)
+    {
+        int cn = logits.Rows, vocab = logits.Cols;
+        var z = logits.ToArray();
+        Parallel.For(0, cn, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, ComputeBudget.Cores) }, i =>
+        {
+            var topV = new float[k];
+            var topI = new int[k];
+            Array.Fill(topV, float.NegativeInfinity);
+            Array.Fill(topI, -1);
+            for (int v = 0; v < vocab; v++)
+            {
+                float x = z[(long)i * vocab + v];
+                if (x <= topV[k - 1]) continue;
+                int p = k - 1;
+                while (p > 0 && x > topV[p - 1])
+                {
+                    topV[p] = topV[p - 1];
+                    topI[p] = topI[p - 1];
+                    p--;
+                }
+                topV[p] = x;
+                topI[p] = v;
+            }
+            // As log-probabilities, so both paths give the same values (the selector and the walk read only
+            // differences within a row).
+            double max = topV[0], sum = 0;
+            for (int v = 0; v < vocab; v++) sum += Math.Exp(z[(long)i * vocab + v] - max);
+            double lse = max + Math.Log(sum);
+            for (int c = 0; c < k; c++) values[at + i * k + c] = topI[c] < 0 ? float.NegativeInfinity : (float)(topV[c] - lse);
+            Array.Copy(topI, 0, ids, at + i * k, k);
+        });
     }
 
     /// <summary>⟨A(pred) ⊙ H(rows of hy), B(candidates)⟩ for each of <paramref name="pred"/>'s rows and its k candidates.</summary>
@@ -950,16 +1003,30 @@ public sealed class BlockDrafterTrainer : IDisposable
             {
                 continue;
             }
-            var g = new float[(long)cn * _vocab];
+            // The few candidate gradients scattered into a zeroed device block (no dense host buffer, no upload of
+            // it): the block seen as one column, each value added at its row's offset plus its token.
+            using var gt = _b.Zeros(cn, _vocab);
+            var at = new List<int>(mine.Count * k);
+            var vals = new List<float>(mine.Count * k);
             foreach (int i in mine)
             {
                 for (int c = 0; c < k; c++)
                 {
-                    g[(long)(rows[i] - r0) * _vocab + ids[i * k + c]] += grads[i * k + c];
+                    if (ids[i * k + c] >= 0)
+                    {
+                        at.Add((rows[i] - r0) * _vocab + ids[i * k + c]);
+                        vals.Add(grads[i * k + c]);
+                    }
                 }
             }
-            using var gt = _b.Alloc(cn, _vocab);
-            _b.Upload(gt, g);
+            if (at.Count > 0)
+            {
+                using var idx = _b.Indices(at.ToArray());
+                using var vt = _b.Alloc(at.Count, 1);
+                _b.Upload(vt, vals.ToArray());
+                using var flat = gt.View(cn * _vocab, 1);
+                _b.EmbeddingBackward(idx, vt, flat);
+            }
             if (_softcap is { } cap)
             {
                 var (logits, capped) = HeadLogits(hidden, r0, cn);
