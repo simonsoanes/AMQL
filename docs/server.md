@@ -1967,9 +1967,9 @@ reply is its reasoning, so `--vote K` (off by default; `"vote": K` in a request,
 ### Effort escalation
 
 A model that answers at a low reasoning effort sometimes answers wrongly where, reasoning at length, it does
-not: Qwen4-35B-A3B answers 26 of the expert suite's weak cases at `off` and 34 of 40 at `high`. A
-non-streaming chat completion may ask for a reply that looks unreliable to be generated again at a higher
-effort, and get the second reply with a note of why:
+not: Qwen4-35B-A3B answers 26 of the expert suite's weak cases at `off` and 34 of 40 at `high`. A chat
+completion or a response may ask for a reply that looks unreliable to be generated again at a higher effort,
+and get the second reply with a note of why:
 
 ```json
 {"reasoning_effort": "low", "amql": {"escalate": {"to": "high", "on": ["unfinished", "looped", "unconfident"], "entropy": 1.5}}}
@@ -1985,13 +1985,24 @@ escalate. The signals are model-agnostic:
   are read for this whether or not the client asked for them.
 
 A reply with tool calls is never escalated (a call is an act, not an answer); the effort it would retry at
-must differ from the one it ran at; and a streamed reply cannot be escalated, since it is on its way by the
-time the signals exist. The reply that comes back is the second one's, with the second one's usage, and the
-completion carries an extension:
+must differ from the one it ran at. The reply that comes back is the second one's, with both replies' usage,
+and the completion carries an extension:
 
 ```json
 "amql": {"escalated": {"from": "low", "to": "high", "because": "unfinished (length)"}}
 ```
+
+**With streaming, the first reply goes out as it comes, and the correction follows it**: a stream cannot
+take back what it has sent, and a reply that turns back and reasons again reads the way a person would. In
+`/v1/chat/completions` the first reply's deltas stream as usual; when a signal fires at its end, a marker
+chunk goes out — a chunk whose only content is the `amql.escalated` object above, with an empty delta —
+then a line of content (`"say"`, by default "\n\n... I need to think harder about this.\n\n"; `false` for
+nothing), then the higher effort's reasoning and answer as further deltas of the same choice, and the finish
+and usage chunks carry the note and both replies' tokens. A client that knows the extension hides what came
+before the marker and shows what follows; one that does not sees the first reply and then its correction. In
+`/v1/responses` the same happens in that API's terms: the first reply's items close as they would have, a
+`response.escalated` event carries the note, the correction streams as new items, and the
+`response.completed` (or `response.incomplete`) response object holds the correction's items alone.
 
 What escalation does **not** catch is a model that is wrong with confidence: measured on the expert suite's
 routes cases, the wrong reply's mean token log-probability is −0.36 (perplexity 1.4), no different from a
