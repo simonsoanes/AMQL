@@ -1095,7 +1095,8 @@ public static partial class ServerApp
             // entropy comes from; the client sees them only if it asked.
             var escalation = Escalation.Parse(body);
             var (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, turn, null, ctx.RequestAborted, logprobsTopK ?? (escalation is null ? null : 1)));
-            JsonObject? escalated = null;
+            var first = result;
+            (string? From, string Because)? escalated = null;
             if (escalation is { } esc && reply.ToolCalls.Count == 0 && turn.Effort != esc.To && esc.Reason(result) is { } because)
             {
                 // Again, at the effort the request named, from the same messages and tools.
@@ -1107,7 +1108,7 @@ public static partial class ServerApp
                     ctx.Response.Headers["X-Amql-Adapters"] = higherAdapters.Header();
                 }
                 (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, higher, null, ctx.RequestAborted, logprobsTopK));
-                escalated = Escalation.Note(turn.Effort, esc, because);
+                escalated = (turn.Effort, because);
             }
             var message = new JsonObject
             {
@@ -1138,24 +1139,25 @@ public static partial class ServerApp
                         body.TryGetProperty("return_tokens_as_token_ids", out var ids) && ids.ValueKind == JsonValueKind.True),
                     ["finish_reason"] = FinishReason(result, reply),
                 }),
-                ["usage"] = ChatUsage(result, turn.Dynamic),
+                ["usage"] = ChatUsage(Metered(first, result, escalated), turn.Dynamic),
             };
             if (turn.Dynamic?.ResponseNote() is { } dynamicNote)
             {
                 completion["dynamic_adapter"] = dynamicNote;   // the dynamic adapter that served it (an extension)
             }
-            if (escalated is not null)
+            if (escalated is { } es)
             {
+                var note = Escalation.Note(es.From, escalation!, es.Because);
                 if (completion["amql"] is JsonObject metrics)
                 {
-                    metrics["escalated"] = escalated["escalated"];
+                    metrics["escalated"] = note["escalated"];
                 }
                 else
                 {
-                    completion["amql"] = escalated;   // an extension: the reply was generated again at a higher effort
+                    completion["amql"] = note;   // an extension: the reply was generated again at a higher effort
                 }
             }
-            UsageHeaders(ctx.Response.Headers, result, turn.Dynamic);
+            UsageHeaders(ctx.Response.Headers, Metered(first, result, escalated), turn.Dynamic);
             await ctx.Response.WriteAsJsonAsync(completion, Json);
             return;
         }
@@ -1238,13 +1240,8 @@ public static partial class ServerApp
             {
                 var usage = Chunk(new JsonObject(), null);
                 usage["choices"] = new JsonArray();
-                // Both replies' tokens, when there were two: the first was generated and sent.
-                usage["usage"] = ChatUsage(result with
-                {
-                    PromptTokens = first.PromptTokens + result.PromptTokens,
-                    CompletionTokens = first.CompletionTokens + result.CompletionTokens,
-                    CachedTokens = first.CachedTokens + result.CachedTokens,
-                }, turn.Dynamic);
+                // Both replies' tokens, and only when there were two: a reply that stood is counted once.
+                usage["usage"] = ChatUsage(Metered(first, result, escalated), turn.Dynamic);
                 if (turn.Dynamic?.ResponseNote() is { } note)
                 {
                     usage["dynamic_adapter"] = note;
@@ -1274,6 +1271,17 @@ public static partial class ServerApp
 
     private static string FinishReason(GenerationResult result, ReplyParser reply) =>
         reply.ToolCalls.Count > 0 ? "tool_calls" : result.FinishReason;
+
+    /// <summary>The result to meter: the reply's own, or both replies' tokens when the second
+    /// replaced the first at a higher effort (<see cref="Escalation"/>). A reply that stood is
+    /// never counted twice.</summary>
+    internal static GenerationResult Metered(GenerationResult first, GenerationResult result, (string? From, string Because)? escalated) =>
+        escalated is null ? result : result with
+        {
+            PromptTokens = first.PromptTokens + result.PromptTokens,
+            CompletionTokens = first.CompletionTokens + result.CompletionTokens,
+            CachedTokens = first.CachedTokens + result.CachedTokens,
+        };
 
     private static JsonObject InputDetails(GenerationResult r, DynamicTurn? dynamic)
     {
@@ -1473,13 +1481,9 @@ public static partial class ServerApp
             }
             output.Complete(reply, StatusOf(result, reply));
             Remember(reply);
-            UsageHeaders(ctx.Response.Headers, result, turn.Dynamic);
-            var response = Response(StatusOf(result, reply), result with
-            {
-                PromptTokens = first.PromptTokens + result.PromptTokens,
-                CompletionTokens = first.CompletionTokens + result.CompletionTokens,
-                CachedTokens = first.CachedTokens + result.CachedTokens,
-            });
+            var metered = Metered(first, result, escalated);
+            UsageHeaders(ctx.Response.Headers, metered, turn.Dynamic);
+            var response = Response(StatusOf(result, reply), metered);
             if (escalated is { } es)
             {
                 if (response["amql"] is JsonObject metrics)
@@ -1542,12 +1546,7 @@ public static partial class ServerApp
             output.Finish(reply, status, Event);
             Remember(reply);
             string type = status == "incomplete" ? "response.incomplete" : "response.completed";
-            var done = new JsonObject { ["response"] = Response(status, result with
-            {
-                PromptTokens = first.PromptTokens + result.PromptTokens,
-                CompletionTokens = first.CompletionTokens + result.CompletionTokens,
-                CachedTokens = first.CachedTokens + result.CachedTokens,
-            }) };
+            var done = new JsonObject { ["response"] = Response(status, Metered(first, result, escalated)) };
             if (escalated is { } es)
             {
                 done["amql"] = Escalation.Note(es.From, escalation!, es.Because);

@@ -49,6 +49,19 @@ public class EscalationTests
     }
 
     [Fact]
+    public void A_Reply_That_Stood_Is_Metered_Once_And_An_Escalated_One_Twice()
+    {
+        var first = new GenerationResult("a", "length", 32, 60) { CachedTokens = 10 };
+        var second = new GenerationResult("b", "stop", 32, 60) { CachedTokens = 26 };
+        // No escalation: the same result is both, and must not be counted twice.
+        var once = ServerApp.Metered(first, first, null);
+        Assert.Equal((32, 60, 10), (once.PromptTokens, once.CompletionTokens, once.CachedTokens));
+        // An escalation: the first reply was generated and sent, and the second replaced it.
+        var twice = ServerApp.Metered(first, second, ("low", "unfinished (length)"));
+        Assert.Equal((64, 120, 36), (twice.PromptTokens, twice.CompletionTokens, twice.CachedTokens));
+    }
+
+    [Fact]
     public void The_Signals_Send_A_Reply_Back_Only_On_Their_Own_Condition()
     {
         var all = Escalation.Parse(Body("""{"amql": {"escalate": "high"}}"""))!;
