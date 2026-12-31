@@ -2227,6 +2227,12 @@ away and on sends it again. A dynamic adapter's versions are switched with [thei
 curl -X PUT localhost:8000/v1/models/qwen/adapters/facts/enabled -d '{"enabled": false}'
 ```
 
+#### Expert hints
+
+A request to a mixture-of-experts model may say what its reply will need, `"amql": {"experts": {"mathematics": 1}}`, and the
+router leans to the experts that serve it. It needs an expert map in the model's container, and is ignored without one. See
+[expert hints](expert-hints.md).
+
 #### Adapters chosen per request
 
 A chat request (`/v1/chat/completions`, `/v1/responses`, the realtime routes) may name the adapters it runs in its

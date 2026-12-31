@@ -78,6 +78,10 @@ struct MoeRouteArgs
     // With an input norm for the experts, x normalised by it is written here too
     // (the sum of squares is taken once for both).
     const float* inNormW; float inNormOff; float inNormEps; float* normed;
+    // A hint about which experts the text needs (docs/expert-hints.md), or null: [experts]
+    // added to every row's scores before the picks. biasWeighs: the mixture's weights feel it
+    // too; otherwise it only chooses, and the chosen are weighed by the router's own scores.
+    const float* bias; int biasWeighs;
 };
 
 // A row's topK experts and weights from its scores p[experts] (shared or scratch, published
@@ -93,6 +97,7 @@ struct MoeRouteArgs
 __device__ __forceinline__ void moe_route_pick(const MoeRouteArgs& a, int r, float* p, int lane)
 {
     const int E = a.experts;
+    if (a.bias) for (int e = lane; e < E; e += 32) p[e] += a.bias[e];
     float m = -INFINITY;
     for (int e = lane; e < E; e += 32) m = fmaxf(m, p[e]);
     #pragma unroll
@@ -123,6 +128,7 @@ __device__ __forceinline__ void moe_route_pick(const MoeRouteArgs& a, int r, flo
             if (ov > best || (ov == best && oe < bestE)) { best = ov; bestE = oe; }
         }
         if (bestE < E && lane == (bestE & 31)) p[bestE] = -INFINITY;
+        if (a.bias && !a.biasWeighs) best *= __expf(-a.bias[bestE]);
         if (lane == 0)
         {
             a.idx[(long long)r * a.topK + k] = bestE;
@@ -609,15 +615,29 @@ AMQE_EXPORT int amqe_moe_route_splits(Engine* e)
     return it != gRouteScores.end() && it->second ? 1 : 0;
 }
 
+AMQE_EXPORT int amqe_moe_route_hinted(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
+    const float* x, int ldx, int rows, float normEps, const float* inScale, const float* expertScale, int normaliseSelected,
+    int* idx, float* wt, const float* inNormW, float inNormOff, float inNormEps, float* normed, const float* bias, int biasWeighs);
+
 /// Each row's topK experts and their weights. With inNormW, normed[r] = x[r]
 /// normalised by it (what the experts read, when the router reads x itself).
 AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
     const float* x, int ldx, int rows, float normEps, const float* inScale, const float* expertScale, int normaliseSelected,
     int* idx, float* wt, const float* inNormW, float inNormOff, float inNormEps, float* normed)
+{
+    return amqe_moe_route_hinted(e, w, wType, experts, hidden, topK, x, ldx, rows, normEps, inScale, expertScale, normaliseSelected,
+        idx, wt, inNormW, inNormOff, inNormEps, normed, nullptr, 0);
+}
+
+/// amqe_moe_route with a hint over the experts (MoeRouteArgs::bias), the same for every row.
+AMQE_EXPORT int amqe_moe_route_hinted(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
+    const float* x, int ldx, int rows, float normEps, const float* inScale, const float* expertScale, int normaliseSelected,
+    int* idx, float* wt, const float* inNormW, float inNormOff, float inNormEps, float* normed, const float* bias, int biasWeighs)
 { AMQL_BIND_DEVICE();
     if (topK < 1 || topK > 64 || topK > experts) return -100;
+    if (bias && !normaliseSelected && !biasWeighs) return -102;   // the softmax's sum is over the hinted scores
     MoeRouteArgs a{ w, experts, hidden, topK, x, ldx, normEps, inScale, expertScale, normaliseSelected, idx, wt,
-        inNormW, inNormOff, inNormEps, normed };
+        inNormW, inNormOff, inNormEps, normed, bias, biasWeighs };
     size_t smem = (size_t)(hidden + experts) * sizeof(float);
     if (smem > 44 * 1024) return -101;
     const int threads = experts > 64 ? 1024 : experts > 32 ? 512 : 256;

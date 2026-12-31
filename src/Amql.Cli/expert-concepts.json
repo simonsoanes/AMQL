@@ -1,0 +1,62 @@
+{
+  "about": "What expert-map asks a model, by concept. Each entry of `asks` is a whole request; the experts that write the reply are what the concept is.",
+  "subjects": {
+    "mathematics": ["the fundamental theorem of calculus", "why the square root of two is irrational", "eigenvalues of a symmetric matrix", "solving a quadratic by completing the square", "Bayes' theorem with a worked example", "the chain rule", "groups and their subgroups", "a proof by induction of the sum of the first n cubes", "convergence of the geometric series", "integration by parts"],
+    "physics": ["how a gyroscope resists tipping", "special relativity and time dilation", "Maxwell's equations", "entropy and the second law", "the double slit experiment", "terminal velocity of a falling object", "how a laser works", "quantum tunnelling", "superconductivity", "the Doppler effect"],
+    "chemistry": ["why water is polar", "SN1 and SN2 reactions", "Le Chatelier's principle", "balancing a redox reaction", "catalysts and activation energy", "the periodic trend of electronegativity", "buffer solutions", "how soap works", "aromaticity in benzene", "polymerisation of ethene"],
+    "biology": ["how DNA is replicated", "photosynthesis", "natural selection in finches", "the role of mitochondria", "how enzymes are regulated", "food webs in a coral reef", "meiosis compared with mitosis", "how nerves carry a signal", "bacterial resistance to antibiotics", "the structure of a cell membrane"],
+    "medicine": ["symptoms and treatment of type 2 diabetes", "how vaccines produce immunity", "managing hypertension", "the stages of wound healing", "differential diagnosis of chest pain", "side effects of statins", "how an MRI scan is read", "treating a migraine", "the pathology of asthma", "post-operative care after a hip replacement"],
+    "law": ["the elements of negligence", "what makes a contract enforceable", "the presumption of innocence", "how copyright differs from a patent", "the doctrine of precedent", "a tenant's rights on eviction", "what judicial review is", "mens rea in criminal law", "forming a limited company", "the rule against hearsay"],
+    "finance": ["compound interest on savings", "how a bond is priced", "reading a balance sheet", "what causes inflation", "hedging with options", "discounted cash flow valuation", "how central banks set rates", "index funds against active funds", "double-entry bookkeeping", "supply and demand elasticity"],
+    "history": ["the fall of the Western Roman Empire", "causes of the First World War", "the Black Death in Europe", "the Meiji Restoration", "the Industrial Revolution in Britain", "the French Revolution", "the Silk Road", "the partition of India", "the Norman Conquest", "the Cuban missile crisis"],
+    "geography": ["how the Himalayas formed", "the climate of the Sahel", "the course of the River Danube", "why Iceland has volcanoes", "monsoon seasons in South Asia", "the population of Brazil's regions", "how river deltas form", "the Great Rift Valley", "coastal erosion", "the islands of Indonesia"],
+    "politics": ["proportional representation", "how a bill becomes law in the United States", "the powers of the UN Security Council", "federalism in Germany", "the causes of populism", "what a coalition government is", "separation of powers", "the history of NATO", "voter turnout", "foreign policy realism"],
+    "philosophy": ["Kant's categorical imperative", "the trolley problem", "Plato's allegory of the cave", "free will and determinism", "utilitarianism and its critics", "Descartes' cogito", "the problem of induction", "existentialism in Sartre", "what knowledge is", "the ship of Theseus"],
+    "religion": ["the Five Pillars of Islam", "the Reformation", "the Four Noble Truths", "the Sabbath in Judaism", "the Trinity in Christian theology", "Hindu ideas of karma", "monastic life in the Middle Ages", "the Book of Job", "pilgrimage to Mecca", "Sikh beliefs"],
+    "psychology": ["cognitive dissonance", "how memories are formed", "attachment theory", "the symptoms of depression", "classical conditioning", "the bystander effect", "stages of grief", "how habits change", "personality traits", "imposter syndrome"],
+    "engineering": ["how a suspension bridge carries load", "choosing a bolt grade", "how a four-stroke engine works", "heat exchangers", "fatigue failure in steel", "designing a gearbox", "how a jet engine produces thrust", "reinforced concrete beams", "tolerances in machining", "pumps and cavitation"],
+    "electronics": ["how a MOSFET switches", "a voltage divider", "debouncing a push button", "I2C compared with SPI", "how a buck converter works", "op-amp feedback", "decoupling capacitors", "reading a resistor's colour bands", "PID control on a microcontroller", "impedance matching"],
+    "astronomy": ["the life cycle of a star", "how exoplanets are found", "the rings of Saturn", "black hole event horizons", "the expansion of the universe", "why the Moon has phases", "the Kuiper belt", "neutron stars", "gravitational waves", "the James Webb telescope"],
+    "literature": ["the narrator of The Great Gatsby", "themes in Hamlet", "magical realism in García Márquez", "the structure of a sonnet", "irony in Jane Austen", "the Odyssey's hero", "Kafka's The Trial", "how a novel builds tension", "Dickens and Victorian London", "the unreliable narrator"],
+    "music": ["the circle of fifths", "sonata form in Beethoven", "how a guitar is tuned", "the origins of jazz", "writing a chorus", "counterpoint in Bach", "mixing a vocal track", "time signatures", "the blues scale", "the instruments of an orchestra"],
+    "visual art": ["Impressionist painting", "linear perspective", "Caravaggio's use of light", "colour theory", "how a lithograph is made", "Cubism", "composition in photography", "Japanese woodblock prints", "sculpture in marble", "brutalist architecture"],
+    "sport": ["the offside rule in football", "training for a marathon", "how a tie-break works in tennis", "the history of the Olympic Games", "leg spin bowling in cricket", "the tactics of basketball defence", "Formula One tyre strategy", "scoring in rugby union", "swimming technique in freestyle", "strength training for climbers"],
+    "cooking": ["making a sourdough loaf", "a tomato and basil sauce", "how to roast a chicken", "tempering chocolate", "a vegetable curry", "why meat browns", "making fresh pasta", "poaching an egg", "a lemon tart", "pickling cucumbers"],
+    "travel": ["three days in Kyoto", "a road trip through Scotland", "packing for a trek in Nepal", "getting around Rome", "a weekend in Lisbon", "seeing Machu Picchu", "travelling by train across Europe", "beaches in Thailand", "a budget trip to Iceland", "visiting Marrakech"],
+    "gardening": ["pruning roses", "growing tomatoes in pots", "making compost", "dealing with slugs", "a wildflower meadow", "when to plant garlic", "caring for an orchid", "crop rotation", "sharpening a pair of secateurs", "watering a lawn in drought"],
+    "business": ["writing a business plan", "handling a difficult employee", "pricing a subscription", "a marketing funnel", "negotiating with a supplier", "running a retrospective", "a job advert for a sales manager", "supply chain risk", "setting quarterly objectives", "customer retention"],
+    "military": ["the Battle of Stalingrad", "how a submarine hides", "combined arms warfare", "the Napoleonic wars", "logistics of the Normandy landings", "medieval siege warfare", "air superiority", "the ranks of an army", "trench warfare", "guerrilla tactics"],
+    "networking and systems": ["how TCP handles packet loss", "DNS resolution", "why a container is not a virtual machine", "setting up a reverse proxy", "TLS certificates", "how a load balancer chooses a server", "diagnosing high memory use on Linux", "VLANs", "backups and restore tests", "systemd services"],
+    "machine learning": ["gradient descent", "how a transformer's attention works", "overfitting and regularisation", "decision trees", "word embeddings", "precision and recall", "convolutional networks", "reinforcement learning rewards", "mixture of experts models", "tokenisation"]
+  },
+  "code": {
+    "python": "Python", "javascript": "JavaScript", "c#": "C#", "c++": "C++", "rust": "Rust", "java": "Java", "go": "Go", "sql": "SQL (PostgreSQL)", "shell": "Bash", "html and css": "HTML with CSS"
+  },
+  "codeTasks": ["reads a list of orders and totals them by customer", "finds overdue items in a store of library loans", "keeps the latest twenty log entries and discards the rest", "lists the files or records that changed in the last day", "checks that an email address looks valid and reports the bad ones", "ranks players by score and breaks ties by name", "groups sensor readings by hour and averages them", "shows a small inventory with items low in stock marked", "merges two sorted sets of events by time", "paginates a list of articles"],
+  "languages": {
+    "french": "French", "german": "German", "spanish": "Spanish", "portuguese": "Portuguese", "italian": "Italian", "russian": "Russian", "polish": "Polish", "arabic": "Arabic", "hindi": "Hindi", "chinese": "Chinese", "japanese": "Japanese", "korean": "Korean"
+  },
+  "languageTasks": ["a walk through a market", "how rain forms", "a grandmother's kitchen", "why people learn to swim", "a train journey at night", "how a bicycle is repaired", "the first day at a new school", "why cities need trees", "a letter to a neighbour", "how bread is baked"],
+  "forms": {
+    "json": ["a JSON object describing {0}, with nested fields, and nothing else"],
+    "yaml": ["a YAML document describing {0}, and nothing else"],
+    "table": ["a Markdown table of facts about {0}, with four columns, and nothing else"],
+    "poetry": ["a poem about {0}, in verse, and nothing else"],
+    "story": ["the opening of a short story about {0}, and nothing else"],
+    "dialogue": ["a script of two people talking about {0}, each line starting with the speaker's name, and nothing else"],
+    "email": ["a polite email to a colleague about {0}, and nothing else"],
+    "numbers": ["a worked calculation about {0}, line by line with the arithmetic shown, and nothing else"]
+  },
+  "aliases": {
+    "maths": "mathematics", "math": "mathematics", "health": "medicine", "legal": "law", "economics": "finance", "accounting": "finance",
+    "art": "visual art", "sports": "sport", "food": "cooking", "warfare": "military", "ai": "machine learning", "sysadmin": "networking and systems",
+    "networking": "networking and systems", "devops": "networking and systems", "csharp": "c#", "cpp": "c++", "js": "javascript", "typescript": "javascript",
+    "bash": "shell", "postgresql": "sql", "html": "html and css", "css": "html and css", "coding": "programming", "code": "programming", "fiction": "story", "poem": "poetry", "arithmetic": "numbers"
+  },
+  "groups": {
+    "programming": ["python", "javascript", "c#", "c++", "rust", "java", "go", "sql", "shell", "html and css"],
+    "science": ["physics", "chemistry", "biology", "astronomy"],
+    "structured data": ["json", "yaml", "table"]
+  },
+  "formTopics": ["a lighthouse", "a school timetable", "a bakery's orders", "a mountain rescue", "an old motorcycle", "a winter festival", "a river ferry", "a chess tournament", "a village library", "a rooftop garden"]
+}

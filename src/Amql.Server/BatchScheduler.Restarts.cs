@@ -41,7 +41,7 @@ internal sealed partial class BatchScheduler
     private void KeepRestart(GpuSequence seq, int from, int length)
     {
         int point = NextRestart(seq, from, length);
-        if (point == 0 || seq.Position < point || seq.Position > length - RestartRoom ||
+        if (point == 0 || GpuEngine.ExpertHintOf(seq) is not null || seq.Position < point || seq.Position > length - RestartRoom ||
             (CudaShim.Enabled && Bounds.Short(GpuEngine.DeviceMemoryAvailable())))
         {
             return;

@@ -61,8 +61,8 @@ public sealed partial class GpuEngine
         {
             return true;
         }
-        // An image's or a clip's ids do not tell what it shows; a LoRA's rows are its own.
-        if (!CanPack || at <= BlockRows || tokens.Length < at || seq.Lora is not null || seq.Passes > 1 || seq.RopeDelta != 0 || ReferenceEquals(seq, _main) ||
+        // An image's or a clip's ids do not tell what it shows; a LoRA's or an expert hint's rows are its own.
+        if (!CanPack || at <= BlockRows || tokens.Length < at || seq.Lora is not null || seq.ExpertHint is not null || seq.Passes > 1 || seq.RopeDelta != 0 || ReferenceEquals(seq, _main) ||
             tokens[..at].IndexOfAnyInRange(int.MinValue, -1) >= 0)
         {
             return false;

@@ -2677,7 +2677,7 @@ public sealed partial class GpuEngine : IDisposable
             throw new ArgumentException("one row-set per sequence");
         }
         if (seqs.Count < 2 || seqs.Count > MaxBatch || _visits is not null || _shard is not null ||
-            SelectionProbe is not null || QueryProbe is not null || BlockListProbe is not null ||
+            SelectionProbe is not null || RoutingTap is not null || QueryProbe is not null || BlockListProbe is not null ||
             ResidualTap is not null || MixerInputTap is not null || _massOut != IntPtr.Zero ||
             _keepHidden || _allHidden is not null || _gramLayer >= 0 || seqs.Distinct().Count() != seqs.Count)
         {
@@ -2913,7 +2913,7 @@ public sealed partial class GpuEngine : IDisposable
     /// takes part mid-run (a distributed coordinator's lookups and links, an n-gram table read
     /// on the host), nor under a probe or tap that reads the device as the pass runs.</summary>
     private bool ReplaysMtp => DraftGraphs && _mtp is not null && _embed is not null && _shard is null && !NgramOnHost &&
-        SelectionProbe is null && QueryProbe is null && BlockListProbe is null && ResidualTap is null && MixerInputTap is null &&
+        SelectionProbe is null && RoutingTap is null && QueryProbe is null && BlockListProbe is null && ResidualTap is null && MixerInputTap is null &&
         _massOut == IntPtr.Zero && _gramLayer < 0;
 
     /// <summary>The drafter's position block from the sequence's, on the device: its position
@@ -3236,9 +3236,9 @@ public sealed partial class GpuEngine : IDisposable
         {
             _rowMap = RowsAsked(order, null);
         }
-        LastPassReplayed = _graphReady || NgramOnHost || SelectionProbe is not null;
+        LastPassReplayed = _graphReady || NgramOnHost || SelectionProbe is not null || RoutingTap is not null;
         PrepareSteer(batch, b);   // before a capture or a replay: the graph reads the response table as it stands
-        if (SelectionProbe is not null || NgramOnHost)
+        if (SelectionProbe is not null || RoutingTap is not null || NgramOnHost)
         {
             // The probe, or an n-gram table read from the host, waits for the
             // device inside the pass: the step runs uncaptured.
@@ -3290,7 +3290,7 @@ public sealed partial class GpuEngine : IDisposable
             _graphFor = batch;
         }
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (SelectionProbe is null && !NgramOnHost)
+        if (SelectionProbe is null && RoutingTap is null && !NgramOnHost)
         {
             Check(Native.amqe_graph_launch_async(_engine), "step");
         }
@@ -4683,11 +4683,7 @@ public sealed partial class GpuEngine : IDisposable
             dense = SharedExpert(moe, op, expertsIn, rows);
             Check(Native.amqe_side_end(_engine), "side stream");
         }
-        var nm = inNorm ?? default;
-        Check(Native.amqe_moe_route(_engine, moe.Router.Ptr, moe.Router.Type, op.NumExperts, hidden, op.TopK, routerIn, hidden, rows,
-            (float)(op.RouterInputNormEps ?? 0), moe.RouterScale, moe.ExpertScale,
-            op.RoutingPolicy == ExpertRoutingPolicy.NormalisedOverSelected ? 1 : 0, _routeIdx, _routeW,
-            inNorm is null ? IntPtr.Zero : nm.W, nm.Off, nm.Eps, _moeIn), "route");
+        Route(moe, routerIn, rows, inNorm);   // GpuEngine.ExpertHints.cs: each sequence's hint, when it has one
         if (SelectionProbe is not null)
         {
             ProbeSelection(Array.IndexOf(_layers, l), op, moe.Router, moe.RouterScale, moe.ExpertScale, routerIn, rows);
@@ -6440,4 +6436,7 @@ public sealed class GpuSequence
 
     // The LoRA the sequence's rows run beside the weights, or null (GpuEngine.SetLora).
     internal DeviceLora? Lora;
+
+    /// <summary>The expert hint its rows route with (<see cref="GpuEngine.SetExpertHint"/>), or null.</summary>
+    internal DeviceExpertHint? ExpertHint;
 }

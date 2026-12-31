@@ -84,7 +84,7 @@ public sealed partial class GpuEngine
             return "a distributed model runs its layers apart";
         if (_window > 0)
             return "windowed caches slide by rows run, every layer's";
-        if (SelectionProbe is not null || QueryProbe is not null || BlockListProbe is not null || ResidualTap is not null ||
+        if (SelectionProbe is not null || RoutingTap is not null || QueryProbe is not null || BlockListProbe is not null || ResidualTap is not null ||
             MixerInputTap is not null || BlockTapProbe is not null || _massOut != IntPtr.Zero || _gramLayer >= 0)
             return "a probe or a tap reads every layer";
         return null;

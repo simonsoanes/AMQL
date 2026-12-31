@@ -61,6 +61,7 @@ public sealed partial class GpuEngine
             SetExactRows(seq, exact, source.ExactF16);
             seq.Extended = source.Extended;
             seq.Lora = source.Lora;   // a copy of its state runs what computed it
+            seq.ExpertHint = source.ExpertHint;
             seq.RopeChosen = source.RopeChosen;
             EnsureKv(seq, at + 1);
             seq.WinBase = source.WinBase;
@@ -126,7 +127,7 @@ public sealed partial class GpuEngine
 
     /// <summary>Whether <see cref="VerifyMany"/> verifies several sequences in one pass now (rather than
     /// one at a time, leaving only the last one's rows): the same conditions it checks.</summary>
-    public bool VerifiesTogether => _visits is null && _shard is null && SelectionProbe is null && QueryProbe is null &&
+    public bool VerifiesTogether => _visits is null && _shard is null && SelectionProbe is null && RoutingTap is null && QueryProbe is null &&
         BlockListProbe is null && ResidualTap is null && MixerInputTap is null && _massOut == IntPtr.Zero &&
         !_keepHidden && _allHidden is null && _gramLayer < 0;
 

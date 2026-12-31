@@ -61,6 +61,40 @@ internal static class AdapterRoutes
             return Results.Json(Listed(model, host), Json);
         });
 
+        // The concepts "amql": {"experts": ...} takes for this model (docs/expert-hints.md). Read from its container, loaded or not.
+        app.MapGet("/v1/models/{id}/experts", (HttpContext ctx, string id) =>
+        {
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            ModelHost? host;
+            lock (model.Sync)
+            {
+                host = model.State == ModelState.Loaded ? model.Host : null;
+            }
+            Amql.Inference.ExpertMap? map = host?.ExpertMap;
+            string? note = host?.ExpertMapNote;
+            if (host is null)
+            {
+                try
+                {
+                    map = Amql.Inference.ExpertMap.Of(model.Spec.Path);
+                }
+                catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException)
+                {
+                    note = e.Message;
+                }
+            }
+            return Results.Json(new
+            {
+                model = model.Id,
+                loaded = host is not null,
+                available = map is not null,
+                note,
+                concepts = map?.Concepts.Select(c => new { name = c.Name, kind = c.Kind }) ?? [],
+                groups = map?.Groups,
+                aliases = map?.Aliases,
+            }, Json);
+        });
+
         // The self-train router (EntailRouter): which one a model routes its Entail adapters by, and turning it off.
         app.MapGet("/v1/models/{id}/router", (HttpContext ctx, string id) =>
         {

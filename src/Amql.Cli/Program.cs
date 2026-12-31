@@ -311,6 +311,9 @@ internal static partial class Program
                 "import" => Import(args[1..]),
                 "moe-ify" => MoeIfy(args[1..]),
                 "moe-eval" => MoeEval(args[1..]),
+                "expert-map" => MapExperts(args[1..]),
+                "expert-hint-eval" => ExpertHintEval(args[1..]),
+                "expert-context-eval" => ExpertContextEval(args[1..]),
                 "moe-router" => MoeRouterCmd(args[1..]),
                 "moe-merge" => MoeMerge(args[1..]),
                 "prune" => Prune(args[1..]),
@@ -3595,6 +3598,12 @@ internal static partial class Program
               amql-cli moe-ify <container-dir> --out <moe-dir> --text <corpus.txt>
                               [--experts 8] [--top-k 2] [--sample 4096] [--eval 1024]
                               [--policy softmax|renormalise]
+              amql-cli expert-map <container-dir> [--out <counts-dir>] [--from <counts-dir>]
+                              [--tokens 160] [--concepts <json>] [--strength 0.5] [--weigh] [--no-attach]
+              amql-cli expert-hint-eval <container-dir> --hints <bin> --passages <jsonl>
+                              --out <jsonl> [--max-tokens 192]
+              amql-cli expert-context-eval <container-dir> --hints <bin> --cases <jsonl>
+                              --out <jsonl> [--tokens 96] [--say 48]
               amql-cli moe-eval <container-dir> --data <eval.jsonl> [--experts name=<lora-dir>,…]
                               [--mix base,experts,average,sum,oracle] [--router name=<router>,…]
                               [--top-k 0,1,2] [--report <json>]

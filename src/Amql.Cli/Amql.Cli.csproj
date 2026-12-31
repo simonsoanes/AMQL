@@ -25,4 +25,8 @@
     <RootNamespace>Amql.Cli</RootNamespace>
   </PropertyGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="expert-concepts.json" LogicalName="Amql.Cli.expert-concepts.json" />
+  </ItemGroup>
+
 </Project>

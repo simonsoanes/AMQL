@@ -48,7 +48,7 @@ public sealed partial class GpuEngine
         {
             return "a looped or distributed model";
         }
-        if (QueryProbe is not null || BlockListProbe is not null || SelectionProbe is not null || _massOut != IntPtr.Zero ||
+        if (QueryProbe is not null || BlockListProbe is not null || SelectionProbe is not null || RoutingTap is not null || _massOut != IntPtr.Zero ||
             ResidualTap is not null || MixerInputTap is not null || _keepHidden || _allHidden is not null || _gramLayer >= 0)
         {
             return "a probe, tap or kept hidden state";

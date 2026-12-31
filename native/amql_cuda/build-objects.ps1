@@ -269,7 +269,10 @@ if ($remote -and $remote.CanFetch -and $todo.Count -gt 0 -and -not $Clean) {
         } else {
             $mdep = Join-Path $ObjDir "$name.m.d"
             $p = Start-Process -FilePath $Compiler -ArgumentList ((@($cArgs) + @('-M', $src) | ForEach-Object { ConvertTo-Arg $_ }) -join ' ') `
-                -WorkingDirectory $here -NoNewWindow -PassThru -Wait -RedirectStandardOutput $mdep -RedirectStandardError "$mdep.err"
+                -WorkingDirectory $here -NoNewWindow -PassThru -RedirectStandardOutput $mdep -RedirectStandardError "$mdep.err"
+            # Not -Wait: it also waits for what the compiler leaves behind, and cl's telemetry (vctip.exe) can stay for many minutes.
+            $null = $p.Handle   # held, or ExitCode is not kept
+            $p.WaitForExit()
             Remove-Item "$mdep.err" -ErrorAction SilentlyContinue
             if ($p.ExitCode -eq 0) {
                 $depList = Read-Deps $mdep

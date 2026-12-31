@@ -25,7 +25,7 @@ public sealed partial class GpuEngine
         if (!SkipUnread || _shard is not null || _allHidden is not null || _capture is not null || _gramLayer >= 0 ||
             _lowerLayer >= 0 || _massOut != IntPtr.Zero || PrefillResidualSink is not null ||
             ResidualTap is not null || MixerInputTap is not null ||
-            QueryProbe is not null || BlockListProbe is not null || SelectionProbe is not null)
+            QueryProbe is not null || BlockListProbe is not null || SelectionProbe is not null || RoutingTap is not null)
         {
             return -1;
         }

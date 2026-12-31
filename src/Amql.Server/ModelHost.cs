@@ -389,6 +389,10 @@ public sealed partial class ModelHost : IDisposable
             {
                 loopNotes.Add(loopNote);   // ModelHost.LoopAdapter.cs
             }
+            if (loaded.LoadExpertMap(batch.Engine) is { } expertNote && loaded.Notes is List<string> expertNotes)
+            {
+                expertNotes.Add(expertNote);   // ExpertHintRequest.cs
+            }
             if (OpenPrefixStore(id, path, batch, adapters, paging, LoraKey(loras), distributed, Log, generation) is { } prefixNote && loaded.Notes is List<string> prefixNotes)
             {
                 prefixNotes.Add(prefixNote);
@@ -1198,6 +1202,10 @@ public sealed record GenerationParams(
     /// (docs/loop-adapters.md); 1 is the model alone. Only the batch scheduler runs more, and a state kept from a
     /// reply is only reused by one of the same count.</summary>
     public int Passes { get; init; } = 1;
+
+    /// <summary>What the request says its reply will need, for the router of a model with an expert map (docs/expert-hints.md); null:
+    /// the router alone. The newest message and the reply's first tokens feel it, and only the batch scheduler runs one.</summary>
+    public ExpertHint? ExpertHint { get; init; }
 
     /// <summary>The Entail adapters, by name, this reply runs (null: every one in the live set). The routing step
     /// (<see cref="EntailRouter"/>) sets it to the one program a request needs, or to none.</summary>
@@ -2117,6 +2125,9 @@ internal sealed partial class GenerationRun
 
     /// <summary>The passes it makes of a loop adapter's layers (see <see cref="GenerationParams.Passes"/>).</summary>
     public int Passes => _p.Passes;
+
+    /// <summary>The hint its rows route with (see <see cref="GenerationParams.ExpertHint"/>), or null.</summary>
+    public ExpertHint? ExpertHint => _p.ExpertHint;
 
     /// <summary>Whether its sequence's state is the weights' alone, as those stored on disk, held for a system block or
     /// taken from a peer are.</summary>
@@ -3621,6 +3632,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     PaceFromHere();
                 }
 
+                EndExpertHints(active);   // ExpertHintRequest.cs
                 if (active.Count == 1 && !active[0].Run.WantsContrast && MayDraft(together: false) != (false, false) && !Waiting)
                 {
                     if (!Speculate(active[0]))
@@ -3694,6 +3706,7 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>One token for every running reply; those that end leave the list.</summary>
     private void StepAll(List<Job> active)
     {
+        EndExpertHints(active);   // ExpertHintRequest.cs
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         // Each reply picks its next token on its own core: sampling reads the
         // whole vocabulary, and the replies share nothing but the device.
@@ -3991,6 +4004,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     });
                 }
                 CaptureAt(a);
+                HintExperts(a, active);   // ExpertHintRequest.cs
                 if (PrefixReuse && a.Late > a.Reused && a.Late > seqNow.Position)
                 {
                     Read(job, seqNow, a.Prompt, a.Late, active);
@@ -4055,7 +4069,7 @@ internal sealed partial class BatchScheduler : IDisposable
         var alone = new List<Job>();
         foreach (var job in jobs)
         {
-            if (job.Run.Images.Count > 0 || job.Run.Audio.Count > 0 || job.Run.WantsHidden || job.Run.Residual is not null || job.Prefix is { Capture: true })
+            if (job.Run.Images.Count > 0 || job.Run.Audio.Count > 0 || job.Run.WantsHidden || job.Run.Residual is not null || job.Run.ExpertHint is not null || job.Prefix is { Capture: true })
             {
                 alone.Add(job);
             }
@@ -4385,7 +4399,9 @@ internal sealed partial class BatchScheduler : IDisposable
                     : $"{keptCount} kept, the closest agrees for {closest} tokens and is marked at {closestMark}"));
             }
             seqNow.Images = Spans(job.Run, reused);
-            var (mark, late) = job.Run.ReadsAhead ? (MarkAhead(job.Run, reused), 0) : MarksFor(prompt, reused, wanted: job.Prefix is { Capture: true } capture ? capture.Boundary : 0);
+            var (mark, late) = job.Run.ReadsAhead ? (MarkAhead(job.Run, reused), 0)
+                : job.Run.ExpertHint is not null ? (MarkFor(prompt), 0)   // no state is kept of what the hint was in: ExpertHintRequest.cs
+                : MarksFor(prompt, reused, wanted: job.Prefix is { Capture: true } capture ? capture.Boundary : 0);
             return new Admission(job, prompt, mark, late, reused, fromDisk && !fromPeer, plannedLength, prior, a0);
         }
         catch (Exception e)
@@ -4841,6 +4857,7 @@ internal sealed partial class BatchScheduler : IDisposable
         if (job.Seq is { } seq)
         {
             job.Seq = null;
+            DropExpertHint(seq);
             Interlocked.Decrement(ref s_working);
             if (job.TrainingAtAdmission is { } trainingStart)
             {
