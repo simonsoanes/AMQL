@@ -124,7 +124,7 @@ internal static partial class Program
 
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--keep-at-anchors N,N,...] [--card-limit-gb 27 [--min-host-gb 24] (refuse to start beside another AMQL process or past the limit; pause past it)] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--keep-at-anchors N,N,...] [--card-limit-gb 27 [--min-host-gb 24] (refuse to start beside another AMQL process or past the limit; pause past it or under 8 GiB free on the host)] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
     //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
     //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)
@@ -160,7 +160,7 @@ internal static partial class Program
         {
             double limit = DoubleOption(args, "--card-limit-gb", 27), minHost = DoubleOption(args, "--min-host-gb", 24);
             DrafterMemoryGuard.CheckBeforeLoad(limit, minHost, Log);
-            guard = new DrafterMemoryGuard(limit, hostFloorGb: 4, Log);
+            guard = new DrafterMemoryGuard(limit, hostFloorGb: 8, Log);   // nothing may page: stop well before the host runs out
         }
         using var _guard = guard;
         var gpu = CudaBackend.TryCreate(out string? why) ?? throw new CliException($"drafter train runs on the GPU ({why})");
