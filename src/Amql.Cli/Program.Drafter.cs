@@ -121,7 +121,7 @@ internal static partial class Program
 
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
     //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
     //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)
@@ -292,7 +292,16 @@ internal static partial class Program
         var files = DrafterJob.Files(o.Data, Log);
         var counts = new DrafterDataCounts();
         var cursor = new BlockProducerCursor();
-        var resumeFrom = HasOption(args, "--resume") ? BlockRunProgress.Read(Path.Combine(outDir, "state")) : null;
+        BlockRunProgress? resumeFrom;
+        try
+        {
+            resumeFrom = DrafterJob.ResumeFrom(HasOption(args, "--resume") ? BlockRunProgress.Read(Path.Combine(outDir, "state")) : null,
+                HasOption(args, "--extend"), o.Tokens, Log);
+        }
+        catch (ArgumentException e)
+        {
+            throw new CliException(e.Message);
+        }
         DrafterJob.CountsFrom(counts, resumeFrom);
         var produce = DrafterJob.Producer(dir, source, files, o, new HashSet<string>(heldPrompts, StringComparer.Ordinal), rng, counts, gpu.Trim, cursor: cursor);
         if (OptionValue(args, "--compare-bf16") is not null)
@@ -303,7 +312,7 @@ internal static partial class Program
         Log($"training:   {o.Tokens:N0} tokens, {100 * o.GreedyShare:F0}% greedy replies, the rest the data's replies; {files.Count} files, " +
             $"{counts.Rows:N0} rows{(o.Skips.Count > 0 ? $", sources holding {string.Join(", ", o.Skips)} left out" : "")}");
         var run = new BlockDrafterRun(trainer, stream, produce, heldOut, DrafterJob.RunOptions(o, anchors), outDir, Log) { Cursor = cursor };
-        if (resumeFrom is { Finished: false } progress)
+        if (resumeFrom is { } progress)
         {
             run.Restore(progress);
             Log($"resumed:    {progress.Tokens:N0} tokens made and {progress.Anchors:N0} anchors trained before");

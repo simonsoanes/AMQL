@@ -384,10 +384,46 @@ public static class DrafterJob
     /// <paramref name="cursor"/>, kept by the run's saves, can pass over the records already made on a resume, and a
     /// record made again makes the same sequence.
     /// </summary>
-    /// <summary>Carries <paramref name="counts"/> on from a resumed run's save (nothing for a fresh run or a finished one).</summary>
+    /// <summary>
+    /// What a resume carries on from a save: a paused run's progress always; a finished run's only with
+    /// <paramref name="extend"/> (its step, counts, held-out evals and place in the data go on, so a larger
+    /// <paramref name="tokens"/> trains on the records after those already made), and then only when
+    /// <paramref name="tokens"/> is above what it made. Without <paramref name="extend"/> a finished run's weights go on
+    /// but its counts and data start over, as when training on a new set of data. Null: nothing to carry on.
+    /// </summary>
+    public static BlockRunProgress? ResumeFrom(BlockRunProgress? p, bool extend, long tokens, Action<string>? log = null)
+    {
+        if (p is null)
+        {
+            if (extend)
+            {
+                throw new ArgumentException("--extend: no saved progress to extend");
+            }
+            return null;
+        }
+        if (!p.Finished)
+        {
+            return p;
+        }
+        if (!extend)
+        {
+            log?.Invoke($"resume:     the save is of a finished run ({p.Tokens:N0} tokens, {p.Anchors:N0} anchors): its weights go on, " +
+                "its counts and data start over (--extend carries them on)");
+            return null;
+        }
+        if (tokens <= p.Tokens)
+        {
+            throw new ArgumentException($"--extend: --tokens {tokens:N0} is not above the {p.Tokens:N0} the finished run made");
+        }
+        log?.Invoke($"resume:     extending a finished run from {p.Tokens:N0} to {tokens:N0} tokens");
+        return p;
+    }
+
+    /// <summary>Carries <paramref name="counts"/> on from the progress a resume restores (<see cref="ResumeFrom"/>;
+    /// nothing for null).</summary>
     public static void CountsFrom(DrafterDataCounts counts, BlockRunProgress? p)
     {
-        if (p is { Finished: false })
+        if (p is not null)
         {
             counts.From(p);
         }

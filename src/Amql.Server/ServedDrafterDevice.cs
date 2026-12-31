@@ -129,13 +129,14 @@ internal static class ServedDrafterDevice
         // made, so a resumed run carries on its walk through the data.
         var rng = new Random(o.Seed);
         var counts = new DrafterDataCounts();
-        var progress = BlockRunProgress.Read(c.State);
+        // A paused run carries on; a finished one starts its counts and data over (the server does not extend).
+        var progress = DrafterJob.ResumeFrom(BlockRunProgress.Read(c.State), extend: false, o.Tokens, c.Log);
         DrafterJob.CountsFrom(counts, progress);
         var cursor = new BlockProducerCursor();
         var produce = DrafterJob.Producer(c.Container, source, files, o, new HashSet<string>(prompts, StringComparer.Ordinal), rng, counts, gpu.Trim, pause.Token, cursor);
         var stream = new BlockStream((long)(o.BufferGb * (1L << 30)), source.TapWidth);
         var run = new BlockDrafterRun(trainer, stream, produce, heldOut, DrafterJob.RunOptions(o, anchors), c.Dir, c.Log) { DeviceTurn = turn, Cursor = cursor };
-        if (progress is { Finished: false })
+        if (progress is not null)
         {
             run.Restore(progress);
         }
