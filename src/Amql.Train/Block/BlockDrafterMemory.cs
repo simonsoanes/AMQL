@@ -34,7 +34,11 @@ public sealed record BlockDrafterMemory(long FixedBytes, long PerAnchorBytes, lo
         return lo;
     }
 
-    public static BlockDrafterMemory Of(BlockDraftPolicy p, int hidden, int tapLayers, int vocab, int layers, int positions, bool softcap = false, bool bf16Head = false)
+    /// <remarks>With <paramref name="fusedAttention"/> (<see cref="BlockDrafterTrainer.FusedAttention"/>) the attention reads
+    /// the context's and the blocks' keys and values in place: no table of them, no window gathered per anchor and no
+    /// probabilities; a log-sum-exp a row and head is kept instead.</remarks>
+    public static BlockDrafterMemory Of(BlockDraftPolicy p, int hidden, int tapLayers, int vocab, int layers, int positions, bool softcap = false, bool bf16Head = false,
+        bool fusedAttention = false)
     {
         long h = hidden, kv = p.KvHeads * p.HeadDim, qd = p.Heads * p.HeadDim, qp = p.OutputGate ? 2 * qd : qd, inter = p.Intermediate;
         long g = hidden / p.ConvGroup, taps = (long)tapLayers * hidden, block = p.Block;
@@ -55,15 +59,16 @@ public sealed record BlockDrafterMemory(long FixedBytes, long PerAnchorBytes, lo
         // as made, normed, turned and rounded, the scattered tables' block rows, the gathered rows, output,
         // gate, product, o projection, conv, sum; MLP half likewise), and the attention's keys and values
         // gathered per anchor (window + block rows of each) and its probabilities (block × (window + block) a head).
-        long attentionRow = h + 4 * g + 2 * 2 * g + h + qp + 3 * qd + 6 * kv + 2 * kv + qd + qd + qd + 3 * qd + h + h + h;
+        long attentionRow = h + 4 * g + 2 * 2 * g + h + qp + 3 * qd + 6 * kv + (fusedAttention ? 0 : 2 * kv) + qd + qd + qd + 3 * qd + h + h + h
+            + (fusedAttention ? p.Heads : 0);
         long mlpRow = h + 4 * g + 2 * 2 * g + h + 3 * inter + h + h + h;
         long span = Math.Min(p.Window, positions) + block;
-        long gathered = 2 * span * kv + (long)p.Heads * block * span;
+        long gathered = fusedAttention ? 0 : 2 * span * kv + (long)p.Heads * block * span;
         long perAnchorFloats = layers * (block * (attentionRow + mlpRow) + gathered) + block * h + 2 * (block - 1) * h;
 
         // Each position of the sequence: its taps, through fc and the hidden norm, and each layer's keys and
         // values of it (made, normed, turned and rounded; made and rounded) and their rows of the tables.
-        long perPositionFloats = taps + 2 * h + layers * (6 * kv + 2 * kv);
+        long perPositionFloats = taps + 2 * h + layers * (6 * kv + (fusedAttention ? 0 : 2 * kv));
 
         // Every kept value gets a gradient of its size in the backward, so a step's activations count twice.
         return new BlockDrafterMemory(4 * fixedFloats, 4 * 2 * perAnchorFloats, 4 * 2 * perPositionFloats,
