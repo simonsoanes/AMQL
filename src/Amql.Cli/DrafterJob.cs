@@ -47,6 +47,9 @@ public sealed class DrafterJobOptions
     public double SelectorRamp { get; init; } = 0.0005;
     public long EvalEvery { get; init; } = 250_000;
     public int SaveEvery { get; init; } = 1000;
+
+    /// <summary>Anchor counts kept as checkpoints of their own (<see cref="BlockRunOptions.KeepAtAnchors"/>).</summary>
+    public IReadOnlyList<long> KeepAtAnchors { get; init; } = [];
     public double BufferGb { get; init; } = 4;
     public double TrainMemoryGb { get; init; } = 8;
     public double HeadroomGb { get; init; } = 1.5;
@@ -59,6 +62,9 @@ public sealed class DrafterJobOptions
     /// <summary>Train every row of a text's anchor, not only those up to its first row the model would not have written
     /// (<see cref="BlockDrafterTrainer.MaskAfterMismatch"/> off). Off by default.</summary>
     public bool AllRows { get; init; }
+
+    /// <summary>The fused block attention (<see cref="BlockDrafterTrainer.FusedAttention"/>), with the memory plan sized for it.</summary>
+    public bool FusedAttention { get; init; }
 
     /// <summary>Pieces a step (<see cref="BlockRunOptions.Accumulate"/>): each piece holds <see cref="Anchors"/> or
     /// what fits, and the optimiser steps once over them all.</summary>
@@ -205,10 +211,10 @@ public static class DrafterJob
         {
             KvFormat = kvFormat, Weighting = o.Weighting, WeightAlpha = o.DpaceAlpha,
             TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient, MaskAfterMismatch = !o.AllRows, Decay = o.Decay,
-            Optimizer = o.Optimizer, RowanTrust = o.RowanTrust,
+            Optimizer = o.Optimizer, RowanTrust = o.RowanTrust, FusedAttention = o.FusedAttention,
         };
         var memory = BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
-            output.LogitSoftcapping is not null, bf16Head: true);
+            output.LogitSoftcapping is not null, bf16Head: true, fusedAttention: o.FusedAttention);
         return new DrafterTrainerParts { Trainer = trainer, Policy = policy, Memory = memory, KvFormat = kvFormat, Hidden = hidden, Vocab = vocab, Layers = layers };
     }
 
@@ -226,6 +232,7 @@ public static class DrafterJob
         ScheduleTokens = o.ScheduleTokens, ConstantRate = o.ConstantRate, SelectorCoefficient = o.SelectorWeight,
         SelectorWarmup = o.SelectorWarmup, SelectorRamp = o.SelectorRamp, EvalEvery = o.EvalEvery, SaveEvery = o.SaveEvery,
         Accumulate = o.Accumulate, SequencesAStep = o.SequencesAStep, Beta1 = (float)o.Beta1, Beta2 = (float)o.Beta2,
+        KeepAtAnchors = o.KeepAtAnchors,
     };
 
     /// <summary>A row weighting by name (decay, dpace, dpace-cumulative, dpace-continuation); throws <see cref="ArgumentException"/>.</summary>
@@ -254,21 +261,67 @@ public static class DrafterJob
 
     /// <summary>The held-out set: greedy replies to <paramref name="prompts"/>, up to 48 anchors a reply, the same every
     /// time for the same replies.</summary>
+    /// <remarks>With <paramref name="cache"/>, the replies' token ids are kept in that file under a key of the prompts,
+    /// the model (<paramref name="modelKey"/>), the reply length, the temperature, the block and the tap mode; a later
+    /// call with the same key taps them again by one prefill each (<see cref="BlockTapSource.Text"/>) in place of
+    /// decoding them: the same tokens, anchors (the same seeded draws; a greedy decode draws none) and taps, since in
+    /// the Whole and Exact modes a greedy reply is tapped by that same prefill. Serving taps come from the decode
+    /// itself, so in that mode the cache is not used.</remarks>
     public static List<BlockExample> HeldOut(BlockTapSource source, IReadOnlyList<string> prompts, Func<string, int[]> prompt,
-        IReadOnlySet<int> stop, int maxTokens, CancellationToken cancel = default)
+        IReadOnlySet<int> stop, int maxTokens, CancellationToken cancel = default, string? cache = null, string? modelKey = null,
+        Action<string>? log = null)
     {
         var examples = new List<BlockExample>();
         var rng = new Random(12345);
+        bool cached = cache is not null && modelKey is not null && source.Mode != BlockTapMode.Serving;
+        string key = cached ? HeldOutKey(prompts, modelKey!, maxTokens, source) : "";
+        if (cached && File.Exists(cache) && JsonSerializer.Deserialize<HeldOutReplies>(File.ReadAllText(cache!)) is { } kept && kept.Key == key)
+        {
+            foreach (var r in kept.Replies)
+            {
+                cancel.ThrowIfCancellationRequested();
+                var s = source.Text(r.Tokens, r.From, rng, ownTargets: true)
+                    ?? throw new InvalidOperationException($"{cache}: a kept reply of {r.Tokens.Length - r.From} tokens has no room for a block");
+                examples.Add(s.With(s.Take(48, source.TapWidth).Anchors));
+            }
+            log?.Invoke($"held out:   {kept.Replies.Count} greedy replies read from {cache} and tapped again");
+            return examples;
+        }
+        var replies = new List<HeldOutReply>();
         foreach (var p in prompts)
         {
             cancel.ThrowIfCancellationRequested();
-            if (source.Greedy(prompt(p), stop, maxTokens, rng, cancel) is { } s)
+            var ids = prompt(p);
+            if (source.Greedy(ids, stop, maxTokens, rng, cancel) is { } s)
             {
                 examples.Add(s.With(s.Take(48, source.TapWidth).Anchors));
+                replies.Add(new HeldOutReply(ids.Length, s.Tokens));
             }
+        }
+        if (cached && !cancel.IsCancellationRequested)
+        {
+            var tmp = cache + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new HeldOutReplies(key, replies)));
+            File.Move(tmp, cache!, overwrite: true);
         }
         return examples;
     }
+
+    private sealed record HeldOutReply(int From, int[] Tokens);
+
+    private sealed record HeldOutReplies(string Key, List<HeldOutReply> Replies);
+
+    private static string HeldOutKey(IReadOnlyList<string> prompts, string modelKey, int maxTokens, BlockTapSource source)
+    {
+        var text = string.Join("\u0000", prompts) + $"\u0001{modelKey}\u0001{maxTokens}\u0001{source.Temperature:R}\u0001{source.Block}\u0001{source.Mode}";
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+    }
+
+    /// <summary>A model container's identity for a cache key: its full path and each top-level file's name, size and
+    /// last write time (a stat each, nothing read).</summary>
+    public static string ModelKey(string dir) =>
+        Path.GetFullPath(dir) + "|" + string.Join("|", new DirectoryInfo(dir).EnumerateFiles().OrderBy(f => f.Name, StringComparer.Ordinal)
+            .Select(f => $"{f.Name}:{f.Length}:{f.LastWriteTimeUtc.Ticks}"));
 
     /// <summary>The first <paramref name="count"/> user turns the data gives, in its order: a held-out set when none is
     /// named. They are left out of the stream.</summary>
@@ -338,10 +391,46 @@ public static class DrafterJob
     /// <paramref name="cursor"/>, kept by the run's saves, can pass over the records already made on a resume, and a
     /// record made again makes the same sequence.
     /// </summary>
-    /// <summary>Carries <paramref name="counts"/> on from a resumed run's save (nothing for a fresh run or a finished one).</summary>
+    /// <summary>
+    /// What a resume carries on from a save: a paused run's progress always; a finished run's only with
+    /// <paramref name="extend"/> (its step, counts, held-out evals and place in the data go on, so a larger
+    /// <paramref name="tokens"/> trains on the records after those already made), and then only when
+    /// <paramref name="tokens"/> is above what it made. Without <paramref name="extend"/> a finished run's weights go on
+    /// but its counts and data start over, as when training on a new set of data. Null: nothing to carry on.
+    /// </summary>
+    public static BlockRunProgress? ResumeFrom(BlockRunProgress? p, bool extend, long tokens, Action<string>? log = null)
+    {
+        if (p is null)
+        {
+            if (extend)
+            {
+                throw new ArgumentException("--extend: no saved progress to extend");
+            }
+            return null;
+        }
+        if (!p.Finished)
+        {
+            return p;
+        }
+        if (!extend)
+        {
+            log?.Invoke($"resume:     the save is of a finished run ({p.Tokens:N0} tokens, {p.Anchors:N0} anchors): its weights go on, " +
+                "its counts and data start over (--extend carries them on)");
+            return null;
+        }
+        if (tokens <= p.Tokens)
+        {
+            throw new ArgumentException($"--extend: --tokens {tokens:N0} is not above the {p.Tokens:N0} the finished run made");
+        }
+        log?.Invoke($"resume:     extending a finished run from {p.Tokens:N0} to {tokens:N0} tokens");
+        return p;
+    }
+
+    /// <summary>Carries <paramref name="counts"/> on from the progress a resume restores (<see cref="ResumeFrom"/>;
+    /// nothing for null).</summary>
     public static void CountsFrom(DrafterDataCounts counts, BlockRunProgress? p)
     {
-        if (p is { Finished: false })
+        if (p is not null)
         {
             counts.From(p);
         }

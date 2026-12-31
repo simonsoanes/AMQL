@@ -9,6 +9,9 @@ public enum ReplyOutcome
     Correct,
     /// <summary>It committed to an answer, and the answer is wrong.</summary>
     Wrong,
+    /// <summary>The reply is not scored here: it is a program, to be run against its tests
+    /// by <c>oracle score</c> (see <c>docs/oracles.md</c>).</summary>
+    Unscored,
     /// <summary>It finished, but its answer holds no number.</summary>
     NoNumber,
     /// <summary>It was still thinking when the budget ran out, repeating itself.</summary>

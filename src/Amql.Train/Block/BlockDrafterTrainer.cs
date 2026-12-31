@@ -117,6 +117,12 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <see cref="SelectorWeight"/>; 0 when the selector was not trained in it.</summary>
     public double LastSelectorLoss { get; private set; }
 
+    /// <summary>Rows the selector's loss looked at (counted, weighted), and those of them whose target was among the
+    /// head's top k: the selector learns only from the second. Running totals over every pass, forward-only ones
+    /// included; the caller resets them. A statistic only.</summary>
+    public long SelectorRowsSeen { get; set; }
+    public long SelectorRowsInTop { get; set; }
+
     /// <summary>Whether a row counts only while the model agreed with the text at every row before it (the
     /// default); off, every row is scored against the model's choice there, given the text before it.</summary>
     public bool MaskAfterMismatch { get; set; } = true;
@@ -949,6 +955,11 @@ public sealed class BlockDrafterTrainer : IDisposable
         for (int r = 0; r < targets.Length; r++)
         {
             int at = Array.IndexOf(cand, targets[r], r * k, k);
+            if (valid[r] && weights[r] > 0)
+            {
+                SelectorRowsSeen++;
+                SelectorRowsInTop += at >= 0 ? 1 : 0;
+            }
             if (valid[r] && weights[r] > 0 && at >= 0)
             {
                 use.Add(r);
@@ -1223,8 +1234,9 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <summary>The block attention read in place from the context's and the blocks' rows (<see cref="Ops.BlockAttention"/>),
     /// keeping a log-sum-exp a row and head, in place of gathering each anchor's window and keeping its probabilities.
     /// The same values to float summation order. Off by default: the device kernel is not built yet, so it runs on the
-    /// CPU backend only.</summary>
-    public bool FusedAttention { get; init; }
+    /// CPU backend and on a device library with amql_block_attention.cu. Read at each sequence, so it may change
+    /// between them.</summary>
+    public bool FusedAttention { get; set; }
 
     /// <summary>Tensors a Rowan run steps with AdamW although they are matrices: those with an all-zero row when the
     /// optimiser was prepared (or as the loaded state says). Empty under AdamW or before preparing.</summary>
@@ -1327,6 +1339,7 @@ public sealed class BlockDrafterTrainer : IDisposable
 
     /// <summary>The block's rows (the policy's block).</summary>
     public int Block => _p.Block;
+    public int TopK => _p.TopK;
 
     /// <summary>Updates taken so far.</summary>
     public int Steps => _step;

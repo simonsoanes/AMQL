@@ -57,6 +57,10 @@ public partial class EntailProgrammerTests
     [InlineData("0xC220 | 0x8162 = 0", "xC362")]
     [InlineData("0xC220 | 0x8162 = 0xC", "362")]
     [InlineData("1 << 20 = 1,048,", "576")]                           // and through a model's commas
+    // a token of three or four letters is read at its own place and no other
+    [InlineData("0x4DF9 | 0xF3E2 = 0xFFF", "B")]
+    [InlineData("0xBEEF ^ 0x1234 = 0xAC", "DB")]
+    [InlineData("0xFFF0 ^ 0x1234 = 0xEDC", "4")]
     [InlineData("0xE3 & 0xC4?</think>C", "0")]                        // a reply that starts with a bare letter
     public void AnswersInTheBaseOfTheText(string text, string answer) => Assert.Equal(answer, Answer(text));
 
@@ -70,6 +74,10 @@ public partial class EntailProgrammerTests
     [InlineData("See src/0x10 + 0x3 =")]
     [InlineData("0x1G + 0x3 =")]
     [InlineData("0x9915 ^ 0xyz =")]                     // a 0 with a word joined to it is no zero
+    [InlineData("0xBEEF ^ 0x1234 = 0xACE")]             // nor is this, though it is only 5 from it
+    [InlineData("0x4DF9 | 0xF3E2 = 0xFFF9")]
+    [InlineData("0x4DF9 | 0xF3E2 = 0xFFE")]
+    [InlineData("0xF0F0F0 | 0x0F0F00 = 0xFFFFE")]
     [InlineData("0x10 + 0x3 = 0x2")]                    // what was written is not the answer
     [InlineData("0xFF is a byte.")]                     // a lone number, and no base asked
     [InlineData("the sum of the bytes 15 22 48 32 modulo 256 =")]   // nothing says these are hexadecimal
@@ -85,6 +93,27 @@ public partial class EntailProgrammerTests
         Assert.Empty(p.Emits);
         Assert.NotEmpty(p.Prefers);
         Assert.All(p.Prefers, f => Assert.False(f.Strict));
+    }
+
+    /// <summary>After the 0 of an answer that goes on with a letter, the x is offered with its letters and
+    /// not alone: after a lone x a model takes the letters for a word (ACE, for 0xACDB).</summary>
+    [Theory]
+    [InlineData("0xBEEF ^ 0x1234 = 0", "xAC")]
+    [InlineData("0x9915 ^ 0xBE1F = 0", "x")]
+    [InlineData("the XOR of the bytes 0x27, 0x01, 0x3a, 0x16 = 0", "x")]    // 0x0A: a 0 follows the x
+    public void OffersTheXWithTheLettersAfterIt(string text, string first)
+    {
+        var p = EntailCompiler.Compile(File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "programmer.entail.txt")),
+            vocabulary: EntailTestVocabulary.Of(typeof(EntailProgrammerTests), t => Cut(t).Concat(Cut(" " + t))));
+        var stream = new EntailStream(p);
+        double[] row = [];
+        foreach (string token in Cut(" " + text))
+        {
+            row = stream.Step(token);
+        }
+        var offered = p.Prefers.Where(f => row[f.Lane] > 0.5).Select(f => f.Text).ToList();
+        Assert.Equal(first, offered[0]);
+        Assert.Equal(first == "x", offered.Contains("x"));
     }
 
     /// <summary>Random expressions of one operator, in binary (whose digits every tokenizer cuts the

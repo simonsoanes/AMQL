@@ -83,7 +83,10 @@ internal static partial class Program
             BufferGb = DoubleOption(args, "--buffer-gb", 4), TrainMemoryGb = DoubleOption(args, "--train-memory-gb", 8),
             HeadroomGb = DoubleOption(args, "--headroom-gb", 1.5), Seed = IntOption(args, "--seed", 1),
             Temperature = DoubleOption(args, "--temperature", 0) is var t and >= 0 and <= 10 ? t : throw new CliException("--temperature is from 0 to 10"),
-            AllRows = HasOption(args, "--all-rows"), OwnTargets = HasOption(args, "--own-targets"),
+            AllRows = HasOption(args, "--all-rows"), OwnTargets = HasOption(args, "--own-targets"), FusedAttention = HasOption(args, "--fused-attention"),
+            KeepAtAnchors = (OptionValue(args, "--keep-at-anchors") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(v => long.TryParse(v.Replace("_", ""), out long a) && a > 0 ? a : throw new CliException($"--keep-at-anchors: {v} is not a positive count"))
+                .ToList(),
             Accumulate = IntOption(args, "--accumulate", 1) is var k and >= 1 and <= 4096 ? k : throw new CliException("--accumulate is from 1 to 4096"),
             SequencesAStep = IntOption(args, "--sequences-a-step", 0) is var sq and >= 0 and <= 4096 ? sq : throw new CliException("--sequences-a-step is from 0 to 4096"),
             Optimizer = (OptionValue(args, "--optimizer") ?? "adamw").ToLowerInvariant() switch
@@ -121,7 +124,7 @@ internal static partial class Program
 
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--compare-bf16 N [--compare-steps 60]] (BF16 against f32 on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--keep-at-anchors N,N,...] [--card-limit-gb 27 [--min-host-gb 24] (refuse to start beside another AMQL process or past the limit; pause past it or under 8 GiB free on the host)] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
     //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
     //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)
@@ -150,6 +153,16 @@ internal static partial class Program
         var (prompt, stop, _, _) = DrafterPrompter(dir);
 
         // The trainer first, so the engine is sized to what the cap leaves beside it.
+        // --card-limit-gb: refuse a run that would not fit beside what the card and the host hold already, then watch
+        // both for the run's life (DrafterMemoryGuard). Off unless given.
+        DrafterMemoryGuard? guard = null;
+        if (OptionValue(args, "--card-limit-gb") is not null)
+        {
+            double limit = DoubleOption(args, "--card-limit-gb", 27), minHost = DoubleOption(args, "--min-host-gb", 24);
+            DrafterMemoryGuard.CheckBeforeLoad(limit, minHost, Log);
+            guard = new DrafterMemoryGuard(limit, hostFloorGb: 8, Log);   // nothing may page: stop well before the host runs out
+        }
+        using var _guard = guard;
         var gpu = CudaBackend.TryCreate(out string? why) ?? throw new CliException($"drafter train runs on the GPU ({why})");
         using var _g = gpu;
         gpu.CapBytes = ComputeBudget.GpuMemoryBytes is > 0 and var cap ? cap : null;
@@ -172,6 +185,10 @@ internal static partial class Program
             Log($"resumed:    step {trainer.Steps}");
         }
         trainer.PrepareOptimizer();
+        if (trainer.FusedAttention)
+        {
+            Log("attention:  fused block attention (read in place, a log-sum-exp a row and head; the memory plan sized for it)");
+        }
         if (o.SelectorWeight > 0 && trainer.SelectorTopKPath() is { } topK)
         {
             Log($"selector:   top-k on {topK}");
@@ -221,7 +238,9 @@ internal static partial class Program
 
         // The held-out set: greedy replies to prompts that never enter the stream.
         var heldPrompts = Lines(heldPath).Select(l => l.Replace("\\n", "\n")).Take(o.Held).ToList();
-        var heldOut = DrafterJob.HeldOut(source, heldPrompts, prompt, stop, o.MaxTokens);
+        // Kept by the run's folder, so a resume taps the same replies again in place of decoding them.
+        var heldOut = DrafterJob.HeldOut(source, heldPrompts, prompt, stop, o.MaxTokens, cache: Path.Combine(outDir, "held-out-replies.json"),
+            modelKey: DrafterJob.ModelKey(dir), log: Log);
         source.AnchorShare = o.AnchorShare;
         Log($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
         if (HasOption(args, "--score"))
@@ -284,7 +303,16 @@ internal static partial class Program
         var files = DrafterJob.Files(o.Data, Log);
         var counts = new DrafterDataCounts();
         var cursor = new BlockProducerCursor();
-        var resumeFrom = HasOption(args, "--resume") ? BlockRunProgress.Read(Path.Combine(outDir, "state")) : null;
+        BlockRunProgress? resumeFrom;
+        try
+        {
+            resumeFrom = DrafterJob.ResumeFrom(HasOption(args, "--resume") ? BlockRunProgress.Read(Path.Combine(outDir, "state")) : null,
+                HasOption(args, "--extend"), o.Tokens, Log);
+        }
+        catch (ArgumentException e)
+        {
+            throw new CliException(e.Message);
+        }
         DrafterJob.CountsFrom(counts, resumeFrom);
         var produce = DrafterJob.Producer(dir, source, files, o, new HashSet<string>(heldPrompts, StringComparer.Ordinal), rng, counts, gpu.Trim, cursor: cursor);
         if (OptionValue(args, "--compare-bf16") is not null)
@@ -295,12 +323,21 @@ internal static partial class Program
         Log($"training:   {o.Tokens:N0} tokens, {100 * o.GreedyShare:F0}% greedy replies, the rest the data's replies; {files.Count} files, " +
             $"{counts.Rows:N0} rows{(o.Skips.Count > 0 ? $", sources holding {string.Join(", ", o.Skips)} left out" : "")}");
         var run = new BlockDrafterRun(trainer, stream, produce, heldOut, DrafterJob.RunOptions(o, anchors), outDir, Log) { Cursor = cursor };
-        if (resumeFrom is { Finished: false } progress)
+        if (resumeFrom is { } progress)
         {
             run.Restore(progress);
             Log($"resumed:    {progress.Tokens:N0} tokens made and {progress.Anchors:N0} anchors trained before");
         }
         using var stopping = DrafterStopSignal(args);
+        if (guard is not null)
+        {
+            // From here a breach pauses the run: the state is written at the next step boundary and --resume carries on.
+            guard.Breach = () =>
+            {
+                Log("guard:      pausing the run at the next step boundary");
+                try { stopping.Cancel(); } catch (ObjectDisposedException) { }
+            };
+        }
         var end = run.Run(rng, stopping.Token);
         if (end == BlockRunEnd.Paused)
         {

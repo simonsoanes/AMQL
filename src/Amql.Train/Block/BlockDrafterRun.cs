@@ -40,6 +40,10 @@ public sealed class BlockRunOptions
     /// <summary>Score the held-out set every this many tokens made.</summary>
     public long EvalEvery { get; init; } = 250_000;
 
+    /// <summary>Anchor counts at which the run scores the held-out set and writes its state to a folder of its own,
+    /// <c>state-{anchors}</c> (the first step boundary at or past each), which no later save writes over. Empty: none.</summary>
+    public IReadOnlyList<long> KeepAtAnchors { get; init; } = [];
+
     /// <summary>Write the drafter's state every this many steps (0: only at the end).</summary>
     public int SaveEvery { get; init; } = 1000;
 
@@ -93,6 +97,10 @@ public sealed record BlockEval(long Tokens, long Anchors, int Step, double Loss,
     /// 0 without a selector, and 0 while its weight is 0 (the warm-up), when it is not computed. Saves from before it was kept apart have Loss with the selector's term in it at the
     /// weight it then stood at.</summary>
     public double SelectorLoss { get; init; }
+
+    /// <summary>The share of held-out rows whose target was among the head's top k, the rows the selector learns from
+    /// (0 without a selector).</summary>
+    public double SelectorInTop { get; init; }
 }
 
 /// <summary>Where a run stood at its last save, beside the trainer's state (<c>progress.json</c>): enough to carry on
@@ -147,6 +155,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
     IReadOnlyList<BlockExample> heldOut, BlockRunOptions o, string folder, Action<string>? log = null)
 {
     private long _nextEval = o.EvalEvery;
+    private long _keptThrough;
     private double _before;   // seconds of earlier sittings (a resumed run)
     private bool _resumed;
     private readonly Stopwatch _making = new(), _training = new();
@@ -240,6 +249,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                 : "resume:     the save keeps no place in the data: its walk starts over, and records already trained come back");
         }
         _nextEval = p.NextEval;
+        _keptThrough = p.Anchors;   // points already passed are not kept again
         _before = p.Seconds;
         _resumed = true;
         string evals = Path.Combine(folder, "evals.jsonl");
@@ -273,6 +283,8 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         long kept = 0, blocks = 0;
         int block = trainer.Block;
         var held = new long[block];
+        trainer.SelectorRowsSeen = 0;
+        trainer.SelectorRowsInTop = 0;
         foreach (var ex in heldOut)
         {
             Turn(() =>
@@ -296,12 +308,14 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             TrainerAnchorsPerSecond = _training.Elapsed.TotalSeconds > 0 ? _trainedHere / _training.Elapsed.TotalSeconds : 0,
             MakingTokensPerSecond = _making.Elapsed.TotalSeconds > 0 ? _madeHere / _making.Elapsed.TotalSeconds : 0,
             SelectorLoss = selector / Math.Max(1, heldOut.Count),
+            SelectorInTop = trainer.SelectorRowsSeen > 0 ? (double)trainer.SelectorRowsInTop / trainer.SelectorRowsSeen : 0,
         };
         Evals.Add(e);
         File.AppendAllText(Path.Combine(folder, "evals.jsonl"), JsonSerializer.Serialize(e) + "\n");
         log?.Invoke($"eval: {e.Tokens:N0} tokens made, {e.Anchors:N0} anchors trained, step {e.Step}: loss {e.Loss:F3}{(e.SelectorLoss > 0 ? $" (selector {e.SelectorLoss:F3} apart)" : "")}, " +
                     $"{e.KeptABlock:F2} drafts kept a block [{string.Join(" ", rows.Select(r => $"{100 * r:F0}"))}], " +
-                    $"given the row before [{string.Join(" ", conditional.Select(r => $"{100 * r:F0}"))}]");
+                    $"given the row before [{string.Join(" ", conditional.Select(r => $"{100 * r:F0}"))}]" +
+                    (trainer.SelectorRowsSeen > 0 ? $"; target in the head's top {trainer.TopK} in {e.SelectorInTop:P1} of rows" : ""));
         return e;
     }
 
@@ -317,9 +331,10 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         return (rows, conditional);
     }
 
-    private void Save(bool finished, double seconds)
+    private void Save(bool finished, double seconds, string? to = null)
     {
-        trainer.SaveState(StateFolder);
+        to ??= StateFolder;
+        trainer.SaveState(to);
         long sequences = stream.Sequences, tokens = stream.Tokens;
         var bySource = new Dictionary<string, long>(stream.TokensBySource);
         long? records = null;
@@ -339,7 +354,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             }
         }
         new BlockRunProgress(Step, sequences, tokens, stream.Drawn, stream.Dropped, _nextEval, bySource, seconds, finished) { Records = records }
-            .Write(StateFolder);
+            .Write(to);
     }
 
     /// <summary>Trains until the budget is used up, <paramref name="pause"/> (the state written at a step boundary) or
@@ -456,6 +471,18 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             if (o.SaveEvery > 0 && Step % o.SaveEvery == 0)
             {
                 Save(finished: false, Seconds());
+            }
+            // A kept point: scored and written to a folder of its own (a resume passes over the points already behind it).
+            foreach (long at in o.KeepAtAnchors.Where(a => a > _keptThrough && stream.Drawn >= a).OrderBy(a => a).ToList())
+            {
+                _keptThrough = at;
+                if (Evals.LastOrDefault() is not { } last || last.Step != Step)
+                {
+                    Evaluate(Seconds());
+                }
+                string kept = Path.Combine(folder, $"state-{at}");
+                Save(finished: false, Seconds(), kept);
+                log?.Invoke($"kept:       step {Step}, {stream.Drawn:N0} anchors trained: state in {kept}");
             }
         }
         Evaluate(Seconds());

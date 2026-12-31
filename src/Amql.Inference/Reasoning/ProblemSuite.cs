@@ -7,7 +7,7 @@ namespace Amql.Inference.Reasoning;
 /// and whether it opens inside a reasoning block.
 /// </summary>
 public sealed record Problem(string Family, string Prompt, long Answer, bool Raw = false, string? Expect = null,
-    int? MaxTokens = null, bool? Think = null, string? Id = null, string? Text = null);
+    int? MaxTokens = null, bool? Think = null, string? Id = null, string? Text = null, string? Execute = null);
 
 /// <summary>
 /// Novel problems for measuring how a model solves problems it was not trained on. Each is

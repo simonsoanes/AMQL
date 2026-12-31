@@ -292,6 +292,98 @@ public class BlockDrafterRunTests
     }
 
     [Fact]
+    public void Kept_Points_Are_Scored_And_Written_To_Folders_Of_Their_Own_That_Later_Saves_Leave_Alone()
+    {
+        var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 7);
+        int width = s.Ex.Taps.Length / s.Ex.Tokens.Length;
+        var o = new BlockRunOptions { Tokens = 400, Anchors = 4, SequencesAStep = 2, Warmup = 3, EvalEvery = 100_000, SaveEvery = 1, LearningRate = 1e-2, Clip = 0, KeepAtAnchors = [20, 60] };
+        using var b = new CpuBackend();
+        string dir = Temp();
+        try
+        {
+            using var trainer = BlockDrafterTrainerTests.Trainer_(b, s);
+            var cursor = new BlockProducerCursor();
+            var stream = new BlockStream(1L << 30, width);
+            var run = new BlockDrafterRun(trainer, stream, RecordProducer(s, cursor, []), [s.Ex], o, dir) { Cursor = cursor };
+            Assert.Equal(BlockRunEnd.Finished, run.Run(new Random(5)));
+            Assert.True(stream.Drawn > 60);
+            var first = BlockRunProgress.Read(Path.Combine(dir, "state-20"))!;
+            var second = BlockRunProgress.Read(Path.Combine(dir, "state-60"))!;
+            var last = BlockRunProgress.Read(Path.Combine(dir, "state"))!;
+            Assert.InRange(first.Anchors, 20, 59);
+            Assert.InRange(second.Anchors, 60, stream.Drawn);
+            Assert.True(first.Step < second.Step && second.Step < last.Step, $"steps {first.Step}, {second.Step}, {last.Step}");
+            Assert.True(File.Exists(Path.Combine(dir, "state-20", "drafter-state.bin")));
+            // Each kept point was scored at its step.
+            Assert.Contains(run.Evals, e => e.Step == first.Step);
+            Assert.Contains(run.Evals, e => e.Step == second.Step);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void A_Finished_Run_Is_Extended_Only_When_Asked_And_Then_Carries_On_Its_Counts_And_Data()
+    {
+        var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 7);
+        int width = s.Ex.Taps.Length / s.Ex.Tokens.Length;
+        BlockRunOptions Options(long tokens) => new() { Tokens = tokens, Anchors = 4, SequencesAStep = 2, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2, Clip = 0, ConstantRate = true };
+        var o = Options(250);
+        using var b = new CpuBackend();
+        string dir = Temp();
+        try
+        {
+            var made = new List<long>();
+            BlockRunProgress saved;
+            using (var trainer = BlockDrafterTrainerTests.Trainer_(b, s))
+            {
+                var cursor = new BlockProducerCursor();
+                var run = new BlockDrafterRun(trainer, new BlockStream(1L << 30, width), RecordProducer(s, cursor, made), [s.Ex], o, dir) { Cursor = cursor };
+                Assert.Equal(BlockRunEnd.Finished, run.Run(new Random(5)));
+                saved = BlockRunProgress.Read(Path.Combine(dir, "state"))!;
+            }
+            Assert.True(saved.Finished);
+            var first = made.ToList();
+
+            // Not asked: nothing carries on, and the log says so. Asked, but no larger budget: refused.
+            var lines = new List<string>();
+            Assert.Null(Amql.Cli.DrafterJob.ResumeFrom(saved, extend: false, 500, lines.Add));
+            Assert.Contains(lines, l => l.Contains("start over"));
+            Assert.Throws<ArgumentException>(() => Amql.Cli.DrafterJob.ResumeFrom(saved, extend: true, saved.Tokens));
+            Assert.Throws<ArgumentException>(() => Amql.Cli.DrafterJob.ResumeFrom(null, extend: true, 500));
+            var paused = saved with { Finished = false };
+            Assert.Same(paused, Amql.Cli.DrafterJob.ResumeFrom(paused, extend: false, 100));
+
+            // Asked, to a larger budget: the step, counts and data go on, and no record is made twice.
+            var progress = Amql.Cli.DrafterJob.ResumeFrom(saved, extend: true, 500)!;
+            var counts = new Amql.Cli.DrafterDataCounts();
+            Amql.Cli.DrafterJob.CountsFrom(counts, progress);
+            using (var trainer = BlockDrafterTrainerTests.Trainer_(b, s))
+            {
+                trainer.LoadState(Path.Combine(dir, "state"));
+                var stream = new BlockStream(1L << 30, width);
+                var cursor = new BlockProducerCursor();
+                var run = new BlockDrafterRun(trainer, stream, RecordProducer(s, cursor, made), [s.Ex], Options(500), dir) { Cursor = cursor };
+                run.Restore(progress);
+                Assert.Equal(saved.Step, run.Step);
+                Assert.Equal(BlockRunEnd.Finished, run.Run(new Random(6)));
+                Assert.True(run.Step > saved.Step);
+                Assert.True(stream.Tokens >= 500);
+                Assert.True(stream.Drawn > saved.Anchors);
+            }
+            var later = made.Skip(first.Count).ToList();
+            Assert.NotEmpty(later);
+            Assert.True(later.Min() > first.Max(), $"records made again: first sitting up to {first.Max()}, then from {later.Min()}");
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
     public void A_Paused_Run_With_A_Cursor_Resumes_To_The_Same_Sequences_And_Steps_As_One_That_Ran_On()
     {
         var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 7);

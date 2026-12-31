@@ -1,14 +1,20 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
 namespace Amql.Oracle;
 
 /// <summary>
 /// Makes cases: drafts a program from a seeded generator, runs it through the oracle that
 /// owns its family (the Python interpreter, or Roslyn and this runtime for C#), and keeps the
 /// answer the oracle gave. A draft whose own expectation disagrees with the oracle is a bug in
-/// the generator and is refused rather than shipped. Cases are reproducible from their seed.
+/// the generator and is refused rather than shipped. Writing cases are checked the other way
+/// round: the reference program must pass every test, whose expected values a second, differently
+/// written implementation produced. Cases are reproducible from their seed.
 /// </summary>
 public static class OracleSet
 {
-    public static readonly string[] Families = [.. PythonOracle.Families, .. DotNetOracle.Families];
+    public static readonly string[] Families = [.. PythonOracle.Families, .. PythonWriteOracle.Families, .. DotNetOracle.Families, .. CSharpWriteOracle.Families];
 
     private sealed record Drafted(int Index, string Family, string Prompt, string Program, string Solution, string? Expect);
 
@@ -19,6 +25,38 @@ public static class OracleSet
         {
             bool python = family.StartsWith("py.", StringComparison.Ordinal);
             var r = new Random(seed * 7919 + Array.IndexOf(Families, family) * 104729 + 17);
+            if (family == "py.write")
+            {
+                for (int i = 0; i < perFamily; i++)
+                {
+                    var d = PythonWriteOracle.Draft(r);
+                    string function = Regex.Match(d.Prompt, @"Implement `(\w+)\(").Groups[1].Value;
+                    // The reference must pass its own tests: the expected values came from a
+                    // different implementation, so this is two constructions agreeing.
+                    var report = PythonTestRunner.Run(d.Reference, function, d.Tests);
+                    if (!report.All)
+                    {
+                        throw new InvalidOperationException($"py.write #{i} ({function}): the reference solution does not pass its tests: {report.Summary}\n{d.Reference}");
+                    }
+                    cases.Add(new OracleCase($"{family}-{i}", family, d.Prompt, $"tests: {report.Passed}/{report.Total}", d.Solution + (d.CheckNote is null ? "" : $" ({d.CheckNote})"),
+                        d.Reference, d.Tests, function));
+                }
+                continue;
+            }
+            if (family == "cs.write")
+            {
+                for (int i = 0; i < perFamily; i++)
+                {
+                    var d = CSharpWriteOracle.Draft(r);
+                    var report = CSharpCandidateRunner.Run(d.Reference, d.Method, d.Tests);
+                    if (!report.All)
+                    {
+                        throw new InvalidOperationException($"cs.write #{i} ({d.Method}): the reference solution does not pass its tests: {report.Summary}\n{d.Reference}");
+                    }
+                    cases.Add(new OracleCase($"{family}-{i}", family, d.Prompt, $"tests: {report.Passed}/{report.Total}", d.Solution, d.Reference, d.Tests, d.Method));
+                }
+                continue;
+            }
             var drafts = new List<Drafted>();
             for (int i = 0; i < perFamily; i++)
             {
@@ -58,13 +96,50 @@ public static class OracleSet
     /// <summary>Re-checks saved cases against their oracle: the answer each program gives now.</summary>
     public static IReadOnlyList<(OracleCase Case, string Answer)> Verify(IEnumerable<OracleCase> cases)
     {
-        var python = cases.Where(c => c.Family.StartsWith("py.", StringComparison.Ordinal)).ToList();
+        var python = cases.Where(c => c.Family.StartsWith("py.", StringComparison.Ordinal) && !c.IsWriting).ToList();
         var run = PythonRunner.Run(python.Select((c, i) => (i, Code(c)))).ToDictionary(x => x.Id, x => x.Answer);
         var results = new List<(OracleCase, string)>();
         int k = 0;
         foreach (var c in cases)
         {
-            results.Add((c, c.Family.StartsWith("py.", StringComparison.Ordinal) ? run[k++] : c.Answer));
+            results.Add((c, c.Family.StartsWith("py.", StringComparison.Ordinal) && !c.IsWriting ? run[k++] : c.Answer));
+        }
+        return results;
+    }
+
+    /// <summary>A writing case's result: how many of its tests the candidate passed, which it
+    /// failed, and the failure's name — an exception, a compiler diagnostic, a timeout.</summary>
+    public sealed record Scored(OracleCase Case, int Passed, int Total, IReadOnlyList<int> Wrong, string? Error)
+    {
+        public bool All => Passed == Total && Total > 0;
+        public string Summary => Error is not null ? $"error: {Error}" : All ? "all passed" : $"{Passed}/{Total} passed";
+    }
+
+    /// <summary>Scores a bench report's writing cases by running the model's programs against
+    /// their tests, in the language's own runner.</summary>
+    public static IReadOnlyList<Scored> Score(IEnumerable<OracleCase> cases, JsonObject report)
+    {
+        var byId = cases.ToDictionary(c => c.Id);
+        var results = new List<Scored>();
+        foreach (var c in report["cases"]!.AsArray())
+        {
+            var o = c!.AsObject();
+            string? id = o["case"]?.GetValue<string>() ?? o["id"]?.GetValue<string>();
+            if (id is null || !byId.TryGetValue(id, out var oracleCase) || !oracleCase.IsWriting)
+            {
+                continue;
+            }
+            string reply = o["reply"]!.GetValue<string>();
+            if (oracleCase.Family.StartsWith("cs.", StringComparison.Ordinal))
+            {
+                var r = CSharpCandidateRunner.Run(CSharpCandidateRunner.CodeFromReply(reply), oracleCase.Function!, oracleCase.Tests!);
+                results.Add(new Scored(oracleCase, r.Passed, r.Total, r.Wrong, r.Error));
+            }
+            else
+            {
+                var r = PythonTestRunner.Run(PythonTestRunner.CodeFromReply(reply), oracleCase.Function!, oracleCase.Tests!);
+                results.Add(new Scored(oracleCase, r.Passed, r.Total, r.Wrong, r.Error));
+            }
         }
         return results;
     }

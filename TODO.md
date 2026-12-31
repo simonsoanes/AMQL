@@ -183,6 +183,25 @@ docs before clearing `obj/`).
 
 ## Measurement and agents
 
+- [ ] **Writing oracle: harder Python templates and edit sequences.** docs/oracles.md. The
+  first twelve `py.write` templates (small single functions) were all written correctly by the
+  local Qwen4 (60 of 60, 2026-12-31), so they do not reach the failure the family is for: losing
+  a variable in longer code. Done means: templates with several interacting accumulators and
+  branches that rebind, over 30-60 lines; and edit sequences — a file, a run of change requests in
+  separate turns, tests on the final file, scored by running it — plus a measured miss rate on the
+  model. Then the same for `cs.write`. The generator's two-construction check stays the rule.
+- [ ] **Oracle bake: a watched, idle-time loop.** `amql-cli oracle bake` trains on oracle rows
+  over a served model and gates on held-out cases through the same server (docs/oracles.md). To
+  do: a `--watch` loop that takes the next seed when the server is idle and the corpus has grown,
+  several bakes compared on the gate with the best kept (as self-train does), the `ungrounded`
+  escalation signal as a second gate, and a server-side schedule that follows the GPU ledger
+  (D:\GPU_Lock_Demand_And_Allocation.txt) rather than a shell.
+- [ ] **Escalation: the `ungrounded` signal and a server default.** docs/server.md#effort-escalation.
+  The grounding guard's detections of restated records absent from the conversation are the
+  signal that catches the confidently wrong class (`docs/grounding-guard.md`); they live on the
+  per-request adapter sibling in the batch scheduler and do not reach the result. Done means
+  `on: ["ungrounded"]` fires, plus `--escalate low:high` as a server-side default and the
+  Responses API streaming path measured end to end.
 - [ ] **Find where identical greedy swe-bench runs diverge.** Two runs of the same
   five hard tasks passed 32 and 21 hidden tests. Until this is found no agent
   change can be judged on them without many repeats.

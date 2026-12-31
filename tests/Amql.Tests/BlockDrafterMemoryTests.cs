@@ -55,7 +55,24 @@ public class BlockDrafterMemoryTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void The_Plan_Covers_A_Steps_Measured_Peak()
+    public void The_Fused_Plan_Drops_Only_The_Attentions_Gathered_Windows_And_Tables()
+    {
+        var p = Policy();
+        var gathered = BlockDrafterMemory.Of(p, Hidden, Taps, Vocab, Layers, 400 + p.Block);
+        var fused = BlockDrafterMemory.Of(p, Hidden, Taps, Vocab, Layers, 400 + p.Block, fusedAttention: true);
+        long kv = p.KvHeads * p.HeadDim, span = Math.Min(p.Window, 400 + p.Block) + p.Block;
+        Assert.Equal(gathered.FixedBytes, fused.FixedBytes);
+        // An anchor: each layer's gathered window (keys, values, probabilities) and its block rows of the tables go;
+        // a log-sum-exp a row and head comes; everything counted twice for its gradient.
+        long perAnchor = Layers * (p.Block * (p.Heads - 2 * kv) - (2 * span * kv + (long)p.Heads * p.Block * span));
+        Assert.Equal(gathered.PerAnchorBytes + 4 * 2 * perAnchor, fused.PerAnchorBytes);
+        Assert.Equal(gathered.PerPositionBytes - 4 * 2 * Layers * 2 * kv, fused.PerPositionBytes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_Plan_Covers_A_Steps_Measured_Peak(bool fused)
     {
         using var gpu = CudaBackend.TryCreate(out _);
         if (gpu is null)
@@ -70,14 +87,14 @@ public class BlockDrafterMemoryTests(ITestOutputHelper output)
         const int n = 400;
         var tokens = Enumerable.Range(0, n).Select(_ => r.Next(Vocab - 1)).ToArray();
         var taps = Enumerable.Range(0, n * Taps * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
-        var plan = BlockDrafterMemory.Of(p, Hidden, Taps, Vocab, Layers, n + p.Block);
+        var plan = BlockDrafterMemory.Of(p, Hidden, Taps, Vocab, Layers, n + p.Block, fusedAttention: fused);
 
         long Measure(int anchors)
         {
             long before = gpu.AllocatedBytes;
             gpu.ResetPeak();
             using (var t = new BlockDrafterTrainer(gpu, p, Hidden, Taps, w, head, Vocab, null, null,
-                       ids => ids.SelectMany(id => embed.AsSpan(id * Hidden, Hidden).ToArray()).ToArray(), Layers, n + p.Block))
+                       ids => ids.SelectMany(id => embed.AsSpan(id * Hidden, Hidden).ToArray()).ToArray(), Layers, n + p.Block) { FusedAttention = fused })
             {
                 // Anchors past the window, so every one attends over a whole window.
                 var picks = Enumerable.Range(0, anchors).Select(i => p.Window + 1 + i * ((n - p.Window - p.Block - 2) / anchors)).ToArray();

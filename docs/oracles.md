@@ -60,6 +60,75 @@ case, output captured); set `--python` if the interpreter is elsewhere. C# compi
 (`Microsoft.CodeAnalysis.CSharp`, from the NuGet cache) against the runtime's reference
 assemblies, and runs in the oracle's own process with `Console.Out` captured.
 
+## The writing oracle
+
+Reading is not writing. The model read every binding trap correctly, yet the failure it is known
+for is losing its own variables in code it writes over a long context. `py.write` measures that:
+a specification, a reference program the template wrote, and a hidden test set whose expected
+values a second, differently written implementation produced — generation runs the reference
+against the tests and refuses the case unless every test passes, so the tests are right by two
+constructions, not one.
+
+Twelve templates, each about holding state across steps: the longest run of equal values with a
+value that breaks runs (`longest_run`), the smallest missing positive integer, a conditional
+discount with rounding, run-length encoding, cumulative sums, the sum of the k largest, rotation
+with wrap-around, elementwise flags, the index of the farthest pair, word lengths in first-seen
+order, counting returns to zero, and summing until a stop value (returning a tuple).
+
+The model's reply is a program. The bench collects it unscored (`score: execute`, outcome
+`unscored`); `oracle score` then extracts the fenced Python from each reply, runs it in its own
+interpreter process with a time limit, calls the function with each test's arguments, and reports
+what happened — every test passed, which tests failed, or the exception: `NameError` in the
+model's own code is the finding the family exists for.
+
+```
+amql-cli oracle generate --families py.write --per 60 --seed 7 --out write.jsonl --rows rows.jsonl
+amql-cli --gpu --gpu-memory 24 entail bench <container> --weights stored --cases write.jsonl --no-think --batch 4 --report write-off.json
+amql-cli oracle score --cases write.jsonl --report write-off.json
+```
+
+On a shared card, `--gpu-memory` bounds what the process holds; for this 35B the floor on the
+device is about 24 GiB (a 22 GiB cap spills expert stacks to host memory and still leaves no
+room for a batch's KV).
+
+A training row for a writing case is the reference program in the block the prompt asks for.
+
+**Measured (Qwen4-35B-A3B, thinking off, greedy, 60 cases, seed 7): 60 of 60 programs passed
+every test** — every one of the twelve functions written correctly, first time. The oracle runs
+and scores as designed; the templates are too small to reach the failure. Losing a variable
+happens in longer programs with more names live at once, and across a series of edits to the
+same file — so the next writing templates are longer programs (several interacting
+accumulators, nested structures, branches that rebind) and **edit sequences**: a file, a run of
+change requests in separate turns, and tests on the final file, which is the agent's situation.
+
+## Baking: training on the corpus over a served model
+
+`oracle bake` is the pipeline's first form, and it is built to a single shared GPU: nothing it
+does loads a second copy of the model.
+
+```
+amql-cli oracle bake --server http://127.0.0.1:8000 --model <id> --out obj/intel/oracle/bake-1 \
+    --families py.write,cs.write,py.vars,cs.compile --per 60 --seed 1 --wait-idle
+```
+
+1. **The corpus, from one seed; the gate, from another.** Rows (the reference program for a
+   writing case, the steps and the answer for a reading one) are generated under `--seed`; the
+   held-out gate cases under `--gate-seed`, so nothing the LoRA trains on is scored.
+2. **Training on the served engine.** The rows are sent as a hot adapter-run (`kind: lora`,
+   `--layers 39 --rank 8` by default — the site the earlier experiments found keeps a gain
+   without collateral — 120 steps) and the server trains between its requests.
+3. **The gate through the server.** The trained LoRA is uploaded as an adapter and each held-out
+   case is asked twice, plain and with `"amql": {"lora": "<name>"}` per request; replies are
+   scored as the oracle scores them (an answer line for reading, the program run for writing).
+4. **A verdict, kept or not.** The patch is kept only if the held-out score does not fall overall
+   and no family falls by more than a tenth of its cases; otherwise it stays under the run's
+   folder with `verdict.json`, and the adapter is removed from the server (kept and named per
+   request with `--serve`).
+
+With `--wait-idle` the bake waits for a moment with no request in flight. What is not built:
+a loop that takes the next seed when idle and the corpus has grown, several bakes compared on
+the gate with the best kept, and a schedule that follows the GPU ledger — all on `TODO.md`.
+
 ## Measurement
 
 Qwen4-35B-A3B, thinking off, greedy, 320 cases (40 a family, seed 7); report

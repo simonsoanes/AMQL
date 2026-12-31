@@ -13,7 +13,9 @@ internal static partial class Program
     /// the cosine and the relative norm difference of the two gradients summed over the sequences; (2) only when every
     /// cosine is above 0.99, <c>--compare-steps</c> optimiser steps each from the same start on the same sequences,
     /// <c>--sequences-a-step</c> a step in turn, at the run's learning rate after its warm-up, comparing the losses and
-    /// the anchors a second. Nothing is written past the log.
+    /// the anchors a second. Nothing is written past the log. <c>--compare-mode fused</c> compares the fused block
+    /// attention (<see cref="BlockDrafterTrainer.FusedAttention"/>) against the gathered windows the same way, both in
+    /// f32, in place of BF16 against f32.
     /// </summary>
     private static int DrafterCompareBf16(string[] args, CudaBackend gpu, DrafterTrainerParts parts, Func<Random, BlockSequence?> produce,
         int tapWidth, int chunk, DrafterJobOptions o, Random rng, string outDir, Action<string> log)
@@ -22,6 +24,27 @@ internal static partial class Program
         var policy = parts.Policy;
         int count = IntOption(args, "--compare-bf16", 16), steps = IntOption(args, "--compare-steps", 60);
         int perStep = Math.Max(1, o.SequencesAStep > 0 ? o.SequencesAStep : 8);
+        bool fusedMode = (OptionValue(args, "--compare-mode") ?? "bf16") switch
+        {
+            "bf16" => false,
+            "fused" => true,
+            var m => throw new CliException($"--compare-mode: bf16 or fused, not {m}"),
+        };
+        // The two sides: "f32" is the baseline, "bf16" the other (BF16 products, or the fused attention in f32).
+        void Side(bool other)
+        {
+            if (fusedMode)
+            {
+                gpu.Bf16 = false;
+                trainer.FusedAttention = other;
+            }
+            else
+            {
+                gpu.Bf16 = other;
+            }
+        }
+        string la = fusedMode ? "gathered" : "f32", lb = fusedMode ? "fused" : "bf16";
+        log($"compare:    {la} against {lb}");
         var made = Stopwatch.StartNew();
         var examples = new List<BlockExample>();
         while (examples.Count < count && produce(rng) is { } s)
@@ -56,7 +79,7 @@ internal static partial class Program
         // (1) One forward and backward a sequence, no step, each way.
         Dictionary<string, float[]> Gradients(bool bf16, out double loss, out double seconds)
         {
-            gpu.Bf16 = bf16;
+            Side(bf16);
             trainer.ZeroGrads();
             var watch = Stopwatch.StartNew();
             loss = 0;
@@ -89,9 +112,9 @@ internal static partial class Program
         double selF = SelectorLoss();
         var bf = Gradients(true, out double lossB, out double secB);
         double selB = SelectorLoss();
-        gpu.Bf16 = false;
-        log($"compare:    loss f32 {lossF:F5}, bf16 {lossB:F5} (apart {Math.Abs(lossB - lossF) / Math.Max(1e-12, Math.Abs(lossF)):P3}); " +
-            $"forward and backward {anchorsAll / secF:F0} anchors/s f32 ({flopsAll / secF / 1e12:F1} TFLOPS est.), {anchorsAll / secB:F0} bf16 ({flopsAll / secB / 1e12:F1})");
+        Side(false);
+        log($"compare:    loss {la} {lossF:F5}, {lb} {lossB:F5} (apart {Math.Abs(lossB - lossF) / Math.Max(1e-12, Math.Abs(lossF)):P3}); " +
+            $"forward and backward {anchorsAll / secF:F0} anchors/s {la} ({flopsAll / secF / 1e12:F1} TFLOPS est.), {anchorsAll / secB:F0} {lb} ({flopsAll / secB / 1e12:F1})");
         double worst = 1;
         foreach (var (name, gf) in f32)
         {
@@ -106,14 +129,14 @@ internal static partial class Program
             }
             if (nf <= 0)
             {
-                log($"gradient:   {name}: zero under f32{(nb > 0 ? $", |bf16| {Math.Sqrt(nb):E2}" : "")}");
+                log($"gradient:   {name}: zero under {la}{(nb > 0 ? $", |{lb}| {Math.Sqrt(nb):E2}" : "")}");
                 continue;
             }
             double cos = nb > 0 ? dot / Math.Sqrt(nf * nb) : 0;
             worst = Math.Min(worst, cos);
-            log($"gradient:   {name}: cosine {cos:F5}, norm apart {Math.Sqrt(nd / nf):P2}, |f32| {Math.Sqrt(nf):E3}");
+            log($"gradient:   {name}: cosine {cos:F5}, norm apart {Math.Sqrt(nd / nf):P2}, |{la}| {Math.Sqrt(nf):E3}");
         }
-        log($"compare:    lowest cosine {worst:F5}; selector weight {trainer.SelectorWeight}, selector loss f32 {selF:F5}, bf16 {selB:F5}");
+        log($"compare:    lowest cosine {worst:F5}; selector weight {trainer.SelectorWeight}, selector loss {la} {selF:F5}, {lb} {selB:F5}");
         if (steps <= 0)
         {
             return 0;
@@ -129,7 +152,7 @@ internal static partial class Program
         (List<double> Losses, double AnchorsPerSecond, double Tflops) Steps(bool bf16)
         {
             trainer.LoadState(start);
-            gpu.Bf16 = bf16;
+            Side(bf16);
             var losses = new List<double>();
             long trained = 0;
             double flops = 0;
@@ -152,17 +175,17 @@ internal static partial class Program
             }
             gpu.Synchronize();
             double secondsAll = watch.Elapsed.TotalSeconds;
-            gpu.Bf16 = false;
+            Side(false);
             return (losses, trained / secondsAll, flops / secondsAll / 1e12);
         }
         var a = Steps(false);
         var b = Steps(true);
         for (int i = 0; i < steps; i += Math.Max(1, steps / 12))
         {
-            log($"steps:      {i + 1}: loss f32 {a.Losses[i]:F4}, bf16 {b.Losses[i]:F4}");
+            log($"steps:      {i + 1}: loss {la} {a.Losses[i]:F4}, {lb} {b.Losses[i]:F4}");
         }
-        log($"steps:      {steps}: loss f32 {a.Losses[^1]:F4}, bf16 {b.Losses[^1]:F4}; mean of the last 10 f32 {a.Losses.TakeLast(10).Average():F4}, bf16 {b.Losses.TakeLast(10).Average():F4}");
-        log($"steps:      {a.AnchorsPerSecond:F0} anchors/s f32 ({a.Tflops:F1} TFLOPS est.), {b.AnchorsPerSecond:F0} bf16 ({b.Tflops:F1}) ({perStep} sequences a step, {chunk} anchors a chunk, {o.Optimizer})");
+        log($"steps:      {steps}: loss {la} {a.Losses[^1]:F4}, {lb} {b.Losses[^1]:F4}; mean of the last 10 {la} {a.Losses.TakeLast(10).Average():F4}, {lb} {b.Losses.TakeLast(10).Average():F4}");
+        log($"steps:      {a.AnchorsPerSecond:F0} anchors/s {la} ({a.Tflops:F1} TFLOPS est.), {b.AnchorsPerSecond:F0} {lb} ({b.Tflops:F1}) ({perStep} sequences a step, {chunk} anchors a chunk, {o.Optimizer})");
         trainer.LoadState(start);
         return 0;
     }
