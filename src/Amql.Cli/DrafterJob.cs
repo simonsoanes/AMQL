@@ -47,6 +47,9 @@ public sealed class DrafterJobOptions
     public double SelectorRamp { get; init; } = 0.0005;
     public long EvalEvery { get; init; } = 250_000;
     public int SaveEvery { get; init; } = 1000;
+
+    /// <summary>Anchor counts kept as checkpoints of their own (<see cref="BlockRunOptions.KeepAtAnchors"/>).</summary>
+    public IReadOnlyList<long> KeepAtAnchors { get; init; } = [];
     public double BufferGb { get; init; } = 4;
     public double TrainMemoryGb { get; init; } = 8;
     public double HeadroomGb { get; init; } = 1.5;
@@ -59,6 +62,9 @@ public sealed class DrafterJobOptions
     /// <summary>Train every row of a text's anchor, not only those up to its first row the model would not have written
     /// (<see cref="BlockDrafterTrainer.MaskAfterMismatch"/> off). Off by default.</summary>
     public bool AllRows { get; init; }
+
+    /// <summary>The fused block attention (<see cref="BlockDrafterTrainer.FusedAttention"/>), with the memory plan sized for it.</summary>
+    public bool FusedAttention { get; init; }
 
     /// <summary>Pieces a step (<see cref="BlockRunOptions.Accumulate"/>): each piece holds <see cref="Anchors"/> or
     /// what fits, and the optimiser steps once over them all.</summary>
@@ -205,10 +211,10 @@ public static class DrafterJob
         {
             KvFormat = kvFormat, Weighting = o.Weighting, WeightAlpha = o.DpaceAlpha,
             TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient, MaskAfterMismatch = !o.AllRows, Decay = o.Decay,
-            Optimizer = o.Optimizer, RowanTrust = o.RowanTrust,
+            Optimizer = o.Optimizer, RowanTrust = o.RowanTrust, FusedAttention = o.FusedAttention,
         };
         var memory = BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
-            output.LogitSoftcapping is not null, bf16Head: true);
+            output.LogitSoftcapping is not null, bf16Head: true, fusedAttention: o.FusedAttention);
         return new DrafterTrainerParts { Trainer = trainer, Policy = policy, Memory = memory, KvFormat = kvFormat, Hidden = hidden, Vocab = vocab, Layers = layers };
     }
 
@@ -226,6 +232,7 @@ public static class DrafterJob
         ScheduleTokens = o.ScheduleTokens, ConstantRate = o.ConstantRate, SelectorCoefficient = o.SelectorWeight,
         SelectorWarmup = o.SelectorWarmup, SelectorRamp = o.SelectorRamp, EvalEvery = o.EvalEvery, SaveEvery = o.SaveEvery,
         Accumulate = o.Accumulate, SequencesAStep = o.SequencesAStep, Beta1 = (float)o.Beta1, Beta2 = (float)o.Beta2,
+        KeepAtAnchors = o.KeepAtAnchors,
     };
 
     /// <summary>A row weighting by name (decay, dpace, dpace-cumulative, dpace-continuation); throws <see cref="ArgumentException"/>.</summary>
