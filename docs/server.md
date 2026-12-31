@@ -1964,6 +1964,42 @@ reply is its reasoning, so `--vote K` (off by default; `"vote": K` in a request,
 - `amql-cli entail bench` runs in-process, without the server; `scripts/vote/vote_bench.py` sends the cases it
   writes (`--write-cases`) to the server with and without `"vote"` and scores them as it does.
 
+### Effort escalation
+
+A model that answers at a low reasoning effort sometimes answers wrongly where, reasoning at length, it does
+not: Qwen4-35B-A3B answers 26 of the expert suite's weak cases at `off` and 34 of 40 at `high`. A
+non-streaming chat completion may ask for a reply that looks unreliable to be generated again at a higher
+effort, and get the second reply with a note of why:
+
+```json
+{"reasoning_effort": "low", "amql": {"escalate": {"to": "high", "on": ["unfinished", "looped", "unconfident"], "entropy": 1.5}}}
+```
+
+or simply `"amql": {"escalate": "high"}` for all three signals at their defaults. The effort is handed to the
+chat template as `reasoning_effort`, as the request's own effort is, so any model whose template reads it can
+escalate. The signals are model-agnostic:
+
+- **unfinished**: the reply ended on the token limit (or any reason other than a stop or a closed call);
+- **looped**: the loop guard stopped it (see below);
+- **unconfident**: the mean entropy of its tokens was above `entropy` (1.5 nats by default). Top-1 logprobs
+  are read for this whether or not the client asked for them.
+
+A reply with tool calls is never escalated (a call is an act, not an answer); the effort it would retry at
+must differ from the one it ran at; and a streamed reply cannot be escalated, since it is on its way by the
+time the signals exist. The reply that comes back is the second one's, with the second one's usage, and the
+completion carries an extension:
+
+```json
+"amql": {"escalated": {"from": "low", "to": "high", "because": "unfinished (length)"}}
+```
+
+What escalation does **not** catch is a model that is wrong with confidence: measured on the expert suite's
+routes cases, the wrong reply's mean token log-probability is −0.36 (perplexity 1.4), no different from a
+right one's, so `unconfident` stays silent and the wrong reply stands. Two things in this server do catch
+that class: `"vote": K` (above), which sees the plan swing between samples, and the grounding guard
+(`docs/grounding-guard.md`), whose detections of restated records absent from the conversation are the
+signal an escalation would want — carrying them into the reply is the remaining piece.
+
 ### The loop guard
 
 A small model can fall into repeating itself: the same line of a file, again and again, until the token limit,
