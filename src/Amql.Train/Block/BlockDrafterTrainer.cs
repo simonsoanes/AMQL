@@ -1223,8 +1223,9 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <summary>The block attention read in place from the context's and the blocks' rows (<see cref="Ops.BlockAttention"/>),
     /// keeping a log-sum-exp a row and head, in place of gathering each anchor's window and keeping its probabilities.
     /// The same values to float summation order. Off by default: the device kernel is not built yet, so it runs on the
-    /// CPU backend only.</summary>
-    public bool FusedAttention { get; init; }
+    /// CPU backend and on a device library with amql_block_attention.cu. Read at each sequence, so it may change
+    /// between them.</summary>
+    public bool FusedAttention { get; set; }
 
     /// <summary>Tensors a Rowan run steps with AdamW although they are matrices: those with an all-zero row when the
     /// optimiser was prepared (or as the loaded state says). Empty under AdamW or before preparing.</summary>
