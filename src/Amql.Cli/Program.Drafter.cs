@@ -227,7 +227,9 @@ internal static partial class Program
 
         // The held-out set: greedy replies to prompts that never enter the stream.
         var heldPrompts = Lines(heldPath).Select(l => l.Replace("\\n", "\n")).Take(o.Held).ToList();
-        var heldOut = DrafterJob.HeldOut(source, heldPrompts, prompt, stop, o.MaxTokens);
+        // Kept by the run's folder, so a resume taps the same replies again in place of decoding them.
+        var heldOut = DrafterJob.HeldOut(source, heldPrompts, prompt, stop, o.MaxTokens, cache: Path.Combine(outDir, "held-out-replies.json"),
+            modelKey: DrafterJob.ModelKey(dir), log: Log);
         source.AnchorShare = o.AnchorShare;
         Log($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
         if (HasOption(args, "--score"))

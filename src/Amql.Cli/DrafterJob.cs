@@ -254,21 +254,67 @@ public static class DrafterJob
 
     /// <summary>The held-out set: greedy replies to <paramref name="prompts"/>, up to 48 anchors a reply, the same every
     /// time for the same replies.</summary>
+    /// <remarks>With <paramref name="cache"/>, the replies' token ids are kept in that file under a key of the prompts,
+    /// the model (<paramref name="modelKey"/>), the reply length, the temperature, the block and the tap mode; a later
+    /// call with the same key taps them again by one prefill each (<see cref="BlockTapSource.Text"/>) in place of
+    /// decoding them: the same tokens, anchors (the same seeded draws; a greedy decode draws none) and taps, since in
+    /// the Whole and Exact modes a greedy reply is tapped by that same prefill. Serving taps come from the decode
+    /// itself, so in that mode the cache is not used.</remarks>
     public static List<BlockExample> HeldOut(BlockTapSource source, IReadOnlyList<string> prompts, Func<string, int[]> prompt,
-        IReadOnlySet<int> stop, int maxTokens, CancellationToken cancel = default)
+        IReadOnlySet<int> stop, int maxTokens, CancellationToken cancel = default, string? cache = null, string? modelKey = null,
+        Action<string>? log = null)
     {
         var examples = new List<BlockExample>();
         var rng = new Random(12345);
+        bool cached = cache is not null && modelKey is not null && source.Mode != BlockTapMode.Serving;
+        string key = cached ? HeldOutKey(prompts, modelKey!, maxTokens, source) : "";
+        if (cached && File.Exists(cache) && JsonSerializer.Deserialize<HeldOutReplies>(File.ReadAllText(cache!)) is { } kept && kept.Key == key)
+        {
+            foreach (var r in kept.Replies)
+            {
+                cancel.ThrowIfCancellationRequested();
+                var s = source.Text(r.Tokens, r.From, rng, ownTargets: true)
+                    ?? throw new InvalidOperationException($"{cache}: a kept reply of {r.Tokens.Length - r.From} tokens has no room for a block");
+                examples.Add(s.With(s.Take(48, source.TapWidth).Anchors));
+            }
+            log?.Invoke($"held out:   {kept.Replies.Count} greedy replies read from {cache} and tapped again");
+            return examples;
+        }
+        var replies = new List<HeldOutReply>();
         foreach (var p in prompts)
         {
             cancel.ThrowIfCancellationRequested();
-            if (source.Greedy(prompt(p), stop, maxTokens, rng, cancel) is { } s)
+            var ids = prompt(p);
+            if (source.Greedy(ids, stop, maxTokens, rng, cancel) is { } s)
             {
                 examples.Add(s.With(s.Take(48, source.TapWidth).Anchors));
+                replies.Add(new HeldOutReply(ids.Length, s.Tokens));
             }
+        }
+        if (cached && !cancel.IsCancellationRequested)
+        {
+            var tmp = cache + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new HeldOutReplies(key, replies)));
+            File.Move(tmp, cache!, overwrite: true);
         }
         return examples;
     }
+
+    private sealed record HeldOutReply(int From, int[] Tokens);
+
+    private sealed record HeldOutReplies(string Key, List<HeldOutReply> Replies);
+
+    private static string HeldOutKey(IReadOnlyList<string> prompts, string modelKey, int maxTokens, BlockTapSource source)
+    {
+        var text = string.Join("\u0000", prompts) + $"\u0001{modelKey}\u0001{maxTokens}\u0001{source.Temperature:R}\u0001{source.Block}\u0001{source.Mode}";
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+    }
+
+    /// <summary>A model container's identity for a cache key: its full path and each top-level file's name, size and
+    /// last write time (a stat each, nothing read).</summary>
+    public static string ModelKey(string dir) =>
+        Path.GetFullPath(dir) + "|" + string.Join("|", new DirectoryInfo(dir).EnumerateFiles().OrderBy(f => f.Name, StringComparer.Ordinal)
+            .Select(f => $"{f.Name}:{f.Length}:{f.LastWriteTimeUtc.Ticks}"));
 
     /// <summary>The first <paramref name="count"/> user turns the data gives, in its order: a held-out set when none is
     /// named. They are left out of the stream.</summary>
