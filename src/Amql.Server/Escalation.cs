@@ -4,15 +4,14 @@ using System.Text.Json.Nodes;
 namespace Amql.Server;
 
 /// <summary>
-/// Effort escalation for a non-streaming reply that looks unreliable: it is generated again at a
-/// reasoning effort the request names, and the second reply is returned with a note of why.
+/// Effort escalation for a reply that looks unreliable: it is generated again at a reasoning effort the
+/// request names, and the second reply is returned (streamed: follows the first) with a note of why.
 /// <code>"amql": {"escalate": {"to": "high", "on": ["unfinished", "looped", "unconfident"], "entropy": 1.5}}</code>
 /// or <code>"amql": {"escalate": "high"}</code>. The effort goes to the chat template as
 /// <c>reasoning_effort</c>, as the request's own effort does, so any model whose template reads it
 /// can escalate; the signals are model-agnostic: the reply did not finish, the loop guard stopped
 /// it, or its mean token entropy was above the threshold (top-1 logprobs are read internally).
-/// A reply with tool calls is never escalated (a call is an act, not an answer), and a streamed
-/// reply cannot be: it is on its way by the time the signals exist.
+/// A reply with tool calls is never escalated (a call is an act, not an answer).
 /// </summary>
 internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool Unconfident, float Entropy, string Say)
 {
@@ -24,7 +23,7 @@ internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool 
     public static Escalation? Parse(JsonElement body)
     {
         if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("amql", out var amql) || amql.ValueKind != JsonValueKind.Object ||
-            !amql.TryGetProperty("escalate", out var e) || e.ValueKind is JsonValueKind.Null)
+            !amql.TryGetProperty("escalate", out var e) || e.ValueKind is JsonValueKind.Null or JsonValueKind.False)
         {
             return null;
         }
@@ -45,9 +44,24 @@ internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool 
         {
             throw new ApiException(400, "'amql.escalate.to' names the effort to retry at", param: "amql.escalate.to");
         }
-        bool On(string signal) => !e.TryGetProperty("on", out var on) || on.ValueKind != JsonValueKind.Array ||
-                                  on.EnumerateArray().Any(x => x.ValueKind == JsonValueKind.String && x.GetString() == signal);
-        float entropy = e.TryGetProperty("entropy", out var en) && en.ValueKind == JsonValueKind.Number && en.TryGetSingle(out float h) && h > 0 ? h : DefaultEntropy;
+        // A signal misspelled, or a threshold that is none, would quietly never fire.
+        HashSet<string>? named = null;
+        if (e.TryGetProperty("on", out var on) && on.ValueKind != JsonValueKind.Null)
+        {
+            if (on.ValueKind != JsonValueKind.Array || on.GetArrayLength() == 0 ||
+                on.EnumerateArray().Any(x => x.ValueKind != JsonValueKind.String || x.GetString() is not ("unfinished" or "looped" or "unconfident")))
+            {
+                throw new ApiException(400, "'amql.escalate.on' is a list of 'unfinished', 'looped' and 'unconfident'", param: "amql.escalate.on");
+            }
+            named = on.EnumerateArray().Select(x => x.GetString()!).ToHashSet(StringComparer.Ordinal);
+        }
+        bool On(string signal) => named is null || named.Contains(signal);
+        float entropy = DefaultEntropy;
+        if (e.TryGetProperty("entropy", out var en) && en.ValueKind != JsonValueKind.Null &&
+            (en.ValueKind != JsonValueKind.Number || !en.TryGetSingle(out entropy) || !(entropy > 0)))
+        {
+            throw new ApiException(400, "'amql.escalate.entropy' is a number of nats above 0", param: "amql.escalate.entropy");
+        }
         string say = e.TryGetProperty("say", out var sy) && sy.ValueKind == JsonValueKind.String ? sy.GetString()! : e.TryGetProperty("say", out var no) && no.ValueKind is JsonValueKind.False or JsonValueKind.Null ? "" : DefaultSay;
         return new Escalation(to.GetString()!, On("unfinished"), On("looped"), On("unconfident"), entropy, say);
     }
@@ -55,6 +69,10 @@ internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool 
     /// <summary>Why this reply should be generated again, or null when it should stand.</summary>
     public string? Reason(GenerationResult result)
     {
+        if (result.FinishReason is "cancelled" or "error")
+        {
+            return null;   // no one waits for it, or the model failed: neither is the reply's doing
+        }
         if (Unfinished && result.FinishReason is not ("stop" or "tool_calls"))
         {
             return $"unfinished ({result.FinishReason})";
@@ -65,7 +83,7 @@ internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool 
         }
         if (Unconfident && result.MeanEntropy is { } h && h > Entropy)
         {
-            return $"unconfident (mean token entropy {h:F2} nats, above {Entropy.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)})";
+            return $"unconfident (mean token entropy {h.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)} nats, above {Entropy.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)})";
         }
         return null;
     }

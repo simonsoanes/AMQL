@@ -1053,6 +1053,7 @@ public static partial class ServerApp
         }
 
         var tools = ChatTools(body, model);
+        var escalation = EscalationOf(model, body, format);   // ServerApp.Escalation.cs
         var turn = Turn(model, body, settings, messages, tools, ahead ? 1 : maxTokens, ChatEffort(body), format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
             SelfUrl(ctx));
         if (turn.Route is { } routed)
@@ -1091,24 +1092,15 @@ public static partial class ServerApp
 
         if (!stream)
         {
-            // A reply that may be escalated is read with top-1 logprobs, which is where its mean
-            // entropy comes from; the client sees them only if it asked.
-            var escalation = Escalation.Parse(body);
-            var (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, turn, null, ctx.RequestAborted, logprobsTopK ?? (escalation is null ? null : 1)));
+            // The logprobs its entropy comes from are the client's to see only if it asked for them.
+            var (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, turn, null, ctx.RequestAborted, FirstLogprobs(escalation, turn, logprobsTopK)));
             var first = result;
             (string? From, string Because)? escalated = null;
-            if (escalation is { } esc && reply.ToolCalls.Count == 0 && turn.Effort != esc.To && esc.Reason(result) is { } because)
+            if (Escalated(ctx, model, body, settings, messages, tools, maxTokens, escalation, turn, result, reply) is { } again)
             {
-                // Again, at the effort the request named, from the same messages and tools.
-                var higher = Turn(model, body, settings, messages, tools, maxTokens, esc.To, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
-                    SelfUrl(ctx));
-                using var higherUse = higher.Adapters;
-                if (higher.Adapters is { } higherAdapters)
-                {
-                    ctx.Response.Headers["X-Amql-Adapters"] = higherAdapters.Header();
-                }
-                (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, higher, null, ctx.RequestAborted, logprobsTopK));
-                escalated = (turn.Effort, because);
+                using var higherUse = again.Turn.Adapters;
+                (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, again.Turn, null, ctx.RequestAborted, logprobsTopK));
+                escalated = (turn.Effort, again.Because);
             }
             var message = new JsonObject
             {
@@ -1135,7 +1127,7 @@ public static partial class ServerApp
                 {
                     ["index"] = 0,
                     ["message"] = message,
-                    ["logprobs"] = ChatLogprobsJson(result, model.Generator!.Tokenizer,
+                    ["logprobs"] = logprobsTopK is null ? null : ChatLogprobsJson(result, model.Generator!.Tokenizer,
                         body.TryGetProperty("return_tokens_as_token_ids", out var ids) && ids.ValueKind == JsonValueKind.True),
                     ["finish_reason"] = FinishReason(result, reply),
                 }),
@@ -1147,15 +1139,7 @@ public static partial class ServerApp
             }
             if (escalated is { } es)
             {
-                var note = Escalation.Note(es.From, escalation!, es.Because);
-                if (completion["amql"] is JsonObject metrics)
-                {
-                    metrics["escalated"] = note["escalated"];
-                }
-                else
-                {
-                    completion["amql"] = note;   // an extension: the reply was generated again at a higher effort
-                }
+                completion["amql"] = Escalation.Note(es.From, escalation!, es.Because);   // an extension
             }
             UsageHeaders(ctx.Response.Headers, Metered(first, result, escalated), turn.Dynamic);
             await ctx.Response.WriteAsJsonAsync(completion, Json);
@@ -1205,30 +1189,23 @@ public static partial class ServerApp
             // chunk. A client that knows the extension takes what follows the marker as the
             // replacement of what came before it; one that does not sees the first reply and then
             // its correction, as a reader would.
-            var escalation = Escalation.Parse(body);
-            var (result, reply) = Run(model, turn, Event, ctx.RequestAborted, logprobsTopK ?? (escalation is null ? null : 1));
+            var (result, reply) = Run(model, turn, Event, ctx.RequestAborted, FirstLogprobs(escalation, turn, logprobsTopK));
             var first = result;
             (string? From, string Because)? escalated = null;
-            if (escalation is { } esc && reply.ToolCalls.Count == 0 && turn.Effort != esc.To && esc.Reason(result) is { } because)
+            if (Escalated(ctx, model, body, settings, messages, tools, maxTokens, escalation, turn, result, reply) is { } again)
             {
-                escalated = (turn.Effort, because);
+                using var higherUse = again.Turn.Adapters;
+                escalated = (turn.Effort, again.Because);
                 var marker = Chunk(new JsonObject(), null);
-                marker["amql"] = Escalation.Note(turn.Effort, esc, because);
+                marker["amql"] = Escalation.Note(turn.Effort, escalation!, again.Because);
                 write(null, marker);
-                if (esc.Say.Length > 0)
+                if (escalation!.Say.Length > 0)
                 {
                     // The correction's opening line, as content: a reader of the stream sees the
                     // reply turn back and reason again.
-                    write(null, Chunk(new JsonObject { ["content"] = esc.Say }, null));
+                    write(null, Chunk(new JsonObject { ["content"] = escalation.Say }, null));
                 }
-                var higher = Turn(model, body, settings, messages, tools, maxTokens, esc.To, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
-                    SelfUrl(ctx));
-                using var higherUse = higher.Adapters;
-                if (higher.Adapters is { } higherAdapters)
-                {
-                    ctx.Response.Headers["X-Amql-Adapters"] = higherAdapters.Header();
-                }
-                (result, reply) = Run(model, higher, Event, ctx.RequestAborted, logprobsTopK);
+                (result, reply) = Run(model, again.Turn, Event, ctx.RequestAborted, logprobsTopK);
             }
             var last = Chunk(new JsonObject(), FinishReason(result, reply));
             if (escalated is { } es)
@@ -1383,6 +1360,7 @@ public static partial class ServerApp
         int maxTokens = IntField(body, "max_output_tokens") ?? MaxTokens(model, settings);
         bool ahead = ReadsAhead(body, maxTokens, format);   // ServerApp.Prepared.cs
         var tools = ResponseTools(body);
+        var escalation = EscalationOf(model, body, format);   // ServerApp.Escalation.cs
         string? effort = body.TryGetProperty("reasoning", out var reasoningOpt) && reasoningOpt.ValueKind == JsonValueKind.Object
             && reasoningOpt.TryGetProperty("effort", out var eff) && eff.ValueKind == JsonValueKind.String ? eff.GetString() : null;
         var turn = Turn(model, body, settings, conversation, tools, ahead ? 1 : maxTokens, effort, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
@@ -1463,21 +1441,14 @@ public static partial class ServerApp
         {
             // Escalation as for chat completions: an unreliable reply is generated again at the
             // effort the request names, and the response is the second reply's with a note of why.
-            var escalation = Escalation.Parse(body);
-            var (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, turn, null, ctx.RequestAborted, escalation is null ? null : 1));
+            var (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, turn, null, ctx.RequestAborted, FirstLogprobs(escalation, turn, null)));
             var first = result;
             (string? From, string Because)? escalated = null;
-            if (escalation is { } esc && reply.ToolCalls.Count == 0 && turn.Effort != esc.To && esc.Reason(result) is { } because)
+            if (Escalated(ctx, model, body, settings, conversation, tools, maxTokens, escalation, turn, result, reply) is { } again)
             {
-                var higher = Turn(model, body, settings, conversation, tools, maxTokens, esc.To, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
-                    SelfUrl(ctx));
-                using var higherUse = higher.Adapters;
-                if (higher.Adapters is { } higherAdapters)
-                {
-                    ctx.Response.Headers["X-Amql-Adapters"] = higherAdapters.Header();
-                }
-                (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, higher, null, ctx.RequestAborted, null));
-                escalated = (turn.Effort, because);
+                using var higherUse = again.Turn.Adapters;
+                (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, again.Turn, null, ctx.RequestAborted, null));
+                escalated = (turn.Effort, again.Because);
             }
             output.Complete(reply, StatusOf(result, reply));
             Remember(reply);
@@ -1486,14 +1457,7 @@ public static partial class ServerApp
             var response = Response(StatusOf(result, reply), metered);
             if (escalated is { } es)
             {
-                if (response["amql"] is JsonObject metrics)
-                {
-                    metrics["escalated"] = Escalation.Note(es.From, escalation!, es.Because)["escalated"];
-                }
-                else
-                {
-                    response["amql"] = Escalation.Note(es.From, escalation!, es.Because);
-                }
+                response["amql"] = Escalation.Note(es.From, escalation!, es.Because);
             }
             await ctx.Response.WriteAsJsonAsync(response, Json);
             return;
@@ -1517,30 +1481,24 @@ public static partial class ServerApp
             {
                 Event("response.in_progress", new JsonObject { ["response"] = Response("in_progress", null) });
             }
-            var escalation = Escalation.Parse(body);
-            var (result, reply) = Run(model, turn, e => output.Stream(e, Event), ctx.RequestAborted, escalation is null ? null : 1);
+            var (result, reply) = Run(model, turn, e => output.Stream(e, Event), ctx.RequestAborted, FirstLogprobs(escalation, turn, null));
             var first = result;
             (string? From, string Because)? escalated = null;
-            if (escalation is { } esc && reply.ToolCalls.Count == 0 && turn.Effort != esc.To && esc.Reason(result) is { } because)
+            if (Escalated(ctx, model, body, settings, conversation, tools, maxTokens, escalation, turn, result, reply) is { } again)
             {
-                // The first reply's items close as they would have; a marker event follows; the
-                // correction is streamed as new items, and the completed response holds them alone.
+                using var higherUse = again.Turn.Adapters;
+                // The first reply says it turns back, and its items close as they would have; a marker event
+                // follows; the correction streams as new items, numbered on from those, and the completed
+                // response holds them alone.
+                if (escalation!.Say.Length > 0)
+                {
+                    output.Stream(new ReplyEvent.Content(escalation.Say), Event);
+                }
                 output.Finish(reply, StatusOf(result, reply), Event);
-                escalated = (turn.Effort, because);
-                Event("response.escalated", Escalation.Note(turn.Effort, esc, because));
-                output = new ResponseOutput();
-                if (esc.Say.Length > 0)
-                {
-                    output.Stream(new ReplyEvent.Content(esc.Say), Event);
-                }
-                var higher = Turn(model, body, settings, conversation, tools, maxTokens, esc.To, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
-                    SelfUrl(ctx));
-                using var higherUse = higher.Adapters;
-                if (higher.Adapters is { } higherAdapters)
-                {
-                    ctx.Response.Headers["X-Amql-Adapters"] = higherAdapters.Header();
-                }
-                (result, reply) = Run(model, higher, e => output.Stream(e, Event), ctx.RequestAborted, null);
+                escalated = (turn.Effort, again.Because);
+                Event("response.escalated", Escalation.Note(turn.Effort, escalation, again.Because));
+                output = new ResponseOutput(output.Next);
+                (result, reply) = Run(model, again.Turn, e => output.Stream(e, Event), ctx.RequestAborted, null);
             }
             string status = StatusOf(result, reply);
             output.Finish(reply, status, Event);
@@ -1549,7 +1507,7 @@ public static partial class ServerApp
             var done = new JsonObject { ["response"] = Response(status, Metered(first, result, escalated)) };
             if (escalated is { } es)
             {
-                done["amql"] = Escalation.Note(es.From, escalation!, es.Because);
+                done["response"]!["amql"] = Escalation.Note(es.From, escalation!, es.Because);
             }
             Event(type, done);
             return false;
@@ -1695,8 +1653,12 @@ public static partial class ServerApp
     /// <summary>The output items of one response as they are generated —
     /// reasoning, then the message, then each call — and the stream events
     /// that open, fill and close them.</summary>
-    private sealed class ResponseOutput
+    /// <param name="from">The output index of its first item: past a first reply's, when it corrects one in the same stream.</param>
+    private sealed class ResponseOutput(int from = 0)
     {
+        /// <summary>The output index the next item would have.</summary>
+        public int Next => from + _items.Count;
+
         private readonly List<JsonObject> _items = new();
         private readonly StringBuilder _reasoning = new();
         private readonly StringBuilder _text = new();
@@ -1752,7 +1714,7 @@ public static partial class ServerApp
                         _reasoningOpen = true;
                         _reasoningAt = _items.Count;
                         _items.Add(Reasoning(Id("rs_"), "", "in_progress"));
-                        emit("response.output_item.added", new JsonObject { ["output_index"] = _reasoningAt, ["item"] = _items[_reasoningAt].DeepClone() });
+                        emit("response.output_item.added", new JsonObject { ["output_index"] = from + _reasoningAt, ["item"] = _items[_reasoningAt].DeepClone() });
                         emit("response.content_part.added", Part(_reasoningAt, new JsonObject { ["type"] = "reasoning_text", ["text"] = "" }));
                     }
                     _reasoning.Append(r.Delta);
@@ -1775,17 +1737,17 @@ public static partial class ServerApp
                     _items.Add(call);
                     var added = call.DeepClone().AsObject();
                     added["arguments"] = "";
-                    emit("response.output_item.added", new JsonObject { ["output_index"] = at, ["item"] = added });
+                    emit("response.output_item.added", new JsonObject { ["output_index"] = from + at, ["item"] = added });
                     emit("response.function_call_arguments.delta", new JsonObject
                     {
-                        ["item_id"] = call["id"]!.GetValue<string>(), ["output_index"] = at, ["delta"] = t.Call.Arguments,
+                        ["item_id"] = call["id"]!.GetValue<string>(), ["output_index"] = from + at, ["delta"] = t.Call.Arguments,
                     });
                     emit("response.function_call_arguments.done", new JsonObject
                     {
-                        ["item_id"] = call["id"]!.GetValue<string>(), ["output_index"] = at, ["name"] = t.Call.Name, ["arguments"] = t.Call.Arguments,
+                        ["item_id"] = call["id"]!.GetValue<string>(), ["output_index"] = from + at, ["name"] = t.Call.Name, ["arguments"] = t.Call.Arguments,
                     });
                     call["status"] = "completed";
-                    emit("response.output_item.done", new JsonObject { ["output_index"] = at, ["item"] = call.DeepClone() });
+                    emit("response.output_item.done", new JsonObject { ["output_index"] = from + at, ["item"] = call.DeepClone() });
                     break;
             }
         }
@@ -1806,7 +1768,7 @@ public static partial class ServerApp
             _messageOpen = true;
             _messageAt = _items.Count;
             _items.Add(Message(Id("msg_"), "", "in_progress"));
-            emit("response.output_item.added", new JsonObject { ["output_index"] = _messageAt, ["item"] = _items[_messageAt].DeepClone() });
+            emit("response.output_item.added", new JsonObject { ["output_index"] = from + _messageAt, ["item"] = _items[_messageAt].DeepClone() });
             emit("response.content_part.added", Part(_messageAt, new JsonObject { ["type"] = "output_text", ["text"] = "", ["annotations"] = new JsonArray() }));
         }
 
@@ -1823,7 +1785,7 @@ public static partial class ServerApp
             emit("response.reasoning_text.done", done);
             emit("response.content_part.done", Part(_reasoningAt, new JsonObject { ["type"] = "reasoning_text", ["text"] = text }));
             _items[_reasoningAt] = Reasoning(_items[_reasoningAt]["id"]!.GetValue<string>(), text, "completed");
-            emit("response.output_item.done", new JsonObject { ["output_index"] = _reasoningAt, ["item"] = _items[_reasoningAt].DeepClone() });
+            emit("response.output_item.done", new JsonObject { ["output_index"] = from + _reasoningAt, ["item"] = _items[_reasoningAt].DeepClone() });
         }
 
         private void CloseMessage(Action<string, JsonObject> emit, string status)
@@ -1839,12 +1801,12 @@ public static partial class ServerApp
             emit("response.output_text.done", done);
             emit("response.content_part.done", Part(_messageAt, new JsonObject { ["type"] = "output_text", ["text"] = text, ["annotations"] = new JsonArray() }));
             _items[_messageAt] = Message(_items[_messageAt]["id"]!.GetValue<string>(), text, status);
-            emit("response.output_item.done", new JsonObject { ["output_index"] = _messageAt, ["item"] = _items[_messageAt].DeepClone() });
+            emit("response.output_item.done", new JsonObject { ["output_index"] = from + _messageAt, ["item"] = _items[_messageAt].DeepClone() });
         }
 
         private JsonObject Part(int at, JsonObject? part)
         {
-            var o = new JsonObject { ["item_id"] = _items[at]["id"]!.GetValue<string>(), ["output_index"] = at, ["content_index"] = 0 };
+            var o = new JsonObject { ["item_id"] = _items[at]["id"]!.GetValue<string>(), ["output_index"] = from + at, ["content_index"] = 0 };
             if (part is not null)
             {
                 o["part"] = part;
@@ -2005,7 +1967,7 @@ public static partial class ServerApp
     }
 
     private static ChatTurn Turn(ModelHost model, JsonElement body, ServerSettings settings, List<ChatMessage> messages,
-        List<JsonElement>? tools, int maxTokens, string? effort, JsonFormat? format, string? affinity, string? session = null, string? self = null)
+        List<JsonElement>? tools, int maxTokens, string? effort, JsonFormat? format, string? affinity, string? session = null, string? self = null, bool escalated = false)
     {
         var generator = model.Generator!;
         long preparationStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2026,26 +1988,16 @@ public static partial class ServerApp
         bool thinking = Think(model, settings);
         if (effort is not null)
         {
-            thinking = effort is not ("none" or "minimal");
+            thinking = Reasons(effort);
         }
-        if (body.TryGetProperty("chat_template_kwargs", out var kw) && kw.ValueKind == JsonValueKind.Object &&
+        // An escalated turn thinks as its effort says, also where the request turned thinking off for the first.
+        if (!escalated && body.TryGetProperty("chat_template_kwargs", out var kw) && kw.ValueKind == JsonValueKind.Object &&
             kw.TryGetProperty("enable_thinking", out var et) && et.ValueKind is JsonValueKind.True or JsonValueKind.False)
         {
             thinking = et.ValueKind == JsonValueKind.True;
         }
         thinking &= generator.Thinks;
-        var variables = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        if (effort is not null && body.TryGetProperty("reasoning_effort", out var asked) && asked.ValueKind == JsonValueKind.String)
-        {
-            variables["reasoning_effort"] = asked;
-        }
-        if (kw.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var v in kw.EnumerateObject().Where(v => v.Name is not ("enable_thinking" or "thinking_budget")))
-            {
-                variables[v.Name] = v.Value;
-            }
-        }
+        var variables = TemplateVariables(body, effort, escalated);
 
         string? forced = null;
         if (body.TryGetProperty("tool_choice", out var choice) && choice.ValueKind != JsonValueKind.Null)
@@ -2163,7 +2115,8 @@ public static partial class ServerApp
         DynamicTurn? dynamic = null;
         try
         {
-            if (namedAdapters?.Lora is null && tools is { Count: > 0 } && format is null && forced is null && prefill is null && contrast is null &&
+            // An escalated turn is the same request again, which is recorded already.
+            if (!escalated && namedAdapters?.Lora is null && tools is { Count: > 0 } && format is null && forced is null && prefill is null && contrast is null &&
                 passes == 1 && AnswerVote.Read(body, settings.Vote) is null && !messages.Any(m => m.Parts?.Any(x => x.Text is null) == true) &&
                 model.DynamicAdapters(settings) is { } dynamicHost)
             {
