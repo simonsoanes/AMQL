@@ -48,10 +48,11 @@ internal static partial class Program
         // the model go on, so a reply that looks around first can still reach its goal.
         int simulate = IntOption(args, "--simulate", 0);
         int imEnd = tokenizer.AddedTokenId("<|im_end|>") ?? -1;
-        if (score is not ("answer" or "tools"))
+        if (score is not ("answer" or "tools" or "text"))
         {
-            throw new CliException($"unknown --score '{score}': use answer or tools");
+            throw new CliException($"unknown --score '{score}': use answer, text or tools");
         }
+        // Text scoring asks for the answer line's text, compared as it stands (cases from `oracle`).
         // Greedy by default. Qwen's model cards ask for temperature 0.6, top-p 0.95 and
         // top-k 20 when thinking; each case draws from its own seed, so a run repeats.
         float temperature = float.Parse(OptionValue(args, "--temperature") ?? "0", System.Globalization.CultureInfo.InvariantCulture);
@@ -88,7 +89,7 @@ internal static partial class Program
             // Several cases decode at once, each in its own sequence, through the engine's batched
             // step. Only the plain path: adapters, --watch, tool scoring and simulation act per
             // token on one sequence, and the single-lane loop below keeps them.
-            if (OptionValue(args, "--adapter") is not null || OptionValue(args, "--watch") is not null || score != "answer" || simulate > 0)
+            if (OptionValue(args, "--adapter") is not null || OptionValue(args, "--watch") is not null || score == "tools" || simulate > 0)
             {
                 throw new CliException("--batch runs without --adapter, --watch, --score tools and --simulate");
             }
@@ -176,9 +177,9 @@ internal static partial class Program
                 session.Step(next);
             }
             allTokens += reply.Count;
-            string expected = problem.Answer.ToString();
+            string expected = problem.Text ?? problem.Answer.ToString();
             string text = string.Concat(pieces);
-            var a = ReplyAnalysis.Read(reply, pieces, expected, thinking, hitBudget, thinkClose);
+            var a = ReplyAnalysis.Read(reply, pieces, expected, thinking, hitBudget, thinkClose, text: problem.Text is not null);
             JsonObject detail;
             if (score == "tools")
             {
@@ -266,8 +267,17 @@ internal static partial class Program
             {
                 var o = JsonNode.Parse(l)!.AsObject();
                 string answer = o["answer"]?.ToString() ?? "0";
+                string score = OptionValue(args, "--score") ?? "answer";
+                // With --score text (or a case that says so) the answer is text, compared as it stands:
+                // "NameError", "[1, 2, 3]", "CS0103". Otherwise it is a whole number.
+                if ((score == "text" || o["score"]?.GetValue<string>() == "text") && answer.Length > 0)
+                {
+                    return new Problem(o["category"]?.GetValue<string>() ?? "cases", o["prompt"]!.GetValue<string>(), 0,
+                        o["raw"]?.GetValue<bool>() ?? false, o["expect"]?.GetValue<string>(), o["max_tokens"]?.GetValue<int>(),
+                        o["think"]?.GetValue<bool>(), o["id"]?.GetValue<string>(), answer);
+                }
                 return new Problem(o["category"]?.GetValue<string>() ?? "cases", o["prompt"]!.GetValue<string>(),
-                    long.TryParse(answer, out long v) ? v : throw new CliException($"answer '{answer}' is not a whole number"),
+                    long.TryParse(answer, out long v) ? v : throw new CliException($"answer '{answer}' is not a whole number (use --score text for text answers)"),
                     o["raw"]?.GetValue<bool>() ?? false, o["expect"]?.GetValue<string>(), o["max_tokens"]?.GetValue<int>(),
                     o["think"]?.GetValue<bool>(), o["id"]?.GetValue<string>());
             }).ToList();
@@ -434,9 +444,9 @@ internal static partial class Program
                 {
                     run.HitBudget = over && !stop.Contains(token);
                     int index = running[i].Index;
-                    string expected = run.Problem.Answer.ToString();
+                    string expected = run.Problem.Text ?? run.Problem.Answer.ToString();
                     string text = string.Concat(run.Pieces);
-                    var a = ReplyAnalysis.Read(run.Reply, run.Pieces, expected, run.Thinking, run.HitBudget, thinkClose);
+                    var a = ReplyAnalysis.Read(run.Reply, run.Pieces, expected, run.Thinking, run.HitBudget, thinkClose, text: run.Problem.Text is not null);
                     outcomes[index] = (run.Problem.Family, a);
                     details[index] = new JsonObject
                     {

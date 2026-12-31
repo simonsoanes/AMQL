@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
@@ -23,6 +23,7 @@
     <ProjectReference Include="..\..\src\Amql.Gguf\Amql.Gguf.csproj" />
     <ProjectReference Include="..\..\src\Amql.Vindex3\Amql.Vindex3.csproj" />
     <ProjectReference Include="..\..\src\Amql.Inference\Amql.Inference.csproj" />
+    <ProjectReference Include="..\..\src\Amql.Oracle\Amql.Oracle.csproj" />
     <ProjectReference Include="..\..\src\Amql.Entail\Amql.Entail.csproj" />
     <ProjectReference Include="..\..\src\Amql.Hf\Amql.Hf.csproj" />
     <ProjectReference Include="..\..\src\Amql.Cli\Amql.Cli.csproj" />

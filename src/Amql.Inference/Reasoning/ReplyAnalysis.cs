@@ -46,6 +46,10 @@ public sealed record ReplyAnalysis(
     private static readonly Regex AnswerLine = new(@"^[\s*#>_]*(?:final\s+)?answer[\s*_]*[:=][\s*_$]*(-?\d[\d,]*(?:\.\d+)?)[\s*_$.]*$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
 
+    // The same line read as text, for cases whose answer is not a number ("NameError", "[1, 2, 3]").
+    private static readonly Regex AnswerText = new(@"^[\s*#>_]*(?:final\s+)?answer[\s*_]*[:=][\s*_$]*(.+?)[\s*_]*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
+
     /// <summary>
     /// Reads a reply. <paramref name="tokens"/> are the reply's ids, <paramref name="pieces"/>
     /// their decoded text one by one (so a position in tokens can be found from text), and
@@ -54,22 +58,47 @@ public sealed record ReplyAnalysis(
     /// the token that closes it in the model's own template.
     /// </summary>
     public static ReplyAnalysis Read(IReadOnlyList<int> tokens, IReadOnlyList<string> pieces, string expected,
-        bool thinking, bool hitBudget, string closeMark = "</think>")
+        bool thinking, bool hitBudget, string closeMark = "</think>", bool text = false)
     {
-        string text = string.Concat(pieces);
+        string whole = string.Concat(pieces);
         int close = thinking ? IndexOfPiece(pieces, closeMark) : -1;
         bool closed = !thinking || close >= 0;
         int thinkingTokens = thinking ? (close >= 0 ? close : tokens.Count) : 0;
-        string answerText = thinking ? (close >= 0 ? string.Concat(pieces.Skip(close + 1)) : string.Empty) : text;
-        string? answer = closed ? Extract(answerText) : null;
+        string answerText = thinking ? (close >= 0 ? string.Concat(pieces.Skip(close + 1)) : string.Empty) : whole;
+        string? answer = closed ? (text ? ExtractText(answerText) : Extract(answerText)) : null;
+        string want = text ? Fold(expected) : expected;
         int? loopAt = FindLoop(tokens);
-        int? foundAt = thinking ? FindNumber(pieces, expected, thinkingTokens) : null;
+        int? foundAt = thinking && !text ? FindNumber(pieces, expected, thinkingTokens) : null;
 
         var outcome = !closed
             ? (loopAt is not null ? ReplyOutcome.Looped : ReplyOutcome.Unfinished)
             : answer is null ? ReplyOutcome.NoNumber
-            : answer == expected ? ReplyOutcome.Correct : ReplyOutcome.Wrong;
+            : answer == want ? ReplyOutcome.Correct : ReplyOutcome.Wrong;
         return new(outcome, answer, closed, thinkingTokens, tokens.Count, loopAt, foundAt, hitBudget);
+    }
+
+    /// <summary>The answer line's text (the last such line), or else the last non-empty line;
+    /// runs of whitespace are folded, so a list written over one line or many reads the same.</summary>
+    public static string? ExtractText(string answerText)
+    {
+        if (AnswerText.Matches(answerText) is { Count: > 0 } lines)
+        {
+            return Fold(lines[^1].Groups[1].Value.Trim('`', '"', '\'', '*', '_', ' '));
+        }
+        string? last = answerText.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault();
+        return last is null || last.Trim('*', '#', '>', '_', ' ', ':').Length == 0 ? null : Fold(last);
+    }
+
+    private static string Fold(string s)
+    {
+        string f = string.Join(' ', s.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries));
+        // "Answer: Answer: 17 8" (the instruction's form, written twice) and "System.OverflowException"
+        // (a type named with its namespace) are the same answers as "17 8" and "OverflowException".
+        while (f.StartsWith("answer:", StringComparison.OrdinalIgnoreCase))
+        {
+            f = f["answer:".Length..].TrimStart();
+        }
+        return f.StartsWith("System.", StringComparison.Ordinal) ? f["System.".Length..] : f;
     }
 
     /// <summary>The answer in a final text: the last <c>\boxed{}</c> holding a number, or else

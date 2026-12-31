@@ -349,6 +349,7 @@ internal static partial class Program
                 "convert-mixer" => ConvertMixerCommand(args[1..]),
                 "weights" => Weights(args[1..]),
                 "attention-patch" => AttentionPatch(args[1..]),
+                "oracle" => OracleCommand(args[1..]),
                 _ => throw new CliException($"unknown command '{args[0]}'"),
             };
         }
