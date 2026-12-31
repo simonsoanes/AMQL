@@ -1091,7 +1091,24 @@ public static partial class ServerApp
 
         if (!stream)
         {
-            var (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, turn, null, ctx.RequestAborted, logprobsTopK));
+            // A reply that may be escalated is read with top-1 logprobs, which is where its mean
+            // entropy comes from; the client sees them only if it asked.
+            var escalation = Escalation.Parse(body);
+            var (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, turn, null, ctx.RequestAborted, logprobsTopK ?? (escalation is null ? null : 1)));
+            JsonObject? escalated = null;
+            if (escalation is { } esc && reply.ToolCalls.Count == 0 && turn.Effort != esc.To && esc.Reason(result) is { } because)
+            {
+                // Again, at the effort the request named, from the same messages and tools.
+                var higher = Turn(model, body, settings, messages, tools, maxTokens, esc.To, format, ctx.Request.Headers["X-Session-Affinity"].ToString(), KvSession.Of(ctx.Request.Headers),
+                    SelfUrl(ctx));
+                using var higherUse = higher.Adapters;
+                if (higher.Adapters is { } higherAdapters)
+                {
+                    ctx.Response.Headers["X-Amql-Adapters"] = higherAdapters.Header();
+                }
+                (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, higher, null, ctx.RequestAborted, logprobsTopK));
+                escalated = Escalation.Note(turn.Effort, esc, because);
+            }
             var message = new JsonObject
             {
                 ["role"] = "assistant",
@@ -1126,6 +1143,17 @@ public static partial class ServerApp
             if (turn.Dynamic?.ResponseNote() is { } dynamicNote)
             {
                 completion["dynamic_adapter"] = dynamicNote;   // the dynamic adapter that served it (an extension)
+            }
+            if (escalated is not null)
+            {
+                if (completion["amql"] is JsonObject metrics)
+                {
+                    metrics["escalated"] = escalated["escalated"];
+                }
+                else
+                {
+                    completion["amql"] = escalated;   // an extension: the reply was generated again at a higher effort
+                }
             }
             UsageHeaders(ctx.Response.Headers, result, turn.Dynamic);
             await ctx.Response.WriteAsJsonAsync(completion, Json);
@@ -1726,7 +1754,7 @@ public static partial class ServerApp
     /// read the reply.</summary>
     private sealed record ChatTurn(int[] Prompt, GenerationParams Params, IReadOnlyList<JsonElement>? Tools, bool Parallel,
         LineDecoration? Decoration = null, IReadOnlySet<string>? Stale = null, StallVerdict? Stall = null, CheckRelation? Check = null,
-        DynamicTurn? Dynamic = null, string? Route = null, RequestAdapters? Adapters = null);
+        DynamicTurn? Dynamic = null, string? Route = null, RequestAdapters? Adapters = null, string? Effort = null);
 
     /// <summary>The stall rule's streak (<c>--stall-rule K</c>): once K calls in a row have brought
     /// nothing new, the tools they used are withheld; at 2K, calls close. 0 (the default) is off.</summary>
@@ -2109,7 +2137,7 @@ public static partial class ServerApp
             {
                 trace.PreparationMs = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds, 3);
             }
-            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic, route, namedAdapters);
+            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic, route, namedAdapters, effort);
         }
         catch
         {
