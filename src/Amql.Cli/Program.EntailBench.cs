@@ -179,7 +179,9 @@ internal static partial class Program
             allTokens += reply.Count;
             string expected = problem.Text ?? problem.Answer.ToString();
             string text = string.Concat(pieces);
-            var a = ReplyAnalysis.Read(reply, pieces, expected, thinking, hitBudget, thinkClose, text: problem.Text is not null);
+            var a = problem.Execute is not null
+                ? new ReplyAnalysis(ReplyOutcome.Unscored, null, true, 0, reply.Count, null, null, hitBudget)
+                : ReplyAnalysis.Read(reply, pieces, expected, thinking, hitBudget, thinkClose, text: problem.Text is not null);
             JsonObject detail;
             if (score == "tools")
             {
@@ -268,6 +270,13 @@ internal static partial class Program
                 var o = JsonNode.Parse(l)!.AsObject();
                 string answer = o["answer"]?.ToString() ?? "0";
                 string score = OptionValue(args, "--score") ?? "answer";
+                // A case whose reply is a program to run (`score: execute`) is not scored here.
+                if (o["score"]?.GetValue<string>() == "execute")
+                {
+                    return new Problem(o["category"]?.GetValue<string>() ?? "cases", o["prompt"]!.GetValue<string>(), 0,
+                        o["raw"]?.GetValue<bool>() ?? false, o["expect"]?.GetValue<string>(), o["max_tokens"]?.GetValue<int>(),
+                        o["think"]?.GetValue<bool>(), o["id"]?.GetValue<string>(), null, o["function"]?.GetValue<string>() ?? "");
+                }
                 // With --score text (or a case that says so) the answer is text, compared as it stands:
                 // "NameError", "[1, 2, 3]", "CS0103". Otherwise it is a whole number.
                 if ((score == "text" || o["score"]?.GetValue<string>() == "text") && answer.Length > 0)
@@ -446,7 +455,9 @@ internal static partial class Program
                     int index = running[i].Index;
                     string expected = run.Problem.Text ?? run.Problem.Answer.ToString();
                     string text = string.Concat(run.Pieces);
-                    var a = ReplyAnalysis.Read(run.Reply, run.Pieces, expected, run.Thinking, run.HitBudget, thinkClose, text: run.Problem.Text is not null);
+                    var a = run.Problem.Execute is not null
+                        ? new ReplyAnalysis(ReplyOutcome.Unscored, null, true, 0, run.Reply.Count, null, null, run.HitBudget)
+                        : ReplyAnalysis.Read(run.Reply, run.Pieces, expected, run.Thinking, run.HitBudget, thinkClose, text: run.Problem.Text is not null);
                     outcomes[index] = (run.Problem.Family, a);
                     details[index] = new JsonObject
                     {

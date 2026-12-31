@@ -8,6 +8,7 @@ internal static partial class Program
     /// <summary>
     /// amql-cli oracle families | generate [--families a,b] [--per N --seed S] [--out cases.jsonl] [--rows rows.jsonl] [--python python]
     ///            | verify --cases cases.jsonl
+    ///            | score --cases cases.jsonl --report bench-report.json
     /// </summary>
     private static int OracleCommand(string[] args)
     {
@@ -45,6 +46,30 @@ internal static partial class Program
                 {
                     File.WriteAllLines(rowsPath, cases.Select(c => new JsonObject { ["id"] = c.Id, ["category"] = c.Family, ["prompt"] = c.ToRow().Prompt, ["completion"] = c.ToRow().Completion, ["answer"] = c.Answer }.ToJsonString()));
                     Console.WriteLine($"wrote {cases.Count} training rows to {rowsPath}");
+                }
+                return ExitOk;
+            }
+            case "score":
+            {
+                string casesPath = OptionValue(args, "--cases") ?? throw new CliException("oracle score requires --cases <cases.jsonl>");
+                string reportPath = OptionValue(args, "--report") ?? throw new CliException("oracle score requires --report <bench report.json>");
+                var cases = File.ReadAllLines(casesPath).Where(l => l.Trim().Length > 0).Select(OracleCase.FromJson).ToList();
+                var report = JsonNode.Parse(File.ReadAllText(reportPath))!.AsObject();
+                var results = OracleSet.Score(cases, report);
+                if (results.Count == 0)
+                {
+                    throw new CliException("the report holds no writing cases (score: execute) to run");
+                }
+                Console.WriteLine($"{results.Count(r => r.Report.All)} of {results.Count} programs passed every test");
+                foreach (var g in results.GroupBy(r => r.Case.Function))
+                {
+                    var failures = g.Where(r => !r.Report.All).ToList();
+                    Console.WriteLine($"  {g.Key,-20} {g.Count() - failures.Count,3}/{g.Count()} passed" + (failures.Count == 0 ? "" : ": " + string.Join("; ", failures.Select(f => $"{f.Case.Id} {f.Report.Summary}"))));
+                }
+                var kinds = results.Where(r => !r.Report.All).GroupBy(r => r.Report.Error ?? (r.Report.Passed == 0 ? "no test passed" : "some results wrong"));
+                foreach (var k in kinds)
+                {
+                    Console.WriteLine($"  failure '{k.Key}': {k.Count()}");
                 }
                 return ExitOk;
             }
