@@ -67,6 +67,7 @@ const LIMIT = 96          # tokens an offer stands for
 const ARM   = 8           # tokens from `sum` or `XOR` to the list it names
 const ASK_NEAR  = 0.0002    # the least the model must think of the first digit after an `=`
 const ASK_FAR   = 0.005    # and of the first digit of an answer further from its expression
+const ASK_FARX  = 0.001    # and of an x joined to the answer's first letters: a 0 is written, so a number is coming
 const ASK_ZERO  = 0.05     # and of the 0 of 0x or 0b there, which says only that a number comes
 const ASK_SURE  = 0.000000000001 # and of a digit after the first, where the number can only be the answer
 const ASK_ON    = 0.0002   # and of each digit after the first
@@ -972,8 +973,15 @@ for k in 0 to BITS-1
     entail pk[k] when ci - tl + 1 == k
 end
 state a16[HEXD], a10[DECD], a2[BITS]
+# The value stands only at its own place (tvk). Compared at every place, a token of three letters
+# reaches 16^11 * 4095, past the 2^52 up to which a comparison is exact, and a place that is not
+# its own then says yes: 0xACE passed for the start of 0xACDB, and 0xFFF for the whole of 0xFFFB.
+state tvk[HEXD]
 for k in 0 to HEXD-1
-    entail a16[k] when tok16, pk[k], cr - 16^k * tv >= 0, cr - 16^k * tv <= 16^k - 1
+    entail tvk[k] = tv when tok16, pk[k]
+end
+for k in 0 to HEXD-1
+    entail a16[k] when tok16, pk[k], cr - 16^k * tvk[k] >= 0, cr - 16^k * tvk[k] <= 16^k - 1
 end
 for k in 0 to DECD-1
     entail a10[k] when cm10, isD, pk[k], cr - 10^k * val >= 0, cr - 10^k * val <= 10^k - 1
@@ -1007,7 +1015,7 @@ entail idx = topH when barex
 entail idx = topB when bareb
 entail idx = lidx when keepW
 for k in 0 to HEXD-1
-    entail rem = cr - 16^k * tv when a16[k]
+    entail rem = cr - 16^k * tvk[k] when a16[k]
 end
 for k in 0 to DECD-1
     entail rem = cr - 10^k * val when a10[k]
@@ -1549,7 +1557,13 @@ end
 # it and joined to its letters where they do (wPn near the `=`, wPf further).
 state wPx, wPb, wPn, wPf, wPany, padO, onH, z0n, z0f
 entail wPany when wP, le16
-entail wPx when wP, le16
+# (the x alone where a digit follows it, or the 0 of a number that is to have two digits. Before a
+# letter it is not offered: after a lone x a model takes the letters for a word, ACE for ACDB, and
+# gives the right ones next to nothing. The x is then the model's own, or joined to its letters.)
+state xLet
+entail xLet when wP, le16, dsay >= 10
+entail wPx when wP, le16, not xLet
+entail wPx when xLet, w2, cR <= 15
 # the 0 of 0x or 0b, where the answer may begin
 entail z0n when wait, e16 + e2 >= 1, near
 entail z0f when wait, e16 + e2 >= 1, not near
@@ -1807,7 +1821,7 @@ else
             entail ox{I}p when wPp, for i in 0 to len(HX_1) - 1: nx[i][hex(HX_1, i)], case[matches(HX_1, "[a-f]+")]
         end
         prefer "{HX}" at ASK_NEAR when ox{I}n
-        prefer "{HX}" at ASK_FAR when ox{I}f
+        prefer "{HX}" at ASK_FARX when ox{I}f
         if len(HX_1) <= 2
             prefer "{HX}" at ASK_OPEN when ox{I}p
         end
