@@ -45,7 +45,7 @@ public sealed record OracleCase(string Id, string Family, string Prompt, string 
     /// case: the steps and the answer line the scorer reads; a writing case: the reference program
     /// in the block the prompt asks for).</summary>
     public (string Prompt, string Completion) ToRow() => IsWriting
-        ? (Prompt, "```python\n" + Reference!.TrimEnd() + "\n```")
+        ? (Prompt, (Family.StartsWith("cs.", StringComparison.Ordinal) ? "```csharp\n" : "```python\n") + Reference!.TrimEnd() + "\n```")
         : (ToProblem().Prompt, Solution.TrimEnd() + "\n\nAnswer: " + Answer);
 
     public static OracleCase FromJson(string line)

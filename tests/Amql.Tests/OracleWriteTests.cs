@@ -38,6 +38,37 @@ public class OracleWriteTests
     }
 
     [Fact]
+    public void A_CSharp_Candidate_Is_Compiled_And_Run_Either_Way()
+    {
+        var c = OracleSet.Generate(3, ["cs.write"], 8).First(x => x.Function == "TopKSum");
+        // A bare method (no class) is the shape the prompt asks for; the class form is accepted too.
+        string bare = "public static int TopKSum(int[] values, int k)\n{\n    int sum = 0;\n    foreach (int v in values.OrderByDescending(x => x).Take(k)) sum += v;\n    return sum;\n}\n";
+        var bareReport = CSharpCandidateRunner.Run(CSharpCandidateRunner.CodeFromReply("```csharp\n" + bare + "```"), c.Function!, c.Tests!);
+        Assert.True(bareReport.All, bareReport.Summary);
+        var classReport = CSharpCandidateRunner.Run(CSharpCandidateRunner.CodeFromReply("```csharp\npublic static class Solution\n{\n    public static int TopKSum(int[] values, int k) => values.OrderByDescending(x => x).Take(k).Sum();\n}\n```"), c.Function!, c.Tests!);
+        Assert.True(classReport.All, classReport.Summary);
+        // The failure the family is for: a name never declared is a compiler diagnostic, not a runtime error.
+        string missing = "public static int TopKSum(int[] values, int k)\n{\n    return values.OrderByDescending(x => x).Take(k).Sum(total);\n}\n";
+        Assert.Equal("CS0103", CSharpCandidateRunner.Run(missing, c.Function!, c.Tests!).Error);
+        // A wrong method: compiles, runs, and fails the tests that notice.
+        string wrong = "public static int TopKSum(int[] values, int k) => values.Take(k).Sum();\n";
+        var r = CSharpCandidateRunner.Run(wrong, c.Function!, c.Tests!);
+        Assert.False(r.All);
+        Assert.Null(r.Error);
+    }
+
+    [Fact]
+    public void The_Gate_Scores_A_Reply_The_Way_Its_Family_Is_Scored()
+    {
+        var reading = OracleSet.Generate(6, ["py.vars"], 12).First(c => c.Answer == "NameError");
+        Assert.True(OracleScoring.ScoreReply(reading, "The branch does not run.\n\nAnswer: NameError").Right);
+        Assert.False(OracleScoring.ScoreReply(reading, "Answer: 7").Right);
+        var writing = OracleSet.Generate(6, ["cs.write"], 4).First();
+        Assert.True(OracleScoring.ScoreReply(writing, "```csharp\n" + writing.Reference + "\n```").Right);
+        Assert.False(OracleScoring.ScoreReply(writing, "```csharp\npublic static class Solution { }\n```").Right);
+    }
+
+    [Fact]
     public void Scoring_A_Report_Runs_Each_Writing_Case()
     {
         var cases = OracleSet.Generate(9, ["py.write"], 5);
@@ -48,6 +79,6 @@ public class OracleWriteTests
         }
         var results = OracleSet.Score(cases, report);
         Assert.Equal(cases.Count, results.Count);
-        Assert.All(results, r => Assert.True(r.Report.All, r.Case.Id + ": " + r.Report.Summary));
+        Assert.All(results, r => Assert.True(r.All, r.Case.Id + ": " + r.Summary));
     }
 }

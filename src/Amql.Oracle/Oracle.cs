@@ -14,7 +14,7 @@ namespace Amql.Oracle;
 /// </summary>
 public static class OracleSet
 {
-    public static readonly string[] Families = [.. PythonOracle.Families, .. PythonWriteOracle.Families, .. DotNetOracle.Families];
+    public static readonly string[] Families = [.. PythonOracle.Families, .. PythonWriteOracle.Families, .. DotNetOracle.Families, .. CSharpWriteOracle.Families];
 
     private sealed record Drafted(int Index, string Family, string Prompt, string Program, string Solution, string? Expect);
 
@@ -40,6 +40,20 @@ public static class OracleSet
                     }
                     cases.Add(new OracleCase($"{family}-{i}", family, d.Prompt, $"tests: {report.Passed}/{report.Total}", d.Solution + (d.CheckNote is null ? "" : $" ({d.CheckNote})"),
                         d.Reference, d.Tests, function));
+                }
+                continue;
+            }
+            if (family == "cs.write")
+            {
+                for (int i = 0; i < perFamily; i++)
+                {
+                    var d = CSharpWriteOracle.Draft(r);
+                    var report = CSharpCandidateRunner.Run(d.Reference, d.Method, d.Tests);
+                    if (!report.All)
+                    {
+                        throw new InvalidOperationException($"cs.write #{i} ({d.Method}): the reference solution does not pass its tests: {report.Summary}\n{d.Reference}");
+                    }
+                    cases.Add(new OracleCase($"{family}-{i}", family, d.Prompt, $"tests: {report.Passed}/{report.Total}", d.Solution, d.Reference, d.Tests, d.Method));
                 }
                 continue;
             }
@@ -93,12 +107,20 @@ public static class OracleSet
         return results;
     }
 
+    /// <summary>A writing case's result: how many of its tests the candidate passed, which it
+    /// failed, and the failure's name — an exception, a compiler diagnostic, a timeout.</summary>
+    public sealed record Scored(OracleCase Case, int Passed, int Total, IReadOnlyList<int> Wrong, string? Error)
+    {
+        public bool All => Passed == Total && Total > 0;
+        public string Summary => Error is not null ? $"error: {Error}" : All ? "all passed" : $"{Passed}/{Total} passed";
+    }
+
     /// <summary>Scores a bench report's writing cases by running the model's programs against
-    /// their tests.</summary>
-    public static IReadOnlyList<(OracleCase Case, PythonTestRunner.Report Report)> Score(IEnumerable<OracleCase> cases, JsonObject report)
+    /// their tests, in the language's own runner.</summary>
+    public static IReadOnlyList<Scored> Score(IEnumerable<OracleCase> cases, JsonObject report)
     {
         var byId = cases.ToDictionary(c => c.Id);
-        var results = new List<(OracleCase, PythonTestRunner.Report)>();
+        var results = new List<Scored>();
         foreach (var c in report["cases"]!.AsArray())
         {
             var o = c!.AsObject();
@@ -107,8 +129,17 @@ public static class OracleSet
             {
                 continue;
             }
-            string code = PythonTestRunner.CodeFromReply(o["reply"]!.GetValue<string>());
-            results.Add((oracleCase, PythonTestRunner.Run(code, oracleCase.Function!, oracleCase.Tests!)));
+            string reply = o["reply"]!.GetValue<string>();
+            if (oracleCase.Family.StartsWith("cs.", StringComparison.Ordinal))
+            {
+                var r = CSharpCandidateRunner.Run(CSharpCandidateRunner.CodeFromReply(reply), oracleCase.Function!, oracleCase.Tests!);
+                results.Add(new Scored(oracleCase, r.Passed, r.Total, r.Wrong, r.Error));
+            }
+            else
+            {
+                var r = PythonTestRunner.Run(PythonTestRunner.CodeFromReply(reply), oracleCase.Function!, oracleCase.Tests!);
+                results.Add(new Scored(oracleCase, r.Passed, r.Total, r.Wrong, r.Error));
+            }
         }
         return results;
     }

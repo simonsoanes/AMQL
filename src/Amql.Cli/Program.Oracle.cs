@@ -12,7 +12,11 @@ internal static partial class Program
     /// </summary>
     private static int OracleCommand(string[] args)
     {
-        string verb = Arg(args, 0) ?? throw new CliException("oracle requires families | generate | verify");
+        string verb = Arg(args, 0) ?? throw new CliException("oracle requires families | generate | verify | score | bake");
+        if (verb == "bake")
+        {
+            return OracleBake(args[1..]);
+        }
         PythonRunner.Executable = OptionValue(args, "--python") ?? PythonRunner.Executable;
         switch (verb)
         {
@@ -60,13 +64,13 @@ internal static partial class Program
                 {
                     throw new CliException("the report holds no writing cases (score: execute) to run");
                 }
-                Console.WriteLine($"{results.Count(r => r.Report.All)} of {results.Count} programs passed every test");
+                Console.WriteLine($"{results.Count(r => r.All)} of {results.Count} programs passed every test");
                 foreach (var g in results.GroupBy(r => r.Case.Function))
                 {
-                    var failures = g.Where(r => !r.Report.All).ToList();
-                    Console.WriteLine($"  {g.Key,-20} {g.Count() - failures.Count,3}/{g.Count()} passed" + (failures.Count == 0 ? "" : ": " + string.Join("; ", failures.Select(f => $"{f.Case.Id} {f.Report.Summary}"))));
+                    var failures = g.Where(r => !r.All).ToList();
+                    Console.WriteLine($"  {g.Key,-20} {g.Count() - failures.Count,3}/{g.Count()} passed" + (failures.Count == 0 ? "" : ": " + string.Join("; ", failures.Select(f => $"{f.Case.Id} {f.Summary}"))));
                 }
-                var kinds = results.Where(r => !r.Report.All).GroupBy(r => r.Report.Error ?? (r.Report.Passed == 0 ? "no test passed" : "some results wrong"));
+                var kinds = results.Where(r => !r.All).GroupBy(r => r.Error ?? (r.Passed == 0 ? "no test passed" : "some results wrong"));
                 foreach (var k in kinds)
                 {
                     Console.WriteLine($"  failure '{k.Key}': {k.Count()}");
