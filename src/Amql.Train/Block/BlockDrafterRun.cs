@@ -93,6 +93,10 @@ public sealed record BlockEval(long Tokens, long Anchors, int Step, double Loss,
     /// 0 without a selector, and 0 while its weight is 0 (the warm-up), when it is not computed. Saves from before it was kept apart have Loss with the selector's term in it at the
     /// weight it then stood at.</summary>
     public double SelectorLoss { get; init; }
+
+    /// <summary>The share of held-out rows whose target was among the head's top k, the rows the selector learns from
+    /// (0 without a selector).</summary>
+    public double SelectorInTop { get; init; }
 }
 
 /// <summary>Where a run stood at its last save, beside the trainer's state (<c>progress.json</c>): enough to carry on
@@ -273,6 +277,8 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         long kept = 0, blocks = 0;
         int block = trainer.Block;
         var held = new long[block];
+        trainer.SelectorRowsSeen = 0;
+        trainer.SelectorRowsInTop = 0;
         foreach (var ex in heldOut)
         {
             Turn(() =>
@@ -296,12 +302,14 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             TrainerAnchorsPerSecond = _training.Elapsed.TotalSeconds > 0 ? _trainedHere / _training.Elapsed.TotalSeconds : 0,
             MakingTokensPerSecond = _making.Elapsed.TotalSeconds > 0 ? _madeHere / _making.Elapsed.TotalSeconds : 0,
             SelectorLoss = selector / Math.Max(1, heldOut.Count),
+            SelectorInTop = trainer.SelectorRowsSeen > 0 ? (double)trainer.SelectorRowsInTop / trainer.SelectorRowsSeen : 0,
         };
         Evals.Add(e);
         File.AppendAllText(Path.Combine(folder, "evals.jsonl"), JsonSerializer.Serialize(e) + "\n");
         log?.Invoke($"eval: {e.Tokens:N0} tokens made, {e.Anchors:N0} anchors trained, step {e.Step}: loss {e.Loss:F3}{(e.SelectorLoss > 0 ? $" (selector {e.SelectorLoss:F3} apart)" : "")}, " +
                     $"{e.KeptABlock:F2} drafts kept a block [{string.Join(" ", rows.Select(r => $"{100 * r:F0}"))}], " +
-                    $"given the row before [{string.Join(" ", conditional.Select(r => $"{100 * r:F0}"))}]");
+                    $"given the row before [{string.Join(" ", conditional.Select(r => $"{100 * r:F0}"))}]" +
+                    (trainer.SelectorRowsSeen > 0 ? $"; target in the head's top {trainer.TopK} in {e.SelectorInTop:P1} of rows" : ""));
         return e;
     }
 

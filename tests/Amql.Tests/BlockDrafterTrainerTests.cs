@@ -1202,6 +1202,12 @@ public class BlockDrafterTrainerTests
         Assert.Equal(dl + 0.25 * sl, light.Run(s.Ex, false), 9);   // Run still trains on the sum
         Assert.Equal(kl, kh);
         Assert.StartsWith("the backend's", light.SelectorTopKPath());
+        // The counters see every counted row once a pass, and only the rows the selector's loss used are "in top".
+        light.SelectorRowsSeen = light.SelectorRowsInTop = 0;
+        light.Evaluate(s.Ex);
+        Assert.True(light.SelectorRowsSeen > 0);
+        Assert.InRange(light.SelectorRowsInTop, 1, light.SelectorRowsSeen);
+        Assert.Equal(0, none.SelectorRowsSeen);
         using (var plain = Trainer(b, Make(gated: true, seed: 21))) Assert.Null(plain.SelectorTopKPath());
         Assert.Equal(sl, SelectorReference(s, 1.0, out _) - SelectorReference(s, 0, out _), 4);
         Assert.Equal(dl, SelectorReference(s, 0, out _), 4);
