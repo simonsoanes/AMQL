@@ -292,6 +292,39 @@ public class BlockDrafterRunTests
     }
 
     [Fact]
+    public void Kept_Points_Are_Scored_And_Written_To_Folders_Of_Their_Own_That_Later_Saves_Leave_Alone()
+    {
+        var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 7);
+        int width = s.Ex.Taps.Length / s.Ex.Tokens.Length;
+        var o = new BlockRunOptions { Tokens = 400, Anchors = 4, SequencesAStep = 2, Warmup = 3, EvalEvery = 100_000, SaveEvery = 1, LearningRate = 1e-2, Clip = 0, KeepAtAnchors = [20, 60] };
+        using var b = new CpuBackend();
+        string dir = Temp();
+        try
+        {
+            using var trainer = BlockDrafterTrainerTests.Trainer_(b, s);
+            var cursor = new BlockProducerCursor();
+            var stream = new BlockStream(1L << 30, width);
+            var run = new BlockDrafterRun(trainer, stream, RecordProducer(s, cursor, []), [s.Ex], o, dir) { Cursor = cursor };
+            Assert.Equal(BlockRunEnd.Finished, run.Run(new Random(5)));
+            Assert.True(stream.Drawn > 60);
+            var first = BlockRunProgress.Read(Path.Combine(dir, "state-20"))!;
+            var second = BlockRunProgress.Read(Path.Combine(dir, "state-60"))!;
+            var last = BlockRunProgress.Read(Path.Combine(dir, "state"))!;
+            Assert.InRange(first.Anchors, 20, 59);
+            Assert.InRange(second.Anchors, 60, stream.Drawn);
+            Assert.True(first.Step < second.Step && second.Step < last.Step, $"steps {first.Step}, {second.Step}, {last.Step}");
+            Assert.True(File.Exists(Path.Combine(dir, "state-20", "drafter-state.bin")));
+            // Each kept point was scored at its step.
+            Assert.Contains(run.Evals, e => e.Step == first.Step);
+            Assert.Contains(run.Evals, e => e.Step == second.Step);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
     public void A_Finished_Run_Is_Extended_Only_When_Asked_And_Then_Carries_On_Its_Counts_And_Data()
     {
         var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 7);
