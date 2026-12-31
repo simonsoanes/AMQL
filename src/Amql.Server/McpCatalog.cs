@@ -116,7 +116,7 @@ internal static partial class McpCatalog
                 "chat_template_kwargs:object Passed to the model's template, e.g. {\"enable_thinking\": true}",
                 "logprobs:bool Give each token's logprob", "top_logprobs:int 1 to 20",
                 "vote:any Fork the answer K times after the reasoning and return the majority",
-                "amql.escalate:any Non-streaming: \"high\" or {\"to\": \"high\", \"on\": [\"unfinished\", \"looped\", \"unconfident\"], \"entropy\": 1.5} regenerates an unreliable reply at a higher reasoning effort",
+                "amql.escalate:any \"high\" or {\"to\": \"high\", \"on\": [\"unfinished\", \"looped\", \"unconfident\"], \"entropy\": 1.5} regenerates an unreliable reply at a higher reasoning effort",
             ],
         },
         new("inference", "POST", "/v1/responses", "create_response", "Answer with a chat model (OpenAI Responses API); previous_response_id goes on from an earlier one.")

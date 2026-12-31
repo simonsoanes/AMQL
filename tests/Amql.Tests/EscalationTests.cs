@@ -18,6 +18,7 @@ public class EscalationTests
         Assert.Null(Escalation.Parse(Body("""{"messages": []}""")));
         Assert.Null(Escalation.Parse(Body("""{"amql": {"lora": "x"}}""")));
         Assert.Null(Escalation.Parse(Body("""{"amql": {"escalate": null}}""")));
+        Assert.Null(Escalation.Parse(Body("""{"amql": {"escalate": false}}""")));
         var word = Escalation.Parse(Body("""{"amql": {"escalate": "high"}}"""));
         Assert.NotNull(word);
         Assert.Equal("high", word!.To);
@@ -48,6 +49,15 @@ public class EscalationTests
         Assert.Equal(400, error.Status);
     }
 
+    [Theory]
+    [InlineData("\"on\": [\"unconfidant\"]")]
+    [InlineData("\"on\": \"looped\"")]
+    [InlineData("\"on\": []")]
+    [InlineData("\"entropy\": 0")]
+    [InlineData("\"entropy\": \"high\"")]
+    public void A_Signal_That_Could_Never_Fire_Is_Refused(string field) =>
+        Assert.Equal(400, Assert.Throws<ApiException>(() => Escalation.Parse(Body($"{{\"amql\": {{\"escalate\": {{\"to\": \"high\", {field}}}}}}}"))).Status);
+
     [Fact]
     public void A_Reply_That_Stood_Is_Metered_Once_And_An_Escalated_One_Twice()
     {
@@ -70,6 +80,7 @@ public class EscalationTests
         Assert.Equal("unfinished (length)", all.Reason(finished with { FinishReason = "length" }));
         Assert.Equal("looped", all.Reason(finished with { Looped = "once" }));
         Assert.StartsWith("unconfident", all.Reason(finished with { MeanEntropy = 2.5f }));
+        Assert.Null(all.Reason(finished with { FinishReason = "cancelled" }));   // no one waits for it
         // A closed tool call is a finished reply, not an unfinished one.
         Assert.Null(all.Reason(finished with { FinishReason = "tool_calls" }));
         var onlyLow = Escalation.Parse(Body("""{"amql": {"escalate": {"to": "high", "on": ["unfinished"]}}}"""))!;

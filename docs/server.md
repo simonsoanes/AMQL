@@ -1976,16 +1976,20 @@ and get the second reply with a note of why:
 ```
 
 or simply `"amql": {"escalate": "high"}` for all three signals at their defaults. The effort is handed to the
-chat template as `reasoning_effort`, as the request's own effort is, so any model whose template reads it can
-escalate. The signals are model-agnostic:
+chat template as `reasoning_effort`, in place of the request's own, and the second reply thinks as that effort
+says, also where the request turned thinking off (`enable_thinking: false`). So any model whose template reads
+an effort or a thinking switch can escalate. An effort the template refuses is a 400 before anything is
+generated. The signals are model-agnostic:
 
 - **unfinished**: the reply ended on the token limit (or any reason other than a stop or a closed call);
 - **looped**: the loop guard stopped it (see below);
 - **unconfident**: the mean entropy of its tokens was above `entropy` (1.5 nats by default). Top-1 logprobs
-  are read for this whether or not the client asked for them.
+  are read for this whether or not the client asked for them (it sees them only if it did), which costs about a
+  tenth of the reply's speed; leave the signal out of `on` to save it. It is not read beside a `vote`, which
+  does not run with logprobs.
 
-A reply with tool calls is never escalated (a call is an act, not an answer); the effort it would retry at
-must differ from the one it ran at. The reply that comes back is the second one's, with both replies' usage,
+A reply with tool calls is never escalated (a call is an act, not an answer), nor structured output, which does
+not reason. The first reply also stands when the higher effort renders the same prompt, or cannot be run. The reply that comes back is the second one's, with both replies' usage,
 and the completion carries an extension:
 
 ```json
@@ -2000,9 +2004,10 @@ then a line of content (`"say"`, by default "\n\n... I need to think harder abou
 nothing), then the higher effort's reasoning and answer as further deltas of the same choice, and the finish
 and usage chunks carry the note and both replies' tokens. A client that knows the extension hides what came
 before the marker and shows what follows; one that does not sees the first reply and then its correction. In
-`/v1/responses` the same happens in that API's terms: the first reply's items close as they would have, a
-`response.escalated` event carries the note, the correction streams as new items, and the
-`response.completed` (or `response.incomplete`) response object holds the correction's items alone.
+`/v1/responses` the same happens in that API's terms: the `say` line ends the first reply, whose items close as
+they would have, a `response.escalated` event carries the note, the correction streams as new items (their
+`output_index` going on from the first reply's), and the `response.completed` (or `response.incomplete`)
+response object holds the correction's items alone, with the note under `amql`.
 
 What escalation does **not** catch is a model that is wrong with confidence: measured on the expert suite's
 routes cases, the wrong reply's mean token log-probability is −0.36 (perplexity 1.4), no different from a
