@@ -23,6 +23,11 @@ public class EscalationTests
         Assert.Equal("high", word!.To);
         Assert.True(word.Unfinished && word.Looped && word.Unconfident);
         Assert.Equal(Escalation.DefaultEntropy, word.Entropy);
+        Assert.Equal(Escalation.DefaultSay, word.Say);
+        var silent = Escalation.Parse(Body("""{"amql": {"escalate": {"to": "high", "say": false}}}"""));
+        Assert.Equal("", silent!.Say);
+        var own = Escalation.Parse(Body("""{"amql": {"escalate": {"to": "high", "say": " wait "}}}"""));
+        Assert.Equal(" wait ", own!.Say);
     }
 
     [Fact]

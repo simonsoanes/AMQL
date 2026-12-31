@@ -14,9 +14,12 @@ namespace Amql.Server;
 /// A reply with tool calls is never escalated (a call is an act, not an answer), and a streamed
 /// reply cannot be: it is on its way by the time the signals exist.
 /// </summary>
-internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool Unconfident, float Entropy)
+internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool Unconfident, float Entropy, string Say)
 {
     public const float DefaultEntropy = 1.5f;
+
+    /// <summary>What a streamed correction says before it reasons again; empty for nothing.</summary>
+    public const string DefaultSay = "\n\n... I need to think harder about this.\n\n";
 
     public static Escalation? Parse(JsonElement body)
     {
@@ -32,7 +35,7 @@ internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool 
             {
                 throw new ApiException(400, "'amql.escalate' names the effort to retry at", param: "amql.escalate");
             }
-            return new Escalation(name, true, true, true, DefaultEntropy);
+            return new Escalation(name, true, true, true, DefaultEntropy, DefaultSay);
         }
         if (e.ValueKind != JsonValueKind.Object)
         {
@@ -45,7 +48,8 @@ internal sealed record Escalation(string To, bool Unfinished, bool Looped, bool 
         bool On(string signal) => !e.TryGetProperty("on", out var on) || on.ValueKind != JsonValueKind.Array ||
                                   on.EnumerateArray().Any(x => x.ValueKind == JsonValueKind.String && x.GetString() == signal);
         float entropy = e.TryGetProperty("entropy", out var en) && en.ValueKind == JsonValueKind.Number && en.TryGetSingle(out float h) && h > 0 ? h : DefaultEntropy;
-        return new Escalation(to.GetString()!, On("unfinished"), On("looped"), On("unconfident"), entropy);
+        string say = e.TryGetProperty("say", out var sy) && sy.ValueKind == JsonValueKind.String ? sy.GetString()! : e.TryGetProperty("say", out var no) && no.ValueKind is JsonValueKind.False or JsonValueKind.Null ? "" : DefaultSay;
+        return new Escalation(to.GetString()!, On("unfinished"), On("looped"), On("unconfident"), entropy, say);
     }
 
     /// <summary>Why this reply should be generated again, or null when it should stand.</summary>
