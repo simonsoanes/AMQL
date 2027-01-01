@@ -14,10 +14,15 @@ internal static partial class Program
     //   [--held-out <prompts.txt>] (prompts left out) [--held 32] [--batch 8] [--temperature 0 | --temperatures 0,0.8] [--max-tokens 768]
     //   [--thinking] (the prompt with the template's thinking on) [--reserve-gb 4] (device memory kept for the live sequences) [--until HH:mm] [--stop-file <path>] (stop there, resumable)
     //   [--max-positions 4096] [--tokens N] (reply tokens to make, 0: the data's every first user turn) [--seed 1]
+    //   [--drafter-from <container>] (draft with that container's block drafter: it must hold the same model apart from
+    //   its drafter, and the replies are still this container's model's; this container's own drafter is not loaded)
+    //   [--no-draft] (plain decode; by default the container's own block drafter drafts when it has one)
     //   The model's replies to the data's first user turns, several sequences at a time, appended to --out as
     //   conversations ({"messages": [user, assistant], "prompt_tokens": [...], "reply_tokens": [...], "index": i}) that
     //   drafter train reads with --data (its --greedy-share 0 trains on them alone, as text; --all-rows trains every
     //   row). Run it again with the same options to carry on: the prompts already answered are skipped.
+    //   Drafting leaves the replies the model's own (BlockReplies): the same tokens as a plain decode at temperature 0,
+    //   and at any temperature with the same seed while verify rows equal a step's; a later sitting may draft or not.
     private static int DrafterReplies(string[] args)
     {
         string dir = Arg(args, 0) ?? throw new CliException("drafter replies requires a container directory");
@@ -54,6 +59,17 @@ internal static partial class Program
         // does not say); off unless given, as drafter train's own prompts are.
         bool thinking = HasOption(args, "--thinking");
         var (prompt, stop, tokenizer, _) = DrafterPrompter(dir, thinking);
+        // The engine runs from the drafter's container when it is another's: the same model, so the same replies.
+        string? donor = OptionValue(args, "--drafter-from");
+        bool plain = HasOption(args, "--no-draft");
+        if (donor is not null && plain)
+        {
+            throw new CliException("--drafter-from and --no-draft cannot be given together");
+        }
+        if (donor is not null && DrafterDonorRefusal(dir, donor) is { } refused)
+        {
+            throw new CliException($"--drafter-from {donor}: {refused}");
+        }
 
         // The job a sitting belongs to: a later sitting carries on only the same job (its prompts are found at the
         // same indices only with the same data, skips, seed and held-out prompts; its rows mean the same only with
@@ -166,11 +182,24 @@ internal static partial class Program
         long reserve = DeviceBudget.Cap is { } cap ? DeviceBudget.WorkingReserve(cap) : 2L << 30;
         Environment.SetEnvironmentVariable("AMQL_GPU_RESERVE_GB",
             ((reserve + DoubleOption(args, "--reserve-gb", 4) * (1L << 30)) / (double)(1L << 30)).ToString(System.Globalization.CultureInfo.InvariantCulture));
-        using var container = Vindex3Container.Open(dir);
+        using var container = Vindex3Container.Open(donor ?? dir);
         using var store = container.CreateOperandStore();
         var (session, engine, _) = DistilEngine(store, container, args);
         using var _s = session;
-        var maker = new BlockReplies(engine) { Batch = batch, Seed = seed };
+        var replyEngine = new GpuReplyEngine(engine, draft: !plain);
+        if (replyEngine.Refusal is { } off)
+        {
+            if (donor is not null)
+            {
+                throw new CliException($"--drafter-from {donor}: {off}");
+            }
+            Console.WriteLine($"drafting:   off ({off}): plain decode");
+        }
+        else
+        {
+            Console.WriteLine(replyEngine.Drafts ? $"drafting:   with the block drafter of {Path.GetFullPath(donor ?? dir)}" : "drafting:   off (--no-draft): plain decode");
+        }
+        var maker = new BlockReplies(replyEngine) { Batch = batch, Seed = seed };
         var watch = Stopwatch.StartNew();
         using var writer = new StreamWriter(outPath, append: true);
         foreach (var r in maker.Make(Prompts(), stop, stopping.Token))
@@ -198,7 +227,8 @@ internal static partial class Program
             if (replies % 50 == 0)
             {
                 Console.WriteLine($"replies:    {replies:N0} made ({made - madeBefore:N0} reply tokens, {(made - madeBefore) / watch.Elapsed.TotalSeconds:F1} tok/s; " +
-                                  $"with prompts {(made - madeBefore + promptTokens) / watch.Elapsed.TotalSeconds:F1} tok/s), {watch.Elapsed.TotalMinutes:F1} min");
+                                  $"with prompts {(made - madeBefore + promptTokens) / watch.Elapsed.TotalSeconds:F1} tok/s), {watch.Elapsed.TotalMinutes:F1} min; " +
+                                  DraftNote(maker));
             }
         }
         double seconds = watch.Elapsed.TotalSeconds;
@@ -209,7 +239,146 @@ internal static partial class Program
         Console.WriteLine($"done:       {replies:N0} replies, {made - madeBefore:N0} reply tokens and {promptTokens:N0} prompt tokens in {seconds:F0} s: " +
                           $"{(made - madeBefore) / Math.Max(1e-9, seconds):F1} reply tok/s, {(made - madeBefore + promptTokens) / Math.Max(1e-9, seconds):F1} with prompts; " +
                           $"{skipped:N0} records left out; {made:N0} reply tokens in {outPath}");
+        Console.WriteLine($"passes:     {DraftNote(maker)}");
         return 0;
+    }
+
+    private static string DraftNote(BlockReplies maker) =>
+        $"{maker.Passes:N0} passes, {maker.Kept:N0} of {maker.Drafted:N0} drafts kept ({(double)maker.Kept / Math.Max(1, maker.Drafted):P0})";
+
+    /// <summary>
+    /// Why <paramref name="donor"/>'s block drafter cannot draft for <paramref name="target"/>'s model by running the
+    /// engine from <paramref name="donor"/>, or null when it can: the donor has a block drafter, and the two hold the
+    /// same model apart from it. Their indexes agree once the drafter's representation and segment are left out (so
+    /// every other object has the same stored bytes, by their hashes), their graphs once its object and component are
+    /// left out, and every other file outside the segments (tokenizer, template, settings, adapters) is the same byte
+    /// for byte. The index's and graph's earlier copies (<c>*.before-*</c>) are not read.
+    /// </summary>
+    internal static string? DrafterDonorRefusal(string target, string donor)
+    {
+        string t = Path.GetFullPath(target), d = Path.GetFullPath(donor);
+        if (string.Equals(t.TrimEnd('\\', '/'), d.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+        {
+            return "it is the container the replies are for (its own drafter drafts by default)";
+        }
+        foreach (var dir in new[] { t, d })
+        {
+            if (!File.Exists(Path.Combine(dir, "index.json")) || !File.Exists(Path.Combine(dir, "system_graph.json")))
+            {
+                return $"{dir} is not a container (no index.json and system_graph.json)";
+            }
+        }
+        JsonObject Read(string dir, string file) => JsonNode.Parse(File.ReadAllText(Path.Combine(dir, file)))!.AsObject();
+        var (ti, di) = (Read(t, "index.json"), Read(d, "index.json"));
+        var (tg, dg) = (Read(t, "system_graph.json"), Read(d, "system_graph.json"));
+        string stack = BlockDrafterPlan.Stack;
+        if (dg["objects"]?.AsArray().FirstOrDefault(o => (string?)o?["id"] == stack) is null)
+        {
+            return "it has no block drafter";
+        }
+        void LeaveOutDrafter(JsonObject index, JsonObject graph)
+        {
+            if (index["representations"] is JsonObject reps)
+            {
+                foreach (var (key, rep) in reps.ToList())
+                {
+                    if ((string?)rep?["object"] == stack)
+                    {
+                        if ((string?)rep?["segment"] is { } segment && index["segments"] is JsonObject segments)
+                        {
+                            segments.Remove(Path.ChangeExtension(segment, null).Replace('\\', '/'));
+                        }
+                        reps.Remove(key);
+                    }
+                }
+            }
+            var components = new HashSet<string>(StringComparer.Ordinal);
+            if (graph["objects"] is JsonArray objects)
+            {
+                foreach (var o in objects.ToList())
+                {
+                    if ((string?)o?["id"] == stack)
+                    {
+                        if ((string?)o?["component"] is { } c)
+                        {
+                            components.Add(c);
+                        }
+                        objects.Remove(o);
+                    }
+                }
+            }
+            if (graph["components"] is JsonArray list)
+            {
+                foreach (var c in list.Where(c => components.Contains((string?)c?["id"] ?? "")).ToList())
+                {
+                    list.Remove(c);
+                }
+            }
+            if (graph["edges"] is JsonArray edges)
+            {
+                foreach (var e in edges.Where(e => e is not null && (e.ToJsonString().Contains($"\"{stack}\"", StringComparison.Ordinal) ||
+                             components.Any(c => e.ToJsonString().Contains($"\"{c}\"", StringComparison.Ordinal)))).ToList())
+                {
+                    edges.Remove(e);
+                }
+            }
+        }
+        LeaveOutDrafter(ti, tg);
+        LeaveOutDrafter(di, dg);
+        if (!JsonNode.DeepEquals(ti, di))
+        {
+            return "its index differs from this container's apart from the drafter (another model, other weights or another format)";
+        }
+        if (!JsonNode.DeepEquals(tg, dg))
+        {
+            return "its graph differs from this container's apart from the drafter";
+        }
+        static bool Compared(string relative)
+        {
+            string r = relative.Replace('\\', '/');
+            return !r.StartsWith("segments/", StringComparison.Ordinal) && r is not ("index.json" or "system_graph.json") &&
+                   !Path.GetFileName(r).Contains(".before-", StringComparison.Ordinal);
+        }
+        List<string> Files(string dir) => Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+            .Select(f => Path.GetRelativePath(dir, f).Replace('\\', '/')).Where(Compared).Order(StringComparer.Ordinal).ToList();
+        var (tf, df) = (Files(t), Files(d));
+        if (tf.Except(df).Concat(df.Except(tf)).FirstOrDefault() is { } apart)
+        {
+            return $"'{apart}' is in one container and not the other";
+        }
+        foreach (var f in tf)
+        {
+            if (!SameBytes(Path.Combine(t, f), Path.Combine(d, f)))
+            {
+                return $"'{f}' differs between the containers";
+            }
+        }
+        return null;
+    }
+
+    private static bool SameBytes(string a, string b)
+    {
+        var (fa, fb) = (new FileInfo(a), new FileInfo(b));
+        if (fa.Length != fb.Length)
+        {
+            return false;
+        }
+        using var sa = fa.OpenRead();
+        using var sb = fb.OpenRead();
+        var (ba, bb) = (new byte[1 << 16], new byte[1 << 16]);
+        while (true)
+        {
+            int na = sa.ReadAtLeast(ba, ba.Length, throwOnEndOfStream: false);
+            int nb = sb.ReadAtLeast(bb, bb.Length, throwOnEndOfStream: false);
+            if (na != nb || !ba.AsSpan(0, na).SequenceEqual(bb.AsSpan(0, nb)))
+            {
+                return false;
+            }
+            if (na == 0)
+            {
+                return true;
+            }
+        }
     }
 
     /// <summary>A stop for a long drafter job: at <c>--until HH:mm</c> (local; the next such time) or once
