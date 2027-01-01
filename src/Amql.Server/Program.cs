@@ -7,6 +7,15 @@ using Amql.Server;
 using System.Globalization;
 using System.Text.Json;
 
+// amql-server drafter-replies <container> [amql-cli drafter replies options]: a block drafter's data made with the
+// container's inference pipeline as this server runs it, in this process and with no port opened
+// (ServedReplyMaker); the job, resume and file are amql-cli's (drafter replies).
+if (args is ["drafter-replies", ..])
+{
+    Amql.Cli.ReplyMaking.Open = ServedReplyMaker.Open;
+    return Amql.Cli.ReplyMaking.Run(["drafter", "replies", .. args[1..]]);
+}
+
 // ── provisioning (docs/provisioning.md): before anything else, bring the manifest's models down and serve them ──
 // --provision URL|DIR (AMQL_PROVISION_URL), --provision-key KEY (AMQL_PROVISION_KEY), --provision-dir DIR
 // (AMQL_PROVISION_DIR; default: the model store, else ./provisioned). The manifest's server flags come first, so
