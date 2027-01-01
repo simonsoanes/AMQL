@@ -15,8 +15,9 @@ namespace Amql.Cli;
 /// </summary>
 internal sealed class DrafterMemoryGuard : IDisposable
 {
-    /// <summary>What the card may hold before the run starts, others' use: the desktop's own is about 2 to 4 GB.</summary>
-    public const double OthersMaxGb = 6;
+    /// <summary>What the card may hold before the run starts, others' use, as the driver counts it: an idle desktop with
+    /// a browser and Studio open read 6.0 GB by nvidia-smi on 2027-01-01 (1.6 GB by the CUDA runtime's figure).</summary>
+    public const double OthersMaxGb = 8;
 
     private readonly Timer _timer;
     private readonly long _cardLimit, _hostFloor;
@@ -44,11 +45,48 @@ internal sealed class DrafterMemoryGuard : IDisposable
 
     private static string G(long bytes) => $"{bytes / (double)(1L << 30):F1} GiB";
 
-    /// <summary>The whole card's memory in use, whatever process holds it, and its size.</summary>
-    private static (long Used, long Total) Card()
+    /// <summary>The whole card's memory in use, whatever process holds it, and its size: the driver's figure (nvidia-smi,
+    /// as Windows' own counters see it), or, where that cannot be read, the CUDA runtime's, which on 2027-01-01 read about
+    /// 4.5 GB under it on the same card, so a limit against it is looser than it looks.</summary>
+    private static (long Used, long Total, string By) Card()
     {
+        if (Smi() is { } s)
+        {
+            return (s.Used, s.Total, "driver");
+        }
         var (free, total) = GpuEngine.RawDeviceMemory();
-        return (total - free, total);
+        return (total - free, total, "CUDA");
+    }
+
+    /// <summary>nvidia-smi's used and total memory of the card the run uses (the first visible one), or null.</summary>
+    private static (long Used, long Total)? Smi()
+    {
+        try
+        {
+            string index = (Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES") ?? "0").Split(',')[0].Trim();
+            using var p = Process.Start(new ProcessStartInfo("nvidia-smi", $"--query-gpu=memory.used,memory.total --format=csv,noheader,nounits -i {(index.Length > 0 ? index : "0")}")
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
+            });
+            if (p is null)
+            {
+                return null;
+            }
+            string line = p.StandardOutput.ReadLine() ?? "";
+            if (!p.WaitForExit(5000))
+            {
+                p.Kill();
+                return null;
+            }
+            var parts = line.Split(',');
+            return p.ExitCode == 0 && parts.Length == 2 && long.TryParse(parts[0].Trim(), out long used) && long.TryParse(parts[1].Trim(), out long total)
+                ? (used << 20, total << 20)
+                : null;
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return null;   // no nvidia-smi on the path
+        }
     }
 
     /// <summary>Other AMQL processes on this machine (a model each, perhaps), by id.</summary>
@@ -65,11 +103,11 @@ internal sealed class DrafterMemoryGuard : IDisposable
     /// is named but not refused: it holds no model unless one is opened in it, which the card's use shows.</summary>
     public static void CheckBeforeLoad(double cardLimitGb, double minHostGb, Action<string> log)
     {
-        var (used, total) = Card();
+        var (used, total, by) = Card();
         long hostFree = GpuEngine.HostMemoryAvailable();
         var others = OtherAmqlProcesses();
         long cap = DeviceBudget.Cap ?? throw new CliException("--card-limit-gb needs --gpu-memory: the run's own share of the card");
-        log($"guard:      card {G(used)} of {G(total)} in use before loading, cap {G(cap)}, limit {cardLimitGb} GiB; host {G(hostFree)} free, " +
+        log($"guard:      card {G(used)} of {G(total)} in use before loading (by the {by}'s count), cap {G(cap)}, limit {cardLimitGb} GiB; host {G(hostFree)} free, " +
             $"{minHostGb} GiB needed{(others.Count > 0 ? $"; other AMQL processes: {string.Join(", ", others)}" : "")}");
         var blocking = others.Where(o => !o.StartsWith("amql-gui", StringComparison.Ordinal)).ToList();
         if (blocking.Count > 0)
@@ -99,7 +137,7 @@ internal sealed class DrafterMemoryGuard : IDisposable
         string? why = null;
         try
         {
-            var (used, _) = Card();
+            var (used, _, _) = Card();
             long host = GpuEngine.HostMemoryAvailable();
             if (used > _cardLimit)
             {
