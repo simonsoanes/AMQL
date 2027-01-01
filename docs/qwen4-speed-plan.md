@@ -2,7 +2,9 @@
 
 Status, 2026-12-22: changes 1-5 and the router are built, on by default and measured ([below](#built)).
 The decode work is built too ([below](#decode)). 2026-12-25: 6 is built, and 7's experts are faster
-([below](#gated-deltanet-and-4-bit-experts-2026-12-25)).
+([below](#gated-deltanet-and-4-bit-experts-2026-12-25)). 2026-12-28: the next phase is set —
+**8,000 tok/s on the two DGX Sparks, 15,000 on the RTX 5090** —
+([below](#8000-toks-on-the-sparks-15000-on-the-5090-2026-12-28)).
 Companion to [nvfp4-moe-perf.md](nvfp4-moe-perf.md) (what has been tried) and
 [gpu-performance.md](gpu-performance.md) (how the engine works).
 
@@ -110,6 +112,187 @@ suggest about 500 ms off a chunk of about 1.6 s.
 
 The gate (KL from f32 over 2,560 positions) with the new recurrence: 0.0395, against 0.0409 without it.
 
+## 8,000 tok/s on the Sparks, 15,000 on the 5090 (2026-12-28)
+
+Two targets, set for the Qwen4-35B-A3B NVFP4 container: **8,000 tok/s reading a prompt on the DGX
+cluster (two Sparks, the split-read pipeline)**, or **15,000 on the RTX 5090**. The cluster is
+DGX-01 and DGX-02 today; a third or fourth Spark may come later, so every change must leave that
+door open. Four bits is wanted wherever it does not move the output (the task-answer parity and
+perplexity gates); the layers that need fidelity keep 16.
+
+### Where the numbers stand
+
+| Path | RTX 5090 | DGX Spark, one node | Two servers, split |
+|---|---|---|---|
+| 16-bit | 11,358 tok/s at 8K, 10,780 at 32K (12-22 build) | 2,161-2,229 at 4.2K-16.8K (12-24 build) | ~3,500 by the stage-time fit; not measured apart |
+| 4-bit everywhere | 19,744 at 16,384 (12-25 build) | 2,470-2,502 (12-24 build) | **5,417-5,486 at 29,250**; 4,852-4,976 at 42,800 (`d68f48bd`), on the path the nodes run |
+
+The 12-25 kernels (Gated DeltaNet 11.4→5.0 ms a layer, experts and join 14.9→6.9, at 4,096 rows) have
+**never been measured through a whole prompt on a Spark**: kernel times say a 4,096-row chunk went
+1.6 s → about 1.1 s on the path they were timed on. **The nodes run the 4-bit prompt path**
+(confirmed 2026-12-28), so that is the path the 5,417 comes from, and it fits: one node near
+3,700 tok/s at the 73% pipeline efficiency below. The 16-bit path, for comparison, would sit near
+2,400 on a node and ~3,500 two-server (the GDN kernel is the only one of the three 12-25 kernels
+that touches it). Step 0 still measures it whole-prompt and pins the exact `prompt_precision` the
+nodes run — but the branch below is decided: change 12 buys speed only on the 5090; on the nodes it
+is the guard that says which layers get held back.
+
+### Where a two-server read's time goes
+
+A fresh 29,250-token prompt, chunk 4,096, both servers idle, on the path the nodes run:
+`SplitRows` leaves 578 tokens local, the peer reads 28,672 rows in 7 chunks through layers 0-19
+(`BatchScheduler.Split.cs`, `GpuEngine.Split.cs`), and the measured 5.39 s (5,417 tok/s) divides
+roughly as:
+
+| Part | Time | Share | Why |
+|---|---|---|---|
+| Ramp | ~0.65 s | 12% | the reader waits out the peer's first whole 4,096-row lower pass |
+| Pipeline | 7 × ~0.55 s | 72% | the steady state, both halves busy |
+| State tail | ~0.45 s | 8% | `SaveLower` → `TakeLower` of ~20 KiB a token (≈580 MiB) at the end |
+| Local tail | ~0.16 s | 3% | 578 tokens read here through all 40 layers |
+| Slack | ~0.13 s | 2-5% | transfer exposure, imbalance |
+
+Ideal for two nodes is twice one node's 3.95 s: the read runs at ~73% of it. The cluster work is
+about that 27%, then about the half-chunk itself.
+
+### The changes
+
+| # | Change | Where | Two servers | 5090 | Confidence |
+|---|---|---|---|---|---|
+| 8 | The last chunk through the peer as well | C#, `BatchScheduler.Split.cs`, `GpuEngine.Split.cs` | +0.1-1.0 s | — | high |
+| 9 | A small first chunk (1,024 rows) | C#, `SplitAsk` | ~+0.4 s | — | high |
+| 10 | The lower state streamed as it seals | C#, `HelpAsync`/`ReadSplit` | ~+0.4 s | — | medium |
+| 11 | The cut placed by measured stage times | C#, `SplitLayer` | 2-4% | — | medium |
+| 12 | Four bits in the layers the gate allows | engine + container | nothing (the nodes already run it); it names the layers to hold back | +7-10% | high (the kernels exist) |
+| 13 | The gated residual in two launches (A/B) | `amql_hyper.cu`, `GpuEngine.Hyper.cs` | ~+5% a node | 5-10 ms a chunk | low-medium |
+| 14 | GDN tiles; the 5090's chunk re-sweep with the cache freed | `amql_gdn.cu` etc. | +2-4% a node | 1-3 ms a chunk | medium |
+
+Changes 8-11 are C# only: they land without a native build and carry most of the cluster gap.
+Numbers 8-14 continue the list above; their expected end state is at the end of the section.
+
+**8. The last chunk through the peer.** `SplitRows` keeps one to a whole chunk local
+(`BatchScheduler.Restarts.cs`), and the reader reads it alone through all 40 layers — 0.16 s here,
+up to ~1.1 s when the boundary lands badly (32,769 leaves one row; 32,768 leaves a whole chunk).
+Instead the ask covers the prompt's end, and the reader's `ReadUpper` of the final frame produces
+the logits: `PrefillCore` already takes `head: produceLogits && ends`, and the drafter's catch-up
+runs on the reader as it does today. The peer may still stop after any chunk when it gets work of
+its own — then the rest is read here exactly as now, so nothing new is relied on. Keep the local
+path as the fallback and the test for it. Check: greedy replies and cache continuation equal to a
+read made alone; the 32,768/32,769/32,777 boundary trio from
+[dgx-inference-review.md](dgx-inference-review.md).
+
+**9. A small first chunk.** The first frame the reader waits for is a whole 4,096-row lower pass.
+Add `First` to `SplitAsk` (1,024): the peer's first turn is short, the reader is at its first upper
+pass after ~0.15 s, and the rest run full. `AMQE_MOE_W4A4_FROM` is 1,024 and the GDN kernel takes
+from 64 rows, so nothing falls off a fast path at the small chunk. An older peer ignores the field
+and runs the first chunk whole — the ramp it costs today, nothing worse; both nodes run the same
+build for the cut anyway.
+
+**10. The lower state streamed as it seals.** The KV and index rows the peer writes for chunk *i*
+are final the moment its lower pass ends; only the Gated DeltaNet state and the n-gram histories
+(tens of MiB, the whole of them in the last frame) must wait for the end. Send the sealed rows
+beside each chunk's residual rows (bounded buffering; the wire carries 128 MiB of rows + ~80 MiB
+of state a chunk against 1.8-2.3 GB/s and a 0.55 s stage), and let the reader upload them during
+the next upper pass. The state tail of ~0.45 s goes to what cannot stream. Discard incomplete
+ranges on failure as the local replay path already does.
+
+**11. The cut by measured stage time.** `SplitLayer` is the middle of the stack. The lower half
+carries the PLE layer's host gather, the upper the head and final norm; log both stages' times
+(the stage log of step 0 below) and record the cut per model, as `prompt_precision` is recorded,
+once the medians say a layer or two of imbalance. Both peers must agree, which the ask's
+validation already checks.
+
+**12. Four bits where the gate allows.** The W4A4 kernels exist and are measured; what is missing
+is the selection. Rank the 40 layers by the KL of switching that layer's experts (and dense, where
+it pays) to 4-bit one layer at a time, and record the layer list in the container, as the KV format
+is, so nothing is keyed to the model's name. On the nodes, which already run 4-bit everywhere, the
+list is the **guard**: the layers whose KL says the model needs fidelity go back to 16-bit, at a
+small speed cost, instead of paying the whole-path price blind. On the 5090, which runs 16-bit, the
+same list is the **lever**: the tolerant layers switch on and take the prompt from ~11,900 toward
+13,000 tok/s at 16-bit quality. The gate is the three-domain perplexity table, the 270-question
+task check and the greedy generations of
+[nvfp4-moe-perf.md](nvfp4-moe-perf.md#as-a-model-setting-2026-12-24); the 16-bit layers keep the
+A16 path bit for bit. This is change 7 done per layer instead of all-or-nothing.
+
+**13. The gated residual in two launches.** The shipped three-pass read (`amqe_hyper_read_rows`)
+gave 2.8 ms a chunk on the 5090 where the plan hoped for 16, and a two-pass variant was parity on
+the DGX — but that variant still stored the residual in a pass of its own, which costs ~1.2 ms a
+site at 4,096 rows either way. The two-launch form (A: one read of `x + branch·inject`, one BF16
+rounding, one partial sum a stream; B: the epilogue and the residual write fused) removes the extra
+roundings and the norm's f32 read-write, ~381 → ~136 MiB a site at 1,024 rows. On the 5090 that is
+worth 5-10 ms a chunk (uncertain); on the GB10, where the same bytes cross a seventh of the
+bandwidth, 35-90 ms a half-chunk — the bytes allow the top of that range, the 12-22 experience
+(the estimate that did not fall with the bytes) says to trust the bottom of it. This is now the
+largest single kernel lever the cluster has left. Stop if it saves under 8 ms on the 5090's chunk
+or 50 ms on the GB10's; the three-pass read stays either way. Do not revive `AMQL_HYPER_INJECT`.
+
+**14. The smaller kernels.** GDN Q·Kᵀ and K·Kᵀ tiles on the tensor cores (5.0 → ~3.5 ms a layer at
+4,096 rows on the GB10). Dense W4A4 needs no work on the nodes — their 4-bit-everywhere setting
+already runs it, and its +6% is banked in the 5,417 — but on the 5090 it frees the 4 GiB dense
+cache, so re-sweep `AMQL_PROMPT_CHUNK` at 2,048 there: the last sweep lost to scratch and
+attention, not experts, and the experts are now half the time they were.
+
+### Order and end state
+
+0. **Measure first**: one node at 8K/16K/32K/124K, then two servers, fresh prompts, four a length,
+   with the per-stage log (ramp, lower, blocked sends, upper, state, local tail) that
+   [dgx-inference-review.md](dgx-inference-review.md) §1 asks for. The nodes' `prompt_precision`
+   gets read out of their settings so the 16-bit arm is an arm, not a guess. **Profile the node's
+   4,096-row chunk per call** (`bench --profile-at` on a Spark, 16K and 32K positions): with the
+   branch decided, the attention and hyper shares on the GB10 are what chooses the kernel order,
+   and today nobody has that table.
+1. Changes 8-11 (C# only, one build, the cluster's 27% overhead).
+2. Change 12 (the gate machinery, then the container setting: the guard for the nodes, the lever
+   for the 5090).
+3. Changes 13-14 in one native build, then a new profile of both devices.
+
+Read as a pipeline — ramp + N·t + the last upper pass + what state is left, N ≈ 7.14 chunks of
+4,096 at a 29K prompt, t ≈ 0.55 s at the 4-bit path the nodes run:
+
+| Two Sparks | Now | After 8-11 | After 13-14 (13 at the bottom of its range) | If 13 lands at the top of its range |
+|---|---|---|---|---|
+| 29K prompt | 5,417 | ~6,000 | **~7,000** | **~7,300-7,500** |
+
+That is the honest statement: the listed changes land **7,000-7,500** on two Sparks, and the last
+500-1,000 tok/s to the target comes from somewhere this plan cannot yet name with confidence —
+change 13 over-delivering (its estimate is the widest), the attention call the step-0 profile ranks
+(on the 5090's table it is the largest call from 16K up; the GB10's table does not exist yet), or
+the third Spark, which is worth ~2.3× one node whenever it arrives. The order above is chosen so
+that each of those becomes a measured decision rather than a hope.
+
+| Device | Now | After 12 | After 13-14 |
+|---|---|---|---|
+| 5090, 16-bit quality kept | 11,358 at 8K (~11,900 with the 12-25 GDN kernel) | ~13,000 | **~14,500-15,500 at 8-16K** |
+| 5090, 32K | 10,780 | ~12,300 | **~13,800** (needs the attention step after the re-profile) |
+| 5090, 4-bit everywhere | 19,744 | — | — |
+
+So the honest reading of the two targets:
+
+- **The 5090's 15,000 is reached** at 8-16K with 12-14 at 16-bit quality, and is already passed at
+  4-bit everywhere (19,744). The 32K figure needs the attention call halved again, which the new
+  profile chooses.
+- **The cluster's 8,000 is not claimed by the changes as estimated.** With the nodes already on the
+  4-bit path, 8-11 and 13-14 land at 7,000-7,500, and the plan's own ordering exists to turn the
+  remaining gap into a measured choice: the hyper kernel's true worth on the GB10, the attention
+  share the step-0 profile will rank, or the third Spark (worth ~2.3× one node whenever it comes).
+  If none of those gives the last 500-1,000, the honest answer to "8,000 on two Sparks" is that it
+  costs a third node — not that it costs quality.
+
+**A third Spark later.** The split pipeline extends to S stages (a middle layer range, residual
+forwarded stage to stage, state returned from each) at an ideal S·N/(N+S−1) — 2.3× at three stages
+and seven chunks — but it is not built for now and does not gate the target. The TP path
+(AMQLTP05) is not the way to read prompts on these links: it exchanges activations at every layer,
+~80 exchanges and a few GB a chunk, where the split moves one residual a chunk. Keep TP for models
+that do not fit one node.
+
+### How these are accepted
+
+The discipline of the changes above, plus: every split change keeps its old path behind a setting
+and is benched with arms alternated on the live pair (four fresh prompts a length, medians), one
+node and two, at 8K through 124K including the chunk-boundary lengths; a read made with a peer
+equals a read made alone (greedy text, cache continuation, the failure and early-exit replays);
+and no change may cost a lone node's prompt speed beyond noise.
+
 ## Where a chunk's time goes
 
 `bench --profile-at`, RTX 5090, NVFP4 KV, `AMQE_MOE_ROUTE_GEMM=1`, 2026-12-22, one run each. Calls are
@@ -133,7 +316,8 @@ are scaled by the ratio (0.87 at 3K, 0.91 at 32K).
 Single calls are noisy: a second run at 3,072 gave a 108.5 ms chunk but 168 ms of waited calls. The shared
 expert's 9.5 ms is one such outlier, so it gets no change of its own.
 
-The router GEMM is in the working tree, uncommitted, and is not part of this plan. It took the route
+The router GEMM landed in `b049b22` and is on by default (`AMQE_MOE_ROUTE_GEMM=0` restores the one-block
+kernel). It took the route
 from 10.1 to 3.4 ms and pp4096 from 8,830 to 9,378 tok/s (+6%).
 
 ## 1. Skip the last layer's unread work
