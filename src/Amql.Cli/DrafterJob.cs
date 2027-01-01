@@ -310,6 +310,54 @@ public static class DrafterJob
         return examples;
     }
 
+    /// <summary>The held-out set from greedy replies made by the inference pipeline (<c>amql-server drafter-replies
+    /// --held-out-only</c>): record i is the reply to <paramref name="prompts"/>[i], its prompt tokens the ones
+    /// <paramref name="prompt"/> renders, and it is tapped by one prefill as a kept reply is in
+    /// <see cref="HeldOut"/> (up to 48 anchors a reply, the same draws). A reply longer than
+    /// <paramref name="maxTokens"/> is cut to it (a greedy reply's start is still greedy).</summary>
+    public static List<BlockExample> HeldOutFromReplies(BlockTapSource source, string path, IReadOnlyList<string> prompts, Func<string, int[]> prompt,
+        int maxTokens, CancellationToken cancel = default, Action<string>? log = null)
+    {
+        var byIndex = new Dictionary<long, (int[] Prompt, int[] Reply, double Temperature)>();
+        foreach (var line in File.ReadLines(path))
+        {
+            if (line.Length == 0 || ReplyTokens(line) is not { } made)
+            {
+                continue;
+            }
+            using var doc = JsonDocument.Parse(line);
+            long index = doc.RootElement.GetProperty("index").GetInt64();
+            double t = doc.RootElement.TryGetProperty("temperature", out var te) ? te.GetDouble() : 0;
+            byIndex[index] = (made.Prompt, made.Reply, t);
+        }
+        var examples = new List<BlockExample>();
+        var rng = new Random(12345);
+        for (int i = 0; i < prompts.Count; i++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (!byIndex.TryGetValue(i, out var r))
+            {
+                throw new InvalidOperationException($"{path} has no reply to held-out prompt {i}: make it with --held-out-only and the same --held-out and --held");
+            }
+            if (r.Temperature != 0)
+            {
+                throw new InvalidOperationException($"{path}: the reply to held-out prompt {i} was drawn at temperature {r.Temperature}, not greedy");
+            }
+            if (!r.Prompt.AsSpan().SequenceEqual(prompt(prompts[i])))
+            {
+                throw new InvalidOperationException($"{path}: the reply to held-out prompt {i} answers another rendering of it " +
+                    "(another prompt, template or thinking setting than this run's)");
+            }
+            int[] reply = r.Reply.Length > maxTokens ? r.Reply[..maxTokens] : r.Reply;
+            if (source.Text([.. r.Prompt, .. reply], r.Prompt.Length, rng, ownTargets: true) is { } s)
+            {
+                examples.Add(s.With(s.Take(48, source.TapWidth).Anchors));
+            }
+        }
+        log?.Invoke($"held out:   {examples.Count} greedy replies read from {path} and tapped");
+        return examples;
+    }
+
     private sealed record HeldOutReply(int From, int[] Tokens);
 
     private sealed record HeldOutReplies(string Key, List<HeldOutReply> Replies);

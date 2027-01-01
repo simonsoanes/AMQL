@@ -17,7 +17,7 @@ namespace Amql.Cli;
 
 internal static partial class Program
 {
-    // drafter measure <candidate container> --state <trainer state dir> --held-out <prompts.txt> --out <measure.json>
+    // drafter measure <candidate container> --state <trainer state dir> --held-out <prompts.txt> [--held-out-replies <replies.jsonl>] --out <measure.json>
     //   [--write] (the state's weights into the candidate first) [--served <container>] [--held 32] [--max-tokens 768] [--max-positions 4096] [--bench-tokens 256]
     //   [--agreement 0.97] [--over-service 0.03] [--over-plain 0.10]
     private static int DrafterMeasure(string[] args)
@@ -66,7 +66,9 @@ internal static partial class Program
                 throw new CliException("the candidate's container has no block drafter the engine drafts with");
             }
             var source = new BlockTapSource(engine, parts.Policy.Block, (_, _) => throw new InvalidOperationException("greedy replies need no model choices"));
-            var heldOut = DrafterJob.HeldOut(source, prompts, prompt, stop, o.MaxTokens);
+            var heldOut = OptionValue(args, "--held-out-replies") is { } madeHeld
+                ? DrafterJob.HeldOutFromReplies(source, madeHeld, prompts, prompt, o.MaxTokens, log: Console.WriteLine)
+                : DrafterJob.HeldOut(source, prompts, prompt, stop, o.MaxTokens);
             Console.WriteLine($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors");
             agreement = DrafterJob.Agreement(engine, parts.Trainer, parts.Policy, heldOut);
             foreach (var line in AgreementLines(agreement, parts.Policy))

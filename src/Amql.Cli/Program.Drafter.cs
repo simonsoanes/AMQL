@@ -126,6 +126,7 @@ internal static partial class Program
     };
 
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
+    //   [--held-out-replies <replies.jsonl>] (the held-out prompts' greedy replies from amql-server drafter-replies --held-out-only, tapped in place of decoding them)
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
     //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time; trains poorly: too few sequences a step)] [--context-once (the default draw across sequences, each drawn sequence's context made once)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--keep-at-anchors N,N,...] [--card-limit-gb 27 [--min-host-gb 24] (refuse to start beside another AMQL process or past the limit; pause past it or under 8 GiB free on the host)] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
@@ -242,8 +243,11 @@ internal static partial class Program
         // The held-out set: greedy replies to prompts that never enter the stream.
         var heldPrompts = Lines(heldPath).Select(l => l.Replace("\\n", "\n")).Take(o.Held).ToList();
         // Kept by the run's folder, so a resume taps the same replies again in place of decoding them.
-        var heldOut = DrafterJob.HeldOut(source, heldPrompts, prompt, stop, o.MaxTokens, cache: Path.Combine(outDir, "held-out-replies.json"),
-            modelKey: DrafterJob.ModelKey(dir), log: Log);
+        // --held-out-replies: greedy replies the inference pipeline made (amql-server drafter-replies --held-out-only).
+        var heldOut = OptionValue(args, "--held-out-replies") is { } madeHeld
+            ? DrafterJob.HeldOutFromReplies(source, madeHeld, heldPrompts, prompt, o.MaxTokens, log: Log)
+            : DrafterJob.HeldOut(source, heldPrompts, prompt, stop, o.MaxTokens, cache: Path.Combine(outDir, "held-out-replies.json"),
+                modelKey: DrafterJob.ModelKey(dir), log: Log);
         source.AnchorShare = o.AnchorShare;
         Log($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
         if (HasOption(args, "--score"))
@@ -414,7 +418,7 @@ internal static partial class Program
         $"{kept.Count} anchors, {kept.Average():F2} drafts kept a block, rows 1-{drafts} kept " +
         $"[{string.Join(" ", Enumerable.Range(0, drafts).Select(j => $"{100.0 * kept.Count(k => k > j) / kept.Count:F1}"))}] %";
 
-    // drafter score <container> --held-out <prompts.txt> [--held 32] [--max-tokens 768] [--block 8] [--save-held <file>] [--held-tokens <file>]
+    // drafter score <container> --held-out <prompts.txt> [--held-out-replies <replies.jsonl>] [--held 32] [--max-tokens 768] [--block 8] [--save-held <file>] [--held-tokens <file>]
     //   The container's drafter, whatever its kind, on the held-out set drafter train scores: the same prompts give the
     //   same greedy replies and anchors, scored through the engine's own drafts.
     private static int DrafterScore(string[] args)
@@ -448,7 +452,10 @@ internal static partial class Program
                 throw new CliException("the container has no block drafter (--held-tokens scores another drafter on a saved held-out set)");
             }
             var source = new BlockTapSource(engine, block, (_, _) => throw new InvalidOperationException("greedy replies need no model choices"));
-            heldOut = DrafterJob.HeldOut(source, Lines(heldPath ?? throw new CliException("drafter score requires --held-out <prompts.txt>")).Select(l => l.Replace("\\n", "\n")).Take(heldCount).ToList(), Prompt, stop, maxTokens);
+            var scored = Lines(heldPath ?? throw new CliException("drafter score requires --held-out <prompts.txt>")).Select(l => l.Replace("\\n", "\n")).Take(heldCount).ToList();
+            heldOut = OptionValue(args, "--held-out-replies") is { } madeHeld
+                ? DrafterJob.HeldOutFromReplies(source, madeHeld, scored, Prompt, maxTokens, log: Console.WriteLine)
+                : DrafterJob.HeldOut(source, scored, Prompt, stop, maxTokens);
             if (OptionValue(args, "--save-held") is { } save)
             {
                 File.WriteAllText(save, JsonSerializer.Serialize(heldOut.Select(e => new HeldTokens(e.Tokens, e.Anchors)).ToList()));
