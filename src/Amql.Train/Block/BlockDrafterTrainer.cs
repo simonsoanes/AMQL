@@ -234,7 +234,8 @@ public sealed class BlockDrafterTrainer : IDisposable
             Name = name,
             Var = new Var(value, true, _b.Zeros(rows, cols)),
             M = _b.Zeros(rows, cols),
-            V = _b.Zeros(rows, cols),
+            // Optimizer is set after construction. Only vectors are certain to need AdamW's V.
+            V = rows >= 2 && cols >= 2 ? null : _b.Zeros(rows, cols),
         };
         _params.Add(p);
         _byName[name] = p;
@@ -1229,7 +1230,7 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <summary>Rowan's per-row trust region τ (docs/rowan.md; 0 turns the cap off).</summary>
     public double RowanTrust { get; init; } = 0.01;
 
-    private bool _rowanReady;
+    private bool _optimizerReady;
 
     /// <summary>The block attention read in place from the context's and the blocks' rows (<see cref="Ops.BlockAttention"/>),
     /// keeping a log-sum-exp a row and head, in place of gathering each anchor's window and keeping its probabilities.
@@ -1254,17 +1255,23 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// on its own before the first update; call it to log the choice first.</summary>
     public void PrepareOptimizer()
     {
-        if (Optimizer != BlockOptimizer.Rowan || _rowanReady)
+        if (_optimizerReady)
         {
             return;
         }
         foreach (var p in _params.Where(p => p.IsMatrix))
         {
-            using var rows = _b.Alloc(1, p.Var.Value.Rows);
-            _b.RowSquares(p.Var.Value, rows);
-            UseRowan(p, rows.ToArray().All(x => x > 0));
+            if (Optimizer == BlockOptimizer.AdamW)
+            {
+                p.V ??= _b.Zeros(p.Var.Value.Rows, p.Var.Value.Cols);
+                continue;
+            }
+            // Keep the norms used for the exemption check as the initial trust state.
+            p.RowW ??= _b.Alloc(1, p.Var.Value.Rows);
+            _b.RowSquares(p.Var.Value, p.RowW);
+            UseRowan(p, p.RowW.ToArray().All(x => x > 0));
         }
-        _rowanReady = true;
+        _optimizerReady = true;
     }
 
     /// <summary>Sets <paramref name="p"/> up for Rowan's step (its rows) or AdamW's (its second moment).</summary>
@@ -1286,7 +1293,7 @@ public sealed class BlockDrafterTrainer : IDisposable
         p.V = null;
         p.RowV ??= _b.Zeros(1, p.Var.Value.Rows);
         p.RowW ??= _b.Alloc(1, p.Var.Value.Rows);
-        _b.RowSquares(p.Var.Value, p.RowW);
+        // PrepareOptimizer already computed RowW, or LoadState will read it from disk.
         _rowanExempt.Remove(p.Name);
     }
 
@@ -1360,6 +1367,7 @@ public sealed class BlockDrafterTrainer : IDisposable
             w.Write(Optimizer == BlockOptimizer.Rowan ? RowanStateFormat : AdamWStateFormat);
             w.Write(_step);
             w.Write(_params.Count);
+            var buffer = StateBuffer();
             foreach (var p in _params)
             {
                 w.Write(p.Name);
@@ -1369,14 +1377,19 @@ public sealed class BlockDrafterTrainer : IDisposable
                 }
                 foreach (var t in p.State)
                 {
-                    var values = t.ToArray();
-                    w.Write(values.LongLength);
-                    w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()));
+                    var values = buffer.AsSpan(0, checked((int)t.Length));
+                    _b.Download(t, values);
+                    w.Write(t.Length);
+                    w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values));
                 }
             }
         }
         File.Move(path + ".new", path, overwrite: true);
     }
+
+    // Every moment fits in its weight's footprint. Reuse one host buffer across the checkpoint.
+    private float[] StateBuffer() => GC.AllocateUninitializedArray<float>(
+        checked((int)_params.Max(p => p.Var.Value.Length)));
 
     private const string AdamWStateFormat = "amql-block-drafter-state-1";
     private const string RowanStateFormat = "amql-block-drafter-state-rowan-1";
@@ -1398,6 +1411,7 @@ public sealed class BlockDrafterTrainer : IDisposable
         {
             throw new InvalidDataException($"the state holds {count} tensors, the drafter {_params.Count}");
         }
+        var buffer = StateBuffer();
         for (int i = 0; i < count; i++)
         {
             string name = r.ReadString();
@@ -1412,6 +1426,10 @@ public sealed class BlockDrafterTrainer : IDisposable
                 }
                 UseRowan(p, rowan);
             }
+            else
+            {
+                p.V ??= _b.Alloc(p.Var.Value.Rows, p.Var.Value.Cols);
+            }
             foreach (var t in p.State)
             {
                 long n = r.ReadInt64();
@@ -1419,13 +1437,13 @@ public sealed class BlockDrafterTrainer : IDisposable
                 {
                     throw new InvalidDataException($"'{name}' holds {n} values in the state, {t.Length} in the drafter");
                 }
-                var values = new float[n];
-                r.BaseStream.ReadExactly(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()));
+                var values = buffer.AsSpan(0, checked((int)n));
+                r.BaseStream.ReadExactly(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values));
                 _b.Upload(t, values);
             }
         }
         _step = step;
-        _rowanReady = Optimizer == BlockOptimizer.Rowan;
+        _optimizerReady = true;
     }
 
     /// <summary>The drafter's tensors as trained, by name.</summary>
