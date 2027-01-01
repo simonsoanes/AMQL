@@ -139,6 +139,7 @@ public sealed partial class GpuEngine
             {
                 Add(IndexKeyBytes(ix, capacity));
                 Add(IndexBlockBytes(ix, capacity));
+                Add(ix.Op.HeadDim * 4L);   // its rotary frequencies
             }
             if (l.StateBytes > 0)
             {
@@ -163,6 +164,7 @@ public sealed partial class GpuEngine
             {
                 Add(IndexKeyBytes(mix, capacity));
                 Add(IndexBlockBytes(mix, capacity));
+                Add(mix.Op.HeadDim * 4L);   // its rotary frequencies
             }
         }
         if (HasDrafter)

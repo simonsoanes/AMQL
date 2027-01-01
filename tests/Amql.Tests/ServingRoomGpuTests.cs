@@ -115,7 +115,11 @@ public sealed class ServingRoomGpuTests(ITestOutputHelper output)
         }
         if (gpu.CanVerify)
         {
-            gpu.VerifyMany(seqs, seqs.Select((_, i) => Tokens(GpuEngine.MaxDrafts + 1, 200 + i)).ToArray());
+            // Without a drafter a pass scores MaxBatch rows at most: one reply at a time.
+            foreach (var group in seqs.Chunk(gpu.HasDrafter ? seqs.Length : 1))
+            {
+                gpu.VerifyMany(group, group.Select((_, i) => Tokens(GpuEngine.MaxDrafts + 1, 200 + i)).ToArray());
+            }
         }
         foreach (var seq in seqs)
         {
