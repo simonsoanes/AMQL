@@ -68,13 +68,18 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
 
     /// <summary>The token a reply takes after <paramref name="logits"/>: the best at temperature 0, else one drawn
     /// from softmax(logits / temperature).</summary>
-    internal static int Pick(float[] logits, double temperature, Random rng)
+    internal static int Pick(ReadOnlySpan<float> logits, double temperature, Random rng)
     {
         if (temperature <= 0)
         {
             return ArgMax(logits);
         }
-        double max = logits.Max(), sum = 0;
+        float top = logits[0];
+        foreach (float x in logits)
+        {
+            top = Math.Max(top, x);
+        }
+        double max = top, sum = 0;
         var p = new double[logits.Length];
         for (int v = 0; v < logits.Length; v++)
         {
@@ -93,7 +98,7 @@ public sealed class BlockTapSource(GpuEngine engine, int block, Func<float[], in
         return ArgMax(logits);
     }
 
-    private static int ArgMax(float[] logits)
+    private static int ArgMax(ReadOnlySpan<float> logits)
     {
         int best = 0;
         for (int v = 1; v < logits.Length; v++)

@@ -70,6 +70,27 @@ public sealed class BlockRepliesTests : IDisposable
                 Assert.Equal(alone[p.Index], together[p.Index]);
             }
         }
+        // Drafting with the block drafter (row invariance on, as it is with a drafter): the same tokens, alone and
+        // together, at temperature 0 and, with the same seed, at 0.8.
+        Assert.True(new GpuReplyEngine(engine, draft: true).Drafts);
+        foreach (double t in new[] { 0.0, 0.8 })
+        {
+            var sampled = prompts.Select(p => p with { Temperature = t }).ToList();
+            var plainly = new BlockReplies(engine) { Batch = 1 }.Make(sampled, none).ToDictionary(r => r.Index, r => r.Reply);
+            foreach (int batch in new[] { 1, 2, 4, 11 })
+            {
+                var maker = new BlockReplies(engine, draft: true) { Batch = batch };
+                var drafted = maker.Make(sampled, none).ToDictionary(r => r.Index, r => r.Reply);
+                foreach (var p in prompts)
+                {
+                    Assert.Equal(plainly[p.Index], drafted[p.Index]);
+                }
+                if (batch == 1)
+                {
+                    Assert.True(maker.Drafted > 0);
+                }
+            }
+        }
         // With a stop token (one a reply makes early): replies end on it, the same alone and together.
         var stopAt = new HashSet<int> { alone[prompts[5].Index][2] };
         var stoppedAlone = new BlockReplies(engine) { Batch = 1 }.Make(prompts, stopAt).ToDictionary(r => r.Index);
