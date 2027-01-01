@@ -58,8 +58,18 @@ public sealed class BlockRunOptions
     /// share kept when the sequence was made: this does not by itself mean a share of 1), in place of
     /// <see cref="Anchors"/> × <see cref="Accumulate"/> drawn across sequences: each sequence's context is made once
     /// and its anchors run against it <see cref="Anchors"/> at a time (<see cref="BlockDrafterTrainer.RunSequence"/>).
-    /// <see cref="PerSequence"/> and <see cref="Accumulate"/> do not apply.</summary>
+    /// <see cref="PerSequence"/> and <see cref="Accumulate"/> do not apply. It trains poorly: a step's anchors come from
+    /// so few sequences, and neighbouring anchors of one sequence so alike, that a drafter learns far less per anchor
+    /// (2026-12-31: 0.23 drafts kept a block at 95K anchors against 0.40 for the draw across sequences on the same data).
+    /// <see cref="ContextOnce"/> keeps the draw across sequences and still makes each drawn sequence's context once.</summary>
     public int SequencesAStep { get; init; }
+
+    /// <summary>The step's anchors drawn across sequences as by default (<see cref="Anchors"/> × <see cref="Accumulate"/>,
+    /// at most <see cref="PerSequence"/> from a sequence), then each drawn sequence's anchors run against one context,
+    /// <see cref="Anchors"/> at a time (<see cref="BlockDrafterTrainer.RunSequence"/>), in place of cutting the draw into
+    /// pieces of <see cref="Anchors"/> that each make their sequences' contexts again. The same anchors, losses and
+    /// gradients as the default step (to float summation order); not with <see cref="SequencesAStep"/>.</summary>
+    public bool ContextOnce { get; init; }
 
     /// <summary>AdamW's moment decays (<see cref="BlockDrafterTrainer.Update"/>).</summary>
     public float Beta1 { get; init; } = 0.9f;
@@ -361,6 +371,10 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
     /// <paramref name="stop"/> (nothing more written).</summary>
     public BlockRunEnd Run(Random rng, CancellationToken pause = default, CancellationToken stop = default)
     {
+        if (o.ContextOnce && o.SequencesAStep > 0)
+        {
+            throw new ArgumentException("ContextOnce draws across sequences; SequencesAStep takes whole ones: not both");
+        }
         Directory.CreateDirectory(folder);
         var watch = Stopwatch.StartNew();
         double Seconds() => _before + watch.Elapsed.TotalSeconds;
@@ -417,9 +431,13 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
             }
             // The step's anchors drawn as one piece of their size would be, then cut into pieces that each fit; or, by
             // whole sequences, a sequence a piece (its anchors run in chunks against its context).
+            // With ContextOnce, the default draw with a drawn sequence a piece (Draw takes at most one example a sequence).
+            bool bySequence = whole || o.ContextOnce;
             var pieces = whole
                 ? stream.DrawSequences(o.SequencesAStep).Select(ex => new List<BlockExample> { ex }).ToList()
-                : Pieces(stream.Draw(o.Anchors * Math.Max(1, o.Accumulate), o.PerSequence), o.Anchors);
+                : o.ContextOnce
+                    ? stream.Draw(o.Anchors * Math.Max(1, o.Accumulate), o.PerSequence).Select(ex => new List<BlockExample> { ex }).ToList()
+                    : Pieces(stream.Draw(o.Anchors * Math.Max(1, o.Accumulate), o.PerSequence), o.Anchors);
             int anchors = pieces.Sum(p => p.Sum(e => e.Anchors.Length));
             if (anchors == 0)
             {
@@ -442,7 +460,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                     {
                         // Each example's loss is its own mean; a step's is the mean over all its pieces' anchors.
                         float share = (float)ex.Anchors.Length / anchors;
-                        loss += share * (whole ? trainer.RunSequence(ex, o.Anchors, share) : trainer.Run(ex, backward: true, scale: share));
+                        loss += share * (bySequence ? trainer.RunSequence(ex, o.Anchors, share) : trainer.Run(ex, backward: true, scale: share));
                     }
                     if (last)
                     {

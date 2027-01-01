@@ -87,6 +87,8 @@ public class BlockDrafterTrainerTests
 
     internal static Setup Setup_(bool gated, int seed) => Make(gated, seed);
     internal static BlockDrafterTrainer Trainer_(IBackend b, Setup s) => Trainer(b, s);
+    internal static Setup WithSelector_(Setup s, int seed) => WithSelector(s, seed);
+    internal static BlockDrafterTrainer SelectorTrainer_(IBackend b, Setup s, double weight) => SelectorTrainer(b, s, weight);
 
     private static BlockDrafterTrainer Trainer(IBackend b, Setup s, Dictionary<string, float[]>? w = null, KvRounding kv = KvRounding.F32) =>
         new(b, s.Policy, Hidden, Taps, w ?? s.W, s.Head, Vocab, 1.5, null,

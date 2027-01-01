@@ -164,14 +164,19 @@ public class BlockDrafterRunTests
 
     /// <summary>A finished run's weights, step count and each step's gradient norm before its update, on made-up
     /// sequences of <paramref name="length"/> tokens (block 4: length − 4 anchors each).</summary>
-    private static (Dictionary<string, float[]> Weights, int Steps, int TrainerSteps, List<double> Norms) Finished(BlockRunOptions o, int length = 13)
+    private static (Dictionary<string, float[]> Weights, int Steps, int TrainerSteps, List<double> Norms) Finished(BlockRunOptions o, int length = 13, bool selector = false)
     {
         var s = BlockDrafterTrainerTests.Setup_(gated: true, seed: 7);
+        if (selector)
+        {
+            s = BlockDrafterTrainerTests.WithSelector_(s, 9);
+        }
         string dir = Temp();
         try
         {
             using var b = new CpuBackend();
-            using var trainer = BlockDrafterTrainerTests.Trainer_(b, s);
+            // Both trainers weigh rows by a decay (3.0); the selector's weight is the run's to set each step.
+            using var trainer = selector ? BlockDrafterTrainerTests.SelectorTrainer_(b, s, 1.0) : BlockDrafterTrainerTests.Trainer_(b, s);
             var norms = new List<double>();
             var run = new BlockDrafterRun(trainer, new BlockStream(1L << 30, s.Ex.Taps.Length / s.Ex.Tokens.Length), Producer(s, length: length), [s.Ex], o, dir)
             {
@@ -228,6 +233,40 @@ public class BlockDrafterRunTests
         var each = Finished(Recipe(5, 1, clip: 0.05f));
         Assert.True(each.Steps > 2 * one.Steps);
         Assert.True(Largest(each.Weights, clippedOne.Weights) > 1e-3);
+    }
+
+    [Fact]
+    public void Context_Once_Makes_The_Same_Steps_As_The_Default_Draw_With_The_Selector_And_A_Decay()
+    {
+        // Sequences of 9 anchors, at most 5 drawn from each, 3 pieces of 4 a step: the default cuts the draw into pieces
+        // that split sequences (each piece making its sequences' contexts again); ContextOnce runs each drawn sequence's
+        // anchors against one context, 4 at a time. The same anchors each step, with the path selector in the loss at
+        // weight 1 and rows weighed by a decay: the same gradient norms and weights, to float summation order.
+        BlockRunOptions Options(bool once) => new()
+        {
+            Tokens = 400, Anchors = 4, Accumulate = 3, PerSequence = 5, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0,
+            LearningRate = 1e-2, Clip = 0, SelectorCoefficient = 1.0, ContextOnce = once,
+        };
+        var pieces = Finished(Options(false), selector: true);
+        var once = Finished(Options(true), selector: true);
+        Assert.True(pieces.Steps >= 5, $"only {pieces.Steps} steps");
+        Assert.Equal(pieces.Steps, once.Steps);
+        Assert.Equal(pieces.Norms.Count, once.Norms.Count);
+        for (int i = 0; i < pieces.Norms.Count; i++)
+        {
+            Assert.True(Math.Abs(pieces.Norms[i] - once.Norms[i]) <= 1e-5 * pieces.Norms[i], $"step {i + 1}: norm {once.Norms[i]:G8} against {pieces.Norms[i]:G8}");
+        }
+        double apart = Largest(once.Weights, pieces.Weights);
+        Assert.True(apart < 1e-4, $"weights apart by {apart:E2}");
+        Assert.Contains(BlockDrafterTrainer.SelectorProjection, once.Weights.Keys);
+
+        // Whole sequences a step are a different run, which the comparison can tell apart; and the two modes are refused together.
+        var whole = Finished(new BlockRunOptions
+        {
+            Tokens = 400, Anchors = 4, SequencesAStep = 1, Warmup = 3, EvalEvery = 100_000, SaveEvery = 0, LearningRate = 1e-2, Clip = 0,
+        }, selector: true);
+        Assert.True(Largest(whole.Weights, pieces.Weights) > 1e-3);
+        Assert.Throws<ArgumentException>(() => Finished(new BlockRunOptions { Tokens = 400, Anchors = 4, SequencesAStep = 1, ContextOnce = true }));
     }
 
     [Fact]

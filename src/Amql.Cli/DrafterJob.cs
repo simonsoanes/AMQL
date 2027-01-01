@@ -73,6 +73,9 @@ public sealed class DrafterJobOptions
     /// <summary>Whole sequences a step (<see cref="BlockRunOptions.SequencesAStep"/>), 0 for anchors drawn across sequences.</summary>
     public int SequencesAStep { get; init; }
 
+    /// <summary>Anchors drawn across sequences, each drawn sequence's context made once (<see cref="BlockRunOptions.ContextOnce"/>).</summary>
+    public bool ContextOnce { get; init; }
+
     /// <summary>The optimiser (<see cref="BlockDrafterTrainer.Optimizer"/>) and Rowan's trust region.</summary>
     public BlockOptimizer Optimizer { get; init; } = BlockOptimizer.AdamW;
     public double RowanTrust { get; init; } = 0.01;
@@ -231,7 +234,7 @@ public static class DrafterJob
         Tokens = o.Tokens, Anchors = anchors, PerSequence = o.PerSequence, LearningRate = o.LearningRate, Warmup = o.Warmup,
         ScheduleTokens = o.ScheduleTokens, ConstantRate = o.ConstantRate, SelectorCoefficient = o.SelectorWeight,
         SelectorWarmup = o.SelectorWarmup, SelectorRamp = o.SelectorRamp, EvalEvery = o.EvalEvery, SaveEvery = o.SaveEvery,
-        Accumulate = o.Accumulate, SequencesAStep = o.SequencesAStep, Beta1 = (float)o.Beta1, Beta2 = (float)o.Beta2,
+        Accumulate = o.Accumulate, SequencesAStep = o.SequencesAStep, ContextOnce = o.ContextOnce, Beta1 = (float)o.Beta1, Beta2 = (float)o.Beta2,
         KeepAtAnchors = o.KeepAtAnchors,
     };
 
