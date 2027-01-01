@@ -167,6 +167,14 @@ How it holds now (`src/Amql.Inference/DeviceBudget.cs`):
   lets this process have B GiB before it pages video memory to RAM`, warns when it holds more than the cap, and warns
   when the cap is past the OS's budget for the process (on a GPU that drives a display, the desktop's share comes off
   that budget: a 26 GiB cap beside 5 GiB of desktop on a 32 GiB card leaves next to nothing).
+- **Room for requests.** On a card with its own memory, a load under a cap estimates what the engine allocates after
+  its weights (`DeviceNeeds.cs`, `GpuEngine.Headroom.cs`): the scratch of a prompt chunk, what the native library adds
+  on the first prompts, and 8 replies of 4,096 positions with their state, marks and drafter rows. Expert stacks and
+  the n-gram table leave that room and the working reserve free. After the load a warning says when less than the 8
+  replies need is left, and names the cap that would do. Longer replies and kept conversations draw on the working
+  reserve. Models whose layers run visit by visit, divided models, and engines built beside one that is serving keep
+  the fixed reserve. Most of the native library's scratch is allocated outside the guard above, so it can still take
+  the process past the cap when the room is short.
 - `--gpu-memory 0` is not a budget: it keeps every weight on the host, as before.
 
 ### Expert stacks that do not fit
@@ -175,7 +183,9 @@ A layer's routed experts are the one large weight a pass reads only in part, so 
 stack (`GpuEngine.HostExperts.cs`):
 
 1. **On the device** while the stack fits beside `AMQL_GPU_RESERVE_GB` (default the larger of 2.5 GiB and an eighth
-   of the device or cap) and the staging below.
+   of the device; under `--gpu-memory` what the engine is going to allocate, see "Room for requests" above) and the
+   staging below. A wide model with long prompt chunks can need several GiB, so a cap puts more stacks on the host
+   than it did before 2027-01-01.
 2. **In pinned host memory** while the host keeps the larger of 8 GiB and an eighth of its memory free. A short pass
    (a decode step) gathers its picked experts into a staging buffer on the device, inside the captured step; a pass
    that picks at least as many experts as the layer has copies the stack there whole.

@@ -23,7 +23,8 @@ namespace Amql.Inference;
 // place: when the host is short too, their chosen rows are read from the container each pass.
 //
 // The budget is --gpu-memory (ComputeBudget.GpuMemoryBytes: the weights the device may hold) when
-// given, and in any case the device's free memory less ExpertReserveBytes for scratch and caches.
+// given, and in any case the device's free memory less ExpertReserveBytes for scratch and caches; under
+// --gpu-memory on a card of its own, less what the engine is going to allocate (GpuEngine.Headroom.cs).
 public sealed partial class GpuEngine
 {
     /// <summary>Where expert stacks go: <c>"auto"</c> (the default: on the device while they fit,
@@ -156,7 +157,7 @@ public sealed partial class GpuEngine
         // Reads in flight have their memory allocated already: the free memory below counts them.
         long? cap = ComputeBudget.GpuMemoryBytes;
         var (_, total) = DeviceMemory();
-        long reserve = ExpertReserveBytes(total);
+        long reserve = _servingReserve > 0 ? _servingReserve : ExpertReserveBytes(total);   // GpuEngine.Headroom.cs
         bool unified = NgramNative.amqe_device_integrated() != 0;
         int devStacks = 0, hostStacks = 0, diskStacks = 0;
         long devBytes = 0, hostBytes = 0, diskBytes = 0;
@@ -318,7 +319,7 @@ public sealed partial class GpuEngine
         if (ExpertPlacementReport is { } report)
         {
             Console.Error.WriteLine($"gpu: {report}" +
-                (cap is { } cc ? $" (weights capped at {Gib(cc)})" : $" ({Gib(reserve)} of the device kept free)"));
+                (cap is { } cc ? $" (weights capped at {Gib(cc)}{(_servingReserve > 0 ? $", {Gib(reserve)} of it kept for scratch and {MaxBatch} replies" : "")})" : $" ({Gib(reserve)} of the device kept free)"));
         }
     }
 

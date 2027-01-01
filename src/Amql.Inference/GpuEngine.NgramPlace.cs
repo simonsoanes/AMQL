@@ -186,7 +186,7 @@ public sealed partial class GpuEngine
         }
         // --gpu-memory caps every weight on the device, the expert stacks placed before it included.
         bool underCap = ComputeBudget.GpuMemoryBytes is not { } cap || WeightBytes + bytes <= cap;
-        if (!NgramForcePinned && underCap && bytes <= free - NgramDeviceReserve(total))
+        if (!NgramForcePinned && underCap && bytes <= free - Math.Max(NgramDeviceReserve(total), _servingReserve))
         {
             try
             {

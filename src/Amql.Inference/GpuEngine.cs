@@ -371,6 +371,19 @@ public sealed partial class GpuEngine : IDisposable
                 }
             }
             BuildFourBitReads(weights);   // GpuEngine.FourBitReads.cs
+            if (build == WeightBuild.Serving)
+            {
+                ChooseKvFormat();
+                if (_mtp?.Layer is { } mtpLayer)
+                {
+                    _projWidth = Math.Max(_projWidth, mtpLayer.Qkv?.Rows ?? 0);
+                    _projWidth = Math.Max(_projWidth, mtpLayer.Up?.Rows ?? 0);   // a routed FFN has none: its experts use the routed scratch
+                }
+                if (shard is null && previous is null)
+                {
+                    PlanServingRoom();   // GpuEngine.Headroom.cs
+                }
+            }
             PlaceExpertStacks();
             FinishDeferredReads();
             PlaceNgramTables();
@@ -384,14 +397,6 @@ public sealed partial class GpuEngine : IDisposable
                 EndAdopt();
                 return;
             }
-            if (_mtp?.Layer is { } mtpLayer)
-            {
-                _projWidth = Math.Max(_projWidth, mtpLayer.Qkv?.Rows ?? 0);
-                _projWidth = Math.Max(_projWidth, mtpLayer.Up?.Rows ?? 0);   // a routed FFN has none: its experts use the routed scratch
-            }
-            int projWidth = _projWidth, qWidth = _qWidth, ctxWidth = _ctxWidth, convWidth = _convWidth, gdnWidth = _gdnWidth,
-                ffnWidth = _ffnWidth, keyWidth = _keyWidth, vHeads = _vHeads;
-
             if (long.TryParse(Environment.GetEnvironmentVariable("AMQL_ATTENTION_SCRATCH_MB"), out long scratch) && scratch > 0)
             {
                 SetAttentionSegments(0, 0, scratch << 20);
@@ -403,7 +408,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             else
             {
-                _chunkRows = plan.PromptChunkRows ?? (_moePairs > 0 ? LocalMoeRows() : ChunkRows);
+                _chunkRows = LocalChunkRows();
             }
             if (shard is null && Environment.GetEnvironmentVariable("AMQL_PROMPT_AUTOTUNE")?.Trim().ToLowerInvariant() is not ("0" or "off" or "false"))
             {
@@ -414,48 +419,49 @@ public sealed partial class GpuEngine : IDisposable
                 _chunkRows = WholeRowsFor(shard is not null);   // GpuEngine.Whole.cs
             }
             long rows = _chunkRows;
-            _tokens = Alloc(rows * 4);
-            _x = Alloc(rows * _resWidth * 4);
-            _hn = Alloc(rows * _hidden * 4);
-            _proj = Alloc(rows * projWidth * 4);
-            _q = Alloc(rows * qWidth * 4);
-            _gate = Alloc(plan.Layers.Any(l => l.Attention is { OutputGate: true }) || _mtp is not null ? rows * qWidth * 4 : 16);
-            _ctx = Alloc(rows * ctxWidth * 4);
-            _conv = Alloc(rows * convWidth * 4);
-            _gdn = Alloc(rows * gdnWidth * 4);
-            _qk = Alloc(rows * 2 * keyWidth * 4);
-            _gb = Alloc(rows * 2 * vHeads * 4);
-            _ffn = Alloc(rows * ffnWidth * 4);
-            _branch = Alloc(rows * _hidden * 4);
-            _branch2 = Alloc(rows * _hidden * 4);
-            _raw = Alloc(rows * projWidth * 4);
+            var scratchOf = new PromptScratch(Widths(), rows);   // DeviceNeeds.cs: what placement kept room for
+            _tokens = Alloc(scratchOf.Tokens);
+            _x = Alloc(scratchOf.Residual);
+            _hn = Alloc(scratchOf.Hidden);
+            _proj = Alloc(scratchOf.Projection);
+            _q = Alloc(scratchOf.Query);
+            _gate = Alloc(scratchOf.Gate);
+            _ctx = Alloc(scratchOf.Context);
+            _conv = Alloc(scratchOf.Conv);
+            _gdn = Alloc(scratchOf.Value);
+            _qk = Alloc(scratchOf.QueryKey);
+            _gb = Alloc(scratchOf.HeadGates);
+            _ffn = Alloc(scratchOf.Ffn);
+            _branch = Alloc(scratchOf.Hidden);
+            _branch2 = Alloc(scratchOf.Hidden);
+            _raw = Alloc(scratchOf.Projection);
             if (_streams > 1)
             {
-                _hyNormed = Alloc(rows * _resWidth * 4);
-                _hyGates = Alloc(rows * _resWidth * 4);
+                _hyNormed = Alloc(scratchOf.Residual);
+                _hyGates = Alloc(scratchOf.Residual);
                 _hyGatesFloats = (long)rows * _resWidth;
-                _hyMix = Alloc(rows * Math.Max(1, _maxLowrank + _streams) * 4);   // the write gates' rows stacked beside it
-                _hyInj = Alloc(rows * _streams * 4);
+                _hyMix = Alloc(scratchOf.StreamMix);
+                _hyInj = Alloc(scratchOf.StreamInject);
             }
             if (_ngHeads > 0)
             {
-                _ngIds = Alloc(rows * _ngHeads * 8L);
-                _ngEmbed = Alloc(rows * _ngEmbedDim * 4L);
-                _ngKey = Alloc(rows * _resWidth * 4L);
-                _ngValue = Alloc(rows * _hidden * 4L);
-                _ngGated = Alloc(rows * _resWidth * 4L);
-                _ngConvIn = Alloc(rows * _resWidth * 4L);
+                _ngIds = Alloc(scratchOf.NgramIds);
+                _ngEmbed = Alloc(scratchOf.NgramEmbed);
+                _ngKey = Alloc(scratchOf.Residual);
+                _ngValue = Alloc(scratchOf.Hidden);
+                _ngGated = Alloc(scratchOf.Residual);
+                _ngConvIn = Alloc(scratchOf.Residual);
                 _ngTable = Alloc((long)_layers.Length * NgTableKinds * MaxBatch * 8);
             }
             if (_moePairs > 0)
             {
-                _routeIdx = Alloc(rows * _moePairs * 4);
-                _routeW = Alloc(rows * _moePairs * 4);
-                _moeOrder = Alloc(rows * _moePairs * 4);
-                _moeGroups = Alloc((rows * _moePairs + _moeExperts) * 3 * 4);
-                _moeGlu = Alloc(rows * _moePairs * _moeInter * 4);
-                _moeSlots = Alloc(rows * _moePairs * _hidden * 4);
-                _moeIn = Alloc(rows * _hidden * 4);
+                _routeIdx = Alloc(scratchOf.Route);
+                _routeW = Alloc(scratchOf.Route);
+                _moeOrder = Alloc(scratchOf.Route);
+                _moeGroups = Alloc(scratchOf.RouteGroups);
+                _moeGlu = Alloc(scratchOf.ExpertGlu);
+                _moeSlots = Alloc(scratchOf.ExpertSlots);
+                _moeIn = Alloc(scratchOf.Hidden);
             }
             long logitRows = worker ? plan.Output?.VocabSize ?? 0 : _vocab;   // a worker: its rows of a divided head, if any
             // A batched verify scores every row of every sequence's drafts: up to MaxBatch
@@ -496,7 +502,6 @@ public sealed partial class GpuEngine : IDisposable
                 RowInvariant = true;
                 DraftVocab = _drafter is not null && Environment.GetEnvironmentVariable("AMQL_MTP_VOCAB") is null ? _vocab : _draftVocab;
             }
-            ChooseKvFormat();
             _main = NewSequence();
             CapDenseCache();   // again, now the scratch and the first sequence are on the device
             ReportDeviceMemory();
@@ -5967,6 +5972,10 @@ public sealed partial class GpuEngine : IDisposable
         if (cap is { } c && DeviceBudget.OverCapWarning(c, held, measured, WeightBytes) is { } over)
         {
             Console.Error.WriteLine(over);
+        }
+        else if (cap is { } limit && _needs is { } needs && !_plan.ReadsOnly && needs.HeadroomWarning(limit, held) is { } tight)
+        {
+            Console.Error.WriteLine(tight);
         }
         if (DeviceBudget.OsBudgetWarning(cap, osBudget) is { } warning)
         {

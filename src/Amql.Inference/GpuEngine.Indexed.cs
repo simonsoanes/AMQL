@@ -115,6 +115,16 @@ public sealed partial class GpuEngine
     /// <summary>The indexer's scratch for prompts of <paramref name="rows"/> rows (none without an indexer).</summary>
     private void AllocIndexScratch(long rows)
     {
+        IndexScratch(rows, Alloc);
+        if (HasIndex)
+        {
+            EnsureIndexScores(1024);
+        }
+    }
+
+    // Each buffer through `alloc`: the engine's, or a count of what they will take (GpuEngine.Headroom.cs).
+    private void IndexScratch(long rows, Func<long, IntPtr> alloc)
+    {
         // Layers that attend under a block list (their attention's indexer says how), and
         // layers that select one (they hold the indexer itself).
         var attending = _layers.Where(l => l.Plan.Attention?.Indexer is not null).ToList();
@@ -124,13 +134,13 @@ public sealed partial class GpuEngine
             return;
         }
         int topK = attending.Select(l => l.Plan.Attention!.Indexer!.BlockTopK).Concat(selecting.Select(l => l.Index!.TopK)).Max();
-        _ixSel = Alloc(rows * topK * 4);
+        _ixSel = alloc(rows * topK * 4);
         if (attending.Count > 0)
         {
             long perRow = attending.Max(l => IndexNative.amqe_block_attention_part(1, l.Plan.Attention!.NumQHeads, l.Plan.Attention.HeadDim,
                 l.Plan.Attention.Indexer!.BlockTopK, l.Plan.Attention.Indexer.CompressRatio));
             _ixAttnRows = (int)Math.Clamp(IxPartBudget / Math.Max(1, perRow), MaxBatch, rows);
-            _ixPart = Alloc(_ixAttnRows * perRow * 4);
+            _ixPart = alloc(_ixAttnRows * perRow * 4);
         }
         if (selecting.Count == 0)
         {
@@ -139,14 +149,13 @@ public sealed partial class GpuEngine
         int width = selecting.Max(l => l.Index!.Width);
         int queries = selecting.Max(l => l.Index!.Op.Heads * l.Index!.Op.HeadDim);
         _ixRatioMin = selecting.Min(l => l.Index!.Ratio);
-        _ixProj = Alloc(rows * width * 4);
-        _ixQ = Alloc(rows * queries * 4);
-        _ixTable = Alloc((long)_layers.Length * IxTableKinds * MaxBatch * 8);
+        _ixProj = alloc(rows * width * 4);
+        _ixQ = alloc(rows * queries * 4);
+        _ixTable = alloc((long)_layers.Length * IxTableKinds * MaxBatch * 8);
         if (IndexGemm)
         {
-            _ixScoreTmp = Alloc(IxScoreBudget * 4);
+            _ixScoreTmp = alloc(IxScoreBudget * 4);
         }
-        EnsureIndexScores(1024);
     }
 
     /// <summary>Block scores for sequences up to <paramref name="capacity"/> positions. A

@@ -147,36 +147,43 @@ public sealed partial class GpuEngine
         /// <summary>The scratch of its passes, for passes of up to <paramref name="rows"/> rows.</summary>
         public void Allocate(GpuEngine e, int rows)
         {
-            int b = Math.Max(Block, ManyBlockRows), w = Width;
-            HeadRows = Head.Type == INT8ROWS ? 9 : 1;
-            TapCapacity = Math.Max(rows, MaxBatch * (MaxDrafts + 1));
-            CommitRows = Math.Min(TapCapacity, Window);
-            TapRows = e.Alloc((long)TapCapacity * TapWidth * 4);
-            U = e.Alloc((long)CommitRows * w * 4);
-            Kv = e.Alloc((long)CommitRows * 2 * KvDim * 4);
-            X = e.Alloc((long)b * w * 4);
-            H = e.Alloc((long)Math.Max(b, HeadRows) * w * 4);
-            Hc = e.Alloc((long)b * w * 4);
-            Dyn = e.Alloc((long)b * 4 * Groups * 4);
-            Qkv = e.Alloc((long)b * (QProj + 2 * KvDim) * 4);
-            Q = e.Alloc((long)b * QDim * 4);
-            Gate = Gated ? e.Alloc((long)b * QDim * 4) : IntPtr.Zero;
-            Ctx = e.Alloc((long)b * QDim * 4);
-            Tmp = e.Alloc((long)b * w * 4);
-            Ffn = e.Alloc((long)b * Inter * 4);
-            Logits = e.Alloc((long)Math.Max(b - 1, HeadRows) * e._vocab * 4);
-            TopV = e.Alloc((long)(b - 1) * TopK * 4);
-            TopI = e.Alloc((long)(b - 1) * TopK * 4);
-            TopScratch = e.Alloc(Native.amqe_row_topk_scratch(b - 1, TopK) * 4);
-            Sel = Rank > 0 ? e.Alloc((long)(b - 1) * Rank * 4) : IntPtr.Zero;
-            ManyTokens = e.Alloc(b * 4L);
-            ManyDrafts = e.Alloc(2L * MaxBatch * MaxDrafts * 4);
+            Scratch(e, rows, e.Alloc);
             HostManyDrafts = HostAlloc(2L * MaxBatch * MaxDrafts * 4);
-            Part = e.Alloc(8L * Heads * Native.amqe_attention_part_slots(Splits) * (HeadDim + 2) * 4);
             if (HeadRows > 1 && !Padded(e))
             {
                 HeadRows = 1;
             }
+        }
+
+        /// <summary>Each device buffer of it through <paramref name="alloc"/>: the engine's, or a count of what they
+        /// will take (GpuEngine.Headroom.cs).</summary>
+        public void Scratch(GpuEngine e, int rows, Func<long, IntPtr> alloc)
+        {
+            int b = Math.Max(Block, ManyBlockRows), w = Width;
+            HeadRows = Head.Type == INT8ROWS ? 9 : 1;
+            TapCapacity = Math.Max(rows, MaxBatch * (MaxDrafts + 1));
+            CommitRows = Math.Min(TapCapacity, Window);
+            TapRows = alloc((long)TapCapacity * TapWidth * 4);
+            U = alloc((long)CommitRows * w * 4);
+            Kv = alloc((long)CommitRows * 2 * KvDim * 4);
+            X = alloc((long)b * w * 4);
+            H = alloc((long)Math.Max(b, HeadRows) * w * 4);
+            Hc = alloc((long)b * w * 4);
+            Dyn = alloc((long)b * 4 * Groups * 4);
+            Qkv = alloc((long)b * (QProj + 2 * KvDim) * 4);
+            Q = alloc((long)b * QDim * 4);
+            Gate = Gated ? alloc((long)b * QDim * 4) : IntPtr.Zero;
+            Ctx = alloc((long)b * QDim * 4);
+            Tmp = alloc((long)b * w * 4);
+            Ffn = alloc((long)b * Inter * 4);
+            Logits = alloc((long)Math.Max(b - 1, HeadRows) * e._vocab * 4);
+            TopV = alloc((long)(b - 1) * TopK * 4);
+            TopI = alloc((long)(b - 1) * TopK * 4);
+            TopScratch = alloc(Native.amqe_row_topk_scratch(b - 1, TopK) * 4);
+            Sel = Rank > 0 ? alloc((long)(b - 1) * Rank * 4) : IntPtr.Zero;
+            ManyTokens = alloc(b * 4L);
+            ManyDrafts = alloc(2L * MaxBatch * MaxDrafts * 4);
+            Part = alloc(8L * Heads * Native.amqe_attention_part_slots(Splits) * (HeadDim + 2) * 4);
         }
 
         /// <summary>Whether the head over 9 rows takes no longer than over a block's: <c>AMQL_BLOCK_HEAD_PAD</c> 1 or 0
@@ -221,6 +228,13 @@ public sealed partial class GpuEngine
     /// <summary>Whether the block drafter reads its own 4-bit copy of the head.</summary>
     internal bool DraftsFrom4Bits => _block is { } b && !ReferenceEquals(b.Head, _head);
 
+    // Bytes of a row of its caches, K or V.
+    private long BlockKvRow(BlockDrafterDevice d)
+    {
+        long kvDim = (long)d.KvHeads * d.HeadDim;
+        return BlockKvFormat switch { "nvfp4" => Native.amqe_kv_row_bytes(d.KvHeads, d.HeadDim, 1), "fp16" => 2 * kvDim, _ => 4 * kvDim };
+    }
+
     /// <summary>The block drafter's caches for the sequence, made on first use, and its position block.</summary>
     private void EnsureBlockRing(GpuSequence seq)
     {
@@ -232,8 +246,7 @@ public sealed partial class GpuEngine
         // The model's KV format (BlockKvFormat): f32 rows (every row exact in an NVFP4 engine), NVFP4 rows,
         // or every row exact at FP16.
         string format = BlockKvFormat;
-        long kvDim = (long)d.KvHeads * d.HeadDim;
-        long row = format switch { "nvfp4" => Native.amqe_kv_row_bytes(d.KvHeads, d.HeadDim, 1), "fp16" => 2 * kvDim, _ => 4 * kvDim };
+        long row = BlockKvRow(d);
         int exact = format switch { "fp16" => AllRows | 1 << 30, "f32" when _kvFp4 => AllRows, _ => 0 };
         seq.BlockRow = row;
         seq.BlockK = new IntPtr[d.Layers.Length];

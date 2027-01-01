@@ -185,7 +185,8 @@ a second as Server-Sent Events, until the reader leaves or the server stops.
 - `--gpu-memory GB` caps the GPU memory the process may hold: every model's weights, dense cache, KV caches and
   scratch, and the runtime's own. What can be sized (KV budgets, expert stacks, the n-gram table, the dense cache,
   conversations kept on the device) is sized under it; weights that cannot fit stop the load with the cap and the
-  need named; after a load the server logs what it holds beside the cap. 0 keeps every weight on the host. Without
+  need named; after a load the server logs what it holds beside the cap, and warns when a full batch of 8 replies
+  would not fit in what is left. 0 keeps every weight on the host. Without
   it the loader takes the device's free memory, less a margin. See "Device memory under --gpu-memory" in
   [gpu-performance.md](gpu-performance.md).
 - `--cpu` serves on the CPU even when a GPU is available.
