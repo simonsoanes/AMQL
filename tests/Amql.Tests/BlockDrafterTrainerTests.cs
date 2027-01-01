@@ -720,6 +720,7 @@ public class BlockDrafterTrainerTests
                        ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
                    { Decay = 3.0, Optimizer = BlockOptimizer.Rowan, RowanTrust = 0.01, SelectorWeight = 1.0 })
             {
+                Assert.All(trainer.Parameters.Where(p => p.IsMatrix), p => Assert.Null(p.V));
                 trainer.PrepareOptimizer();
                 Assert.Equal([BlockDrafterTrainer.SelectorSuccessors], trainer.RowanExempt);
                 var exempt = trainer.Parameters.Single(p => p.Name == BlockDrafterTrainer.SelectorSuccessors);

@@ -1881,13 +1881,39 @@ AMQT_EXPORT int amqt_row_squares(int rows, int cols, const float* x, float* row)
     return Status();
 }
 
+// Only thread zero consumes these sums. Reduce both norms together, with one
+// barrier and no broadcast. Each call uses distinct scratch (different N).
+// For 256 threads the first two final-warp offsets (16 and 8) add only zeros.
+template<int N>
+__device__ __forceinline__ void rowan_sums(double (&v)[N]) {
+    __shared__ double partial[N][8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        #pragma unroll
+        for (int k = 0; k < N; ++k) v[k] += __shfl_down_sync(0xffffffff, v[k], o);
+    }
+    #pragma unroll
+    for (int k = 0; k < N; ++k) if (lane == 0) partial[k][warp] = v[k];
+    __syncthreads();
+    if (warp == 0) {
+        #pragma unroll
+        for (int k = 0; k < N; ++k) v[k] = lane < 8 ? partial[k][lane] : 0.;
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            #pragma unroll
+            for (int k = 0; k < N; ++k) v[k] += __shfl_down_sync(0xffffffff, v[k], o);
+        }
+    }
+}
+
 // The whole step, a block a row: the moments and the look-ahead (kept in shared
 // memory while cols ≤ 12288 — 48 KB, the default dynamic limit; wider rows
 // recompute it in the apply pass from the updated m and the untouched g, the
 // same f32 arithmetic), the row second moment, the trust-capped scale, and the
 // apply that also accumulates the next step's weight-row norms. g is read only.
 // The launch is 256 threads (one block a row) whatever the width: every kernel that launches a block
-// per row here does, and the reduction is a block_sum of doubles either way. A square m == n matrix
+// per row here does, and the reduction is a sum of doubles either way. A square m == n matrix
 // (rows == cols) gets the same treatment — no rows == cols special case anywhere in the kernel or its
 // launch — so a square weight is stepped exactly as a same-width rectangular one is.
 __global__ void k_rowan_step(int cols, float* p, const float* g, float* m, float* rowV, float* rowW2,
@@ -1908,8 +1934,10 @@ __global__ void k_rowan_step(int cols, float* p, const float* g, float* m, float
         g2 += (double)gi * gi;
         u2 += (double)ui * ui;
     }
-    g2 = block_sum(g2);
-    u2 = block_sum(u2);
+    double norms[] = {g2, u2};
+    rowan_sums(norms);
+    g2 = norms[0];
+    u2 = norms[1];
     __shared__ float srow;
     if (threadIdx.x == 0) {
         float rv = (float)(b2 * (double)rowV[r] + (1. - b2) * g2 / cols);
@@ -1932,8 +1960,9 @@ __global__ void k_rowan_step(int cols, float* p, const float* g, float* m, float
         acc += (double)old * old;
         pr[c] = decay * old - s * ui;
     }
-    acc = block_sum(acc);
-    if (threadIdx.x == 0) rowW2[r] = (float)acc;
+    double weight[] = {acc};
+    rowan_sums(weight);
+    if (threadIdx.x == 0) rowW2[r] = (float)weight[0];
 }
 
 AMQT_EXPORT int amqt_rowan_step(int rows, int cols, float* p, const float* g, float* m, float* rowV, float* rowW2,
@@ -1969,8 +1998,10 @@ __global__ void k_rowan_step_bf16(int cols, float* p, const float* g, unsigned s
         g2 += (double)gi * gi;
         u2 += (double)ui * ui;
     }
-    g2 = block_sum(g2);
-    u2 = block_sum(u2);
+    double norms[] = {g2, u2};
+    rowan_sums(norms);
+    g2 = norms[0];
+    u2 = norms[1];
     __shared__ float srow;
     if (threadIdx.x == 0) {
         float rv = (float)(b2 * (double)rowV[r] + (1. - b2) * g2 / cols);
@@ -1993,8 +2024,9 @@ __global__ void k_rowan_step_bf16(int cols, float* p, const float* g, unsigned s
         acc += (double)old * old;
         pr[c] = decay * old - s * ui;
     }
-    acc = block_sum(acc);
-    if (threadIdx.x == 0) rowW2[r] = (float)acc;
+    double weight[] = {acc};
+    rowan_sums(weight);
+    if (threadIdx.x == 0) rowW2[r] = (float)weight[0];
 }
 
 AMQT_EXPORT int amqt_rowan_step_bf16(int rows, int cols, float* p, const float* g, void* m, float* rowV, float* rowW2,
