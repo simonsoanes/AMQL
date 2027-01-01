@@ -56,7 +56,7 @@ public sealed partial class CpuBackend
     }
 
     public void RowanStep(Tensor p, Tensor g, Tensor m, Tensor rowV, Tensor rowW2, float lr, float beta1, float beta2,
-        float bias1, float bias2, float eps, float trust, float floor, float decay)
+        float bias1, float bias2, float eps, float trust, float floor, float decay, Range? rows = null)
     {
         CheckSameShape(p, g, "Rowan step");
         CheckSameShape(p, m, "Rowan step");
@@ -70,8 +70,10 @@ public sealed partial class CpuBackend
         int cols = p.Cols;
         float b1 = beta1, b2 = beta2, bc1 = bias1;
         double width = Math.Sqrt(cols);
-        For(p.Rows, j =>
+        var (first, count) = (rows ?? Range.All).GetOffsetAndLength(p.Rows);
+        For(count, index =>
         {
+            int j = first + index;
             long start = (long)j * cols;
             var u = ArrayPool<float>.Shared.Rent(cols);
             double g2 = 0, u2 = 0;

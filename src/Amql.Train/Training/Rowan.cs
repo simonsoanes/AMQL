@@ -119,19 +119,20 @@ public sealed class Rowan : IDisposable
     /// correction: <see cref="TrainOptions.RowanUnitGain"/> divides by 1 − β₁^(t+1) (unit constant-gradient gain)
     /// instead of the standard 1 − β₁ᵗ.
     /// </summary>
-    public void Step(TrainOptions o, int step, double lr, float bias1, float bias2, Tensor? maps)
+    public void Step(TrainOptions o, int step, double lr, float bias1, float bias2, Tensor? maps, RowUpdateMask? rowMask = null)
     {
         foreach (var p in _adamw)
         {
+            float weightDecay = rowMask?.DecayBeforeStep(p, (float)lr, (float)o.WeightDecay) ?? (float)o.WeightDecay;
             if (p.MomentFormat != StateFormat.F32)
             {
                 _b.AdamWCompact(p.Updated, p.Grad!, p.M!, p.V!, p.MomentFormat, maps!, (float)lr, (float)o.Beta1,
-                    (float)o.Beta2, (float)o.Epsilon, (float)o.WeightDecay, bias1, bias2);
+                    (float)o.Beta2, (float)o.Epsilon, weightDecay, bias1, bias2);
             }
             else
             {
                 _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, (float)lr, (float)o.Beta1, (float)o.Beta2, (float)o.Epsilon,
-                    (float)o.WeightDecay, bias1, bias2);
+                    weightDecay, bias1, bias2);
             }
             p.Round(_b);
         }
@@ -147,8 +148,18 @@ public sealed class Rowan : IDisposable
             }
             else
             {
-                _b.RowanStep(w.W, w.G, w.Mo, w.P.RowV!, w.P.RowW!, (float)lr, beta1, beta2, rowanBias1, bias2,
-                    (float)o.Epsilon, (float)o.RowanTrust, RmsFloor, decay);
+                void StepRows(Range rows) =>
+                    _b.RowanStep(w.W, w.G, w.Mo, w.P.RowV!, w.P.RowW!, (float)lr, beta1, beta2, rowanBias1, bias2,
+                        (float)o.Epsilon, (float)o.RowanTrust, RmsFloor, decay, rows);
+
+                if (rowMask?.RangesFor(w.P) is { } ranges)
+                {
+                    foreach (var range in ranges) StepRows(range);
+                }
+                else
+                {
+                    StepRows(Range.All);
+                }
             }
             w.P.Round(_b);
         }

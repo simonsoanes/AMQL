@@ -320,6 +320,31 @@ public class TrainRowanTests
         }
     }
 
+    [Fact]
+    public void Selected_Range_Leaves_Frozen_Weights_And_Existing_Moments_Intact()
+    {
+        using var cpu = new CpuBackend(2);
+        using var gpu = CudaBackend.TryCreate(out _);
+        CheckRange(cpu);
+        if (gpu is not null) CheckRange(gpu);
+
+        static void CheckRange(IBackend b)
+        {
+            using var p = Up(b, [1, 2, 3, 4, 5, 6, 7, 8], 4, 2);
+            using var g = Up(b, [0, 0, 1, 1, 1, 1, 0, 0], 4, 2);
+            using var m = Up(b, [1, 1, 2, 2, 2, 2, 3, 3], 4, 2);
+            using var v = Up(b, [1, 2, 3, 4], 1, 4);
+            using var h = Up(b, [10, 20, 30, 40], 1, 4);
+            b.RowanStep(p, g, m, v, h, .1f, .5f, .5f, 1, 1, 1e-8f, .01f, .01f, .99f, 1..3);
+            b.Synchronize();
+            Assert.Equal(new float[] { 1, 1, 1.5f, 1.5f, 1.5f, 1.5f, 3, 3 }, m.ToArray());
+            Assert.Equal(new float[] { 1, 1.5f, 2, 4 }, v.ToArray());
+            Assert.Equal(new float[] { 10, 25, 61, 40 }, h.ToArray());
+            var weights = p.ToArray();
+            Assert.Equal(new float[] { 1, 2, 7, 8 }, weights[..2].Concat(weights[6..]));
+        }
+    }
+
     // ── 3. the constant-gradient gain ────────────────────────────────────
 
     /// <summary>

@@ -986,7 +986,7 @@ public sealed partial class Trainer
         else if (parts.Rowan is { } rowan)
         {
             // AdamW on the weights that are not matrices; Rowan on the rest (docs/rowan.md).
-            rowan.Step(O, step, lr, bias1, bias2, parts.Maps);
+            rowan.Step(O, step, lr, bias1, bias2, parts.Maps, RowMask);
             // --rowan-diag: how concentrated each matrix weight's gradients are within rows, the evidence for or
             // against the factored column moment (docs/rowan.md, "Within-row outliers"). Read-only, after the step.
             if (O.RowanDiag && step % Math.Max(1, O.RowanDiagEvery) == 0)

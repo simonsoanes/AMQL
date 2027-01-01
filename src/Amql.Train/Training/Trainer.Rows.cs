@@ -16,10 +16,9 @@ public sealed partial class Trainer
             {
                 throw new ArgumentException("an update limited to rows (--train-rows) is not built across nodes");
             }
-            if (value is not null && O.Optimizer != Optimizer.AdamW)
+            if (value is not null && O.Optimizer is not (Optimizer.AdamW or Optimizer.Rowan))
             {
-                // The mask is built into the AdamW step (gradient and decay); the other optimisers step by their own rules.
-                throw new ArgumentException($"an update limited to rows (--train-rows) is built for AdamW only, not {O.Optimizer}");
+                throw new ArgumentException($"an update limited to rows (--train-rows) is built for AdamW and Rowan, not {O.Optimizer}");
             }
             _rowMask = value;
         }

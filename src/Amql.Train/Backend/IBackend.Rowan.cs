@@ -17,10 +17,11 @@ public partial interface IBackend
     /// denom = √(rowV[j]/bias2) + eps; λ = min(1, trust·(√rowW2[j] + floor·√cols)/(lr·‖u_j‖/denom)) when trust &gt; 0
     /// and ‖u_j‖ &gt; 0, else 1; s = lr·λ/denom (0 when denom is 0); p[j,c] ← decay·p[j,c] − s·u[j,c];
     /// rowW2[j] ← Σ_c of the pre-update p[j,c]² (the next step's trust norms, one step lagged).
-    /// p, g and m are rows × cols; rowV and rowW2 1 × rows. g is not changed.
+    /// p, g and m are rows × cols; rowV and rowW2 1 × rows. g is not changed. Only the requested rows
+    /// (default all) and their optimizer state are touched.
     /// </summary>
     void RowanStep(Tensor p, Tensor g, Tensor m, Tensor rowV, Tensor rowW2, float lr, float beta1, float beta2,
-        float bias1, float bias2, float eps, float trust, float floor, float decay);
+        float bias1, float bias2, float eps, float trust, float floor, float decay, Range? rows = null);
 
     /// <summary>
     /// <see cref="RowanStep"/> with the moment held packed BF16 (a 1 × ⌈elements/2⌉ f32 tensor of halves,

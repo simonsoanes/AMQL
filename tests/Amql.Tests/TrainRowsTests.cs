@@ -102,11 +102,15 @@ public sealed class TrainRowsTests
     }
 
     [Theory]
-    [InlineData(true, 0.0)]
-    [InlineData(true, 0.1)]
-    [InlineData(false, 0.0)]
-    [InlineData(false, 0.1)]
-    public void Unlisted_Rows_And_Every_Other_Weight_Are_Bit_Identical_After_A_Run(bool tied, double weightDecay)
+    [InlineData(true, 0.0, Optimizer.AdamW)]
+    [InlineData(true, 0.1, Optimizer.AdamW)]
+    [InlineData(false, 0.0, Optimizer.AdamW)]
+    [InlineData(false, 0.1, Optimizer.AdamW)]
+    [InlineData(true, 0.0, Optimizer.Rowan)]
+    [InlineData(true, 0.1, Optimizer.Rowan)]
+    [InlineData(false, 0.0, Optimizer.Rowan)]
+    [InlineData(false, 0.1, Optimizer.Rowan)]
+    public void Unlisted_Rows_And_Every_Other_Weight_Are_Bit_Identical_After_A_Run(bool tied, double weightDecay, Optimizer optimizer)
     {
         using var dir = new TempDir();
         using var container = Vindex3Container.Open(Container(dir.Path, tied));
@@ -121,7 +125,7 @@ public sealed class TrainRowsTests
             Options = new TrainOptions
             {
                 Steps = 6, LearningRate = 1e-2, WarmupSteps = 0, Batch = 2, SeqLen = 16, SaveEvery = 0, SaveMinutes = 0, EvalEvery = 0,
-                WeightDecay = weightDecay, ClipNorm = 1.0, Keep = 1, TrainRows = [.. Listed],
+                Optimizer = optimizer, WeightDecay = weightDecay, ClipNorm = 1.0, Keep = 1, TrainRows = [.. Listed],
             },
         };
         var trainer = new Trainer(model, state, Sequences(), [], Path.Combine(dir.Path, "run"), (_, _) => { }) { RowMask = mask };
@@ -162,9 +166,11 @@ public sealed class TrainRowsTests
     private static ReadOnlySpan<int> MemoryMarshalBits(ReadOnlySpan<float> s) => System.Runtime.InteropServices.MemoryMarshal.Cast<float, int>(s);
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void A_Listed_Row_Takes_The_Same_First_Step_As_Without_The_Mask(bool tied)
+    [InlineData(true, Optimizer.AdamW)]
+    [InlineData(false, Optimizer.AdamW)]
+    [InlineData(true, Optimizer.Rowan)]
+    [InlineData(false, Optimizer.Rowan)]
+    public void A_Listed_Row_Takes_The_Same_First_Step_As_Without_The_Mask(bool tied, Optimizer optimizer)
     {
         // Without clipping and weight decay the first step of a listed row depends on its own gradient only.
         float[] Run(bool masked, out List<string> keys)
@@ -177,7 +183,7 @@ public sealed class TrainRowsTests
             var state = new TrainState
             {
                 Model = "rows-test",
-                Options = new TrainOptions { Steps = 1, LearningRate = 1e-2, WarmupSteps = 0, Batch = 2, SeqLen = 16, SaveEvery = 0, SaveMinutes = 0, EvalEvery = 0, ClipNorm = 0, Keep = 1 },
+                Options = new TrainOptions { Optimizer = optimizer, Steps = 1, LearningRate = 1e-2, WarmupSteps = 0, Batch = 2, SeqLen = 16, SaveEvery = 0, SaveMinutes = 0, EvalEvery = 0, ClipNorm = 0, Keep = 1 },
             };
             new Trainer(model, state, Sequences(), [], Path.Combine(dir.Path, "run"), (_, _) => { }) { RowMask = mask }.Run(new PauseControl());
             keys = RowUpdateMask.TokenWeightKeys(plan).ToList();

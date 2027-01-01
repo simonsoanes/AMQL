@@ -605,8 +605,9 @@ order; a number: that stage, recommended or not; default `none`: it prints them)
 and an untied head (the selection is set to them; `--train-only`, `--freeze`, `--teacher` and `--tp` are
 refused, and so is a change on resume). `new` reads `new_ids` from the container's `tokenizer-change.json`;
 a file holds ids as a JSON array or separated by spaces, commas or lines. Before the clip norm and the step,
-the gradient of every unlisted row is multiplied by 0; their AdamW moments stay 0, so their update is
-exactly 0. Weight decay, which AdamW applies to a whole tensor, is applied to the listed rows only (by a
+the gradient of every unlisted row is multiplied by 0. Rowan updates only contiguous ranges of listed rows,
+so frozen rows keep their weights, momentum and trust state even with weight decay. With AdamW, unlisted
+rows' moments stay 0. Weight decay is applied to the listed rows only (by a
 multiply of 1 − lr·wd there and of exactly 1 elsewhere) and AdamW is given none for those tensors. A tied
 head is the embedding tensor, so one mask covers both uses. Tested (`TrainRowsTests`): the masked gradient
 against central differences on listed rows, and zero elsewhere (tied and untied); after 6 steps every

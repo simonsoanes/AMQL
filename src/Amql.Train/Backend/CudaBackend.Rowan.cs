@@ -24,13 +24,15 @@ public sealed partial class CudaBackend
     }
 
     public void RowanStep(Tensor p, Tensor g, Tensor m, Tensor rowV, Tensor rowW2, float lr, float beta1, float beta2,
-        float bias1, float bias2, float eps, float trust, float floor, float decay)
+        float bias1, float bias2, float eps, float trust, float floor, float decay, Range? rows = null)
     {
         CpuBackend.CheckSameShape(p, g, "Rowan step");
         CpuBackend.CheckSameShape(p, m, "Rowan step");
         CpuBackend.CheckRowsShape(p, rowV, "Rowan step");
         CpuBackend.CheckRowsShape(p, rowW2, "Rowan step");
-        Check(TrainNativeRowan.amqt_rowan_step(p.Rows, p.Cols, p.Device, g.Device, m.Device, rowV.Device, rowW2.Device,
+        var (first, count) = (rows ?? Range.All).GetOffsetAndLength(p.Rows);
+        long offset = (long)first * p.Cols;
+        Check(TrainNativeRowan.amqt_rowan_step(count, p.Cols, P(p, offset), P(g, offset), P(m, offset), P(rowV, first), P(rowW2, first),
             lr, beta1, beta2, bias1, bias2, eps, trust, floor, decay), "Rowan step");
     }
 

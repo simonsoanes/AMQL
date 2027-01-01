@@ -7,7 +7,8 @@ namespace Amql.Train;
 ///
 /// <para><b>Why the other rows come out bit-identical.</b> Before the optimiser step the gradient of every
 /// unlisted row is multiplied by 0 (<see cref="MaskGradients"/>), so the clip norm is the norm of what is applied.
-/// A run starts with both AdamW moments at 0 and a masked row's gradient is 0 at every step, so its moments stay
+/// Rowan steps only the listed ranges, leaving even persisted momentum and trust norms untouched elsewhere.
+/// An AdamW run starts with both AdamW moments at 0 and a masked row's gradient is 0 at every step, so its moments stay
 /// 0 and its Adam update is <c>lr · (0 / (√0 + ε))</c> = 0 exactly; <c>p − 0</c> is <c>p</c> bit for bit (−0 included).
 /// What would still move it is decoupled weight decay (<c>p −= lr · wd · p</c>), which the backend's AdamW applies
 /// to the whole tensor. So for a masked weight AdamW is called with no decay, and the decay is applied first, to the
@@ -23,6 +24,9 @@ public sealed class RowUpdateMask : IDisposable
 {
     private readonly Dictionary<Parameter, Tensor> _masks = [];
     private readonly IBackend _b;
+    private readonly Dictionary<Parameter, List<Range>> _ranges = [];
+
+    internal IReadOnlyList<Range>? RangesFor(Parameter p) => _ranges.GetValueOrDefault(p);
     private readonly Dictionary<Parameter, Tensor> _scratch = [];
 
     private RowUpdateMask(IBackend backend) => _b = backend;
@@ -58,12 +62,18 @@ public sealed class RowUpdateMask : IDisposable
             int r = p.Updated.Rows, c = p.Updated.Cols;
             var values = new float[(long)r * c];
             int listed = 0;
-            foreach (int row in rows.Distinct())
+            // Appended tokens normally form one range, hence one Rowan kernel launch.
+            var ranges = mask._ranges[p] = new List<Range>();
+            foreach (int row in rows.Distinct().Order())
             {
                 if (row < 0 || row >= r)
                 {
                     continue;
                 }
+                if (ranges.Count > 0 && ranges[^1].End.Value == row)
+                    ranges[^1] = ranges[^1].Start..(row + 1);
+                else
+                    ranges.Add(row..(row + 1));
                 listed++;
                 Array.Fill(values, 1f, row * c, c);
             }
@@ -118,6 +128,7 @@ public sealed class RowUpdateMask : IDisposable
     {
         foreach (var t in _masks.Values) t.Dispose();
         _masks.Clear();
+        _ranges.Clear();
         foreach (var t in _scratch.Values) t.Dispose();
         _scratch.Clear();
     }
