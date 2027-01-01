@@ -84,6 +84,12 @@ internal static partial class Program
             HeadroomGb = DoubleOption(args, "--headroom-gb", 1.5), Seed = IntOption(args, "--seed", 1),
             Temperature = DoubleOption(args, "--temperature", 0) is var t and >= 0 and <= 10 ? t : throw new CliException("--temperature is from 0 to 10"),
             AllRows = HasOption(args, "--all-rows"), OwnTargets = HasOption(args, "--own-targets"), FusedAttention = HasOption(args, "--fused-attention"),
+            HeadInt8Rows = (OptionValue(args, "--head") ?? "stored").ToLowerInvariant() switch
+            {
+                "stored" => false,
+                "int8" => true,
+                var h => throw new CliException($"--head {h}: stored or int8"),
+            },
             KeepAtAnchors = (OptionValue(args, "--keep-at-anchors") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Select(v => long.TryParse(v.Replace("_", ""), out long a) && a > 0 ? a : throw new CliException($"--keep-at-anchors: {v} is not a positive count"))
                 .ToList(),
@@ -125,7 +131,7 @@ internal static partial class Program
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--held-out-replies <replies.jsonl>] (the held-out prompts' greedy replies from amql-server drafter-replies --held-out-only, tapped in place of decoding them)
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time; trains poorly: too few sequences a step)] [--context-once (the default draw across sequences, each drawn sequence's context made once)] [--optimizer rowan|adamw (Rowan by default; --resume keeps the state's)] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--keep-at-anchors N,N,...] [--card-limit-gb 27 [--min-host-gb 24] (refuse to start beside another AMQL process or past the limit; pause past it or under 8 GiB free on the host)] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time; trains poorly: too few sequences a step)] [--context-once (the default draw across sequences, each drawn sequence's context made once)] [--optimizer rowan|adamw (Rowan by default; --resume keeps the state's)] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--head stored|int8 (a diagnostic: the trainer's head rounded to int8 rows, as the engine holds it)] [--keep-at-anchors N,N,...] [--card-limit-gb 27 [--min-host-gb 24] (refuse to start beside another AMQL process or past the limit; pause past it or under 8 GiB free on the host)] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
     //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
     //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)
@@ -186,6 +192,10 @@ internal static partial class Program
             Log($"resumed:    step {trainer.Steps}");
         }
         trainer.PrepareOptimizer();
+        if (o.HeadInt8Rows)
+        {
+            Log("head:       rounded to int8 rows with a scale a row, as the engine holds it (--head int8: a diagnostic)");
+        }
         if (trainer.FusedAttention)
         {
             Log("attention:  fused block attention (read in place, a log-sum-exp a row and head; the memory plan sized for it)");

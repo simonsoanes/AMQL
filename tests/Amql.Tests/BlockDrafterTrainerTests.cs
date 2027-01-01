@@ -647,6 +647,29 @@ public class BlockDrafterTrainerTests
         { Decay = 3.0, Optimizer = BlockOptimizer.Rowan, RowanTrust = trust };
 
     [Fact]
+    public void The_Int8_Head_Diagnostic_Rounds_As_The_Engine_Holds_The_Head()
+    {
+        var rng = new Random(11);
+        int rows = 7, cols = 33;
+        var head = Enumerable.Range(0, rows * cols).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 0.05f).ToArray();
+        Array.Clear(head, 2 * cols, cols);   // an all-zero row stays zero
+        var rounded = Amql.Cli.DrafterJob.Int8RowsRounded(head, rows, cols);
+        var (codes, scales) = Amql.Safetensors.Int8Rows.Quantize(head, rows, cols);
+        for (int r = 0; r < rows; r++)
+        {
+            float peak = head.AsSpan(r * cols, cols).ToArray().Max(MathF.Abs);
+            Assert.Equal(peak / 127f, scales[r]);
+            for (int c = 0; c < cols; c++)
+            {
+                int i = r * cols + c;
+                Assert.Equal((sbyte)codes[i] * scales[r], rounded[i]);
+                Assert.True(Math.Abs(rounded[i] - head[i]) <= scales[r] / 2 * (1 + 1e-5), $"[{r},{c}]: {rounded[i]} for {head[i]}");
+            }
+        }
+        Assert.All(rounded.AsSpan(2 * cols, cols).ToArray(), v => Assert.Equal(0f, v));
+    }
+
+    [Fact]
     public void A_Saved_State_Names_The_Optimiser_It_Was_Saved_Under()
     {
         var s = Make(gated: true, seed: 5);

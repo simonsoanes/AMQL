@@ -66,6 +66,11 @@ public sealed class DrafterJobOptions
     /// <summary>The fused block attention (<see cref="BlockDrafterTrainer.FusedAttention"/>), with the memory plan sized for it.</summary>
     public bool FusedAttention { get; init; }
 
+    /// <summary>A diagnostic (<c>--head int8</c>): the trainer's head rounded to int8 rows with a scale a row, as the engine
+    /// holds an untied head by default (<see cref="Int8Rows"/>), then widened back; for measuring what scoring drafts
+    /// through the served head changes. Off: the head as stored.</summary>
+    public bool HeadInt8Rows { get; init; }
+
     /// <summary>Pieces a step (<see cref="BlockRunOptions.Accumulate"/>): each piece holds <see cref="Anchors"/> or
     /// what fits, and the optimiser steps once over them all.</summary>
     public int Accumulate { get; init; } = 1;
@@ -220,6 +225,10 @@ public static class DrafterJob
             .ToDictionary(n => n, n => store.ResolveWidened(BlockDrafterPlan.Stack, n).Values, StringComparer.Ordinal);
         var kvFormat = KvRound.Parse(GpuEngine.BlockKvFormatFor(plan, policy.HeadDim));
         var head = store.ResolveWidened(output.Projection).Values.AsSpan(0, checked(vocab * hidden)).ToArray();
+        if (o.HeadInt8Rows)
+        {
+            head = Int8RowsRounded(head, vocab, hidden);
+        }
         var trainer = new BlockDrafterTrainer(backend, policy, hidden, policy.TapLayers.Count, weights, head, vocab, output.Multiplier,
             output.LogitSoftcapping, EmbedRows, layers, o.MaxPositions + policy.Block, bf16Head: true)
         {
@@ -230,6 +239,22 @@ public static class DrafterJob
         var memory = BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
             output.LogitSoftcapping is not null, bf16Head: true, fusedAttention: o.FusedAttention);
         return new DrafterTrainerParts { Trainer = trainer, Policy = policy, Memory = memory, KvFormat = kvFormat, Hidden = hidden, Vocab = vocab, Layers = layers };
+    }
+
+    /// <summary>[rows, cols] values rounded to int8 rows with a scale a row, as the engine quantises an untied head
+    /// (<see cref="Int8Rows.Quantize"/>), and widened back: code × scale, as the engine reads them.</summary>
+    public static float[] Int8RowsRounded(float[] values, int rows, int cols)
+    {
+        var (codes, scales) = Int8Rows.Quantize(values, rows, cols);
+        var rounded = new float[values.Length];
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                rounded[(long)r * cols + c] = (sbyte)codes[(long)r * cols + c] * scales[r];
+            }
+        }
+        return rounded;
     }
 
     /// <summary>Anchors a step: what <paramref name="stepBudget"/> bytes hold past the trainer's fixed part, capped by the
