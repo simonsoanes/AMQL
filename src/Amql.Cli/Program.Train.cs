@@ -269,7 +269,12 @@ internal static partial class Program
             // Rowan is the default (Simon, 2027-01-01), except where it is not built: there AdamW stays. A resumed run
             // keeps the optimiser its checkpoint names; TrainOptions' own default stays AdamW, which is what a checkpoint
             // saved before the field existed reads back as.
-            o.Optimizer = RowanNotBuiltFor(args, precision) is null ? Optimizer.Rowan : Optimizer.AdamW;
+            string? notBuilt = RowanNotBuiltFor(args, precision);
+            o.Optimizer = notBuilt is null ? Optimizer.Rowan : Optimizer.AdamW;
+            if (notBuilt is not null)
+            {
+                Console.WriteLine($"optimiser: adamw, the default with {notBuilt} (rowan, the default elsewhere, is not built for it)");
+            }
         }
         else if (saved is null && OptionValue(args, "--optimizer") is { } optimizer)
         {

@@ -1027,7 +1027,18 @@ public class TrainRowanTests
         Assert.Equal(Optimizer.Rowan, FromCli(null, "--teacher", "teacher-container").Optimizer);
         Assert.Equal(Optimizer.AdamW, FromCli(null, "--optimizer", "adamw").Optimizer);
         // Where Rowan is not built, AdamW stays the default; asked for there, Rowan is still refused.
-        Assert.Equal(Optimizer.AdamW, FromCli(null, "--tp-local", "0,1").Optimizer);
+        var console = Console.Out;
+        var said = new StringWriter();
+        Console.SetOut(said);
+        try
+        {
+            Assert.Equal(Optimizer.AdamW, FromCli(null, "--tp-local", "0,1").Optimizer);
+        }
+        finally
+        {
+            Console.SetOut(console);
+        }
+        Assert.Contains("optimiser: adamw, the default with --tp/--tp-local", said.ToString());
         Assert.Equal(Optimizer.AdamW, FromCli(null, "--precision", "bf16").Optimizer);
         Assert.Equal(Optimizer.AdamW, FromCli(null, "--optimizer-state", "8bit").Optimizer);
         Assert.Equal(Optimizer.AdamW, FromCli(null, "--nvfp4", "native").Optimizer);
