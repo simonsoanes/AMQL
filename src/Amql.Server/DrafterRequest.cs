@@ -19,7 +19,8 @@ namespace Amql.Server;
 /// <c>dpace_alpha</c>, <c>token_loss</c>, <c>lk_eta</c>, <c>selector_weight</c>, <c>selector_warmup</c>,
 /// <c>selector_ramp</c>, <c>selector_stop_gradient</c>, <c>anchors</c>, <c>per_sequence</c>, <c>max_tokens</c>,
 /// <c>max_positions</c>, <c>held</c>, <c>eval_every</c>, <c>save_every</c>, <c>buffer_gb</c>, <c>train_memory_gb</c>,
-/// <c>headroom_gb</c>, <c>seed</c>) and <c>resume_after_restart</c> (default false). There is no promote field: a
+/// <c>headroom_gb</c>, <c>seed</c>, <c>optimizer</c>: <c>rowan</c> by default or <c>adamw</c>, <c>rowan_trust</c>) and
+/// <c>resume_after_restart</c> (default false). There is no promote field: a
 /// run never promotes itself; only a <c>promote</c> call does.
 /// </summary>
 internal sealed record DrafterRequest(string Model, string Start, int Layers, int Window, int SelectorRank, string? HeldOut,
@@ -31,7 +32,7 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         "lr", "warmup", "constant_lr", "schedule_tokens", "weighting", "dpace_alpha", "token_loss", "lk_eta", "selector_weight", "selector_warmup",
         "selector_ramp", "selector_stop_gradient", "anchors", "per_sequence", "max_tokens", "max_positions", "held", "eval_every", "save_every",
         "buffer_gb", "train_memory_gb", "headroom_gb", "seed", "resume_after_restart", "hfToken",
-        "temperature", "all_rows", "accumulate", "beta1", "beta2", "decay", "own_targets",
+        "temperature", "all_rows", "accumulate", "beta1", "beta2", "decay", "own_targets", "optimizer", "rowan_trust",
     };
 
     private static ApiException Bad(string param, string message) => new(400, message, code: "invalid_argument", param: param);
@@ -139,6 +140,12 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         {
             throw Bad(o.TryGetProperty("weighting", out _) ? "weighting" : "token_loss", e.Message);
         }
+        var optimizer = (Text(o, "optimizer") ?? "rowan").ToLowerInvariant() switch
+        {
+            "rowan" => BlockOptimizer.Rowan,
+            "adamw" => BlockOptimizer.AdamW,
+            _ => throw Bad("optimizer", "'optimizer' is \"rowan\" (the default) or \"adamw\""),
+        };
         int? anchors = o.TryGetProperty("anchors", out var av) && av.ValueKind != JsonValueKind.Null ? Whole(o, "anchors", 128, 8, 4096) : null;
         var options = new DrafterJobOptions
         {
@@ -174,6 +181,8 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
             Beta2 = Number(o, "beta2", 0.95, 0, 0.999999),
             Decay = Number(o, "decay", 7.0, 0.01, 1000),
             OwnTargets = Flag(o, "own_targets"),
+            Optimizer = optimizer,
+            RowanTrust = Number(o, "rowan_trust", 0.01, 0, 1000),
         };
         return new DrafterRequest(model, start, Whole(o, "layers", 3, 1, 64), Whole(o, "window", 2048, 16, 1 << 17),
             Whole(o, "selector_rank", 0, 0, 4096), held, options, Flag(o, "resume_after_restart"));
@@ -230,6 +239,8 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         ["beta2"] = Options.Beta2,
         ["decay"] = Options.Decay,
         ["own_targets"] = Options.OwnTargets,
+        ["optimizer"] = Options.Optimizer == BlockOptimizer.Rowan ? "rowan" : "adamw",
+        ["rowan_trust"] = Options.RowanTrust,
         ["resume_after_restart"] = ResumeAfterRestart,
     };
 
@@ -259,6 +270,9 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
                 HeadroomGb = parsed.Options.HeadroomGb, Seed = parsed.Options.Seed,
                 Temperature = parsed.Options.Temperature, AllRows = parsed.Options.AllRows, Accumulate = parsed.Options.Accumulate,
                 Beta1 = parsed.Options.Beta1, Beta2 = parsed.Options.Beta2, Decay = parsed.Options.Decay, OwnTargets = parsed.Options.OwnTargets,
+                // A run kept from before Rowan was the default names no optimiser: it started, and carries on, under AdamW.
+                Optimizer = o.TryGetProperty("optimizer", out _) ? parsed.Options.Optimizer : BlockOptimizer.AdamW,
+                RowanTrust = parsed.Options.RowanTrust,
             },
         };
     }

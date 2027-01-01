@@ -184,6 +184,40 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
     }
 
     [Fact]
+    public void A_Run_Steps_With_Rowan_Unless_It_Asks_For_Adamw_And_A_Kept_Run_From_Before_Keeps_Adamw()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "amql-drafter-opt-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            DrafterRequest Parse(string json) => DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse(json).RootElement, root);
+            var plain = Parse("""{"model":"m"}""");
+            Assert.Equal((BlockOptimizer.Rowan, 0.01), (plain.Options.Optimizer, plain.Options.RowanTrust));
+            var adamw = Parse("""{"model":"m","optimizer":"AdamW"}""");
+            Assert.Equal(BlockOptimizer.AdamW, adamw.Options.Optimizer);
+            Assert.Equal((BlockOptimizer.AdamW, 0.02), (Parse(adamw.ToJson().ToJsonString()).Options.Optimizer,
+                Parse("""{"model":"m","rowan_trust":0.02}""").Options.RowanTrust));
+            Assert.Throws<ApiException>(() => Parse("""{"model":"m","optimizer":"sgd"}"""));
+            Assert.Throws<ApiException>(() => Parse("""{"model":"m","rowan_trust":-1}"""));
+
+            // A run folder's request as kept: read back as sent; one written before the setting existed was AdamW's.
+            string dir = Path.Combine(root, "run");
+            Directory.CreateDirectory(dir);
+            var kept = plain.ToJson();
+            File.WriteAllText(Path.Combine(dir, DrafterRunRoutes.RequestFile), kept.ToJsonString());
+            Assert.Equal(BlockOptimizer.Rowan, DrafterRequest.Read(dir).Options.Optimizer);
+            kept.Remove("optimizer");
+            kept.Remove("rowan_trust");
+            File.WriteAllText(Path.Combine(dir, DrafterRunRoutes.RequestFile), kept.ToJsonString());
+            Assert.Equal(BlockOptimizer.AdamW, DrafterRequest.Read(dir).Options.Optimizer);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public async Task A_Request_Is_Checked_Before_Anything_Starts()
     {
         async Task Refused(JsonObject body, HttpStatusCode status, string param)
