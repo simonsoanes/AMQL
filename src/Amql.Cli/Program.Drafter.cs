@@ -92,12 +92,9 @@ internal static partial class Program
             ContextOnce = HasOption(args, "--context-once") && IntOption(args, "--sequences-a-step", 0) > 0
                 ? throw new CliException("--context-once draws across sequences; --sequences-a-step takes whole ones: not both")
                 : HasOption(args, "--context-once"),
-            Optimizer = (OptionValue(args, "--optimizer") ?? "adamw").ToLowerInvariant() switch
-            {
-                "adamw" => BlockOptimizer.AdamW,
-                "rowan" => BlockOptimizer.Rowan,
-                var other => throw new CliException($"--optimizer {other}: adamw or rowan"),
-            },
+            Optimizer = DrafterJob.OptimizerFor(OptionValue(args, "--optimizer"),
+                    HasOption(args, "--resume") && OptionValue(args, "--out") is { } resumeDir ? Path.Combine(resumeDir, "state") : null)
+                ?? throw new CliException($"--optimizer {OptionValue(args, "--optimizer")}: rowan or adamw"),
             RowanTrust = DoubleOption(args, "--rowan-trust", 0.01) is var tr and >= 0 && double.IsFinite(tr) ? tr : throw new CliException("--rowan-trust is 0 (no cap) or more"),
             Beta1 = DoubleOption(args, "--beta1", 0.9) is var b1 and >= 0 and < 1 ? b1 : throw new CliException("--beta1 is from 0 to below 1"),
             Beta2 = DoubleOption(args, "--beta2", 0.95) is var b2 and >= 0 and < 1 ? b2 : throw new CliException("--beta2 is from 0 to below 1"),
@@ -128,7 +125,7 @@ internal static partial class Program
     // drafter train <container> --held-out <prompts.txt> --out <dir> [--data <file|hf://datasets/owner/name>]... [--skip-source <text>]...
     //   [--held-out-replies <replies.jsonl>] (the held-out prompts' greedy replies from amql-server drafter-replies --held-out-only, tapped in place of decoding them)
     //   [--tokens 5000000] [--greedy-share 0.25] [--max-tokens 768] [--max-positions 4096] [--held 32]
-    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time; trains poorly: too few sequences a step)] [--context-once (the default draw across sequences, each drawn sequence's context made once)] [--optimizer adamw|rowan] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--keep-at-anchors N,N,...] [--card-limit-gb 27 [--min-host-gb 24] (refuse to start beside another AMQL process or past the limit; pause past it or under 8 GiB free on the host)] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
+    //   [--anchors N] [--anchor-share 0.25] [--per-sequence 32] [--sequences-a-step 0 (whole sequences a step, every anchor --anchor-share kept, --anchors at a time; trains poorly: too few sequences a step)] [--context-once (the default draw across sequences, each drawn sequence's context made once)] [--optimizer rowan|adamw (Rowan by default; --resume keeps the state's)] [--rowan-trust 0.01] [--precision f32|bf16] [--tf32] [--fused-attention] [--keep-at-anchors N,N,...] [--card-limit-gb 27 [--min-host-gb 24] (refuse to start beside another AMQL process or past the limit; pause past it or under 8 GiB free on the host)] [--extend (with --resume: a finished run carries on its counts and place in the data to a larger --tokens)] [--compare-bf16 N [--compare-steps 60] [--compare-mode bf16|fused]] (BF16, or the fused block attention, against the f32 gathered form on N sequences made once) [--lr 3e-4] [--warmup 200] [--schedule-tokens N] [--constant-lr]
     //   [--accumulate 1] (pieces of --anchors a step: one optimiser step over them all) [--beta1 0.9] [--beta2 0.95]
     //   [--temperature 0] (the model's replies in the stream sampled at it; the held-out set stays greedy)
     //   [--all-rows] (train every row of a text's anchor, not only those up to the model's first disagreement)

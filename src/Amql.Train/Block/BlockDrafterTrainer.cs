@@ -1381,6 +1381,24 @@ public sealed class BlockDrafterTrainer : IDisposable
     private const string AdamWStateFormat = "amql-block-drafter-state-1";
     private const string RowanStateFormat = "amql-block-drafter-state-rowan-1";
 
+    /// <summary>The optimiser a state in <paramref name="folder"/> was saved under (<see cref="SaveState"/>), or null
+    /// when there is none: a resumed run keeps the optimiser it started with.</summary>
+    public static BlockOptimizer? SavedOptimizer(string folder)
+    {
+        string path = Path.Combine(folder, "drafter-state.bin");
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        using var r = new BinaryReader(File.OpenRead(path));
+        return r.ReadString() switch
+        {
+            AdamWStateFormat => BlockOptimizer.AdamW,
+            RowanStateFormat => BlockOptimizer.Rowan,
+            _ => throw new InvalidDataException($"{path} is not a block drafter state"),
+        };
+    }
+
     /// <summary>Reads what <see cref="SaveState"/> wrote; the drafter's shape and the optimiser must be the same.</summary>
     public void LoadState(string folder)
     {

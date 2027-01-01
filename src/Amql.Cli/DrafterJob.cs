@@ -76,8 +76,8 @@ public sealed class DrafterJobOptions
     /// <summary>Anchors drawn across sequences, each drawn sequence's context made once (<see cref="BlockRunOptions.ContextOnce"/>).</summary>
     public bool ContextOnce { get; init; }
 
-    /// <summary>The optimiser (<see cref="BlockDrafterTrainer.Optimizer"/>) and Rowan's trust region.</summary>
-    public BlockOptimizer Optimizer { get; init; } = BlockOptimizer.AdamW;
+    /// <summary>The optimiser (<see cref="BlockDrafterTrainer.Optimizer"/>), Rowan by default, and Rowan's trust region.</summary>
+    public BlockOptimizer Optimizer { get; init; } = BlockOptimizer.Rowan;
     public double RowanTrust { get; init; } = 0.01;
 
     public double Beta1 { get; init; } = 0.9;
@@ -155,6 +155,17 @@ public sealed class DrafterDataCounts
 /// </summary>
 public static class DrafterJob
 {
+    /// <summary>The optimiser a run steps with: <paramref name="asked"/> (rowan or adamw) when given; otherwise the one
+    /// the state in <paramref name="resumeState"/> was saved under, when resuming one; otherwise Rowan. Null for a name
+    /// that is neither.</summary>
+    public static BlockOptimizer? OptimizerFor(string? asked, string? resumeState) => asked?.ToLowerInvariant() switch
+    {
+        null => (resumeState is null ? null : BlockDrafterTrainer.SavedOptimizer(resumeState)) ?? BlockOptimizer.Rowan,
+        "rowan" => BlockOptimizer.Rowan,
+        "adamw" => BlockOptimizer.AdamW,
+        _ => null,
+    };
+
     /// <summary>The conversations read when none are given: a public instruction set of chat, code and maths replies
     /// (ODC-BY), streamed from the Hub, with its refusal and multilingual parts left out.</summary>
     public const string DefaultData = "hf://datasets/allenai/tulu-3-sft-mixture";

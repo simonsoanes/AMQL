@@ -647,6 +647,40 @@ public class BlockDrafterTrainerTests
         { Decay = 3.0, Optimizer = BlockOptimizer.Rowan, RowanTrust = trust };
 
     [Fact]
+    public void A_Saved_State_Names_The_Optimiser_It_Was_Saved_Under()
+    {
+        var s = Make(gated: true, seed: 5);
+        using var b = new CpuBackend(threads: 2);
+        string dir = Path.Combine(Path.GetTempPath(), "amql-saved-optimiser-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Assert.Null(BlockDrafterTrainer.SavedOptimizer(dir));
+            foreach (var optimizer in new[] { BlockOptimizer.Rowan, BlockOptimizer.AdamW })
+            {
+                using var trainer = new BlockDrafterTrainer(b, s.Policy, Hidden, Taps, s.W, s.Head, Vocab, 1.5, null,
+                    ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64)
+                    { Decay = 3.0, Optimizer = optimizer };
+                trainer.SaveState(dir);
+                Assert.Equal(optimizer, BlockDrafterTrainer.SavedOptimizer(dir));
+                // drafter train: a resume without --optimizer keeps the state's; asked for, the one asked for.
+                Assert.Equal(optimizer, Amql.Cli.DrafterJob.OptimizerFor(null, dir));
+                Assert.Equal(BlockOptimizer.AdamW, Amql.Cli.DrafterJob.OptimizerFor("adamw", dir));
+            }
+            Assert.Equal(BlockOptimizer.Rowan, Amql.Cli.DrafterJob.OptimizerFor(null, null));
+            Assert.Equal(BlockOptimizer.Rowan, Amql.Cli.DrafterJob.OptimizerFor(null, Path.Combine(dir, "none")));
+            Assert.Equal(BlockOptimizer.Rowan, Amql.Cli.DrafterJob.OptimizerFor("Rowan", null));
+            Assert.Null(Amql.Cli.DrafterJob.OptimizerFor("sgd", null));
+            Assert.Equal(BlockOptimizer.Rowan, new Amql.Cli.DrafterJobOptions().Optimizer);
+            File.WriteAllBytes(Path.Combine(dir, "drafter-state.bin"), [3, (byte)'x', (byte)'y', (byte)'z']);
+            Assert.Throws<InvalidDataException>(() => BlockDrafterTrainer.SavedOptimizer(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
     public void Under_Rowan_A_Matrix_With_An_All_Zero_Row_Takes_Adamw_And_A_Resume_Keeps_That_Choice()
     {
         var s = WithSelector(Make(gated: true, seed: 3), 4);
