@@ -44,6 +44,10 @@ public abstract class ExplorerSource
 
     public abstract Task<JsonObject> TensorAsync(string objectId, string tensor, CancellationToken cancel = default);
 
+    /// <summary>The expert map's values for a concept, for one expert, or what each expert is most for
+    /// (<see cref="ExpertMapDescription.Values"/>).</summary>
+    public abstract Task<JsonObject> ExpertsAsync(string? concept = null, int? layer = null, int? expert = null, CancellationToken cancel = default);
+
     /// <summary>Adds the adapter in <paramref name="folder"/> under <paramref name="name"/>; answers what was done.</summary>
     public virtual Task<string> AddAdapterAsync(string name, string folder, string? kind, double weight, CancellationToken cancel = default) =>
         throw new InvalidOperationException(AdapterChangeRefusal ?? "adapters cannot be changed here");
@@ -117,6 +121,9 @@ public sealed class LocalContainerSource(string path) : ExplorerSource
 
     public override Task<JsonObject> TensorAsync(string objectId, string tensor, CancellationToken cancel = default) =>
         Task.Run(() => ContainerDescription.Tensor(path, objectId, tensor), cancel);
+
+    public override Task<JsonObject> ExpertsAsync(string? concept = null, int? layer = null, int? expert = null, CancellationToken cancel = default) =>
+        Task.Run(() => ExpertMapDescription.Values(path, concept, layer, expert), cancel);
 
     public override Task<JsonObject> SettingsAsync(CancellationToken cancel = default) =>
         Task.Run(() => Amql.Vindex3.ModelSettings.DescribeDir(path), cancel);
@@ -215,6 +222,9 @@ public sealed class ServerModelSource(ServerClient client, string serverLabel, s
     public override async Task<JsonObject> TensorAsync(string objectId, string tensor, CancellationToken cancel = default) =>
         Ok(await client.ExploreTensorAsync(model, objectId, tensor, cancel: cancel), $"{tensor} could not be read");
 
+    public override async Task<JsonObject> ExpertsAsync(string? concept = null, int? layer = null, int? expert = null, CancellationToken cancel = default) =>
+        Ok(await client.ExploreExpertsAsync(model, concept, layer, expert, cancel: cancel), $"the expert map of {model} could not be read");
+
     public override async Task<JsonObject> SettingsAsync(CancellationToken cancel = default) =>
         Ok(await client.ModelSettingsAsync(model, cancel: cancel), $"the settings of {model} could not be read");
 
@@ -272,6 +282,9 @@ public sealed class ServerContainerSource(ServerClient client, string serverLabe
 
     public override async Task<JsonObject> TensorAsync(string objectId, string tensor, CancellationToken cancel = default) =>
         Ok(await client.ExploreTensorAsync(container, objectId, tensor, container: true, cancel: cancel), $"{tensor} could not be read");
+
+    public override async Task<JsonObject> ExpertsAsync(string? concept = null, int? layer = null, int? expert = null, CancellationToken cancel = default) =>
+        Ok(await client.ExploreExpertsAsync(container, concept, layer, expert, container: true, cancel), $"the expert map of {container} could not be read");
 
     public override async Task<JsonObject> SettingsAsync(CancellationToken cancel = default) =>
         Ok(await client.ModelSettingsAsync(container, container: true, cancel), $"the settings of {container} could not be read");

@@ -84,3 +84,8 @@ a.button { display:inline-block; text-decoration:none; color:var(--text); backgr
 ol.files { margin:0 0 8px; padding-left:22px; } ol.files li { padding:3px 0; } ol.files li > span:first-child { margin-right:8px; } ol.files li .row { display:inline-flex; vertical-align:middle; }
 .form > textarea { width:100%; font-family:ui-monospace, Consolas, monospace; font-size:12px; }
 .flush { margin:0; } .chart-title { font-size:12px; color:var(--muted); margin:0 0 4px; }
+.experts { display:grid; grid-template-columns:max-content 1fr; gap:4px 8px; min-width:620px; } .experts .plot { position:relative; }
+.experts canvas { display:block; width:100%; height:400px; image-rendering:pixelated; cursor:crosshair; }
+.experts .ends { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); } .experts .down { flex-direction:column; } .experts .across { grid-column:2; }
+.experts .tip { position:absolute; z-index:1; pointer-events:none; white-space:nowrap; font-size:12px; padding:4px 8px; background:var(--panel); border:1px solid var(--line); border-radius:6px; }
+.expert-key { margin-top:8px; } .expert-key canvas { width:160px; height:10px; border-radius:2px; } .tall { max-height:360px; overflow-y:auto; }

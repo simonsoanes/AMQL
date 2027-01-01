@@ -193,10 +193,13 @@ internal static partial class McpCatalog
             { BodyRequired = true, Query = [PeersNone], Body = ["settings!:object Setting names and values; null unsets one", "reload:bool Load the model again when a setting needs it"] },
         new("models", "GET", "/amql/prefixes", "list_prefixes", "The frequent prompt prefixes each model keeps on disk."),
         new("models", "DELETE", "/amql/prefixes", "clear_prefixes", "Delete every frequent prompt prefix kept on disk."),
+        new("models", "GET", "/v1/models/{id}/experts", "list_model_experts", "The concepts, groups and aliases a request to a mixture-of-experts model may name to lean its router towards their experts."),
         new("models", "GET", "/amql/models/{id}/explore", "explore_model", "What a model's container holds: architecture, objects, adapters, what is running."),
         new("models", "GET", "/amql/models/{id}/explore/tensors", "explore_model_tensors", "The tensors of one object of a model's container.") { Query = ["object!:string An object explore_model lists"] },
         new("models", "GET", "/amql/models/{id}/explore/tensor", "explore_model_tensor", "One tensor of a model's container: statistics and a corner of its values.")
             { Query = ["object!:string An object explore_model lists", "tensor@name!:string The tensor's name", "rows:int Rows to show", "cols:int Columns to show"] },
+        new("models", "GET", "/amql/models/{id}/explore/experts", "explore_model_experts", "What the experts of a mixture-of-experts model are for, from its expert map: a concept's value for every expert, one expert's value for every concept, or the concept each expert is most for.")
+            { Query = ["concept:string A concept, alias or group explore_model lists under experts", "layer:int One expert's layer, with expert", "expert:int Its number in the layer"] },
 
         new("models", "POST", "/amql/models/{id}/trace", "trace_model", "Run a prompt through a model's container on the CPU and record what every operator did at each step (norms, times, top tokens). The served model is not used; its adapters are not applied.")
             { BodyRequired = true, ReadOnly = true, Streams = true, Body = TraceFields },
@@ -356,6 +359,8 @@ internal static partial class McpCatalog
         new("containers", "GET", "/amql/containers/{name}/explore/tensors", "explore_container_tensors", "The tensors of one object of a container.") { Query = ["object!:string An object explore_container lists"] },
         new("containers", "GET", "/amql/containers/{name}/explore/tensor", "explore_container_tensor", "One tensor of a container: statistics and a corner of its values.")
             { Query = ["object!:string An object explore_container lists", "tensor@name!:string The tensor's name", "rows:int Rows to show", "cols:int Columns to show"] },
+        new("containers", "GET", "/amql/containers/{name}/explore/experts", "explore_container_experts", "What the experts of a mixture-of-experts container are for, from its expert map: a concept's value for every expert, one expert's value for every concept, or the concept each expert is most for.")
+            { Query = ["concept:string A concept, alias or group explore_container lists under experts", "layer:int One expert's layer, with expert", "expert:int Its number in the layer"] },
 
         new("containers", "POST", "/amql/containers/{name}/trace", "trace_container", "Run a prompt through a container of the store on the CPU and record what every operator did at each step.")
             { BodyRequired = true, ReadOnly = true, Streams = true, Body = TraceFields },

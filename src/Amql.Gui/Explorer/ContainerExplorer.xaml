@@ -21,6 +21,9 @@
                     <Button x:Name="SettingsButton" Content="⚙ Model settings…" Click="OnModelSettings"
                             Padding="8,4" Margin="0,0,4,4" IsEnabled="{Binding IsLoaded}"
                             ToolTip="Which drafter helps when, how it replies, its memory and tool rules, kept in the container"/>
+                    <Button x:Name="ExpertsButton" Content="🧭 Expert map…" Click="OnExpertMap"
+                            Padding="8,4" Margin="0,0,4,4" IsEnabled="{Binding HasExperts}" ToolTipService.ShowOnDisabled="True"
+                            ToolTip="What each expert of a mixture-of-experts model is for, drawn by layer. A container needs an expert map: amql-cli expert-map makes one"/>
                     <Button x:Name="RefreshButton" Content="⟳" Click="OnRefresh"
                             Padding="6,4" Margin="0,0,4,4" ToolTip="Read the container again" IsEnabled="{Binding IsLoaded}"/>
                     <Button x:Name="CloseButton" Content="✕" Click="OnCloseContainer"

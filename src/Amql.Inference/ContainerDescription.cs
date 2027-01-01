@@ -7,7 +7,8 @@ namespace Amql.Inference;
 
 /// <summary>
 /// What a container holds, as JSON a client can draw without opening the files itself: its index, the system
-/// graph's components (with each layer's attention), objects and edges, and the adapters it carries. The same
+/// graph's components (with each layer's attention), objects and edges, the adapters it carries, and what its routed
+/// experts are for when it has an expert map (<see cref="ExpertMapDescription"/>). The same
 /// shape comes from a container on this machine and from a server describing one of its models
 /// (<c>GET /amql/models/{id}/explore</c>), so Studio's Explorer draws both alike. Tensors are listed per object
 /// and read as a window (the first rows and columns) with statistics over the whole tensor, never all of it.
@@ -86,6 +87,10 @@ public static class ContainerDescription
         o["adapters"] = new JsonArray(ShippedAdapters.List(containerDir)
             .Select(dir => (JsonNode?)Adapter(dir, Path.GetFileName(dir), containerDir)).ToArray());
         o["given"] = Given(containerDir);
+        if (ExpertMapDescription.Summary(containerDir) is { } experts)
+        {
+            o["experts"] = experts;
+        }
         return o;
     }
 

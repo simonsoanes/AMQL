@@ -271,6 +271,14 @@ internal sealed class ExplorerPageTui : ITuiPage
                 if (node.Kind == NodeKind.Adapter && node.CanRemove)
                     actions.Add(new("Remove adapter…", () => TuiKit.GuardAsync(() => ChangeAdapterAsync(source, node))));
             }
+            if (node.Kind == NodeKind.Expert && _model.Source is { } holder && node.Id.Split('.') is [var layer, var expert])
+            {
+                actions.Add(new("What this expert is for", () => TuiKit.GuardAsync(() => ViewExpertAsync(holder, int.Parse(layer), int.Parse(expert)))));
+            }
+            if (node.Kind is NodeKind.Experts or NodeKind.ExpertConcept && _model is { HasExperts: true, Source: { } mapped })
+            {
+                actions.Add(new("What an expert is for…", () => TuiKit.GuardAsync(() => AskExpertAsync(mapped))));
+            }
             bool isTensor = _model.IsLocal && node.Kind == NodeKind.Property && node.Id.Contains('/');
             if (node.Kind == NodeKind.Object || isTensor)
             {
@@ -306,6 +314,25 @@ internal sealed class ExplorerPageTui : ITuiPage
         _detail.Text = node is null
             ? (_model.IsLoaded ? "Choose a node in the tree." : "Open a container to explore it (or pick one on the Server page and press e).")
             : $"{node.Label}\n{node.Kind}{(node.Id.Length > 0 ? " · " + node.Id : "")}\n{node.Tooltip}";
+    }
+
+    private static async Task AskExpertAsync(ExplorerSource source)
+    {
+        if (TuiKit.Ask("Expert", "Its layer and its number in the layer, as 31.17", "0.0") is not string asked) return;
+        if (asked.Split('.') is not [var l, var e] || !int.TryParse(l, out int layer) || !int.TryParse(e, out int expert))
+            throw new ArgumentException("Give a layer and an expert, as 31.17.");
+        await ViewExpertAsync(source, layer, expert);
+    }
+
+    private static async Task ViewExpertAsync(ExplorerSource source, int layer, int expert)
+    {
+        var d = await source.ExpertsAsync(layer: layer, expert: expert);
+        var sb = new StringBuilder("How much more (+) or less (-) than usual text about each concept uses it, as log-odds.\n\n");
+        foreach (var c in d["concepts"]!.AsArray())
+        {
+            sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"{c!["value"]!.GetValue<double>(),6:+0.00;-0.00;0.00}  {c["name"]} ({c["kind"]})"));
+        }
+        TuiKit.ShowText($"Layer {layer}, expert {expert}", sb.ToString());
     }
 
     private void ChooseAction()

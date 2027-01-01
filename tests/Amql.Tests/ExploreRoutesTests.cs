@@ -87,6 +87,61 @@ public sealed class ExploreRoutesTests : IDisposable
         Assert.NotNull(Amql.Vindex3.Vindex3Container.Open(lm));   // still a container
     }
 
+    // Two concepts, three layers of four experts; the middle layer routes nothing.
+    private static ExpertMap Map() => new(3, 4, 0.5f, weighs: false,
+        [new("python", "code"), new("rust", "code")],
+        [
+            2, -1, -1, 0,    0, 0, 0, 0,    0.5f, 1, -1, -0.5f,
+            -1, 1.5f, 0, -0.5f,    0, 0, 0, 0,    1, 0, -2, 1,
+        ],
+        new Dictionary<string, string> { ["py"] = "python" }, new Dictionary<string, List<string>> { ["programming"] = ["python", "rust"] }, "a note");
+
+    [Fact]
+    public void An_expert_map_is_described_and_read_by_concept_by_expert_and_by_what_each_expert_is_for()
+    {
+        string lm = Tiny("lm");
+        Assert.Null(ContainerDescription.Describe(lm)["experts"]);
+        Assert.Throws<KeyNotFoundException>(() => ExpertMapDescription.Values(lm));
+
+        Map().Save(ExpertMap.FolderOf(lm));
+        var s = ContainerDescription.Describe(lm)["experts"]!;
+        Assert.Equal((3, 4, "a note"), ((int)s["layers"]!, (int)s["experts"]!, (string?)s["note"]));
+        var python = s["concepts"]![0]!;
+        Assert.Equal(("python", "code", "py"), ((string?)python["name"], (string?)python["kind"], (string?)python["aliases"]![0]));
+        Assert.Equal([(0, 0, 2.0, 3.0), (2, 1, 1.0, 1.0), (2, 0, 0.5, -0.5)],
+            python["top"]!.AsArray().Select(t => ((int)t!["layer"]!, (int)t["expert"]!, (double)t["value"]!, (double)t["ahead"]!)));
+        Assert.Equal("rust", (string?)s["groups"]!["programming"]![1]);
+
+        static IEnumerable<double> Read(JsonNode d) => d["values"]!.AsArray().Select(v => (double)v!);
+        Assert.Equal([2, -1, -1, 0, 0, 0, 0, 0, 0.5, 1, -1, -0.5], Read(ExpertMapDescription.Values(lm, "PY")));
+        Assert.Equal([0.5, 0.25, -0.5, -0.25, 0, 0, 0, 0, 0.75, 0.5, -1.5, 0.25], Read(ExpertMapDescription.Values(lm, "programming")));
+
+        var all = ExpertMapDescription.Values(lm);
+        Assert.Equal([2, 1.5, 0, 0, 0, 0, 0, 0, 1, 1, -1, 1], Read(all));
+        Assert.Equal([0, 1, 1, 0, null, null, null, null, 1, 0, 0, 1], all["concept"]!.AsArray().Select(c => (int?)c));
+
+        Assert.Equal([3, 2.5, 1, 0.5, 0, 0, 0, 0, 0.5, 1, 1, 1.5], all["ahead"]!.AsArray().Select(v => (double)v!));
+
+        // Values at the bound are alike, whatever their layer's mean left of them: the expert of one concept alone comes first.
+        string held = Path.Combine(_dir.Path, "held");
+        new ExpertMap(1, 3, 0.5f, false, [new("a", "x"), new("b", "x")], [3.25f, 2.75f, 2, 3, -1, 0]).Save(ExpertMap.FolderOf(held));
+        Assert.Equal([1, 0, 2], ExpertMapDescription.Values(held, "a")["top"]!.AsArray().Select(t => (int)t!["expert"]!));
+
+        var one = ExpertMapDescription.Values(lm, layer: 0, expert: 1)["concepts"]!.AsArray();
+        Assert.Equal([("rust", 1.5), ("python", -1.0)], one.Select(c => ((string)c!["name"]!, (double)c["value"]!)));
+
+        Assert.Throws<KeyNotFoundException>(() => ExpertMapDescription.Values(lm, "cobol"));
+        Assert.Throws<KeyNotFoundException>(() => ExpertMapDescription.Values(lm, layer: 3, expert: 0));
+        Assert.Throws<KeyNotFoundException>(() => ExpertMapDescription.Values(lm, layer: 0));
+
+        // A map that cannot be read does not keep the rest of the container from being described.
+        File.WriteAllBytes(Path.Combine(ExpertMap.FolderOf(lm), "map.bin"), [0, 0]);
+        var d = ContainerDescription.Describe(lm);
+        Assert.NotNull(d["experts"]!["error"]);
+        Assert.NotEmpty(d["objects"]!.AsArray());
+        Assert.Throws<InvalidDataException>(() => ExpertMapDescription.Values(lm));
+    }
+
     [Fact]
     public async Task A_server_describes_its_models_and_store_containers_over_http()
     {
@@ -94,6 +149,7 @@ public sealed class ExploreRoutesTests : IDisposable
         Directory.CreateDirectory(store);
         string lm = Tiny(Path.Combine("store", "tiny"));
         ShippedAdapters.Attach(lm, [("maths", Maths(lm))]);
+        Map().Save(ExpertMap.FolderOf(lm));
 
         var registry = new ModelRegistry(new LocalModelLoader(warm: false));
         await using var app = ServerApp.Build(registry, new ServerSettings(DefaultMaxTokens: 2) { ModelStore = store });
@@ -137,6 +193,18 @@ public sealed class ExploreRoutesTests : IDisposable
             Assert.Equal("tiny", (string?)c["container"]);
             Assert.Null(c["running"]);
             Assert.Single(c["adapters"]!.AsArray());
+
+            foreach (string at in new[] { "/amql/models/tiny/explore", "/amql/containers/tiny/explore" })
+            {
+                Assert.Equal(2, JsonNode.Parse(await http.GetStringAsync(at))!["experts"]!["concepts"]!.AsArray().Count);
+                Assert.Equal(12, JsonNode.Parse(await http.GetStringAsync(at + "/experts?concept=python"))!["values"]!.AsArray().Count);
+                Assert.Equal("rust", (string?)JsonNode.Parse(await http.GetStringAsync(at + "/experts?layer=0&expert=1"))!["concepts"]![0]!["name"]);
+                foreach (var (query, status) in new[] { ("?concept=cobol", HttpStatusCode.NotFound), ("?layer=9&expert=0", HttpStatusCode.NotFound), ("?layer=x&expert=0", HttpStatusCode.BadRequest) })
+                {
+                    using var refused = await http.GetAsync(at + "/experts" + query);
+                    Assert.Equal(status, refused.StatusCode);
+                }
+            }
 
             // An adapter sent as a zip and refused (not an adapter at all) leaves no folder in the store.
             string junk = Path.Combine(_dir.Path, "src", "junk");

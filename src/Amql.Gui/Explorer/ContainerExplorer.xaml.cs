@@ -42,6 +42,7 @@ public partial class ContainerExplorer : UserControl
     // ── context menu ────────────────────────────────────────────────────
 
     private ContextMenu _contextMenu = null!;
+    private MenuItem _viewExpertsItem = null!;
     private MenuItem _viewTensorsItem = null!;
     private MenuItem _viewTokenizerItem = null!;
     private MenuItem _viewConnectionsItem = null!;
@@ -62,6 +63,10 @@ public partial class ContainerExplorer : UserControl
         _runInferenceItem = new MenuItem { Header = "▶ Run and Display Inference…", FontWeight = FontWeights.Bold };
         _runInferenceItem.Click += OnRunInference;
         _contextMenu.Items.Add(_runInferenceItem);
+
+        _viewExpertsItem = new MenuItem { Header = "🧭 Show on the Expert Map…" };
+        _viewExpertsItem.Click += (_, _) => ShowExpertMap(_rightClickedNode);
+        _contextMenu.Items.Add(_viewExpertsItem);
 
         _viewTensorsItem = new MenuItem { Header = "View Tensor Values" };
         _viewTensorsItem.Click += OnViewTensors;
@@ -125,6 +130,7 @@ public partial class ContainerExplorer : UserControl
         bool isAdapterArea = node.Kind is NodeKind.Adapters or NodeKind.AdapterGroup or NodeKind.Adapter;
         bool canChange = _model.Source is { AdapterChangeRefusal: null };
 
+        _viewExpertsItem.Visibility = Shown(node.Kind is NodeKind.Experts or NodeKind.ExpertConcept && _model.HasExperts);
         _viewTensorsItem.Visibility = Shown(isObject || isTensor);
         _viewLayerTensorsItem.Visibility = Shown(isLayer);
         _runInferenceItem.Visibility = Shown(_model.CanRun);
@@ -374,6 +380,16 @@ public partial class ContainerExplorer : UserControl
         if (_model.Source is { } source)
         {
             new Dialogs.ModelSettingsWindow(source) { Owner = Window.GetWindow(this) }.Show();
+        }
+    }
+
+    private void OnExpertMap(object sender, RoutedEventArgs e) => ShowExpertMap(null);
+
+    private void ShowExpertMap(ExplorerNode? node)
+    {
+        if (_model is { Source: { } source, Experts: { } experts })
+        {
+            new ExpertMapWindow(source, experts, node is { Kind: NodeKind.ExpertConcept } ? node.Id : null) { Owner = Window.GetWindow(this) }.Show();
         }
     }
 

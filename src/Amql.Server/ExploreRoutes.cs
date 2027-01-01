@@ -16,7 +16,9 @@ namespace Amql.Server;
 /// <item><c>GET /amql/models/{id}/explore/tensors?object=</c>: an object's tensors (name, dtype, shape, bytes).</item>
 /// <item><c>GET /amql/models/{id}/explore/tensor?object=&amp;name=&amp;rows=&amp;cols=</c>: a window of a tensor's values with
 /// statistics over all of it.</item>
-/// <item>The same three under <c>/amql/containers/{name}/explore</c> for a container of the model store.</item>
+/// <item><c>GET /amql/models/{id}/explore/experts?concept=</c> (or <c>?layer=&amp;expert=</c>, or neither): the values of its
+/// expert map (<see cref="ExpertMapDescription"/>), for a concept, for one expert, or what each expert is most for.</item>
+/// <item>The same four under <c>/amql/containers/{name}/explore</c> for a container of the model store.</item>
 /// </list>
 /// <para>These read weights and name paths on this host, so they are managed as the model routes are: the API key when
 /// one is set, else callers on this machine only. Adapters are changed with the adapter routes (<see cref="AdapterRoutes"/>).</para>
@@ -63,6 +65,12 @@ internal static class ExploreRoutes
             string dir = (registry.Find(id) ?? throw ModelRegistry.NotFound(id)).Spec.Path.NotMicromodel(id);
             return Results.Json(await Tensor(ctx, dir), Json);
         });
+        app.MapGet("/amql/models/{id}/explore/experts", async (HttpContext ctx, string id) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            string dir = (registry.Find(id) ?? throw ModelRegistry.NotFound(id)).Spec.Path.NotMicromodel(id);
+            return Results.Json(await Experts(ctx, dir), Json);
+        });
 
         app.MapGet("/amql/containers/{name}/explore", async (HttpContext ctx, string name) =>
         {
@@ -81,6 +89,11 @@ internal static class ExploreRoutes
         {
             ManagementRoutes.Manager(ctx, settings);
             return Results.Json(await Tensor(ctx, StoreDir(settings, name)), Json);
+        });
+        app.MapGet("/amql/containers/{name}/explore/experts", async (HttpContext ctx, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            return Results.Json(await Experts(ctx, StoreDir(settings, name)), Json);
         });
     }
 
@@ -146,6 +159,26 @@ internal static class ExploreRoutes
         catch (Exception e) when (e is Amql.Vindex3.ContainerException or KeyNotFoundException or InvalidOperationException or IOException)
         {
             throw new ApiException(404, $"no tensors for object '{obj}': {e.Message}", code: "object_not_found", param: "object");
+        }
+    }
+
+    private static async Task<JsonObject> Experts(HttpContext ctx, string dir)
+    {
+        int? Number(string key) => ctx.Request.Query[key].FirstOrDefault() is not { Length: > 0 } text ? null
+            : int.TryParse(text, out int n) ? n : throw new ApiException(400, $"{key} is a number", param: key);
+        string? concept = ctx.Request.Query["concept"].FirstOrDefault() is { Length: > 0 } c ? c : null;
+        int? layer = Number("layer"), expert = Number("expert");
+        try
+        {
+            return await Task.Run(() => ExpertMapDescription.Values(dir, concept, layer, expert));
+        }
+        catch (KeyNotFoundException e)
+        {
+            throw new ApiException(404, e.Message, code: "expert_not_found");
+        }
+        catch (InvalidDataException e)
+        {
+            throw new ApiException(422, e.Message, code: "expert_map_unreadable");
         }
     }
 

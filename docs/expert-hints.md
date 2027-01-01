@@ -32,6 +32,8 @@ concept's value for an expert is the log-odds of its use in that concept's text 
 ±2.5, with no mean in any layer: a hint moves the choice between a layer's experts and nothing else. Several concepts add
 up by weight, are held to ±2.5 again, and are multiplied by the map's strength.
 
+Studio's [Explorer](amql-studio.md#explorer) draws the map, on the desktop and in a browser.
+
 The command also makes a map without three asks in ten and reports how often that map names what those replies are about.
 
 ## What it does to a reply

@@ -95,6 +95,41 @@ public sealed class ExpertMap
 
     public ReadOnlySpan<float> Values(int concept) => _values.AsSpan(concept * Layers * Experts, Layers * Experts);
 
+    /// <summary>The concepts a name, alias or group stands for, by their place in <see cref="Concepts"/>; empty when it is not known.</summary>
+    public IReadOnlyList<int> Find(string name) => _byName.TryGetValue(name, out var of) ? of : [];
+
+    /// <summary>A concept's values by name or alias, or the mean of a group's; null when the map does not know the name.</summary>
+    public float[]? ValuesNamed(string name)
+    {
+        if (!_byName.TryGetValue(name, out var of))
+        {
+            return null;
+        }
+        var mean = new float[Layers * Experts];
+        foreach (int c in of)
+        {
+            var values = Values(c);
+            for (int i = 0; i < mean.Length; i++)
+            {
+                mean[i] += values[i] / of.Length;
+            }
+        }
+        return mean;
+    }
+
+    /// <summary>Whether the layer routes over experts: one that does not has no value for any concept.</summary>
+    public bool Routes(int layer)
+    {
+        for (int c = 0; c < Concepts.Count; c++)
+        {
+            if (Values(c).Slice(layer * Experts, Experts).ContainsAnyExcept(0f))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>The hint of these concepts together, or null when none is known or all weigh nothing. Unknown names are left out:
     /// see <see cref="Knows"/>.</summary>
     public ExpertHint? Compose(IEnumerable<KeyValuePair<string, float>> weights)

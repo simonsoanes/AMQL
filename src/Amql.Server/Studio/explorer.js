@@ -1,7 +1,7 @@
 // Explorer (docs/server.md, "Exploring a model"): what a container holds, read by the server from its own files, for a
 // served model (/amql/models/{id}/explore) or a container of the store (/amql/containers/{name}/explore). The index,
 // components and their layers, objects and edges, adapters, an object's tensors, and a window of a tensor's values
-// with statistics over all of them.
+// with statistics over all of them; and what its routed experts are for, from its expert map (docs/expert-hints.md).
 import { h, table, num, bytes, message, problem, tile, qs, confirm, peerResults } from './lib.js';
 
 const short = t => typeof t === 'string' ? t.split('.').pop() : t ?? '–';
@@ -11,7 +11,7 @@ const MaxRows = 256, MaxCols = 64;
 export async function explorerView(root, server, base, { signal }) {
   let x;
   try { x = await server.get(base, { signal }); } catch (e) { if (!signal.aborted) root.append(problem(e)); return; }
-  const i = x.index ?? {}, tensors = h('div'), runs = h('div');
+  const i = x.index ?? {}, tensors = h('div'), runs = h('div'), experts = h('div');
   root.append(
     h('div', { class: 'card' }, h('h2', null, 'Index'), h('div', { class: 'tiles' },
       tile('Model', h('span', { class: 'wrap' }, i.model ?? '–')), tile('Hidden size', num(i.hidden_size)), tile('Layers', num(i.num_layers)),
@@ -21,11 +21,12 @@ export async function explorerView(root, server, base, { signal }) {
     h('div', { class: 'card' }, h('h2', null, 'Objects'), table(['Object', 'Kind', 'Component', 'Representations', 'Sources', '#Tensors', '#Size', ''], (x.objects ?? []).map(o => [
       h('span', { class: 'wrap' }, h('b', null, o.id)), o.kind ?? '–', o.component ?? '–', h('span', { class: 'wrap' }, (o.representations ?? []).join(', ') || '–'), h('span', { class: 'wrap small' }, (o.sources ?? []).join('; ') || '–'),
       num(o.tensors), bytes(o.bytes), o.tensors ? h('button', { onclick: () => openObject(o.id) }, 'Tensors') : '']), 'No objects.')),
-    tensors,
+    tensors, x.experts ? experts : '',
     h('div', { class: 'card' }, h('h2', null, 'Edges'), edges(x.edges ?? [])),
     h('div', { class: 'card' }, h('h2', null, 'Adapters in the container'), adapters(x.adapters ?? [])),
     x.given?.length ? h('div', { class: 'card' }, h('h2', null, 'Adapters servers gave its models'), given(x.given)) : '',
     x.running ? runs : '');
+  if (x.experts) expertMap(experts, server, base, x.experts, { signal });
   if (x.running) await switches(runs, server, base, x, { signal });
 
   async function openObject(id) {
@@ -58,6 +59,91 @@ export async function explorerView(root, server, base, { signal }) {
         table(['#', ...Array.from({ length: wc }, (_, k) => '#' + k)], grid, 'No values.'));
     }
     load();
+  }
+}
+
+const signed = v => (v > 0 ? '+' : '') + Number(v).toFixed(2);
+const MostValue = 2.5;   // ExpertMap.MostValue: the scale is the map's own bound, so that two concepts compare
+const shades = { light: [[239, 239, 239], [37, 125, 224], [236, 70, 71]], dark: [[56, 56, 56], [51, 140, 237], [235, 98, 99]] };   // as usual, more, less
+
+// The expert map: every expert a cell, a layer a row. A concept shows how much more or less than usual its text uses each
+// expert; none, how far the concept each expert is most for is ahead of its next. Picking a cell lists what that expert is for.
+function expertMap(root, server, base, map, { signal }) {
+  if (map.error) { root.append(h('div', { class: 'card' }, h('h2', null, 'Experts'), h('p', { class: 'bad' }, `The expert map could not be read: ${map.error}`))); return; }
+  const { layers, experts, concepts } = map, names = concepts.map(c => c.name), kindsOf = [...new Set(concepts.map(c => c.kind))];
+  const groups = Object.entries(map.groups ?? {}).filter(([g]) => !names.includes(g));
+  const pick = h('select', { id: 'ex-concept', onchange: () => load() }, h('option', { value: '' }, 'What each expert is most for'),
+    kindsOf.map(k => h('optgroup', { label: k }, concepts.filter(c => c.kind === k).map(c => h('option', { value: c.name }, c.name)))),
+    groups.length ? h('optgroup', { label: 'groups' }, groups.map(([g, of]) => h('option', { value: g, title: of.join(', ') }, g))) : null);
+  const canvas = h('canvas', { width: experts, height: layers, role: 'img', 'aria-label': `Expert map: ${layers} layers down, ${experts} experts across` });
+  const key = h('canvas', { width: 101, height: 1, 'aria-hidden': 'true' }), low = h('span'), high = h('span'), tip = h('div', { class: 'tip', hidden: true });
+  const layer = h('input', { id: 'ex-layer', inputmode: 'numeric', size: 4 }), expert = h('input', { id: 'ex-expert', inputmode: 'numeric', size: 4 });
+  const said = message(), saidExpert = message(), strongest = h('div'), one = h('div'), dark = matchMedia('(prefers-color-scheme: dark)');
+  let shown = null, asked = 0;
+  root.append(h('div', { class: 'card' }, h('h2', null, 'Experts'),
+    h('p', { class: 'muted small' }, `What each routed expert is for, measured on the model: how much more or less than usual text about a concept uses it, as log-odds. ${names.length} concepts over ${num(layers)} layers of ${num(experts)} experts`,
+      map.note ? `; ${map.note}.` : '.'),
+    h('div', { class: 'row' }, h('label', { for: 'ex-concept' }, 'Show'), pick, said),
+    h('div', { class: 'scroll gap-top' }, h('div', { class: 'experts' }, h('div', { class: 'ends down' }, h('span', null, 'Layer 0'), h('span', null, `Layer ${layers - 1}`)),
+      h('div', { class: 'plot' }, canvas, tip), h('div', { class: 'ends across' }, h('span', null, 'Expert 0'), h('span', null, `Expert ${experts - 1}`)))),
+    h('div', { class: 'row small muted expert-key' }, low, key, high),
+    h('form', { class: 'row gap-top', onsubmit: e => { e.preventDefault(); describe(Number(layer.value || NaN), Number(expert.value || NaN)); } },
+      h('label', { for: 'ex-layer' }, 'Layer'), layer, h('label', { for: 'ex-expert' }, 'Expert'), expert, h('button', { type: 'submit' }, 'What is it for?'), saidExpert),
+    h('div', { class: 'pair' }, h('div', null, strongest), h('div', null, one))));
+
+  const cell = e => {
+    const b = canvas.getBoundingClientRect(), at = (p, size, n) => Math.min(n - 1, Math.max(0, Math.floor(p / size * n)));
+    return [at(e.clientY - b.top, b.height, layers), at(e.clientX - b.left, b.width, experts), e.clientX - b.left, e.clientY - b.top, b.width];
+  };
+  canvas.addEventListener('pointermove', e => {
+    if (!shown) return;
+    const [l, x, left, top, width] = cell(e), i = l * experts + x;
+    tip.textContent = `Layer ${l}, expert ${x}: ` + (!shown.concept ? signed(shown.values[i]) : shown.concept[i] == null ? 'this layer routes over no experts' : `most for ${names[shown.concept[i]]} (${signed(shown.values[i])}), ${shown.ahead[i].toFixed(2)} ahead of its next concept`);
+    tip.hidden = false;
+    tip.style.top = `${top + 14}px`;
+    tip.style.left = `${Math.max(0, Math.min(left + 12, width - tip.offsetWidth))}px`;
+  });
+  canvas.addEventListener('pointerleave', () => { tip.hidden = true; });
+  canvas.addEventListener('click', e => { const [l, x] = cell(e); layer.value = l; expert.value = x; describe(l, x); });
+  dark.addEventListener('change', paint, { signal });
+  load();
+
+  function shade(v) {
+    const [usual, more, less] = shades[dark.matches ? 'dark' : 'light'], to = v < 0 ? less : more, t = Math.min(1, Math.abs(v) / MostValue);
+    return usual.map((u, k) => Math.round(u + (to[k] - u) * t));
+  }
+  function fill(el, values) {
+    const pixels = new ImageData(el.width, el.height);
+    values.forEach((v, i) => pixels.data.set([...shade(v), 255], i * 4));
+    el.getContext('2d').putImageData(pixels, 0, 0);
+  }
+  function paint() {
+    if (!shown) return;
+    const from = shown.concept ? 0 : -MostValue;
+    fill(canvas, shown.concept ? shown.ahead : shown.values);
+    fill(key, Array.from({ length: key.width }, (_, i) => from + (MostValue - from) * i / (key.width - 1)));
+    [low.textContent, high.textContent] = shown.concept ? ['serves several alike', 'serves one concept alone'] : ['less than usual', 'more than usual'];
+  }
+  async function load() {
+    const concept = pick.value, mine = ++asked;
+    const d = await said.run('Reading…', () => server.get(`${base}/experts${qs({ concept })}`, { signal }), '');
+    if (!d || mine !== asked) return;
+    shown = d; tip.hidden = true;
+    paint();
+    if (concept) {
+      strongest.replaceChildren(h('h3', null, `Experts used most, against usual, by text about ${concept}`), table(['#Layer', '#Expert', '#Against usual', '#Ahead of next', ''], d.top.map(t => [num(t.layer), num(t.expert), signed(t.value), signed(t.ahead),
+        h('button', { onclick: () => { layer.value = t.layer; expert.value = t.expert; describe(t.layer, t.expert); } }, 'What else is it for?')]), 'No expert is used more than usual.'));
+    } else {
+      const count = names.map((n, i) => [n, concepts[i].kind, d.concept.filter(c => c === i).length]).filter(c => c[2]).sort((a, b) => b[2] - a[2]);
+      strongest.replaceChildren(h('h3', null, 'Concepts by how many experts are most for them'), h('div', { class: 'tall' }, table(['Concept', 'Kind', '#Experts'], count.map(([n, k, c]) => [n, k, num(c)]), 'None.')));
+    }
+  }
+  async function describe(l, x) {
+    if (!(Number.isInteger(l) && l >= 0 && l < layers && Number.isInteger(x) && x >= 0 && x < experts)) { saidExpert.say(`Give a layer from 0 to ${layers - 1} and an expert from 0 to ${experts - 1}.`, true); return; }
+    const mine = describe.asked = (describe.asked ?? 0) + 1;
+    const d = await saidExpert.run('Reading…', () => server.get(`${base}/experts${qs({ layer: l, expert: x })}`, { signal }), '');
+    if (!d || mine !== describe.asked) return;
+    one.replaceChildren(h('h3', null, `What layer ${l}, expert ${x} is for`), h('div', { class: 'tall' }, table(['Concept', 'Kind', '#Against usual'], d.concepts.map(c => [c.name, c.kind, signed(c.value)]), 'No concepts.')));
   }
 }
 

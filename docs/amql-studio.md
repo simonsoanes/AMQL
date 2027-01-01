@@ -909,6 +909,13 @@ runs it and unticking keeps it for later, once you confirm, on [peers](server.md
 ([docs](server.md#switching-an-adapter-off-and-on)). In the text UI, it is an action of the adapter's row. A container on this
 machine lists what servers gave its models, to look at only.
 
+**Expert map…** shows what each expert of a mixture-of-experts model is for, for a container with an
+[expert map](expert-hints.md#the-map), here or on a server. Every expert is a cell and a layer is a row. Choose a concept to see
+which experts its text uses more (blue) or less (red) than usual, or leave it on what each expert is most
+for, where a stronger blue is an expert further ahead for one concept than for any other. Click a cell to
+list every concept for that expert. The tree's **Experts** branch lists each concept with the ten experts it uses most; the
+text UI has the branch, and an action that lists what one expert is for. Studio in a browser draws the same map.
+
 **Run and display inference…** on a server's model or stored container runs there, on its CPU beside the served model, and
 draws here as it arrives. The model's adapters are not applied ([docs](server.md#tracing-a-prompt)).
 

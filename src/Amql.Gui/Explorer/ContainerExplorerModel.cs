@@ -35,6 +35,11 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
 
     public ExplorerSource? Source { get; private set; }
 
+    /// <summary>What the container's expert map covers (<see cref="ExpertMapDescription.Summary"/>); null when it has none that reads.</summary>
+    public JsonObject? Experts => Description?["experts"] is JsonObject e && e["error"] is null ? e : null;
+
+    public bool HasExperts => Experts is not null;
+
     /// <summary>The last description, as the source answered it.</summary>
     public JsonObject? Description { get; private set; }
 
@@ -83,6 +88,7 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(IsLoaded));
         OnPropertyChanged(nameof(IsLocal));
         OnPropertyChanged(nameof(CanRun));
+        OnPropertyChanged(nameof(HasExperts));
         OnPropertyChanged(nameof(Source));
     }
 
@@ -97,6 +103,7 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(IsLoaded));
         OnPropertyChanged(nameof(IsLocal));
         OnPropertyChanged(nameof(CanRun));
+        OnPropertyChanged(nameof(HasExperts));
         OnPropertyChanged(nameof(Source));
     }
 
@@ -135,6 +142,11 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         Roots.Add(indexNode);
 
         Roots.Add(AdaptersNode(d));
+
+        if (d["experts"] is JsonObject experts)
+        {
+            Roots.Add(ExpertsNode(experts));
+        }
 
         foreach (var c in (d["components"] as JsonArray ?? []).OfType<JsonObject>())
         {
@@ -202,6 +214,59 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
             edgeNode.Children.Add(Prop($"Block size: {S(e, "block_size") ?? "none"}"));
             Roots.Add(edgeNode);
         }
+    }
+
+    /// <summary>The Experts branch: the concepts of the container's expert map by kind, each with the experts its text uses
+    /// most against usual.</summary>
+    private static ExplorerNode ExpertsNode(JsonObject e)
+    {
+        if (S(e, "error") is { } error)
+        {
+            var bad = new ExplorerNode("🧭 Experts ⚠", NodeKind.Experts, "experts") { Tooltip = "The container's expert map could not be read" };
+            bad.Children.Add(Prop($"Could not be read: {error}"));
+            return bad;
+        }
+        var concepts = (e["concepts"] as JsonArray ?? []).OfType<JsonObject>().ToList();
+        var node = new ExplorerNode($"🧭 Experts ({concepts.Count} concepts, {S(e, "layers")} layers × {S(e, "experts")})", NodeKind.Experts, "experts")
+        {
+            Tooltip = "What each routed expert is for, measured on the model itself",
+        };
+        if (S(e, "note") is { } note)
+        {
+            node.Children.Add(Prop($"Measured: {note}"));
+        }
+        node.Children.Add(Prop($"A request's hint: strength {S(e, "strength")}, for the reply's first {S(e, "reply_tokens")} tokens"));
+        foreach (var kind in concepts.GroupBy(c => S(c, "kind") ?? "other"))
+        {
+            var group = new ExplorerNode($"{kind.Key} ({kind.Count()})", NodeKind.Experts, "experts." + kind.Key);
+            foreach (var c in kind)
+            {
+                string name = S(c, "name") ?? "?";
+                var aliases = (c["aliases"] as JsonArray ?? []).Select(a => a?.ToString()).ToList();
+                var concept = new ExplorerNode(name + (aliases.Count > 0 ? $" (also {string.Join(", ", aliases)})" : ""), NodeKind.ExpertConcept, name)
+                {
+                    Tooltip = $"The experts text about {name} uses most, against usual (log-odds)",
+                };
+                foreach (var t in (c["top"] as JsonArray ?? []).OfType<JsonObject>())
+                {
+                    double ahead = t["ahead"]?.GetValue<double>() ?? 0;
+                    string against = ahead < 0 ? $"{-ahead:0.00} behind another concept" : $"{ahead:0.00} ahead of its next concept";
+                    concept.Children.Add(new ExplorerNode($"Layer {S(t, "layer")}, expert {S(t, "expert")}: +{t["value"]?.GetValue<double>():0.00}, {against}", NodeKind.Expert, $"{S(t, "layer")}.{S(t, "expert")}"));
+                }
+                group.Children.Add(concept);
+            }
+            node.Children.Add(group);
+        }
+        if (e["groups"] is JsonObject { Count: > 0 } groups)
+        {
+            var together = new ExplorerNode($"groups ({groups.Count})", NodeKind.Experts, "experts.groups") { Tooltip = "Names that stand for several concepts at once" };
+            foreach (var (name, members) in groups)
+            {
+                together.Children.Add(new ExplorerNode($"{name}: {string.Join(", ", (members as JsonArray ?? []).Select(m => m?.ToString()))}", NodeKind.ExpertConcept, name));
+            }
+            node.Children.Add(together);
+        }
+        return node;
     }
 
     /// <summary>The Adapters branch: what a served model runs now (or will run once loaded), then what the
@@ -566,7 +631,7 @@ public sealed record TensorData(string ObjectId, string TensorName, Dtype Dtype,
 
 public enum NodeKind
 {
-    Index, Component, Layer, Object, Edge, Property, Adapters, AdapterGroup, Adapter,
+    Index, Component, Layer, Object, Edge, Property, Adapters, AdapterGroup, Adapter, Experts, ExpertConcept, Expert,
 }
 
 public sealed class ExplorerNode : INotifyPropertyChanged

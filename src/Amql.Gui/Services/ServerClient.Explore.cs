@@ -26,6 +26,16 @@ public sealed partial class ServerClient
         return r.Map(n => (n as JsonObject)?["tensors"] as JsonArray ?? new JsonArray());
     }
 
+    /// <summary><c>GET …/explore/experts</c>: the expert map's values for a concept, for one expert, or what each expert is most
+    /// for (<see cref="Amql.Inference.ExpertMapDescription.Values"/>).</summary>
+    public async Task<ApiResult<JsonObject>> ExploreExpertsAsync(string name, string? concept = null, int? layer = null, int? expert = null,
+        bool container = false, CancellationToken cancel = default)
+    {
+        string query = concept is not null ? $"?concept={Uri.EscapeDataString(concept)}" : layer is not null || expert is not null ? $"?layer={layer}&expert={expert}" : "";
+        var r = await SendJsonAsync(HttpMethod.Get, $"{ExplorePath(name, container)}/experts{query}", null, ExploreTimeout, cancel);
+        return r.Map(n => n as JsonObject ?? new JsonObject());
+    }
+
     /// <summary><c>GET …/explore/tensor?object=&amp;name=</c>: a window of a tensor's values, with statistics over all of it.</summary>
     public async Task<ApiResult<JsonObject>> ExploreTensorAsync(string name, string objectId, string tensor, bool container = false,
         int rows = 256, int cols = 256, CancellationToken cancel = default)

@@ -2837,11 +2837,19 @@ adapter routes: the API key when one is set, else callers on this machine only.
   f32 — its first `rows` rows and `cols` columns (256 each by default, at most 4096 and 1024; a vector gives its
   first `rows × cols` values) — with `shape`, `window`, `dtype`, and `stats` (`count`, `min`, `max`, `mean`,
   `std`, `non_finite`) over every value. Non-finite values are `null`.
-- The same three under `/amql/containers/{name}/explore` for a container of the model store (its newest
+- `GET /amql/models/{id}/explore/experts`: what each expert of a mixture-of-experts model is for, from its
+  [expert map](expert-hints.md#the-map). `?concept=` (a concept, alias or group) gives `values`, how much more or less than
+  usual text about it uses each expert as log-odds, layer by layer, and `top`, the ten it uses most, each with how far `ahead` the concept is of the next one the expert serves (values past 2.5, the
+  most a hint applies, count alike, and `ahead` orders them). `?layer=&expert=` gives one
+  expert's value for every concept, highest first. With neither, `values` holds each expert's highest value, `concept` which
+  concept that is, as its place in the list (`null` in a layer without experts), and `ahead` the same distance. The `explore` answer carries the map's
+  `experts`: its size, note, groups, and concepts with their aliases and `top`; it is absent without a map.
+- The same four under `/amql/containers/{name}/explore` for a container of the model store (its newest
   version), with `container` in place of `model`, `state`, `running` and `dynamic`, and `given`: the adapters servers gave
   models of this container, dynamic ones included (`model`, `on`).
 
-An object or tensor that is not there is 404 (`object_not_found`, `tensor_not_found`); a folder that cannot be
+An object or tensor that is not there is 404 (`object_not_found`, `tensor_not_found`), as is a concept or expert the map does not have, or a model without a map
+(`expert_not_found`); a folder that cannot be
 read as a container is 422 `container_unreadable`. Adapters are changed with the adapter routes above.
 
 ### Tracing a prompt
