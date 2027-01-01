@@ -1064,6 +1064,10 @@ public static partial class ServerApp
         {
             ctx.Response.Headers[ExpertHintRequest.Header] = hinted;
         }
+        if (turn.Wrapped is { } wrapped)
+        {
+            ctx.Response.Headers[WrappedTools.Header] = wrapped;
+        }
         using var adapterUse = turn.Adapters;   // the adapters it named (RequestAdapters.cs), held until it ends
         if (turn.Adapters is { } heldAdapters)
         {
@@ -1376,6 +1380,10 @@ public static partial class ServerApp
         if (turn.Experts is { } hinted)
         {
             ctx.Response.Headers[ExpertHintRequest.Header] = hinted;
+        }
+        if (turn.Wrapped is { } wrapped)
+        {
+            ctx.Response.Headers[WrappedTools.Header] = wrapped;
         }
         using var adapterUse = turn.Adapters;   // the adapters it named (RequestAdapters.cs), held until it ends
         if (turn.Adapters is { } heldAdapters)
@@ -1836,7 +1844,7 @@ public static partial class ServerApp
     /// read the reply.</summary>
     private sealed record ChatTurn(int[] Prompt, GenerationParams Params, IReadOnlyList<JsonElement>? Tools, bool Parallel,
         LineDecoration? Decoration = null, IReadOnlySet<string>? Stale = null, StallVerdict? Stall = null, CheckRelation? Check = null,
-        DynamicTurn? Dynamic = null, string? Route = null, RequestAdapters? Adapters = null, string? Effort = null, string? Experts = null);
+        DynamicTurn? Dynamic = null, string? Route = null, RequestAdapters? Adapters = null, string? Effort = null, string? Experts = null, string? Wrapped = null);
 
     /// <summary>The stall rule's streak (<c>--stall-rule K</c>): once K calls in a row have brought
     /// nothing new, the tools they used are withheld; at 2K, calls close. 0 (the default) is off.</summary>
@@ -2111,6 +2119,8 @@ public static partial class ServerApp
         // version it may run that version with the baked tools' schemas left out of its prompt. Everything but the
         // prompt's render keeps the full tools: the call grammar, the reply's reading and the agent rules.
         var experts = ExpertHintRequest.Read(body)?.For(model) ?? default;   // ExpertHintRequest.cs: what the reply will need
+        // WrappedTools.cs: the schemas of the tools one function reaches by name, for the grammar and never the prompt.
+        var wrapped = WrappedTools.Read(body)?.For(tools, generator.Calls is not null && (model.Settings.Flag("tool_grammar") ?? TextGenerator.ToolGrammarEnabled)) ?? default;
         int passes = LoopRequest.Read(body, model);   // LoopRequest.cs: a loop adapter's, for this request
         // Adapters the request names ("amql": {"lora", "entail", "keep_defaults"}; RequestAdapters.cs). A LoRA it runs beside
         // the weights takes the place of the dynamic adapter: a sequence runs one.
@@ -2206,13 +2216,13 @@ public static partial class ServerApp
                     without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),
                 Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
                 Lora = namedAdapters?.Lora ?? dynamic?.Lora, Session = session, Passes = passes,
-                ExpertHint = experts.Hint,
+                ExpertHint = experts.Hint, Wrapped = wrapped.Grammar,
             };
             if (ServerStats.Current is { } trace)
             {
                 trace.PreparationMs = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds, 3);
             }
-            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic, route, namedAdapters, effort, experts.Said);
+            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic, route, namedAdapters, effort, experts.Said, wrapped.Said);
         }
         catch
         {

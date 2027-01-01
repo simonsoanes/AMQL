@@ -1681,6 +1681,35 @@ decoding as structured output, until it closes. In the form Qwen 3.5 writes, and
 
 `--free-tool-calls` turns it off.
 
+**Tools called through a wrapper.** An agent with many tools may declare one generic function in place of most of them,
+`call_tool {"name": ..., "arguments": {...}}`, and tell the model of the tools in the prompt's own words. Declared so, the
+grammar knows only that `arguments` is an object. The request can give the schemas beside the prompt:
+
+```json
+{"amql": {"call_tool": {"function": "call_tool", "tools": [
+  {"name": "send_mail", "parameters": {"type": "object", "properties": {"to": {"type": "string"}}, "required": ["to"]}},
+  {"name": "read_file"}]}}}
+```
+
+They are for the grammar alone: **they never reach the prompt**, so a request renders the same tokens, and reuses the same
+cached state, with them or without. In a call to that function, `name` comes first and is one of the tools; `arguments` is
+then held to that tool's schema, and may be left out only where the tool requires none. It works for every form calls are
+written in, on `/v1/chat/completions` and `/v1/responses`, and the call is answered as an ordinary `call_tool` call.
+
+- `function` is `call_tool` unless given. It must be one of the request's functions and take `name` and `arguments`.
+- A tool without `parameters` has the schema of the request's own function of that name, if there is one (for a model that
+  calls through the wrapper what it could call directly); else its arguments are any object.
+- What is enforced is the subset above. Where a schema is unclear, that value is free: a missing or unknown `type`, a `$ref`
+  that does not resolve, `anyOf` / `oneOf` over different objects. Undeclared properties are refused unless the schema lets
+  them in (`additionalProperties` that is not false, `patternProperties`, `allOf` and the like, or no `properties` at all).
+  `pattern`, `format`, `minimum`, `minItems` and other limits on values are not enforced.
+- The header `X-Amql-Call-Tool` says what was held: `call_tool: 103 tools`, with `; any arguments: a, b` for tools whose
+  arguments are free, or `ignored: ` and why. Only the wrong shape is a 400. Over 1,024 tools or 8M characters of schemas,
+  nothing is held and the header says so.
+- Gemma's template writes the keys of past calls sorted, `arguments` before `name`. Its model is held to the name first too.
+- 150 tools with 360 KB of schemas cost a request about 2 ms to parse and 0.4 ms to prepare; the first request with a schema
+  compiles it (6 ms for all 150), and it is kept.
+
 **What a schema says in words.** Some rules a schema states only in its descriptions, and a small model breaks
 every one: Hydra's `edit_file` edits mark `find`, `find_lines`, `replace` and `replace_lines` "(replace_text
 only)", and three pairs "set one or the other, never both", and in one session Qwen 3.5 0.8B sent `op: replace` with

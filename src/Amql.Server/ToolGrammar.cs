@@ -23,7 +23,9 @@ public sealed class ToolGrammar
         SeenValues? Seen = null);
 
     /// <param name="Arguments">The arguments as one object, for a syntax that writes them as one.</param>
-    public sealed record Tool(string Name, IReadOnlyList<Parameter> Parameters, JsonSchemaNode Arguments);
+    /// <param name="Through">For a wrapper (<see cref="WithWrapped"/>): what it takes once its first parameter names a tool, by
+    /// that name. Until then it takes only the name.</param>
+    public sealed record Tool(string Name, IReadOnlyList<Parameter> Parameters, JsonSchemaNode Arguments, IReadOnlyDictionary<string, Tool>? Through = null);
 
     // A value the model writes for a file is as long as the file.
     private const int LongestString = 1 << 22;
@@ -103,27 +105,95 @@ public sealed class ToolGrammar
             }
             var parameters = tool.Parameters.Select(p => p.Json is null && p.Choices is null && seen.Rule.Holds(tool.Name, p.Name)
                 ? p with { Seen = seen.Values } : p).ToList();
-            var arguments = tool.Arguments;
-            if (arguments.Properties is { } props && props.Any(p => Plain(p.Node) && seen.Rule.Holds(tool.Name, p.Name)))
-            {
-                arguments = arguments.Clone();
-                arguments.Properties = props.Select(p =>
-                {
-                    if (!Plain(p.Node) || !seen.Rule.Holds(tool.Name, p.Name))
-                    {
-                        return p;
-                    }
-                    var held = p.Node.Clone();
-                    held.Seen = seen.Values;
-                    return (p.Name, held, p.Required);
-                }).ToList();
-            }
-            tools.Add(tool with { Parameters = parameters, Arguments = arguments });
+            tools.Add(tool with { Parameters = parameters, Arguments = Held(tool.Name, tool.Arguments, seen) });
         }
         return new ToolGrammar(tools);
+    }
 
-        // A string and nothing else: no list of its own, no other type it may be.
-        static bool Plain(JsonSchemaNode node) => node.Str && node.Enum is null && !node.Obj && !node.Arr;
+    // A string and nothing else: no list of its own, no other type it may be.
+    private static bool Plain(JsonSchemaNode node) => node.Str && node.Enum is null && !node.Obj && !node.Arr;
+
+    /// <summary>
+    /// This grammar with the calls of one function, a wrapper that takes a tool's <c>name</c> and <c>arguments</c>, held to the
+    /// tools it reaches: the name comes first and is one of theirs, and the arguments are then that tool's, which may be left
+    /// out only where it requires none. Other parameters the wrapper declares come after. Unchanged when
+    /// <paramref name="wrapped"/> is null or its function is not one of these tools.
+    /// </summary>
+    public ToolGrammar WithWrapped(WrapperGrammar? wrapped, SeenArguments? seen = null)
+    {
+        if (wrapped is null || Tools.FirstOrDefault(t => t.Name == wrapped.Function) is not { } wrapper)
+        {
+            return this;
+        }
+        var names = wrapped.Tools.Select(t => t.Name).ToList();
+        var name = new Parameter(WrappedTools.Name, true, null, new NameChoices(names));
+        var named = new JsonSchemaNode { Str = true, Enum = names.Select(n => JsonSerializer.Serialize(n)).Order(StringComparer.Ordinal).ToList(), EnumSorted = true };
+        var others = wrapper.Parameters.Where(p => p.Name is not (WrappedTools.Name or WrappedTools.Arguments)).ToList();
+        var otherNodes = (wrapper.Arguments.Properties ?? []).Where(p => p.Name is not (WrappedTools.Name or WrappedTools.Arguments)).ToList();
+
+        var through = new Dictionary<string, Tool>(StringComparer.Ordinal);
+        var byValue = new Dictionary<string, (JsonSchemaNode, bool)>(StringComparer.Ordinal);
+        foreach (var (tool, schema) in wrapped.Tools)
+        {
+            var arguments = seen is not null && seen.Values.Count > 0 ? Held(tool, schema, seen) : schema;
+            bool required = arguments.Properties!.Any(p => p.Required);
+            byValue[JsonSerializer.Serialize(tool)] = (arguments, required);
+            through[tool] = new Tool(wrapper.Name, [name, new Parameter(WrappedTools.Arguments, required, arguments), .. others], new JsonSchemaNode
+            {
+                Obj = true, AnyOrder = true, Properties = [(WrappedTools.Name, named, true), (WrappedTools.Arguments, arguments, required), .. otherNodes],
+            });
+        }
+        var whole = new JsonSchemaNode
+        {
+            // In this order: the name is known before the arguments start.
+            Obj = true, Properties = [(WrappedTools.Name, named, true), (WrappedTools.Arguments, JsonSchemaNode.AnyObject(), false), .. otherNodes],
+            Discriminator = 0, ByValue = byValue,
+        };
+        return new ToolGrammar(Tools.Select(t => ReferenceEquals(t, wrapper) ? new Tool(t.Name, [name], whole, through) : t).ToList());
+    }
+
+    // The arguments of a tool with those a rule names held to the values seen.
+    private static JsonSchemaNode Held(string tool, JsonSchemaNode arguments, SeenArguments seen)
+    {
+        if (arguments.Properties is not { } props || !props.Any(p => Plain(p.Node) && seen.Rule.Holds(tool, p.Name)))
+        {
+            return arguments;
+        }
+        arguments = arguments.Clone();
+        arguments.Properties = props.Select(p =>
+        {
+            if (!Plain(p.Node) || !seen.Rule.Holds(tool, p.Name))
+            {
+                return p;
+            }
+            var held = p.Node.Clone();
+            held.Seen = seen.Values;
+            return (p.Name, held, p.Required);
+        }).ToList();
+        return arguments;
+    }
+
+    /// <summary>A long list of choices, looked up in order rather than one by one: every candidate token asks.</summary>
+    internal sealed class NameChoices(IReadOnlyList<string> names) : IReadOnlyList<string>
+    {
+        private readonly string[] _sorted = names.Order(StringComparer.Ordinal).ToArray();
+
+        public int Count => _sorted.Length;
+
+        public string this[int index] => _sorted[index];
+
+        public bool Holds(string name) => Array.BinarySearch(_sorted, name, StringComparer.Ordinal) >= 0;
+
+        /// <summary>Whether a name starts with <paramref name="start"/> (or is it).</summary>
+        public bool Starts(string start)
+        {
+            int at = Array.BinarySearch(_sorted, start, StringComparer.Ordinal);
+            return at >= 0 || (~at < _sorted.Length && _sorted[~at].StartsWith(start, StringComparison.Ordinal));
+        }
+
+        public IEnumerator<string> GetEnumerator() => ((IEnumerable<string>)_sorted).GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     /// <summary>The schema a tool's arguments are held to: its parameters, in any order.</summary>

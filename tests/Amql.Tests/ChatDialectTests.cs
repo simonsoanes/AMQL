@@ -68,6 +68,8 @@ public class ChatDialectTests
         [("read", """{"path":"one"}"""), ("read_lines", """{"path":"two","mode":"fast"}"""), ("now", "{}")],
     ];
 
+    internal static ChatTemplate Template(string form) => ChatTemplate.Parse(Forms.Single(f => f.Name == form).Template);
+
     public static IEnumerable<object[]> FormNames() => Forms.Select(f => new object[] { f.Name });
 
     [Theory]

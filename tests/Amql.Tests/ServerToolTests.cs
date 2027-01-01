@@ -587,6 +587,109 @@ public sealed class ServerToolTests : IClassFixture<ServerToolTests.ToolHost>
         }
     }
 
+    // ── tools reached through a wrapper function (WrappedTools.cs) ──
+
+    private const string WrapperParameters = """{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name"]}""";
+
+    private const string Reached = """
+        "amql":{"call_tool":{"function":"call_tool","tools":[
+          {"name":"set_lamp","parameters":{"type":"object","properties":{"on":{"type":"boolean"},"colour":{"type":"string","enum":["red","blue"]}},"required":["on","colour"]}},
+          {"name":"set_level","parameters":{"type":"object","properties":{"up":{"type":"boolean"},"steps":{"type":"array","items":{"type":"boolean"}}},"required":["up"]}},
+          {"name":"stop_all","parameters":{"type":"object","properties":{}}}]}}
+        """;
+
+    private static void AssertReaches(string call, string body)
+    {
+        using var doc = JsonDocument.Parse(call);
+        var said = doc.RootElement;
+        string name = said.GetProperty("name").GetString()!;
+        Assert.True(name is "set_lamp" or "set_level" or "stop_all", body);
+        bool given = said.TryGetProperty("arguments", out var args);
+        Assert.Equal(given ? 2 : 1, said.EnumerateObject().Count());
+        var names = given ? args.EnumerateObject().Select(p => p.Name).ToList() : [];
+        switch (name)
+        {
+            case "set_lamp":
+                Assert.Equal(["colour", "on"], names.Order());
+                Assert.Contains(args.GetProperty("on").ValueKind, new[] { JsonValueKind.True, JsonValueKind.False });
+                Assert.Contains(args.GetProperty("colour").GetString(), new[] { "red", "blue" });
+                break;
+            case "set_level":
+                Assert.Contains("up", names);
+                Assert.Empty(names.Except(["up", "steps"]));
+                break;
+            default:
+                Assert.Empty(names);
+                break;
+        }
+    }
+
+    private async Task<(string Body, string Header)> Said(string path, string body)
+    {
+        var r = await _h.Client.PostAsync(path, new StringContent(body, Encoding.UTF8, "application/json"));
+        string text = await r.Content.ReadAsStringAsync();
+        Assert.True(r.StatusCode == HttpStatusCode.OK, text);
+        return (text, r.Headers.TryGetValues("X-Amql-Call-Tool", out var h) ? h.Single() : "");
+    }
+
+    [Theory]
+    [InlineData("lm", false)]
+    [InlineData("lm-engine", false)]
+    [InlineData("lm", true)]
+    public async Task A_Random_Models_Call_Through_The_Wrapper_Always_Fits_The_Tool_It_Names(string model, bool stream)
+    {
+        for (int seed = 0; seed < 6; seed++)
+        {
+            string more = $$""" "model":"{{model}}","temperature":1,"seed":{{seed}},"stream":{{(stream ? "true" : "false")}},"tool_choice":"required","parallel_tool_calls":false,{{Reached}}, """;
+            var (chat, header) = await Said("/v1/chat/completions", "{" + more + "\"max_tokens\":1500,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"call_tool\",\"parameters\":" +
+                WrapperParameters + "}}],\"messages\":[{\"role\":\"user\",\"content\":\"lights\"}]}");
+            Assert.Equal("call_tool: 3 tools", header);
+            var calls = stream
+                ? Events(chat).SelectMany(e => e["choices"]!.AsArray()).SelectMany(c => c!["delta"]?["tool_calls"]?.AsArray() ?? []).ToList()
+                : JsonNode.Parse(chat)!["choices"]![0]!["message"]!["tool_calls"]!.AsArray().ToList();
+            Assert.Equal("call_tool", calls.Select(c => c!["function"]!["name"]?.GetValue<string>()).First(n => n is not null));
+            AssertReaches(string.Concat(calls.Select(c => c!["function"]!["arguments"]?.GetValue<string>())), chat);
+
+            var (response, responseHeader) = await Said("/v1/responses", "{" + more + "\"max_output_tokens\":1500,\"tools\":[{\"type\":\"function\",\"name\":\"call_tool\",\"parameters\":" +
+                WrapperParameters + "}],\"input\":\"lights\"}");
+            Assert.Equal("call_tool: 3 tools", responseHeader);
+            var whole = stream ? Events(response).Last(e => e["response"] is not null)["response"]! : JsonNode.Parse(response)!;
+            var item = whole["output"]!.AsArray().Single(o => o!["type"]!.GetValue<string>() == "function_call")!;
+            Assert.Equal("call_tool", item["name"]!.GetValue<string>());
+            AssertReaches(item["arguments"]!.GetValue<string>(), response);
+        }
+
+        static List<JsonNode> Events(string text) =>
+            text.Split('\n').Where(l => l.StartsWith("data: {", StringComparison.Ordinal)).Select(l => JsonNode.Parse(l[6..])!).ToList();
+    }
+
+    [Theory]
+    [InlineData("lm")]
+    [InlineData("lm-engine")]
+    public async Task The_Schemas_Behind_A_Wrapper_Change_Nothing_Of_The_Prompt(string model)
+    {
+        string request = $$$"""{"model":"{{{model}}}","max_tokens":12,"temperature":0,"logprobs":true,"top_logprobs":5,"tools":[{"type":"function","function":{"name":"call_tool","parameters":{{{WrapperParameters}}}}}],"messages":[{"role":"user","content":"say something"}]""";
+        var (plain, none) = await Said("/v1/chat/completions", request + "}");
+        var (held, header) = await Said("/v1/chat/completions", request + "," + Reached + "}");
+        Assert.Equal("", none);
+        Assert.Equal("call_tool: 3 tools", header);
+        var (a, b) = (JsonNode.Parse(plain)!, JsonNode.Parse(held)!);
+        Assert.Equal(a["usage"]!["prompt_tokens"]!.GetValue<int>(), b["usage"]!["prompt_tokens"]!.GetValue<int>());
+        // The same tokens in give the same distribution out, token after token.
+        Assert.Equal(a["choices"]![0]!["message"]!.ToJsonString(), b["choices"]![0]!["message"]!.ToJsonString());
+        Assert.Equal(a["choices"]![0]!["logprobs"]!.ToJsonString(), b["choices"]![0]!["logprobs"]!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task A_Wrapper_The_Request_Does_Not_Declare_Is_Said_And_The_Wrong_Shape_Refused()
+    {
+        var (_, header) = await Said("/v1/chat/completions", $$$"""{"model":"lm","max_tokens":2,"tools":[{{{ChatTool}}}],"messages":[{"role":"user","content":"x"}],{{{Reached}}} }""");
+        Assert.Equal("ignored: no function call_tool", header);
+        var (status, error) = await Post("/v1/chat/completions", """{"model":"lm","max_tokens":2,"messages":[{"role":"user","content":"x"}],"amql":{"call_tool":["a"]}}""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("amql.call_tool", error["error"]!["param"]!.GetValue<string>());
+    }
+
     [Fact]
     public async Task Continue_Final_Message_Carries_On_From_A_Started_Reply()
     {

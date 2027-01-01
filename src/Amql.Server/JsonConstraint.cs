@@ -42,8 +42,27 @@ public sealed class JsonSchemaNode
     /// <summary>A string here must be one of these values (<see cref="SeenValues"/>), or null: any string.</summary>
     public SeenValues? Seen;
 
+    /// <summary>What a property that is not declared takes, or null: none may be given (<see cref="OpenSchema"/>).</summary>
+    public JsonSchemaNode? Extra;
+
+    /// <summary><see cref="Enum"/> is strings only and in ordinal order: a long list, looked up rather than gone through.</summary>
+    public bool EnumSorted;
+
+    /// <summary>The second property's schema, and whether it is required, by the discriminator's value (compact JSON):
+    /// a wrapper's <c>arguments</c> by its <c>name</c> (<see cref="WrappedTools"/>).</summary>
+    public IReadOnlyDictionary<string, (JsonSchemaNode Node, bool Required)>? ByValue;
+
     /// <summary>A copy of this node (its lists shared), to change without changing the original.</summary>
     public JsonSchemaNode Clone() => (JsonSchemaNode)MemberwiseClone();
+
+    /// <summary>Takes on everything <paramref name="other"/> says (its lists shared), staying the same object.</summary>
+    internal void Become(JsonSchemaNode other)
+    {
+        (Obj, Arr, Str, Num, Int, Bool, Null) = (other.Obj, other.Arr, other.Str, other.Num, other.Int, other.Bool, other.Null);
+        (Properties, Items, Enum, MaxLength, Discriminator, OnlyFor, Excludes, AnyOrder, Seen, Extra, EnumSorted, ByValue) =
+            (other.Properties, other.Items, other.Enum, other.MaxLength, other.Discriminator, other.OnlyFor, other.Excludes, other.AnyOrder,
+                other.Seen, other.Extra, other.EnumSorted, other.ByValue);
+    }
 
     /// <summary>Lets this and everything in it take its properties in any order, and strings
     /// without a <c>maxLength</c> up to <paramref name="longest"/> characters.</summary>
@@ -161,7 +180,7 @@ public sealed class JsonSchemaNode
     /// of two properties a description says to set one of, "never both", only one may be written.
     /// A small model otherwise fills an edit with fields from every op and the tool refuses it.
     /// </summary>
-    private static void Relate(JsonSchemaNode node, JsonElement props)
+    internal static void Relate(JsonSchemaNode node, JsonElement props)
     {
         var list = node.Properties!;
         var descriptions = props.EnumerateObject()
@@ -176,7 +195,7 @@ public sealed class JsonSchemaNode
             for (int i = 0; i < list.Count; i++)
             {
                 HashSet<string>? set = null;
-                if (i != disc)
+                if (i != disc && descriptions[i].Contains("only", StringComparison.Ordinal))   // cheaper than the patterns, which most do not fit
                 {
                     foreach (var m in OnlyBefore.Matches(descriptions[i]).Concat(OnlyAfter.Matches(descriptions[i])))
                     {
@@ -202,7 +221,7 @@ public sealed class JsonSchemaNode
         {
             var excludes = new long[list.Count];
             bool any = false;
-            foreach (string d in descriptions)
+            foreach (string d in descriptions.Where(d => d.Contains("never", StringComparison.Ordinal)))
             {
                 foreach (System.Text.RegularExpressions.Match m in NeverBoth.Matches(d))
                 {
@@ -240,7 +259,7 @@ public sealed class JsonSchemaNode
         }
     }
 
-    private static JsonElement Resolve(JsonElement root, string reference)
+    internal static JsonElement Resolve(JsonElement root, string reference)
     {
         if (!reference.StartsWith("#", StringComparison.Ordinal))
         {
@@ -258,7 +277,7 @@ public sealed class JsonSchemaNode
         return at;
     }
 
-    private static string Compact(JsonElement e) => JsonSerializer.Serialize(e);
+    internal static string Compact(JsonElement e) => JsonSerializer.Serialize(e);
 }
 
 /// <summary>
@@ -375,9 +394,13 @@ public sealed class JsonConstraint : ITokenConstraint
         // A required property still to come.
         private bool Owed => node.Properties is { } props && (node.AnyOrder
             ? props.Where((p, i) => p.Required && (used >> i & 1) == 0 && Allowed(i)).Any()
-            : props.Skip(next).Any(p => p.Required));
+            : props.Where((_, i) => i >= next && Property(i).Required).Any());
 
-        private bool MoreToCome => Free || Candidates().Any();
+        private bool MoreToCome => Free || node.Extra is not null || Candidates().Any();
+
+        /// <summary>A property's schema, and whether it is required, by what has been written.</summary>
+        private (JsonSchemaNode Node, bool Required) Property(int i) =>
+            i == 1 && disc is not null && node.ByValue is { } by && by.TryGetValue(disc, out var chosen) ? chosen : (node.Properties![i].Node, node.Properties[i].Required);
 
         private Frame Same(ObjectPhase p, int ws) => new ObjectFrame(node, p, next, after, ws, valueNode, used, disc);
 
@@ -399,10 +422,11 @@ public sealed class JsonConstraint : ITokenConstraint
                     return MoreToCome ? Same(ObjectPhase.Comma, 0) : null;
                 case ObjectPhase.Colon when c == ':':
                     return Same(ObjectPhase.Value, 0);
-                case ObjectPhase.Value when !Free && next - 1 == node.Discriminator && valueNode!.Enum is { } values:
+                case ObjectPhase.Value when !Free && next - 1 == node.Discriminator && valueNode!.Enum is { } values && !ReferenceEquals(valueNode, node.Extra):
                     // The discriminator's value is kept: it decides which properties follow.
-                    return new LiteralFrame(values, 0, DoneFrame.Instance,
-                        v => new ObjectFrame(node, ObjectPhase.After, next, after, 0, null, used, v)).Feed(c);
+                    Func<string, Frame> then = v => new ObjectFrame(node, ObjectPhase.After, next, after, 0, null, used, v);
+                    return valueNode.EnumSorted ? new NameFrame(values, 0, values.Count, 0, then).Feed(c)
+                        : new LiteralFrame(values, 0, DoneFrame.Instance, then).Feed(c);
                 case ObjectPhase.Value:
                     return StartValue(valueNode!, new ObjectFrame(node, ObjectPhase.After, next, after, 0, null, used, disc), c);
                 default:
@@ -430,14 +454,14 @@ public sealed class JsonConstraint : ITokenConstraint
                 {
                     yield return (i, props[i].Name);
                 }
-                if (props[i].Required && !node.AnyOrder)
+                if (!node.AnyOrder && Property(i).Required)
                 {
                     yield break;   // a required property cannot be skipped
                 }
             }
         }
 
-        public bool KeyPrefix(string key) => Free || Candidates().Any(p => p.Name.StartsWith(key, StringComparison.Ordinal));
+        public bool KeyPrefix(string key) => Free || node.Extra is not null || Candidates().Any(p => p.Name.StartsWith(key, StringComparison.Ordinal));
 
         public Frame? KeyDone(string key)
         {
@@ -450,10 +474,12 @@ public sealed class JsonConstraint : ITokenConstraint
                 if (name == key)
                 {
                     long bit = index < 64 ? 1L << index : 0;
-                    return new ObjectFrame(node, ObjectPhase.Colon, index + 1, after, 0, node.Properties![index].Node, used | bit, disc);
+                    return new ObjectFrame(node, ObjectPhase.Colon, index + 1, after, 0, Property(index).Node, used | bit, disc);
                 }
             }
-            return null;
+            // Not declared: any other name, where the object takes them.
+            return node.Extra is { } extra && node.Properties!.All(p => p.Name != key)
+                ? new ObjectFrame(node, ObjectPhase.Colon, next, after, 0, extra, used, disc) : null;
         }
 
         private static readonly JsonSchemaNode Any = JsonSchemaNode.Any();
@@ -610,6 +636,29 @@ public sealed class JsonConstraint : ITokenConstraint
         }
 
         public override bool CanEnd => texts.FirstOrDefault(t => t.Length == at) is { } done && Next(done).CanEnd;
+    }
+
+    /// <summary>One of many quoted strings in ordinal order: <c>[lo, hi)</c> share the <paramref name="at"/> characters read.
+    /// None starts another, as each ends at its closing quote.</summary>
+    private sealed class NameFrame(List<string> texts, int lo, int hi, int at, Func<string, Frame> then) : Frame
+    {
+        public override Frame? Feed(char c)
+        {
+            int from = First(c), to = First((char)(c + 1));
+            return from == to ? null : texts[from].Length == at + 1 ? then(texts[from]) : new NameFrame(texts, from, to, at + 1, then);
+        }
+
+        // The first text whose next character is at least c.
+        private int First(char c)
+        {
+            int low = lo, high = hi;
+            while (low < high)
+            {
+                int mid = (low + high) >>> 1;
+                (low, high) = texts[mid][at] >= c ? (low, mid) : (mid + 1, high);
+            }
+            return low;
+        }
     }
 
     private enum NumberState { Start, Minus, Zero, Int, Dot, Frac, Exp, ExpSign, ExpDigits }

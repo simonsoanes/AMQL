@@ -272,8 +272,11 @@ public sealed class CallConstraint : ICallConstraint
                     return null;
                 }
             }
-            return this with { Json = json };
+            return this with { Json = json, Typed = Phase == Phase.PythonValue && Tool!.Through is not null ? Typed + text : Typed };
         }
+
+        /// <summary>A wrapper whose tool has just been named takes that tool's arguments from here.</summary>
+        private State Chosen(string name) => Tool!.Through?.GetValueOrDefault(name) is { } through ? this with { Tool = through } : this;
 
         public State? Feed(char c)
         {
@@ -341,13 +344,18 @@ public sealed class CallConstraint : ICallConstraint
                     {
                         return this with { Match = 1 };   // the template's newline before the value
                     }
-                    if (choices.Contains(Typed) && !choices.Any(x => x.Length > Typed.Length && x.StartsWith(Typed + c, StringComparison.Ordinal)))
-                    {
-                        var closing = Literal([new Option(Owner._pairClose, 0, MaxWhitespace, Go.Pairs)]);
-                        return c == '\n' ? closing : closing.Feed(c);
-                    }
                     string typed = Typed + c;
-                    return choices.Any(x => x.StartsWith(typed, StringComparison.Ordinal)) ? this with { Typed = typed } : null;
+                    var names = choices as ToolGrammar.NameChoices;
+                    if (names?.Starts(typed) ?? choices.Any(x => x.StartsWith(typed, StringComparison.Ordinal)))
+                    {
+                        return this with { Typed = typed };
+                    }
+                    if (!(names?.Holds(Typed) ?? choices.Contains(Typed)))
+                    {
+                        return null;
+                    }
+                    var closing = Chosen(Typed).Literal([new Option(Owner._pairClose, 0, MaxWhitespace, Go.Pairs)]);
+                    return c == '\n' ? closing : closing.Feed(c);
                 }
 
                 case Phase.Seen:
@@ -640,6 +648,11 @@ public sealed class CallConstraint : ICallConstraint
             {
                 return Literal([new Option(Owner._pairClose, 0, 0, Go.Pairs)]).Feed(c);
             }
+            return (Tool!.Through is null ? this : Chosen(System.Text.Json.JsonSerializer.Deserialize<string>(Typed)!)).AfterPython(c);
+        }
+
+        private State? AfterPython(char c)
+        {
             var options = new List<Option>();
             if (Left)
             {

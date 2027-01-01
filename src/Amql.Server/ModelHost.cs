@@ -1194,6 +1194,10 @@ public sealed record GenerationParams(
     /// (<see cref="ToolGrammar.WithSeen"/>); null: none.</summary>
     public SeenArguments? Seen { get; init; }
 
+    /// <summary>The tools one of <see cref="Tools"/> reaches by name, for the grammar of its calls alone
+    /// (<see cref="WrappedTools"/>); null: none.</summary>
+    public WrapperGrammar? Wrapped { get; init; }
+
     /// <summary>A LoRA held on the device beside the weights that this reply's sequence runs (null: the weights
     /// alone). Only the batch scheduler runs one; its state is never shared with a sequence that runs another.</summary>
     public DeviceLora? Lora { get; init; }
@@ -2185,7 +2189,7 @@ internal sealed partial class GenerationRun
         _json = p.Json is null ? null : new JsonConstraint(p.Json);
         if (p.Tools is { Count: > 0 } tools && (g.Settings.Flag("tool_grammar") ?? TextGenerator.ToolGrammarEnabled) && g.Calls is not null)
         {
-            _toolGrammar = ToolGrammar.Compile(tools).WithSeen(p.Seen);
+            _toolGrammar = ToolGrammar.Compile(tools).WithWrapped(p.Wrapped, p.Seen).WithSeen(p.Seen);
             if (p.Prefill is { Length: > 0 } started && !p.Thinking)
             {
                 WatchForCall(started);   // a started reply may already have opened a call
