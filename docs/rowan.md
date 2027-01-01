@@ -6,9 +6,11 @@
 GLM 5.3, GPT-6.3 Astra and Deepseek Flash 4.1. Simon Soanes reports that Opus 5.6 declined
 to contribute because it considered the work frontier AI development.
 
-Status: built, checked and screened on the real model. For `train`, `--optimizer rowan` is opt-in and **AdamW stays the
-default**. For the block drafter (`drafter train` and the server's drafter runs) Rowan is the default since 2027-01-01
-(`--optimizer adamw`, or `"optimizer": "adamw"` in a run request, for AdamW; a resumed run keeps the optimiser it started with). In a single 60-step run with the embedding frozen, Rowan matched AdamW closely on
+Status: built, checked and screened on the real model. **Rowan is the default since 2027-01-01** (Simon: "the
+default for everything unless proven significantly worse"): for the block drafter (`drafter train` and the server's
+drafter runs) and for `train` (AdamW stays the default where Rowan is not built: `--tp`/`--tp-local`, `--precision
+bf16`, `--optimizer-state 8bit`, `--nvfp4 native`). `--optimizer adamw`, or `"optimizer": "adamw"` in a drafter run
+request, is AdamW; a resumed run keeps the optimiser it started with, and a checkpoint that names none is AdamW's. In a single 60-step run with the embedding frozen, Rowan matched AdamW closely on
 held-out loss at the default rate (2.966 vs 2.969), used 1.3 GB less peak GPU memory and halved
 the optimiser checkpoint size. Both averaged 1.20 seconds per step. At higher rates, the unit-gain
 variant (`--rowan-unit-gain`) improved on standard Rowan but fell short of tuned AdamW on held-out

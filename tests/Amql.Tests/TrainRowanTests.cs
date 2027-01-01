@@ -972,10 +972,12 @@ public class TrainRowanTests
         Assert.Equal(0, FromCli(null, "--optimizer", "rowan", "--rowan-trust", "0").RowanTrust);
         Assert.False(rowan.RowanUnitGain);
         Assert.True(FromCli(null, "--optimizer", "rowan", "--rowan-unit-gain").RowanUnitGain);
-        Assert.Contains("--optimizer rowan", Refused(null, "--rowan-unit-gain"));
+        Assert.Contains("--optimizer rowan", Refused(null, "--optimizer", "adamw", "--rowan-unit-gain"));
+        // Rowan is the default, so its own options need no --optimizer.
+        Assert.True(FromCli(null, "--rowan-unit-gain").RowanUnitGain);
+        Assert.Equal(0.05, FromCli(null, "--rowan-trust", "0.05").RowanTrust);
 
         Assert.Contains("rowan", Refused(null, "--optimizer", "rowan-wrong"));
-        Assert.Contains("--optimizer rowan", Refused(null, "--rowan-trust", "0.05"));
         Assert.Contains("--optimizer rowan", Refused(null, "--optimizer", "adamw", "--rowan-trust", "0.05"));
         Assert.Contains("--rowan-trust", Refused(null, "--optimizer", "rowan", "--rowan-trust", "-0.1"));
         Assert.Contains("tensor-parallel", Refused(null, "--optimizer", "rowan", "--tp", "a:1"));
@@ -1015,6 +1017,33 @@ public class TrainRowanTests
         Assert.Contains("cannot change", Refused(plainStarted, "--rowan-diag-every", "7"));
         Assert.True(FromCli(diagStarted, "--steps", "9").RowanDiag);
         Assert.Equal(50, FromCli(diagStarted, "--steps", "9").RowanDiagEvery);
+    }
+
+    [Fact]
+    public void Rowan_Is_The_Default_Except_Where_It_Is_Not_Built_And_A_Resume_Keeps_The_Optimiser_It_Started_With()
+    {
+        Assert.Equal(Optimizer.Rowan, FromCli(null, "--steps", "3").Optimizer);
+        Assert.Equal(Optimizer.Rowan, FromCli(null, "--steps", "3", "--new").Optimizer);
+        Assert.Equal(Optimizer.Rowan, FromCli(null, "--teacher", "teacher-container").Optimizer);
+        Assert.Equal(Optimizer.AdamW, FromCli(null, "--optimizer", "adamw").Optimizer);
+        // Where Rowan is not built, AdamW stays the default; asked for there, Rowan is still refused.
+        Assert.Equal(Optimizer.AdamW, FromCli(null, "--tp-local", "0,1").Optimizer);
+        Assert.Equal(Optimizer.AdamW, FromCli(null, "--precision", "bf16").Optimizer);
+        Assert.Equal(Optimizer.AdamW, FromCli(null, "--optimizer-state", "8bit").Optimizer);
+        Assert.Equal(Optimizer.AdamW, FromCli(null, "--nvfp4", "native").Optimizer);
+        Assert.Equal(Optimizer.Rowan, FromCli(null, "--optimizer-state", "bf16").Optimizer);
+
+        // A resumed run keeps the optimiser its checkpoint names, whichever the default is; another one is refused.
+        var adamw = FromCli(null, "--optimizer", "adamw");
+        Assert.Equal(Optimizer.AdamW, FromCli(adamw, "--steps", "9").Optimizer);
+        Assert.Contains("cannot change", Refused(adamw, "--optimizer", "rowan"));
+        var rowan = FromCli(null, "--steps", "3");
+        Assert.Equal(Optimizer.Rowan, FromCli(rowan, "--steps", "9").Optimizer);
+        Assert.Contains("cannot change", Refused(rowan, "--optimizer", "adamw"));
+        // A checkpoint saved before the optimizer was recorded reads back as AdamW's, the optimiser it ran.
+        var old = JsonSerializer.Deserialize<TrainOptions>("{}", new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!;
+        Assert.Equal(Optimizer.AdamW, old.Optimizer);
+        Assert.Equal(Optimizer.AdamW, FromCli(old, "--steps", "9").Optimizer);
     }
 
     // ── 10. a short run learns ───────────────────────────────────────────

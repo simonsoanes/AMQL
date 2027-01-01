@@ -1029,7 +1029,7 @@ public class TrainSoapMuonTests
     [Fact]
     public void The_Cli_Defaults_Validates_And_Refuses_Soap_Muon_Options()
     {
-        var adamw = FromCli(null, "--steps", "3");
+        var adamw = FromCli(null, "--steps", "3", "--optimizer", "adamw");
         Assert.Equal((Optimizer.AdamW, 0.9, 0.95), (adamw.Optimizer, adamw.Beta1, adamw.Beta2));
 
         var soap = FromCli(null, "--steps", "3", "--optimizer", "soap-muon");

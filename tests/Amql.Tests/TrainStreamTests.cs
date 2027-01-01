@@ -247,6 +247,48 @@ public class TrainStreamTests
         AssertSame(resident, streamed);
     }
 
+    /// <summary>A streamed checkpoint keeps the optimiser it was trained with: resumed under the other one it is refused,
+    /// and a manifest that names none (from before Rowan streamed) is AdamW's.</summary>
+    [Theory]
+    [InlineData(Optimizer.AdamW, Optimizer.Rowan)]
+    [InlineData(Optimizer.Rowan, Optimizer.AdamW)]
+    public void A_Streamed_Checkpoint_Resumes_Only_Under_Its_Own_Optimiser(Optimizer trained, Optimizer resumed)
+    {
+        using var f = new Fixture("qwen-lm-tiny");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(trained, 1, 0.0, steps: 2);
+        o.SaveEvery = 2;
+        string store = Path.Combine(dir.Path, "store"), outDir = Path.Combine(dir.Path, "streamed");
+        Run(f, new CpuBackend(2), o, Tiny(store), outDir, vocab);
+        string checkpoint = Trainer.LatestCheckpoint(outDir)!;
+        using (var model = f.Model(new CpuBackend(1), streamed: true))
+        using (var s = new ParameterStream(model, Tiny(store), Options(resumed, 1, 0.0)))
+        {
+            var e = Assert.Throws<InvalidDataException>(() => Trainer.Restore(model, checkpoint, moments: true));
+            Assert.Contains("keeps the optimiser it started with", e.Message);
+        }
+        if (trained == Optimizer.AdamW)
+        {
+            // The same manifest without the field, as written before Rowan streamed: still AdamW's, so Rowan is refused
+            // and AdamW restores.
+            string manifest = Path.Combine(checkpoint, ParameterStream.ManifestFile);
+            var root = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
+            root.Remove("optimizer");
+            File.WriteAllText(manifest, root.ToJsonString());
+            using (var model = f.Model(new CpuBackend(1), streamed: true))
+            using (var s = new ParameterStream(model, Tiny(store), Options(Optimizer.Rowan, 1, 0.0)))
+            {
+                Assert.Throws<InvalidDataException>(() => Trainer.Restore(model, checkpoint, moments: true));
+            }
+            using (var model = f.Model(new CpuBackend(1), streamed: true))
+            using (var s = new ParameterStream(model, Tiny(store), Options(Optimizer.AdamW, 1, 0.0)))
+            {
+                Trainer.Restore(model, checkpoint, moments: true);
+            }
+        }
+    }
+
     /// <summary>A streamed run paused at a checkpoint and resumed (a new process's model and stream over the same store)
     /// ends where an unbroken one does; its checkpoint exports the same patch as the resident run's.</summary>
     [Theory]

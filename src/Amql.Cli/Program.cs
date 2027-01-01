@@ -3663,7 +3663,9 @@ internal static partial class Program
                               streamed from the Hub as it is read and never saved; --eval too)
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
-                              [--optimizer adamw|sven|soap-muon|rowan|sgd] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
+                              [--optimizer rowan|adamw|sven|soap-muon|sgd] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
+                              (rowan by default, adamw where rowan is not built: --tp/--tp-local, --precision bf16,
+                              --optimizer-state 8bit, --nvfp4 native; a resumed run keeps the optimiser it started with)
                               (sven: each micro-batch is a condition, so use --accumulate N; lr defaults to 0.1, min-lr to lr/10;
                               --clip is not applied; one node only, not with --teacher)
                               [--soap-frequency 10] [--soap-ns-steps 5] [--soap-no-sqrt] [--soap-max-dim 10000]

@@ -550,7 +550,10 @@ in use, 4 GB of it the desktop. Not measured: more than one seed (0.018 may be w
 longer runs, `--soap-frequency` above 10, the run without the square root, any task benchmark, and
 SOAP-Muon with NVFP4-aware weights.
 
-**Rowan (`--optimizer rowan`).** A third alternative to AdamW, designed in this repository against the
+**Rowan (`--optimizer rowan`), the default since 2027-01-01.** A new run takes Rowan unless `--optimizer` says
+otherwise, or it asks for something Rowan is not built for (`--tp`/`--tp-local`, `--precision bf16`,
+`--optimizer-state 8bit`, `--nvfp4 native`), where AdamW stays the default. A resumed run keeps the optimiser its
+checkpoint names; one saved before the field existed is AdamW's. A third alternative to AdamW, designed in this repository against the
 trainer's own cost model (the design, its derivation and its review: `docs/rowan.md`): ROW-wise Adaptive
 Nesterov. Where AdamW keeps a second moment per element, Rowan keeps one **per row** of a matrix weight
 — the EMA of the row's mean squared gradient — and normalises the whole row by its root; the momentum

@@ -264,7 +264,14 @@ internal static partial class Program
             if (OptionValue(args, "--min-lr") is null) o.MinLearningRate = o.LearningRate / 10;
             if (OptionValue(args, "--weight-decay") is null) o.WeightDecay = 0.1;
         }
-        if (saved is null && OptionValue(args, "--optimizer") is { } optimizer)
+        if (saved is null && OptionValue(args, "--optimizer") is null)
+        {
+            // Rowan is the default (Simon, 2027-01-01), except where it is not built: there AdamW stays. A resumed run
+            // keeps the optimiser its checkpoint names; TrainOptions' own default stays AdamW, which is what a checkpoint
+            // saved before the field existed reads back as.
+            o.Optimizer = RowanNotBuiltFor(args, precision) is null ? Optimizer.Rowan : Optimizer.AdamW;
+        }
+        else if (saved is null && OptionValue(args, "--optimizer") is { } optimizer)
         {
             o.Optimizer = optimizer.ToLowerInvariant() switch
             {
@@ -448,6 +455,15 @@ internal static partial class Program
         }
         return o;
     }
+
+    /// <summary>What in a new run's options Rowan is not built for, so that the default stays AdamW there; null when
+    /// nothing is.</summary>
+    internal static string? RowanNotBuiltFor(string[] args, string precision) =>
+        TensorParallelRequested(args) ? "--tp/--tp-local"
+        : precision == "bf16" ? "--precision bf16"
+        : OptionValue(args, "--optimizer-state")?.ToLowerInvariant() == "8bit" ? "--optimizer-state 8bit"
+        : OptionValue(args, "--nvfp4")?.ToLowerInvariant() == "native" || HasOption(args, "--nvfp4-native") ? "--nvfp4 native"
+        : null;
 
     /// <summary>The served model a run in another process trains over (<see cref="ServedTraining"/>); null for a run
     /// of amql-cli's own, which opens its container.</summary>

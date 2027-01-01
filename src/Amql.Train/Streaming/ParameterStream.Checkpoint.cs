@@ -206,6 +206,14 @@ public sealed partial class ParameterStream
         {
             throw new InvalidDataException($"{checkpointDir}: not a streamed checkpoint ({ManifestFile} of another format)");
         }
+        // The optimiser is fixed when a run starts (a manifest that names none is AdamW's, from before Rowan streamed).
+        string savedOptimizer = root["optimizer"]?.GetValue<string>() ?? nameof(Optimizer.AdamW);
+        if (savedOptimizer != _t.Optimizer.ToString())
+        {
+            throw new InvalidDataException($"{checkpointDir} was trained with --optimizer {savedOptimizer.ToLowerInvariant()}, this run has " +
+                                           $"{_t.Optimizer.ToString().ToLowerInvariant()}: a run keeps the optimiser it started with (give --optimizer " +
+                                           $"{savedOptimizer.ToLowerInvariant()} to carry it on)");
+        }
         // Codes or f32, the residual kept and the moments' format are fixed when a run starts.
         string savedFormat = root["stateFormat"]?.GetValue<string>() ?? nameof(StateFormat.F32);
         bool savedNative = root["nvfp4Native"] is JsonArray { Count: > 0 };

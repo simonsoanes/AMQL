@@ -563,7 +563,9 @@ public class TrainSvenTests
     [Fact]
     public void The_Cli_Defaults_Validates_And_Refuses_Sven_Options()
     {
-        var adamw = FromCli(null, "--steps", "3");
+        // Rowan is the default (TrainRowanTests); AdamW keeps the trainer's rate as Rowan does.
+        Assert.Equal((Optimizer.Rowan, 1e-5), (FromCli(null, "--steps", "3").Optimizer, FromCli(null, "--steps", "3").LearningRate));
+        var adamw = FromCli(null, "--steps", "3", "--optimizer", "adamw");
         Assert.Equal(Optimizer.AdamW, adamw.Optimizer);
         Assert.Equal(1e-5, adamw.LearningRate);
 
