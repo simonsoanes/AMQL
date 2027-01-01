@@ -3330,9 +3330,6 @@ public sealed partial class GpuEngine : IDisposable
 
     private int _lastRows;
 
-    /// <summary>Rows of logits the last step, verify or prefill left for <see cref="HostLogits"/>.</summary>
-    public int LastRows => _lastRows;
-
     /// <summary>Row <paramref name="row"/> of the last step's logits, in the pinned host
     /// buffer the device copied them to; valid until the next step on this engine.</summary>
     public unsafe ReadOnlySpan<float> HostLogits(int row)

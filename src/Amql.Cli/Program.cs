@@ -20,6 +20,9 @@ namespace Amql.Cli;
 /// </summary>
 internal static partial class Program
 {
+    /// <summary>The command line as <see cref="Main"/> runs it, for another host in this process (<see cref="ReplyMaking.Run"/>).</summary>
+    internal static int Run(string[] args) => Main(args);
+
     private static int Main(string[] args)
     {
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
