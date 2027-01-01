@@ -427,7 +427,7 @@ internal static class AdapterRunRoutes
                 steps = (string)given[i + 1]!;
         var arguments = new JsonArray();
         foreach (var (option, value) in new[] { ("--steps", "360"), ("--rank", "8"), ("--alpha", "16"), ("--lr", "0.001"), ("--batch", "4"),
-                     ("--target-loss", "0"), ("--optimizer", "rowan") })
+                     ("--target-loss", "0"), ("--optimizer", "adam") })
             if (!named.Contains(option))
             {
                 arguments.Add(option);

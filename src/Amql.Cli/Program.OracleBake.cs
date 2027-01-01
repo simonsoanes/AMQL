@@ -105,7 +105,7 @@ internal static partial class Program
             "--steps", IntOption(args, "--steps", 120).ToString(), "--eval-every", "30",
             "--rank", OptionValue(args, "--rank") ?? "8", "--alpha", OptionValue(args, "--alpha") ?? "16",
             "--lr", OptionValue(args, "--lr") ?? "0.001", "--batch", OptionValue(args, "--batch") ?? "4",
-            "--target-loss", "0", "--seed", IntOption(args, "--train-seed", 7).ToString(), "--optimizer", OptionValue(args, "--optimizer") ?? "rowan",
+            "--target-loss", "0", "--seed", IntOption(args, "--train-seed", 7).ToString(), "--optimizer", "adam",
         };
         if (OptionValue(args, "--layers") is { } layers)
         {

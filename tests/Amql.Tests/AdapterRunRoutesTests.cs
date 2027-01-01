@@ -519,20 +519,4 @@ public sealed class AdapterRunRoutesTests : IAsyncLifetime
         Assert.False(Directory.Exists(RunDir("e1")));
         Assert.Equal(HttpStatusCode.NotFound, (await Send(HttpMethod.Get, "/amql/adapter-runs/e1")).Status);
     }
-
-    /// <summary>A self-train candidate's lora-train arguments take Rowan (the default since 2027-01-01) unless the client
-    /// passes its own optimiser.</summary>
-    [Fact]
-    public void A_Self_Train_Candidate_Trains_With_Rowan_Unless_Told()
-    {
-        var method = typeof(AdapterRunRoutes).GetMethod("SelfTrainArguments",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-        List<string> Arguments(params string[] given) =>
-            ((JsonArray)method.Invoke(null, [new JsonArray(given.Select(g => (JsonNode?)g).ToArray()), 3])!).Select(a => (string)a!).ToList();
-        string OptimizerOf(List<string> a) => a[a.IndexOf("--optimizer") + 1];
-        Assert.Equal("rowan", OptimizerOf(Arguments()));
-        var adam = Arguments("--optimizer", "adam");
-        Assert.Equal("adam", OptimizerOf(adam));
-        Assert.Single(adam, a => a == "--optimizer");
-    }
 }

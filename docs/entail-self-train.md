@@ -74,8 +74,7 @@ changed, the run refuses the old `--out`.
    use the model's own chat template, with descriptions in varied order.
 3. **Train.** `lora-train` runs on `train.jsonl` and is monitored on
    `dev.jsonl`. Defaults follow the pilot: rank 8, alpha 16, lr 0.001,
-   80 steps, batch 4, Rowan (Adam in the pilot; Rowan the default since
-   2027-01-01, `--optimizer adam` for the pilot's). The candidate goes to `candidate/` and is never
+   80 steps, batch 4, Adam. The candidate goes to `candidate/` and is never
    installed, baked or registered.
 4. **Sealed test.** The test set is scored with zero-step runs, once on the
    unchanged model and once with the candidate over it. `report.md` holds
