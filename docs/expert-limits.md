@@ -66,3 +66,34 @@ Measured on 2027-01-01 on an RTX 5090, NVFP4 container, as spot checks. The mode
 - A coverage is slower in generation than the plain count: its kernels look for picks to skip. It saves work in prompts only.
 
 To compare limits on a text: `amql-cli quantise compare <dir> <dir>@experts=6 <dir>@cover=0.9 --text <file>`.
+
+### With reasoning
+
+Forty short questions with one right number, in ten subjects, on the 5090: right answers, and the mean length of a reply in
+tokens. "Hint" is the question's own subject as an [expert hint](expert-hints.md) of weight 1. At most 3,072 tokens, greedy.
+
+| Experts | Effort off | Effort low | Effort high |
+|---|---|---|---|
+| 8 | 39, 280 | 39, 192 | 40, 313 |
+| 8 and hint | 38, 306 | 40, 250 | 39, 353 |
+| 12 | 39, 224 | 40, 185 | 40, 295 |
+| 12 and hint | 39, 253 | 39, 226 | 38, 336 |
+| 6 | 40, 232 | 40, 252 | 40, 326 |
+| 6 and hint | 38, 367 | 39, 270 | not run |
+
+The right answers do not tell the counts apart. The hint made replies longer in all eight pairs. Made to answer at once, the
+loss of the right answer was 3.27 nats with 8 experts, 2.90 with 12 (0.37 ± 0.24 less), 4.81 with 6, and 5.09, 3.58 and 7.32
+with the hint.
+
+Eight harder reasoning problems at effort high, one at a time on a DGX Spark in service, with its drafter and without its
+Entail adapters. Every one of the 40 replies was right. Against 8 experts on the same problem (geometric means):
+
+| Experts | Generation speed | Tokens written | Time to the answer |
+|---|---|---|---|
+| 12 | -15% | -8% | +8% |
+| 12 and hint | -14% | +15% | +34% |
+| 6 | +6% | +12% | +6% |
+| 4 | +6% | +52% | +44% |
+
+So with reasoning on, 4 experts still get there, by thinking for longer than the speed gives back. Eight problems show that
+much and no finer difference: 6, 8 and 12 are not told apart by it.
