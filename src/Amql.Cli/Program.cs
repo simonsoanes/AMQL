@@ -149,6 +149,18 @@ internal static partial class Program
                 i++;
                 continue;
             }
+            if (a is "--expert-count" or "--expert-coverage")
+            {
+                var limit = ExpertLimit.Requested;
+                if (ExpertLimit.SetOption(a, i + 1 < args.Length ? args[i + 1] : null, ref limit) is { } error)
+                {
+                    Console.Error.WriteLine($"error: {error}");
+                    return ExitUsage;
+                }
+                ExpertLimit.Requested = limit;
+                i++;
+                continue;
+            }
             if (a is "--max-context" or "--rope-extend")
             {
                 string? value = i + 1 < args.Length ? args[i + 1] : null;
@@ -3361,12 +3373,16 @@ internal static partial class Program
             then run and inspect inference against it
 
             USAGE:
-              amql-cli [--cpu | --gpu] [--gpu-device <id>] [--max-minutes N] [--max-ram GB] [--gpu-memory GB] [--gpu-format nvfp4|fp16] [--kv-format fp16|f32|nvfp4] [--max-context N [--rope-extend auto|none|yarn|ntk|linear]] [--fp4-prefill on|off] [--loop-iterations N] [--loop-exit T[:min]] [--progress] [--verbose] <command> [args]
+              amql-cli [--cpu | --gpu] [--gpu-device <id>] [--max-minutes N] [--max-ram GB] [--gpu-memory GB] [--gpu-format nvfp4|fp16] [--kv-format fp16|f32|nvfp4] [--max-context N [--rope-extend auto|none|yarn|ntk|linear]] [--fp4-prefill on|off] [--loop-iterations N] [--loop-exit T[:min]] [--expert-count N] [--expert-coverage S] [--progress] [--verbose] <command> [args]
                               --loop-iterations N: a looped model runs its loop N times for every token instead of its
                               trained count (fewer, or more: the extra passes get cache slots of their own)
                               --loop-exit T[:min]: a token leaves the loop after pass k >= min (2) when the pass moved the
                               loop's output by less than T (relative norm); its skipped visits' cache rows are its last
                               visit's; steps only on the GPU (off by default; see docs/depth-ops.md)
+                              --expert-count N: the experts a token runs in each layer of a mixture-of-experts model, in
+                              place of the count it was trained with (-1: every expert)
+                              --expert-coverage S: a token keeps only the strongest of them, as many as hold this share
+                              (0 to 1) of their weight together (GPU only; docs/expert-limits.md)
               amql-cli --version | -V
 
             Commands:

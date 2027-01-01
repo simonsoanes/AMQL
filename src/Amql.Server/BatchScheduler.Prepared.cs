@@ -75,7 +75,7 @@ internal sealed partial class BatchScheduler
             return true;
         }
         var prompt = job.Run.Prompt;
-        var (seq, at) = Reusable(prompt, _engine.Extends((long)prompt.Length + 1), job.Run.Lora, job.Run.Passes);
+        var (seq, at) = Reusable(prompt, _engine.Extends((long)prompt.Length + 1), job.Run.Lora, job.Run.Passes, job.Run.ExpertLimit);
         if (GoesOn(Math.Max(at, job.Paged?.Mark ?? 0), prompt.Length))
         {
             return true;

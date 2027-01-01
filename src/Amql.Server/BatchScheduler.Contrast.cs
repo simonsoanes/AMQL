@@ -132,7 +132,7 @@ internal sealed partial class BatchScheduler
         {
             var seq = Device(() =>
             {
-                var (s, at) = PrefixReuse ? Reusable(w, _engine.Extends(planned), null, job.Run.Passes) : (null, 0);
+                var (s, at) = PrefixReuse ? Reusable(w, _engine.Extends(planned), null, job.Run.Passes, job.Run.ExpertLimit) : (null, 0);
                 if (s is not null && Beside(s, at, w) is { } own)
                 {
                     s = own;
@@ -150,6 +150,7 @@ internal sealed partial class BatchScheduler
                     s = _engine.NewSequence(job.Run.Passes);
                     _engine.SetExactRows(s, ExactFor(w), _paging.ExactF16);
                 }
+                _engine.SetExpertLimit(s, job.Run.ExpertLimit);
                 _held.Remove(s);
                 return s;
             });

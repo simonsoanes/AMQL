@@ -439,8 +439,8 @@ public sealed partial class GpuEngine
     /// copied whole to the staging when the pass picks at least as many pairs as there are experts;
     /// otherwise, with gathering on, both stacks' picked experts copied into the staging as a stack of
     /// one slot per pair, run with the pairs' slots in place of their experts.</summary>
-    private (DeviceMatrix GateUp, DeviceMatrix Down, IntPtr Idx, int Experts) ExpertOperands(MoeDevice moe, RoutedFfnOp op, int rows, bool gram) =>
-        ExpertOperands(moe.GateUp, moe.Down, _routeIdx, op.NumExperts, op.TopK, rows, gram);
+    private (DeviceMatrix GateUp, DeviceMatrix Down, IntPtr Idx, int Experts) ExpertOperands(MoeDevice moe, RoutedFfnOp op, int picks, int rows, bool gram) =>
+        ExpertOperands(moe.GateUp, moe.Down, _routeIdx, op.NumExperts, picks, rows, gram);
 
     /// <summary>The same for two stacks of <paramref name="experts"/> and the pairs' experts at <paramref name="idx"/> [rows x topK].</summary>
     private (DeviceMatrix GateUp, DeviceMatrix Down, IntPtr Idx, int Experts) ExpertOperands(DeviceMatrix gateUp, DeviceMatrix down,

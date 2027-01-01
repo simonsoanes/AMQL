@@ -84,7 +84,7 @@ internal sealed partial class BatchScheduler
     /// <summary>A copy of a kept sequence at its last restart point the prompt agrees up to, when that is far enough past
     /// <paramref name="mark"/>, where a mark would have it start. The kept one stays for its own conversation. Null: none,
     /// or no memory for a copy. Inside a device turn.</summary>
-    private GpuSequence? RestartFor(int[] prompt, int mark, bool extended, DeviceLora? lora, int passes)
+    private GpuSequence? RestartFor(int[] prompt, int mark, bool extended, DeviceLora? lora, int passes, ExpertLimit? limit)
     {
         if (!Restarts(prompt.Length))
         {
@@ -93,7 +93,7 @@ internal sealed partial class BatchScheduler
         (GpuSequence? Seq, int At) best = (null, mark + RestartGain - 1);
         foreach (var seq in _free)
         {
-            if (seq.Extended != extended || seq.Passes != passes || !ReferenceEquals(GpuEngine.LoraOf(seq), lora) || !_held.TryGetValue(seq, out var held))
+            if (seq.Extended != extended || seq.Passes != passes || !ReferenceEquals(GpuEngine.LoraOf(seq), lora) || GpuEngine.ExpertLimitOf(seq) != limit || !_held.TryGetValue(seq, out var held))
             {
                 continue;
             }

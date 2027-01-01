@@ -2263,6 +2263,12 @@ A request to a mixture-of-experts model may say what its reply will need, `"amql
 router leans to the experts that serve it. It needs an expert map in the model's container, and is ignored without one. See
 [expert hints](expert-hints.md).
 
+#### Expert limits
+
+`"amql": {"expert_count": 4}` runs at most 4 experts a token in each layer of a mixture-of-experts model, in place of the
+count it was trained with; -1 runs every one. `"expert_coverage": 0.9` keeps the strongest of them that hold nine tenths of
+their weight. Also model settings, and the flags `--expert-count` and `--expert-coverage`. See [expert limits](expert-limits.md).
+
 #### Adapters chosen per request
 
 A chat request (`/v1/chat/completions`, `/v1/responses`, the realtime routes) may name the adapters it runs in its

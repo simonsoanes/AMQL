@@ -82,6 +82,9 @@ struct MoeRouteArgs
     // added to every row's scores before the picks. biasWeighs: the mixture's weights feel it
     // too; otherwise it only chooses, and the chosen are weighed by the router's own scores.
     const float* bias; int biasWeighs;
+    // Above 0: a row keeps the fewest of its topK picks, highest first, whose probabilities are at
+    // least this share of all topK's; the rest are index -1 with weight 0 (amqe_moe_experts_some).
+    float cover;
 };
 
 // A row's topK experts and weights from its scores p[experts] (shared or scratch, published
@@ -138,10 +141,22 @@ __device__ __forceinline__ void moe_route_pick(const MoeRouteArgs& a, int r, flo
     }
     if (lane == 0)
     {
+        int keep = a.topK;
+        if (a.cover > 0.f)
+        {
+            const float need = a.cover * total;
+            float have = 0.f;
+            for (int k = 0; k < a.topK; k++)
+            {
+                have += a.wt[(long long)r * a.topK + k];
+                if (have >= need) { keep = k + 1; total = have; break; }
+            }
+        }
         const float scale = a.normaliseSelected ? (total > 0.f ? 1.f / total : 0.f) : 1.f / sum;
         for (int k = 0; k < a.topK; k++)
         {
             const long long at = (long long)r * a.topK + k;
+            if (k >= keep) { a.idx[at] = -1; a.wt[at] = 0.f; continue; }
             a.wt[at] = a.wt[at] * scale * (a.expertScale ? a.expertScale[a.idx[at]] : 1.f);
         }
     }
@@ -629,15 +644,30 @@ AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts,
         idx, wt, inNormW, inNormOff, inNormEps, normed, nullptr, 0);
 }
 
+AMQE_EXPORT int amqe_moe_route_covered(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
+    const float* x, int ldx, int rows, float normEps, const float* inScale, const float* expertScale, int normaliseSelected,
+    int* idx, float* wt, const float* inNormW, float inNormOff, float inNormEps, float* normed, const float* bias, int biasWeighs, float cover);
+
 /// amqe_moe_route with a hint over the experts (MoeRouteArgs::bias), the same for every row.
 AMQE_EXPORT int amqe_moe_route_hinted(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
     const float* x, int ldx, int rows, float normEps, const float* inScale, const float* expertScale, int normaliseSelected,
     int* idx, float* wt, const float* inNormW, float inNormOff, float inNormEps, float* normed, const float* bias, int biasWeighs)
+{
+    return amqe_moe_route_covered(e, w, wType, experts, hidden, topK, x, ldx, rows, normEps, inScale, expertScale, normaliseSelected,
+        idx, wt, inNormW, inNormOff, inNormEps, normed, bias, biasWeighs, 0.f);
+}
+
+/// amqe_moe_route_hinted (bias may be null), each row keeping only the picks that cover `cover` of its
+/// topK's probability (MoeRouteArgs::cover; 0 keeps them all): the others are index -1 with weight 0,
+/// for amqe_moe_experts_some. topK may be every expert.
+AMQE_EXPORT int amqe_moe_route_covered(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
+    const float* x, int ldx, int rows, float normEps, const float* inScale, const float* expertScale, int normaliseSelected,
+    int* idx, float* wt, const float* inNormW, float inNormOff, float inNormEps, float* normed, const float* bias, int biasWeighs, float cover)
 { AMQL_BIND_DEVICE();
-    if (topK < 1 || topK > 64 || topK > experts) return -100;
+    if (topK < 1 || topK > experts || !(cover >= 0.f && cover <= 1.f)) return -100;
     if (bias && !normaliseSelected && !biasWeighs) return -102;   // the softmax's sum is over the hinted scores
     MoeRouteArgs a{ w, experts, hidden, topK, x, ldx, normEps, inScale, expertScale, normaliseSelected, idx, wt,
-        inNormW, inNormOff, inNormEps, normed, bias, biasWeighs };
+        inNormW, inNormOff, inNormEps, normed, bias, biasWeighs, cover };
     size_t smem = (size_t)(hidden + experts) * sizeof(float);
     if (smem > 44 * 1024) return -101;
     const int threads = experts > 64 ? 1024 : experts > 32 ? 512 : 256;
@@ -3397,6 +3427,19 @@ AMQE_EXPORT int amqe_moe_experts(Engine* e,
         experts, hidden, inter, topK, act, x, ldx, rows, idx, wt, order, groups, glu, slots, mixed, false);
 }
 
+/// amqe_moe_experts where a pair may have no expert (index -1, weight 0: amqe_moe_route_covered): those
+/// pairs are skipped, not computed.
+AMQE_EXPORT int amqe_moe_experts_some(Engine* e,
+    const void* gateUp, int guType, const unsigned char* guScales, const float* guRowScale,
+    const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
+    int experts, int hidden, int inter, int topK, int act,
+    const float* x, int ldx, int rows, const int* idx, const float* wt,
+    int* order, int* groups, float* glu, float* slots, int* mixed)
+{ AMQL_BIND_DEVICE();
+    return moe_experts(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
+        experts, hidden, inter, topK, act, x, ldx, rows, idx, wt, order, groups, glu, slots, mixed, true);
+}
+
 // A pair's expert as this node's stack numbers it: e - first when e is one of its
 // count experts, -1 (skipped) otherwise.
 __global__ void moe_local_kernel(const int* idx, int pairs, int first, int count, int* local)
@@ -3526,7 +3569,7 @@ static int moe_experts(Engine* e,
     MoeGemvArgs a{ gateUp, guScales, guRowScale, inter, hidden, 2 * inter, x, ldx, topK, ord, groups, idx, glu, act, 1 };
     int rc = moe_gemv(e, guType, a, R, rwUp, count, skip);
     if (rc) return rc;
-    if (rows <= 8)
+    if (rows <= 8 && topK <= 64)   // the mix holds a row's slots in registers and shared memory: up to 64
     {
         MoeMixArgs mixArgs{ down, dScales, dRowScale, hidden, inter, topK, glu, idx, wt, slots };
         switch (dType)
@@ -3726,6 +3769,7 @@ __global__ void moe_slots_kernel(const int* idx, int pairs, int* local, int* slo
     for (int p = 0; p < pairs; p++)
     {
         const int e = idx[p];
+        if (e < 0) { local[p] = -1; continue; }   // a pair with no expert (amqe_moe_route_covered)
         int s = -1;
         for (int q = 0; q < count; q++)
         {

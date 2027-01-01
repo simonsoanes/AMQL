@@ -198,6 +198,15 @@ public static class CommandCatalog
         "loopIterations", "--loop-iterations", ParamKind.Option, EditorKind.Int, Flag: "--loop-iterations",
         Help: "For a model that runs a range of its layers several times: run the loop this many times for every token instead of its trained count (fewer is faster, more gets cache slots of its own). Empty: the trained count.");
 
+    // How many experts a token runs (amql-cli's global --expert-count and --expert-coverage; docs/expert-limits.md).
+    private static readonly ParamDef ExpertCountParam = new(
+        "expertCount", "--expert-count", ParamKind.Option, EditorKind.Int, Flag: "--expert-count",
+        Help: "For a mixture-of-experts model: the experts each token runs in every layer instead of the trained count. -1 runs every one. Empty: the trained count.");
+
+    private static readonly ParamDef ExpertCoverageParam = new(
+        "expertCoverage", "--expert-coverage", ParamKind.Option, EditorKind.Text, Flag: "--expert-coverage",
+        Help: "0 to 1: each token keeps only its strongest experts, as many as hold this share of their weight together (GPU only). Empty: all it picked.");
+
     private static readonly ParamDef LoopExitParam = new(
         "loopExit", "--loop-exit", ParamKind.Option, EditorKind.Text, Flag: "--loop-exit",
         Help: "T[:min]: a token leaves the loop after a pass that moved its output by less than T (relative norm), from pass min (2). Empty: off. Not yet measured; distil loop-depth estimates what a threshold does.");
@@ -531,6 +540,8 @@ public static class CommandCatalog
             Opt("kvFormat", "--kv-format", EditorKind.Choice, "", "How the conversation is held in GPU memory (nvfp4 for long contexts).",
                 choices: new[] { "", "fp16", "nvfp4", "f32" }),
             LoopIterationsParam,
+            ExpertCountParam,
+            ExpertCoverageParam,
             LoopExitParam,
             new ParamDef("temperature", "--temperature", ParamKind.Option, EditorKind.Float, Flag: "--temperature", DefaultValue: "0"),
             new ParamDef("topK", "--top-k", ParamKind.Option, EditorKind.Int, Flag: "--top-k", DefaultValue: "0"),
@@ -1806,6 +1817,8 @@ public static class CommandCatalog
             AdapterParam,
             Opt("patch", "--patch", EditorKind.File, "", "Run the model under this patch, not yet baked in (what distil oracle writes, for one)."),
             LoopIterationsParam,
+            ExpertCountParam,
+            ExpertCoverageParam,
             LoopExitParam,
             Opt("report", "--report file.json", EditorKind.File, "", "Write the results as JSON."),
             Opt("compare", "--compare file.json", EditorKind.File, "", "Compare against an earlier report."),

@@ -62,6 +62,7 @@ public sealed partial class GpuEngine
             seq.Extended = source.Extended;
             seq.Lora = source.Lora;   // a copy of its state runs what computed it
             seq.ExpertHint = source.ExpertHint;
+            seq.ExpertLimit = source.ExpertLimit;
             seq.RopeChosen = source.RopeChosen;
             EnsureKv(seq, at + 1);
             seq.WinBase = source.WinBase;

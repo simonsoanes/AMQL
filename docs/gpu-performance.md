@@ -551,7 +551,8 @@ small. The engine runs projections stored at 4 bits as they are stored.
   FP8 rows with a scale a row). Neither int8 rows nor MXFP8 is worth building there: the
   8-bit read is no faster, and most of that KL is what any last-bit change to these weights
   gives ([measured](qwen4-speed-plan.md#decode)).
-  `quantise compare` takes `<dir>@head=int8|nvfp4|bf16` and `<dir>@hyper=mxfp8|bf16`.
+  `quantise compare` takes `<dir>@head=int8|nvfp4|bf16` and `<dir>@hyper=mxfp8|bf16`, and
+  `<dir>@experts=N` and `<dir>@cover=S` ([expert limits](expert-limits.md)).
 - **Decode** decodes FP4 in registers. A lane loads 16 bytes (32 elements) a step,
   and a byte permute turns four elements at a time into f32s: E2M1's magnitudes
   are f32s whose low two bytes are zero. There are no conversion instructions,

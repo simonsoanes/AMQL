@@ -455,6 +455,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (_moePairs > 0)
             {
+                _pairRoom = (long)rows * _moePairs;   // GpuEngine.ExpertLimits.cs
                 _routeIdx = Alloc(scratchOf.Route);
                 _routeW = Alloc(scratchOf.Route);
                 _moeOrder = Alloc(scratchOf.Route);
@@ -1041,13 +1042,14 @@ public sealed partial class GpuEngine : IDisposable
 
     private GpuSequence NewSequenceCore(int passes)
     {
+        var limit = LimitOf(ExpertLimit.Requested);   // refused where the engine has none to give
         if (_visits is not null)
         {
             var depth = new GpuSequence(0) { Depth = NewDepthSequence(DepthStartRows) };
             _sequences.Add(depth);
             return depth;
         }
-        var seq = new GpuSequence(SlotsFor(passes)) { Pos = Alloc(16), Passes = passes };
+        var seq = new GpuSequence(SlotsFor(passes)) { Pos = Alloc(16), Passes = passes, ExpertLimit = limit };
         for (int i = 0; i < seq.Slots; i++)
         {
             if (Slot(i).StateBytes > 0)
@@ -4688,39 +4690,6 @@ public sealed partial class GpuEngine : IDisposable
             dense = SharedExpert(moe, op, expertsIn, rows);
             Check(Native.amqe_side_end(_engine), "side stream");
         }
-        Route(moe, routerIn, rows, inNorm);   // GpuEngine.ExpertHints.cs: each sequence's hint, when it has one
-        if (SelectionProbe is not null)
-        {
-            ProbeSelection(Array.IndexOf(_layers, l), op, moe.Router, moe.RouterScale, moe.ExpertScale, routerIn, rows);
-        }
-
-        if (gram)
-        {
-            // The f32 kernels leave each pair's gated activation to be read.
-            Check(Native.amqe_set_prefill_f32(_engine, 1), "prefill precision");
-        }
-        // A host stack (GpuEngine.HostExperts.cs) is copied to the device first: whole when the pass touches
-        // most experts, its picked experts alone otherwise.
-        var (gu, dn, expertIdx, stackExperts) = ExpertOperands(moe, op, rows, gram);
-        Check(Native.amqe_moe_experts(_engine, gu.Ptr, gu.Type, gu.Scales, gu.RowScale,
-            dn.Ptr, dn.Type, dn.Scales, dn.RowScale,
-            stackExperts, hidden, op.ExpertIntermediateSize, op.TopK, moe.Act,
-            expertsIn, hidden, rows, expertIdx, _routeW, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out int mixed), "experts");
-        int slots = mixed != 0 ? 0 : op.TopK;
-        if (beside || sharedBeside)
-        {
-            Check(Native.amqe_side_join(_engine), "side stream");
-        }
-        if (gram)
-        {
-            Check(Native.amqe_set_prefill_f32(_engine, _exactPrefill ? 1 : 0), "prefill precision");
-            ExpertGrams(moe, expertsIn, rows);
-        }
-
-        if (moe.SharedGateUp is not null && !sharedBeside)
-        {
-            dense = SharedExpert(moe, op, expertsIn, rows);
-        }
 
         // The mixture, the norms around it and the residual, in one pass where every
         // norm is a plain RMS norm.
@@ -4729,19 +4698,74 @@ public sealed partial class GpuEngine : IDisposable
         var denseOut = fused ? moe.DenseOut ?? default : default;
         var routedOut = fused ? moe.RoutedOut ?? default : default;
         var outNorm = fused ? l.PostFfn ?? default : default;
-        if (fused)
-        {
-            Check(Native.amqe_moe_finish(_engine, _moeSlots, _routeW, slots, hidden, rows, dense,
-                denseOut.W, denseOut.Off, denseOut.Eps, routedOut.W, routedOut.Off, routedOut.Eps, outNorm.W, outNorm.Off, outNorm.Eps,
-                _x, residualScale, l.OutScale, 0), "experts join");
-            return;
-        }
         // Any other norm: the mixture alone, and the norms as they are. With neither the
         // mixture nor the dense branch normed, the join adds the dense branch itself (the
         // same single rounding as the add after it).
-        bool joinDense = dense != IntPtr.Zero && moe.RoutedOut is null && moe.DenseOut is null && JoinDense;
-        Check(Native.amqe_moe_finish(_engine, _moeSlots, _routeW, slots, hidden, rows, joinDense ? dense : IntPtr.Zero,
-            IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, _branch, 1f, 1f, 1), "experts join");
+        bool joinDense = false, first = true;
+        // One run of every row, or one for each number of experts the rows ask for, in pieces (GpuEngine.ExpertLimits.cs).
+        // A run reads and writes its own rows alone, so an earlier one's join leaves a later one's input as it was.
+        foreach (var run in ExpertRuns(op, rows, gram))
+        {
+            nint at = (nint)((long)run.Start * hidden * 4);
+            Route(moe, routerIn, rows, run, inNorm);   // GpuEngine.ExpertHints.cs: each sequence's hint, when it has one
+            if (SelectionProbe is not null && run.Rows == rows && run.Picks == op.TopK && run.Cover == 0)
+            {
+                ProbeSelection(Array.IndexOf(_layers, l), op, moe.Router, moe.RouterScale, moe.ExpertScale, routerIn, rows);
+            }
+            if (gram)
+            {
+                // The f32 kernels leave each pair's gated activation to be read.
+                Check(Native.amqe_set_prefill_f32(_engine, 1), "prefill precision");
+            }
+            // A host stack (GpuEngine.HostExperts.cs) is copied to the device first: whole when the pass touches
+            // most experts, its picked experts alone otherwise.
+            var (gu, dn, expertIdx, stackExperts) = ExpertOperands(moe, op, run.Picks, run.Rows, gram);
+            int mixed;
+            Check(run.Cover > 0
+                ? ExpertHintNative.amqe_moe_experts_some(_engine, gu.Ptr, gu.Type, gu.Scales, gu.RowScale,
+                    dn.Ptr, dn.Type, dn.Scales, dn.RowScale,
+                    stackExperts, hidden, op.ExpertIntermediateSize, run.Picks, moe.Act,
+                    expertsIn + at, hidden, run.Rows, expertIdx, _routeW, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out mixed)
+                : Native.amqe_moe_experts(_engine, gu.Ptr, gu.Type, gu.Scales, gu.RowScale,
+                    dn.Ptr, dn.Type, dn.Scales, dn.RowScale,
+                    stackExperts, hidden, op.ExpertIntermediateSize, run.Picks, moe.Act,
+                    expertsIn + at, hidden, run.Rows, expertIdx, _routeW, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out mixed), "experts");
+            int slots = mixed != 0 ? 0 : run.Picks;
+            if (first)
+            {
+                first = false;
+                if (beside || sharedBeside)
+                {
+                    Check(Native.amqe_side_join(_engine), "side stream");
+                }
+                if (gram)
+                {
+                    Check(Native.amqe_set_prefill_f32(_engine, _exactPrefill ? 1 : 0), "prefill precision");
+                    ExpertGrams(moe, expertsIn, rows);
+                }
+                if (moe.SharedGateUp is not null && !sharedBeside)
+                {
+                    dense = SharedExpert(moe, op, expertsIn, rows);   // every row's, before a join writes over what it reads
+                }
+                joinDense = dense != IntPtr.Zero && moe.RoutedOut is null && moe.DenseOut is null && JoinDense;
+            }
+            var beforeJoin = dense != IntPtr.Zero && (fused || joinDense) ? dense + at : IntPtr.Zero;
+            if (fused)
+            {
+                Check(Native.amqe_moe_finish(_engine, _moeSlots, _routeW, slots, hidden, run.Rows, beforeJoin,
+                    denseOut.W, denseOut.Off, denseOut.Eps, routedOut.W, routedOut.Off, routedOut.Eps, outNorm.W, outNorm.Off, outNorm.Eps,
+                    _x + at, residualScale, l.OutScale, 0), "experts join");
+            }
+            else
+            {
+                Check(Native.amqe_moe_finish(_engine, _moeSlots, _routeW, slots, hidden, run.Rows, beforeJoin,
+                    IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, _branch + at, 1f, 1f, 1), "experts join");
+            }
+        }
+        if (fused)
+        {
+            return;
+        }
         if (moe.RoutedOut is { } routedNorm)
         {
             ApplyNorm(routedNorm, _branch, _branch, rows);
@@ -6448,4 +6472,7 @@ public sealed class GpuSequence
 
     /// <summary>The expert hint its rows route with (<see cref="GpuEngine.SetExpertHint"/>), or null.</summary>
     internal DeviceExpertHint? ExpertHint;
+
+    /// <summary>How many experts its rows run (<see cref="GpuEngine.SetExpertLimit"/>), or null for the model's own count.</summary>
+    internal ExpertLimit? ExpertLimit;
 }

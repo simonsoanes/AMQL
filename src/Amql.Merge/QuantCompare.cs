@@ -9,9 +9,12 @@ namespace Amql.Merge;
 public sealed record QuantComparison(string Model, int Positions, double Nll, double Perplexity,
     double KlMean, double KlP95, double KlMax, double Top1Agreement, double Seconds)
 {
+    /// <summary>The experts a token ran in a routed layer, on average, when an expert limit was asked for.</summary>
+    public double? ExpertsKept { get; init; }
+
     public override string ToString() =>
         $"{Model}: NLL {Nll:F4} (perplexity {Perplexity:F3}), KL to reference mean {KlMean:F4} p95 {KlP95:F4} max {KlMax:F3}, " +
-        $"top-1 agrees {100 * Top1Agreement:F1}%";
+        $"top-1 agrees {100 * Top1Agreement:F1}%" + (ExpertsKept is { } n ? $", {n:F1} experts a token" : "");
 }
 
 /// <summary>
@@ -29,8 +32,9 @@ public static class QuantCompare
     public static (QuantComparison Reference, List<QuantComparison> Candidates) Run(
         string referenceDir, IReadOnlyList<string> candidateDirs, string text, int maxTokens, Action<string>? log = null, int scoreFrom = 0)
     {
-        int kvAt = referenceDir.LastIndexOf("@kv=", StringComparison.Ordinal);
-        var tokenizer = HfTokenizer.FromModelDir(kvAt > 0 ? referenceDir[..kvAt] : referenceDir);
+        string refPlain = TakeExperts(referenceDir).Spec;
+        int kvAt = refPlain.LastIndexOf("@kv=", StringComparison.Ordinal);
+        var tokenizer = HfTokenizer.FromModelDir(kvAt > 0 ? refPlain[..kvAt] : refPlain);
         var ids = tokenizer.EncodeToIds(text).Take(maxTokens + 1).ToArray();
         if (ids.Length < 16)
         {
@@ -44,7 +48,7 @@ public static class QuantCompare
         var refTop = new int[positions];
         var started = System.Diagnostics.Stopwatch.StartNew();
         double refNll = 0;
-        Read(referenceDir, ids, (p, logits) =>
+        double? refKept = Read(referenceDir, ids, (p, logits) =>
         {
             var lp = LogSoftmax(logits);
             reference[p] = lp;
@@ -55,7 +59,7 @@ public static class QuantCompare
             }
         });
         var refResult = new QuantComparison(Path.GetFileName(Path.TrimEndingDirectorySeparator(referenceDir)), scored,
-            refNll / scored, Math.Exp(refNll / scored), 0, 0, 0, 1, started.Elapsed.TotalSeconds);
+            refNll / scored, Math.Exp(refNll / scored), 0, 0, 0, 1, started.Elapsed.TotalSeconds) { ExpertsKept = refKept };
         log?.Invoke(refResult.ToString());
 
         var results = new List<QuantComparison>();
@@ -65,7 +69,7 @@ public static class QuantCompare
             double nll = 0;
             int agree = 0;
             var kl = new double[scored];
-            Read(dir, ids, (p, logits) =>
+            double? kept = Read(dir, ids, (p, logits) =>
             {
                 if (p < scoreFrom)
                 {
@@ -92,7 +96,7 @@ public static class QuantCompare
             var sorted = kl.OrderBy(x => x).ToArray();
             var result = new QuantComparison(Path.GetFileName(Path.TrimEndingDirectorySeparator(dir)), scored,
                 nll / scored, Math.Exp(nll / scored), kl.Average(), sorted[(int)(0.95 * (scored - 1))], sorted[^1],
-                (double)agree / scored, started.Elapsed.TotalSeconds);
+                (double)agree / scored, started.Elapsed.TotalSeconds) { ExpertsKept = kept };
             log?.Invoke(result.ToString());
             results.Add(result);
         }
@@ -103,8 +107,9 @@ public static class QuantCompare
     /// read 8 rows at a time through the engine's verify pass. A directory
     /// written <c>&lt;dir&gt;@kv=nvfp4</c> (or <c>@kv=f32</c>) reads with
     /// that KV cache format, so a container can be compared with itself.</summary>
-    private static void Read(string spec, int[] ids, Action<int, float[]> each)
+    private static double? Read(string spec, int[] ids, Action<int, float[]> each)
     {
+        (spec, var experts) = TakeExperts(spec);
         string saved = GpuEngine.RequestedKvFormat;
         bool savedHeadFp4 = GpuEngine.QuantiseHead, savedHead8 = GpuEngine.Int8Head, savedUntied8 = GpuEngine.Int8UntiedHead,
             savedHyper8 = GpuEngine.Fp8Hyper;
@@ -176,7 +181,7 @@ public static class QuantCompare
         }
         try
         {
-            ReadWith(dir, ids, each, exact, f16);
+            return ReadWith(dir, ids, each, exact, f16, experts);
         }
         finally
         {
@@ -186,7 +191,18 @@ public static class QuantCompare
         }
     }
 
-    private static void ReadWith(string dir, int[] ids, Action<int, float[]> each, int exact, bool f16)
+    /// <summary><c>&lt;dir&gt;@experts=N</c> and <c>&lt;dir&gt;@cover=S</c> (docs/expert-limits.md), taken out of the spec.</summary>
+    private static (string Spec, ExpertLimit? Limit) TakeExperts(string spec)
+    {
+        ExpertLimit? limit = null;
+        string rest = System.Text.RegularExpressions.Regex.Replace(spec, "@(experts|cover)=([^@]*)", m =>
+            ExpertLimit.SetOption(m.Groups[1].Value == "experts" ? "--expert-count" : "--expert-coverage", m.Groups[2].Value, ref limit) is { } error
+                ? throw new MergeException($"'{spec}': {error}") : "");
+        return (rest, limit);
+    }
+
+    // The experts a token ran on average, when a limit was asked for.
+    private static double? ReadWith(string dir, int[] ids, Action<int, float[]> each, int exact, bool f16, ExpertLimit? experts)
     {
         using var container = Vindex3Container.Open(dir);
         using var store = container.CreateOperandStore();
@@ -201,6 +217,16 @@ public static class QuantCompare
         }
         var seq = engine.NewSequence();
         engine.SetExactRows(seq, exact, f16);
+        long kept = 0, rowsRouted = 0;
+        if (experts is not null)
+        {
+            engine.SetExpertLimit(seq, experts);
+            engine.RoutingTap = r =>
+            {
+                kept += r.Experts.Count(e => e >= 0);
+                rowsRouted += r.Rows;
+            };
+        }
         try
         {
             each(0, engine.Prefill(seq, ids.AsSpan(0, 1)));
@@ -214,9 +240,11 @@ public static class QuantCompare
                 }
                 engine.Accept(seq, rows);
             }
+            return rowsRouted == 0 ? null : (double)kept / rowsRouted;
         }
         finally
         {
+            engine.RoutingTap = null;
             engine.Release(seq);
         }
     }

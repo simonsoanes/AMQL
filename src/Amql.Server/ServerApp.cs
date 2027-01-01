@@ -1064,6 +1064,10 @@ public static partial class ServerApp
         {
             ctx.Response.Headers[ExpertHintRequest.Header] = hinted;
         }
+        if (turn.Params.ExpertLimit is { } expertLimit)
+        {
+            ctx.Response.Headers[ExpertLimitRequest.Header] = ExpertLimitRequest.Say(expertLimit);
+        }
         if (turn.Wrapped is { } wrapped)
         {
             ctx.Response.Headers[WrappedTools.Header] = wrapped;
@@ -1380,6 +1384,10 @@ public static partial class ServerApp
         if (turn.Experts is { } hinted)
         {
             ctx.Response.Headers[ExpertHintRequest.Header] = hinted;
+        }
+        if (turn.Params.ExpertLimit is { } expertLimit)
+        {
+            ctx.Response.Headers[ExpertLimitRequest.Header] = ExpertLimitRequest.Say(expertLimit);
         }
         if (turn.Wrapped is { } wrapped)
         {
@@ -2122,6 +2130,7 @@ public static partial class ServerApp
         // WrappedTools.cs: the schemas of the tools one function reaches by name, for the grammar and never the prompt.
         var wrapped = WrappedTools.Read(body)?.For(tools, generator.Calls is not null && (model.Settings.Flag("tool_grammar") ?? TextGenerator.ToolGrammarEnabled)) ?? default;
         int passes = LoopRequest.Read(body, model);   // LoopRequest.cs: a loop adapter's, for this request
+        var expertLimit = ExpertLimitRequest.Read(body, model);   // ExpertLimitRequest.cs: how many experts its tokens run
         // Adapters the request names ("amql": {"lora", "entail", "keep_defaults"}; RequestAdapters.cs). A LoRA it runs beside
         // the weights takes the place of the dynamic adapter: a sequence runs one.
         var namedAdapters = RequestAdapterChoice.Read(body) is { } adapterChoice ? model.RequestAdapters.Plan(adapterChoice, model.Served) : null;
@@ -2216,7 +2225,7 @@ public static partial class ServerApp
                     without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),
                 Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
                 Lora = namedAdapters?.Lora ?? dynamic?.Lora, Session = session, Passes = passes,
-                ExpertHint = experts.Hint, Wrapped = wrapped.Grammar,
+                ExpertHint = experts.Hint, ExpertLimit = expertLimit, Wrapped = wrapped.Grammar,
             };
             if (ServerStats.Current is { } trace)
             {

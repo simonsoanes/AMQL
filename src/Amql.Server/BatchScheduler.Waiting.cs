@@ -150,7 +150,7 @@ internal sealed partial class BatchScheduler
         int have = 0;
         if (PrefixReuse)
         {
-            have = Reusable(run.Prompt, _engine.Extends((long)run.Prompt.Length + Math.Min(run.Budget, 16384)), run.Lora, run.Passes).At;
+            have = Reusable(run.Prompt, _engine.Extends((long)run.Prompt.Length + Math.Min(run.Budget, 16384)), run.Lora, run.Passes, run.ExpertLimit).At;
             if (run.PlainState)
             {
                 have = Math.Max(have, Math.Max(job.Paged?.Mark ?? 0, Math.Max(job.Fetched?.Mark ?? 0, job.Prefix is { State: not null } p ? p.Boundary : 0)));

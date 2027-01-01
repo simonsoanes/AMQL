@@ -155,7 +155,10 @@ public sealed class ModelSettings
     private static string? NoTable(SystemGraph g) =>
         g.Components.Any(c => c.Execution?.NgramEmbedding is not null) ? null : "this model holds no n-gram table";
 
-    private const string Drafting = "Drafting", Prompts = "Reading prompts", Replies = "Replies", Memory = "Memory and context", Tools = "Tool calls and loops";
+    private static string? NoExperts(SystemGraph g) =>
+        g.Components.Any(c => c.Execution?.Ffn?.Moe is not null) ? null : "this model has no routed experts";
+
+    private const string Drafting = "Drafting", Prompts = "Reading prompts", Replies = "Replies", Memory = "Memory and context", Tools = "Tool calls and loops", Experts = "Experts";
 
     private static readonly SettingChoice[] Modes =
     [
@@ -262,6 +265,14 @@ public sealed class ModelSettings
             "Frees the model's memory after this long without a request; the next request loads it again. 0 keeps it loaded.",
             SettingKind.Number, "stays loaded") { Min = 0, Unit = "minutes" },
 
+        new("expert_count", Experts, "Experts a token runs",
+            "The most experts each token runs in every layer. Fewer is faster and less accurate; more than the model was trained with " +
+            "is slower and not known to help. -1 runs every expert, 0 the model's own number.",
+            SettingKind.Integer, "the model's own") { Min = -1, Unit = "experts", Idle = NoExperts },
+        new("expert_coverage", Experts, "Share of the experts' weight to keep",
+            "Keeps only each token's strongest experts, as many as hold this share of the weight together, so easy tokens run fewer. " +
+            "0.9 is nine tenths; 1 keeps them all.",
+            SettingKind.Number, "1") { Min = 0, Max = 1, Idle = NoExperts },
         new("loop_guard", Tools, "Stop repeating replies",
             "Ends a reply, or its thinking, that has begun to repeat itself.", SettingKind.Toggle, "the server's own (on)"),
         new("tool_grammar", Tools, "Only declared tool calls",

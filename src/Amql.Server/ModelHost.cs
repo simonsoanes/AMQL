@@ -1211,6 +1211,10 @@ public sealed record GenerationParams(
     /// the router alone. The newest message and the reply's first tokens feel it, and only the batch scheduler runs one.</summary>
     public ExpertHint? ExpertHint { get; init; }
 
+    /// <summary>How many experts this reply's tokens run (docs/expert-limits.md); null: the model's own count. The prompt is read
+    /// with it too, so a state kept from a reply is only reused by one of the same limit. Only the batch scheduler runs one.</summary>
+    public ExpertLimit? ExpertLimit { get; init; }
+
     /// <summary>The Entail adapters, by name, this reply runs (null: every one in the live set). The routing step
     /// (<see cref="EntailRouter"/>) sets it to the one program a request needs, or to none.</summary>
     public IReadOnlySet<string>? EntailOnly { get; init; }
@@ -1934,6 +1938,10 @@ public sealed class TextGenerator : IDisposable
         {
             throw new InvalidOperationException("a loop adapter runs only on the batch scheduler");
         }
+        if (p.ExpertLimit is not null)
+        {
+            throw new InvalidOperationException("an expert limit runs only on the batch scheduler");
+        }
         run.DeclineVote($"the model is not served in batches ({BatchRefusal})");
         if (cancel.IsCancellationRequested)
         {
@@ -2133,9 +2141,12 @@ internal sealed partial class GenerationRun
     /// <summary>The hint its rows route with (see <see cref="GenerationParams.ExpertHint"/>), or null.</summary>
     public ExpertHint? ExpertHint => _p.ExpertHint;
 
+    /// <summary>The experts its tokens run (see <see cref="GenerationParams.ExpertLimit"/>), or null for the model's own count.</summary>
+    public ExpertLimit? ExpertLimit => _p.ExpertLimit;
+
     /// <summary>Whether its sequence's state is the weights' alone, as those stored on disk, held for a system block or
     /// taken from a peer are.</summary>
-    public bool PlainState => Lora is null && Passes == 1;
+    public bool PlainState => Lora is null && Passes == 1 && ExpertLimit is null;
 
     /// <summary>The Entail adapters this reply runs, by name (null: all; see <see cref="GenerationParams.EntailOnly"/>).</summary>
     public IReadOnlySet<string>? EntailOnly => _p.EntailOnly;
@@ -4249,7 +4260,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 var lora = job.Run.Lora;
                 // A prompt whose state is kept part way up is read whole: a reused prefix would have none.
                 bool whole = job.Run.Residual is not null;
-                var (seq, seqAt) = PrefixReuse && !whole ? Reusable(prompt, _engine.Extends(plannedLength), lora, job.Run.Passes) : (null, 0);
+                var (seq, seqAt) = PrefixReuse && !whole ? Reusable(prompt, _engine.Extends(plannedLength), lora, job.Run.Passes, job.Run.ExpertLimit) : (null, 0);
                 bool plain = job.Run.PlainState;
                 if (plain && !whole && RestoreFetched(job, prompt, plannedLength, Math.Max(seqAt, paged?.Mark ?? 0)) is { } sent)
                 {
@@ -4304,7 +4315,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     reused = seq.Position;
                     fromDisk = true;
                 }
-                if (!fromDisk && !whole && RestartFor(prompt, seqAt, _engine.Extends(plannedLength), lora, job.Run.Passes) is { } part)
+                if (!fromDisk && !whole && RestartFor(prompt, seqAt, _engine.Extends(plannedLength), lora, job.Run.Passes, job.Run.ExpertLimit) is { } part)
                 {
                     seq = part;   // BatchScheduler.Restarts.cs: a copy from part way up a kept conversation
                     reused = seq.Position;
@@ -4334,6 +4345,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     _engine.SetExactRows(seq, ExactFor(prompt), _paging.ExactF16);
                 }
                 _engine.SetLora(seq!, lora);   // a reused sequence already runs it; a new or restored one runs it from here
+                _engine.SetExpertLimit(seq!, job.Run.ExpertLimit);   // likewise
                 _held.Remove(seq!);
                 return seq!;
             });
@@ -4384,6 +4396,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     }
                     _priorSeq ??= _engine.NewSequence(job.Run.Passes);
                     _engine.Reset(_priorSeq);
+                    _engine.SetExpertLimit(_priorSeq, job.Run.ExpertLimit);
                     return _engine.Prefill(_priorSeq, blank);
                 }));
             }
@@ -4806,14 +4819,14 @@ internal sealed partial class BatchScheduler : IDisposable
     private int ExactFor(int[] prompt) => PromptMark.Exact(prompt, _paging.ExactPrefix, _turnStart, _userRole);
 
     /// <summary>The kept sequence that the prompt can rewind into: it runs the same LoRA beside the weights (or
-    /// none, as the reply does) and as many passes of a loop, one of its marks is short of the prompt's end and the prompt agrees with what it
+    /// none, as the reply does), as many passes of a loop and as many experts, one of its marks is short of the prompt's end and the prompt agrees with what it
     /// held up to there. The latest mark wins; of two at one place, the one that is its sequence's last.</summary>
-    private (GpuSequence? Seq, int At) Reusable(int[] prompt, bool extended, DeviceLora? lora, int passes)
+    private (GpuSequence? Seq, int At) Reusable(int[] prompt, bool extended, DeviceLora? lora, int passes, ExpertLimit? limit)
     {
         (GpuSequence? Seq, int At) best = (null, 0);
         foreach (var seq in _free)
         {
-            if (seq.Extended != extended || seq.Passes != passes || !ReferenceEquals(GpuEngine.LoraOf(seq), lora) || !_held.TryGetValue(seq, out var held))
+            if (seq.Extended != extended || seq.Passes != passes || !ReferenceEquals(GpuEngine.LoraOf(seq), lora) || GpuEngine.ExpertLimitOf(seq) != limit || !_held.TryGetValue(seq, out var held))
             {
                 continue;
             }

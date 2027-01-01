@@ -30,7 +30,8 @@ public sealed class DeviceExpertHint
     public bool Weighs { get; }
 }
 
-/// <summary>What one routed layer picked for the rows of a pass: rows × top-k experts, and their weights.</summary>
+/// <summary>What one routed layer picked for the rows of a pass: rows × top-k experts, and their weights. A pass with expert
+/// limits gives one a run of rows, in order; an expert of -1 is a pick its coverage left out.</summary>
 public readonly record struct RoutedRows(int Layer, int Rows, int TopK, int[] Experts, float[] Weights);
 
 public sealed partial class GpuEngine
@@ -138,8 +139,9 @@ public sealed partial class GpuEngine
         Free(hint.Buffer);
     }
 
-    // Each row's experts and weights into _routeIdx and _routeW: one launch, or one a run of rows with the same hint.
-    private void Route(MoeDevice moe, IntPtr routerIn, int rows, (IntPtr W, IntPtr B, float Off, float Eps, int Kind)? inNorm)
+    // The run's rows' experts and weights into _routeIdx and _routeW, from their start: one launch, or one a run of rows with
+    // the same hint. `rows` is the pass's.
+    private void Route(MoeDevice moe, IntPtr routerIn, int rows, ExpertRun run, (IntPtr W, IntPtr B, float Off, float Eps, int Kind)? inNorm)
     {
         var op = moe.Op;
         var nm = inNorm ?? default;
@@ -147,22 +149,29 @@ public sealed partial class GpuEngine
         void Launch(int start, int n, DeviceExpertHint? hint)
         {
             var bias = hint is null ? IntPtr.Zero : hint.Bias[_loraLayer];
-            nint row = (nint)((long)start * _hidden * 4), pairs = (nint)((long)start * op.TopK * 4);
+            nint row = (nint)((long)start * _hidden * 4), pairs = (nint)((long)(start - run.Start) * run.Picks * 4);
+            if (run.Cover > 0)
+            {
+                Check(ExpertHintNative.amqe_moe_route_covered(_engine, moe.Router.Ptr, moe.Router.Type, op.NumExperts, _hidden, run.Picks, routerIn + row, _hidden, n,
+                    (float)(op.RouterInputNormEps ?? 0), moe.RouterScale, moe.ExpertScale, selected, _routeIdx + pairs, _routeW + pairs,
+                    inNorm is null ? IntPtr.Zero : nm.W, nm.Off, nm.Eps, _moeIn + row, bias, hint is null || hint.Weighs || selected == 0 ? 1 : 0, run.Cover), "covered route");
+                return;
+            }
             if (bias == IntPtr.Zero)
             {
-                Check(Native.amqe_moe_route(_engine, moe.Router.Ptr, moe.Router.Type, op.NumExperts, _hidden, op.TopK, routerIn + row, _hidden, n,
+                Check(Native.amqe_moe_route(_engine, moe.Router.Ptr, moe.Router.Type, op.NumExperts, _hidden, run.Picks, routerIn + row, _hidden, n,
                     (float)(op.RouterInputNormEps ?? 0), moe.RouterScale, moe.ExpertScale, selected, _routeIdx + pairs, _routeW + pairs,
                     inNorm is null ? IntPtr.Zero : nm.W, nm.Off, nm.Eps, _moeIn + row), "route");
                 return;
             }
-            Check(ExpertHintNative.amqe_moe_route_hinted(_engine, moe.Router.Ptr, moe.Router.Type, op.NumExperts, _hidden, op.TopK, routerIn + row, _hidden, n,
+            Check(ExpertHintNative.amqe_moe_route_hinted(_engine, moe.Router.Ptr, moe.Router.Type, op.NumExperts, _hidden, run.Picks, routerIn + row, _hidden, n,
                 (float)(op.RouterInputNormEps ?? 0), moe.RouterScale, moe.ExpertScale, selected, _routeIdx + pairs, _routeW + pairs,
                 inNorm is null ? IntPtr.Zero : nm.W, nm.Off, nm.Eps, _moeIn + row, bias, hint!.Weighs || selected == 0 ? 1 : 0), "hinted route");
         }
 
         if (_expertHints == 0 || _loraLayer < 0 || _loraSeqs is not { } seqs || seqs.All(s => s.ExpertHint is null))
         {
-            Launch(0, rows, null);
+            Launch(run.Start, run.Rows, null);
         }
         else
         {
@@ -180,9 +189,11 @@ public sealed partial class GpuEngine
                     next++;
                 }
                 s = next;
+                int from = Math.Max(start, run.Start);
+                n = Math.Min(start + n, run.Start + run.Rows) - from;
                 if (n > 0)
                 {
-                    Launch(start, n, hint);
+                    Launch(from, n, hint);
                 }
             }
         }
@@ -190,11 +201,11 @@ public sealed partial class GpuEngine
         if (RoutingTap is { } tap && _loraLayer >= 0)
         {
             Check(Native.amqe_sync(_engine), "routing tap");
-            var picks = new int[rows * op.TopK];
-            var weights = new float[rows * op.TopK];
+            var picks = new int[run.Rows * run.Picks];
+            var weights = new float[run.Rows * run.Picks];
             Download(picks, _routeIdx);
             Download(weights, _routeW);
-            tap(new RoutedRows(_loraLayer, rows, op.TopK, picks, weights));
+            tap(new RoutedRows(_loraLayer, run.Rows, run.Picks, picks, weights));
         }
     }
 
@@ -204,5 +215,18 @@ public sealed partial class GpuEngine
         public static extern int amqe_moe_route_hinted(IntPtr e, IntPtr w, int wType, int experts, int hidden, int topK,
             IntPtr x, int ldx, int rows, float normEps, IntPtr inScale, IntPtr expertScale, int normaliseSelected,
             IntPtr idx, IntPtr wt, IntPtr inNormW, float inNormOff, float inNormEps, IntPtr normed, IntPtr bias, int biasWeighs);
+
+        [DllImport("amql_cuda")]
+        public static extern int amqe_moe_route_covered(IntPtr e, IntPtr w, int wType, int experts, int hidden, int topK,
+            IntPtr x, int ldx, int rows, float normEps, IntPtr inScale, IntPtr expertScale, int normaliseSelected,
+            IntPtr idx, IntPtr wt, IntPtr inNormW, float inNormOff, float inNormEps, IntPtr normed, IntPtr bias, int biasWeighs, float cover);
+
+        [DllImport("amql_cuda")]
+        public static extern int amqe_moe_experts_some(IntPtr e,
+            IntPtr gateUp, int guType, IntPtr guScales, IntPtr guRowScale,
+            IntPtr down, int dType, IntPtr dScales, IntPtr dRowScale,
+            int experts, int hidden, int inter, int topK, int act,
+            IntPtr x, int ldx, int rows, IntPtr idx, IntPtr wt,
+            IntPtr order, IntPtr groups, IntPtr glu, IntPtr slots, out int mixed);
     }
 }

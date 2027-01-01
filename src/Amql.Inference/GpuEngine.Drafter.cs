@@ -129,9 +129,9 @@ public sealed partial class GpuEngine
         {
             DropPasses();
         }
-        if (NgramOnHost)
+        if (NgramOnHost || SelectionProbe is not null || RoutingTap is not null)
         {
-            launch();   // the host reads n-gram rows mid-pass: nothing to capture
+            launch();   // the host reads n-gram rows, or what a probe or tap asks for, mid-pass: nothing to capture
             return;
         }
         if (!ReferenceEquals(_passesFor, seq))

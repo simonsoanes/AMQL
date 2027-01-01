@@ -455,6 +455,17 @@ for (int i = 0; i < args.Length; i++)
             }
             break;
         }
+        case "--expert-count":
+        case "--expert-coverage":
+        {
+            string name = args[i];
+            if (Amql.Inference.ExpertLimit.SetOption(name, Next(), ref ExpertLimitRequest.Default) is { } error)
+            {
+                Console.Error.WriteLine(error);
+                return 2;
+            }
+            break;
+        }
         case "--stall-rule":
             if (!int.TryParse(Next(), out ServerApp.StallCalls) || ServerApp.StallCalls < 1)
             {
@@ -672,7 +683,7 @@ for (int i = 0; i < args.Length; i++)
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
                             [--vote K] [--vote-temperature T]
-                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--no-kv-share] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-gpu-min GB] [--memory-limit PCT] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--no-kv-peers] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
+                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--micro-checkpoint S] [--cpu] [--no-batch] [--no-prefix-reuse] [--no-kv-share] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-gpu-min GB] [--memory-limit PCT] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--no-kv-peers] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]] [--expert-count N] [--expert-coverage S]
 
                 Serves each container on the endpoints it can answer:
                   Von decision model          POST /v1/decisions, /v1/systemone, /api/v1/decisions (jevai envelope)
@@ -913,6 +924,11 @@ for (int i = 0; i < args.Length; i++)
                                           docs/persona-vectors.md); a model it does not fit says so in its notes (default off)
                   --loop-exit T[:min]     a token leaves the loop after pass k >= min (2) when the pass moved the loop's
                                           output by less than T (relative norm); never measured, see docs/depth-ops.md
+                  --expert-count N        the experts a token runs in each layer of a mixture-of-experts model, for requests and
+                                          models that do not say: 1 or more, -1 for every expert, 0 for the model's own count
+                                          (the default). A request's "amql": {"expert_count": N} comes first
+                  --expert-coverage S     a token keeps only the strongest of those experts, as many as hold this share (0 to 1)
+                                          of their weight together (default: all of them; docs/expert-limits.md)
                   --stall-rule K          once K calls in a row (in the user's current turn) bring nothing new, a reply may
                                           not call the tools they used, and goes on with the others; at 2K it makes no call
                                           and says where things stand (default off)

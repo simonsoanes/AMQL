@@ -911,6 +911,11 @@ public sealed partial class GenericRuntime
         return input;
     }
 
+    // The experts a row picks: the model's own count, or what --expert-count asks for (ExpertLimit).
+    private static int ExpertPicks(RoutedFfnOp routed) => ExpertLimit.Requested is not { } limit ? routed.TopK
+        : limit.Coverage is > 0 and < 1 ? throw new NotSupportedException("--expert-coverage runs on the GPU engine only")
+        : limit.Picks(routed.TopK, routed.NumExperts);
+
     /// <param name="routeBy">What the router reads, when it is not what the experts read.</param>
     private Tensor2D RunRoutedFfn(Tensor2D h, int layer, RoutedFfnOp routed, Tensor2D? routeBy = null)
     {
@@ -933,7 +938,7 @@ public sealed partial class GenericRuntime
         int lastRow = h.Rows - 1;
         var routerInput = RouterInput(routeBy ?? h, routed);
         var mixture = FfnKernel.Routed(h, router, routed.NumExperts, hidden, Expert,
-            routed.TopK, routed.RoutingPolicy, routed.Activation,
+            ExpertPicks(routed), routed.RoutingPolicy, routed.Activation,
             onExpertsRouted: ExpertRoutingTrace is null
                 ? null
                 : (row, selected) =>
