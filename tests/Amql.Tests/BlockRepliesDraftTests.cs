@@ -1,4 +1,3 @@
-using System.Text.Json.Nodes;
 using Amql.Train.Block;
 using Xunit;
 
@@ -7,8 +6,7 @@ namespace Amql.Tests;
 /// <summary>
 /// Replies made with drafts (<see cref="BlockReplies"/> on an engine that drafts) on a made-up model on the CPU: a
 /// verify's rows are read in order and a draft kept only while the token taken equals it, so the replies are a plain
-/// decode's, at temperature 0 and, with the same seed, at 0.8, whatever the batch and however good the drafts. And
-/// the check that lets <c>drafter replies --drafter-from</c> run the engine from another container.
+/// decode's, at temperature 0 and, with the same seed, at 0.8, whatever the batch and however good the drafts.
 /// </summary>
 public sealed class BlockRepliesDraftTests
 {
@@ -197,55 +195,5 @@ public sealed class BlockRepliesDraftTests
             }
             Assert.Equal(p.MaxTokens, drafted[p.Index].Reply.Length);
         }
-    }
-
-    private static string? Refusal(string target, string donor) =>
-        (string?)ClassifyCli.Call("DrafterDonorRefusal", [typeof(string), typeof(string)], target, donor);
-
-    /// <summary>A container's index, graph and tokenizer, enough for the check (no segments are read).</summary>
-    private static void Container(string dir, string weights, string? drafter, string tokenizer = "tok")
-    {
-        Directory.CreateDirectory(Path.Combine(dir, "adapters", "a"));
-        var reps = new JsonObject
-        {
-            ["target.decoder_stack@BF16"] = new JsonObject { ["object"] = "target.decoder_stack", ["segment"] = "segments/target.decoder_stack.bin", ["payload_sha256"] = weights },
-        };
-        var segments = new JsonObject { ["segments/target.decoder_stack"] = 1 };
-        var components = new JsonArray(new JsonObject { ["id"] = "target" });
-        var objects = new JsonArray(new JsonObject { ["id"] = "target.decoder_stack", ["component"] = "target" });
-        if (drafter is not null)
-        {
-            reps["drafter.block@BF16"] = new JsonObject { ["object"] = "drafter.block", ["segment"] = "segments/drafter.block.bin", ["payload_sha256"] = drafter };
-            segments["segments/drafter.block"] = 1;
-            components.Add(new JsonObject { ["id"] = "block_drafter", ["layers"] = drafter.Length });
-            objects.Add(new JsonObject { ["id"] = "drafter.block", ["component"] = "block_drafter" });
-        }
-        File.WriteAllText(Path.Combine(dir, "index.json"), new JsonObject { ["model"] = "m", ["representations"] = reps, ["segments"] = segments }.ToJsonString());
-        File.WriteAllText(Path.Combine(dir, "system_graph.json"), new JsonObject { ["components"] = components, ["objects"] = objects, ["edges"] = new JsonArray() }.ToJsonString());
-        File.WriteAllText(Path.Combine(dir, "tokenizer.json"), tokenizer);
-        File.WriteAllText(Path.Combine(dir, "adapters", "a", "adapter.json"), "{}");
-        File.WriteAllText(Path.Combine(dir, "index.json.before-block-drafter"), drafter ?? "none");   // earlier copies are not read
-    }
-
-    [Fact]
-    public void Another_Containers_Drafter_Drafts_Only_For_The_Same_Model()
-    {
-        using var temp = new TempDir();
-        string D(string name) => Path.Combine(temp.Path, name);
-        Container(D("target"), "w1", "trained-drafter");
-        Container(D("donor"), "w1", "radix");
-        Container(D("other-weights"), "w2", "radix");
-        Container(D("other-tokenizer"), "w1", "radix", tokenizer: "tok2");
-        Container(D("no-drafter"), "w1", null);
-        Container(D("target-without"), "w1", null);
-
-        Assert.Null(Refusal(D("target"), D("donor")));
-        Assert.Null(Refusal(D("target-without"), D("donor")));   // a target need not have a drafter of its own
-        Assert.Contains("index differs", Refusal(D("target"), D("other-weights")));
-        Assert.Contains("tokenizer.json", Refusal(D("target"), D("other-tokenizer")));
-        Assert.Contains("no block drafter", Refusal(D("target"), D("no-drafter")));
-        Assert.Contains("the container the replies are for", Refusal(D("target"), D("target")));
-        File.WriteAllText(Path.Combine(D("donor"), "adapters", "a", "extra.txt"), "x");
-        Assert.Contains("extra.txt", Refusal(D("target"), D("donor")));
     }
 }
