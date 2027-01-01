@@ -56,4 +56,17 @@ public sealed class LoraRowanTests
             Assert.True(Math.Abs(want[i] - got[i]) <= 1e-6 * unit, $"[{i}] {got[i]} for {want[i]}");
         }
     }
+
+    /// <summary>Rowan is the LoRA trainer's default (dynamic bakes take the options' default), Adam when asked for; its
+    /// trust cap stays off.</summary>
+    [Fact]
+    public void Rowan_Is_The_Default_And_Adam_Stays_Selectable()
+    {
+        Assert.Equal((LoraOptimizer.Rowan, 0.0), (new LoraTrainOptions().Optimizer, new LoraTrainOptions().RowanTrust));
+        Assert.Equal(LoraOptimizer.Rowan, Amql.Cli.DynamicBake.TrainOptions(new Amql.Cli.DynamicBakeSettings { ContainerDir = "c", Root = "r" }, [0], null).Optimizer);
+        Assert.Null(Amql.Cli.TrainedLora.OptimizerOf(null));
+        Assert.Equal(LoraOptimizer.Adam, Amql.Cli.TrainedLora.OptimizerOf("Adam"));
+        Assert.Equal(LoraOptimizer.Rowan, Amql.Cli.TrainedLora.OptimizerOf("rowan"));
+        Assert.ThrowsAny<Exception>(() => Amql.Cli.TrainedLora.OptimizerOf("sgd"));
+    }
 }

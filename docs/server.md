@@ -561,8 +561,8 @@ lossBefore, lossAfter, kept, after}]}`: whether the model still writes its own r
 `--batch`, only anchors among the first 64 training examples are measured). `adapter.zip` holds
 `adapter_config.json` and `adapter_model.safetensors`.
 
-`--optimizer` is `rowan` ([docs](rowan.md)) or `adam`; `report.json` names it. A hot run takes `rowan` unless told;
-the child keeps `adam`. Rowan's row cap (`--rowan-trust`) is off for a LoRA: on a small model 60 steps with the full
+`--optimizer` is `rowan` ([docs](rowan.md)) or `adam`; `report.json` names it. Every run takes `rowan` unless told,
+hot or in a child, and so do dynamic bakes (since 2027-01-01; before, a child kept `adam`). Rowan's row cap (`--rowan-trust`) is off for a LoRA: on a small model 60 steps with the full
 trainer's 0.01 left the loss at 7.5 from 8.7 whatever the rate, where without it Rowan ended a little below Adam at
 each of four rates (0.47 against 0.60 at `--lr 0.02`, 3.7 against 4.1 at the default 0.002).
 

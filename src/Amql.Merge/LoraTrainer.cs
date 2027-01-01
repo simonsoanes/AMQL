@@ -28,8 +28,9 @@ public sealed record LoraTrainOptions
     public double ClipNorm { get; init; } = 1.0;
     public double WeightDecay { get; init; }
 
-    /// <summary>What steps the factors.</summary>
-    public LoraOptimizer Optimizer { get; init; } = LoraOptimizer.Adam;
+    /// <summary>What steps the factors: Rowan by default (2027-01-01; it ended below Adam at each of four rates on a small
+    /// model, docs/server.md), Adam when asked for. A LoRA run keeps no optimiser state to resume.</summary>
+    public LoraOptimizer Optimizer { get; init; } = LoraOptimizer.Rowan;
 
     /// <summary>Rowan's per-row trust cap, 0 for none (the default here). The full trainer's 0.01 holds a row's change to
     /// 1% of its norm over a floor of 0.01: a LoRA's B starts at zero, so the cap would hold its first steps to 1e-4 an

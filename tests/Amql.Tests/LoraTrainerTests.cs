@@ -214,7 +214,8 @@ public class LoraTrainerTests
         var eval = Examples("e", 3, 2);
         var log = new List<JsonElement>();
         var report = LoraTrainer.Train(container, "target", train, eval,
-            new LoraTrainOptions { Steps = 30, Rank = 4, Layers = new[] { 2, 3 }, LearningRate = 1e-2, GradChecks = 0, EvalEvery = 10, TargetLoss = 0 },
+            // Adam: the not-vacuous margin below was set under it (Rowan, the default since 2027-01-01, has its own tests).
+            new LoraTrainOptions { Steps = 30, Rank = 4, Layers = new[] { 2, 3 }, LearningRate = 1e-2, GradChecks = 0, EvalEvery = 10, TargetLoss = 0, Optimizer = LoraOptimizer.Adam },
             entry => log.Add(JsonSerializer.SerializeToElement(entry)), null, over);
         Assert.Equal(new[] { 2, 3 }, report.Layers.Select(l => l.Layer));
         Assert.Contains(log, e => e.GetProperty("kind").GetString() == "over");
@@ -312,7 +313,7 @@ public class LoraTrainerTests
         Assert.True(grad == Golden.Grad, "gradient: " + grad);
 
         var report = LoraTrainer.Train(container, "target", Examples("t", 4, 0), Examples("e", 2, 3),
-            new LoraTrainOptions { Steps = 8, Rank = 4, Layers = new[] { 1, 3 }, LearningRate = 1e-2, EvalEvery = 4 }, _ => { });
+            new LoraTrainOptions { Steps = 8, Rank = 4, Layers = new[] { 1, 3 }, LearningRate = 1e-2, EvalEvery = 4, Optimizer = LoraOptimizer.Adam }, _ => { });   // the recorded run was Adam's
         string run = $"{BitConverter.DoubleToInt64Bits(report.InitialLoss):x16} {BitConverter.DoubleToInt64Bits(report.FinalLoss):x16} " +
             Hash(report.Layers.SelectMany(l => new[] { l.A, l.B }));
         Assert.True(run == Golden.Run, "run: " + run);

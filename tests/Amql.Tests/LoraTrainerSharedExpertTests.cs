@@ -139,7 +139,7 @@ public sealed class LoraTrainerSharedExpertTests
         var eval = Examples("e", 3, 2);
         var log = new List<JsonElement>();
         var report = LoraTrainer.Train(container, "target", train, eval,
-            new LoraTrainOptions { Steps = 30, Rank = 4, LearningRate = 1e-2, GradChecks = 1, EvalEvery = 10, TargetLoss = 0 },
+            new LoraTrainOptions { Steps = 30, Rank = 4, LearningRate = 1e-2, GradChecks = 1, EvalEvery = 10, TargetLoss = 0, Optimizer = LoraOptimizer.Adam },   // margins set under Adam
             entry => log.Add(JsonSerializer.SerializeToElement(entry)), null, over);
         var trained = Assert.Single(report.Layers);
         Assert.Equal(last, trained.Layer);

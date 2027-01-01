@@ -48,8 +48,8 @@ internal static partial class Program
             EvalEvery = IntOption(args, "--eval-every", 10),
             ClipNorm = DoubleOption(args, "--clip", 1.0),
             WeightDecay = DoubleOption(args, "--weight-decay", 0),
-            // lora-train keeps Adam; a run on a served engine takes Rowan unless it is told.
-            Optimizer = TrainedLora.OptimizerOf(OptionValue(args, "--optimizer")) ?? (hot is null ? LoraOptimizer.Adam : LoraOptimizer.Rowan),
+            // Rowan unless told (cold and hot runs alike, since 2027-01-01).
+            Optimizer = TrainedLora.OptimizerOf(OptionValue(args, "--optimizer")) ?? LoraOptimizer.Rowan,
             RowanTrust = DoubleOption(args, "--rowan-trust", 0),
             TargetLoss = DoubleOption(args, "--target-loss", 0.02),
             GradChecks = IntOption(args, "--grad-checks", hot is null ? 2 : 0),
