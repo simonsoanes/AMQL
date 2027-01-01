@@ -415,7 +415,7 @@ internal static partial class Program
             "--rank", OptionValue(args, "--rank") ?? "8", "--alpha", OptionValue(args, "--alpha") ?? "16",
             "--lr", OptionValue(args, "--lr") ?? "0.001", "--batch", OptionValue(args, "--batch") ?? "4",
             "--target-loss", "0", "--seed", OptionValue(args, "--seed") ?? "1234",
-            "--optimizer", OptionValue(args, "--optimizer") ?? "adam",
+            "--optimizer", OptionValue(args, "--optimizer") ?? "rowan",
         };
         if (OptionValue(args, "--layers") is { } layers)
             arguments.AddRange(new[] { "--layers", layers });
