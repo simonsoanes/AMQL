@@ -108,9 +108,9 @@ internal static partial class Program
         {
             throw new CliException($"--stream steps AdamW and Rowan, not {o.Optimizer.ToString().ToLowerInvariant()}");
         }
-        if (o.TrainRows is not null)
+        if (o.RowMasked)
         {
-            throw new CliException("--stream does not take --train-rows");
+            throw new CliException("--stream does not take --train-rows or --train-expert-routes");
         }
         if (!o.Recompute)
         {

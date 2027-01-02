@@ -93,9 +93,31 @@ public static class ExpertSelection
         return keys.Distinct(StringComparer.Ordinal).ToList();
     }
 
-    /// <summary>Exact patterns (<see cref="TrainSelection.Include"/>) for <see cref="Keys"/>.</summary>
-    public static List<string> Patterns(IReadOnlyList<ExpertChoice> chosen, ComponentOpPlan plan) =>
-        Keys(chosen, plan).Select(k => "^" + Regex.Escape(k) + "$").ToList();
+    /// <summary>Exact patterns (<see cref="TrainSelection.Include"/>) for <see cref="Keys"/>, and with <paramref name="routes"/>
+    /// for <see cref="RouteRows"/>' routers too.</summary>
+    public static List<string> Patterns(IReadOnlyList<ExpertChoice> chosen, ComponentOpPlan plan, bool routes = false) =>
+        Keys(chosen, plan).Concat(routes ? RouteRows(chosen, plan).Select(r => r.Key) : [])
+            .Select(k => "^" + Regex.Escape(k) + "$").ToList();
+
+    /// <summary><c>--train-expert-routes</c>: each chosen layer's router (its key) with the rows of the chosen experts there,
+    /// the rows <see cref="RowUpdateMask.ForRows"/> lets move.</summary>
+    public static IReadOnlyList<(string Key, IReadOnlyCollection<int> Rows)> RouteRows(IReadOnlyList<ExpertChoice> chosen, ComponentOpPlan plan) =>
+        chosen.GroupBy(c => c.Layer).Select(g =>
+        {
+            var r = Routed(plan, g.Key, g.First().ToString());
+            return ($"{r.Router.ObjectId}/{r.Router.TensorName}", (IReadOnlyCollection<int>)g.Select(c => c.Expert).Distinct().Order().ToList());
+        }).ToList();
+
+    /// <summary>The choices a run kept (<see cref="TrainOptions.TrainExperts"/>, each <c>layer:expert</c>) read back.</summary>
+    public static IReadOnlyList<ExpertChoice> Parse(IEnumerable<string> kept) =>
+        kept.Select(k =>
+        {
+            int colon = k.IndexOf(':');
+            return colon > 0 && int.TryParse(k[..colon], NumberStyles.None, CultureInfo.InvariantCulture, out int l) &&
+                   int.TryParse(k[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out int e)
+                ? new ExpertChoice(l, e)
+                : throw new ArgumentException($"'{k}' is not layer:expert");
+        }).ToList();
 
     private static ExpertChoice Check(ComponentOpPlan plan, ExpertChoice c, string item)
     {

@@ -52,8 +52,34 @@ public sealed class RowUpdateMask : IDisposable
     /// <summary>A mask over the model's trainable token-indexed weights letting only <paramref name="rows"/> move.</summary>
     public static RowUpdateMask For(TrainableModel model, IReadOnlyCollection<int> rows)
     {
+        var mask = Of(model, TokenWeightKeys(model.Plan).Select(k => (k, rows)));
+        if (mask._masks.Count == 0)
+        {
+            mask.Dispose();
+            throw new ArgumentException("no trainable embedding or output head to limit to rows");
+        }
+        return mask;
+    }
+
+    /// <summary>
+    /// A mask letting only the listed rows of each named weight move (<c>--train-expert-routes</c>: a chosen expert's row
+    /// of its layer's router); a weight not trainable in the model is passed over. Throws when none is trainable.
+    /// </summary>
+    public static RowUpdateMask ForRows(TrainableModel model, IEnumerable<(string Key, IReadOnlyCollection<int> Rows)> rows)
+    {
+        var mask = Of(model, rows);
+        if (mask._masks.Count == 0)
+        {
+            mask.Dispose();
+            throw new ArgumentException("none of the weights to limit to rows is trainable");
+        }
+        return mask;
+    }
+
+    private static RowUpdateMask Of(TrainableModel model, IEnumerable<(string Key, IReadOnlyCollection<int> Rows)> weights)
+    {
         var mask = new RowUpdateMask(model.Backend);
-        foreach (string key in TokenWeightKeys(model.Plan))
+        foreach (var (key, rows) in weights)
         {
             if (model.Parameters.Find(key) is not { Trainable: true } p)
             {
@@ -82,11 +108,6 @@ public sealed class RowUpdateMask : IDisposable
             mask._masks[p] = t;
             mask.Rows = Math.Max(mask.Rows, r);
             mask.Listed = Math.Max(mask.Listed, listed);
-        }
-        if (mask._masks.Count == 0)
-        {
-            mask.Dispose();
-            throw new ArgumentException("no trainable embedding or output head to limit to rows");
         }
         return mask;
     }

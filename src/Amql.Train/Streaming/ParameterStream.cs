@@ -63,9 +63,9 @@ public sealed partial class ParameterStream : IDisposable
         {
             throw new NotSupportedException($"streamed training steps AdamW and Rowan, not {train.Optimizer}");
         }
-        if (train.TrainRows is not null)
+        if (train.RowMasked)
         {
-            throw new NotSupportedException("streamed training does not take --train-rows");
+            throw new NotSupportedException("streamed training does not take --train-rows or --train-expert-routes");
         }
         if (model.Parameters.NativeSettings is not null && train.Optimizer != Optimizer.AdamW)
         {

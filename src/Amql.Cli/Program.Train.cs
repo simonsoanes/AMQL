@@ -405,6 +405,7 @@ internal static partial class Program
                 : o.Persona is not null ? "--persona"
                 : HasOption(args, "--classify") ? "--classify"
                 : HasOption(args, "--train-rows") || o.TrainRows is not null ? "--train-rows"
+                : HasOption(args, "--train-expert-routes") || o.TrainExpertRoutes ? "--train-expert-routes"
                 : OptionValue(args, "--device") == "cpu" ? "--device cpu"
                 : null;
             if (conflict is not null) throw new CliException($"--precision bf16 is not supported with {conflict}");
@@ -420,9 +421,9 @@ internal static partial class Program
                 throw new CliException("--optimizer sven with --dp-sync step: Sven's conditions are its micro-batches, held whole on one node, " +
                                        "not a gradient summed across replicas; use --dp-sync every:K");
             }
-            if (o.TrainRows is not null && dpo.LocalSteps > 0)
+            if ((o.RowMasked || HasOption(args, "--train-expert-routes")) && dpo.LocalSteps > 0)
             {
-                throw new CliException("--train-rows under local SGD (--dp-sync every:K) is not implemented: each replica would need the mask");
+                throw new CliException("--train-rows or --train-expert-routes under local SGD (--dp-sync every:K) is not implemented: each replica would need the mask");
             }
         }
         if (o.Optimizer == Optimizer.Sven)
@@ -1112,9 +1113,9 @@ internal static partial class Program
                 Console.WriteLine($"stopped before the first step ({pause.Reason}): nothing was trained or saved; run the same command again");
                 return 0;
             }
-            if (classify is not null && o.TrainRows is not null)
+            if (classify is not null && o.RowMasked)
             {
-                throw new CliException("--train-rows is not built for --classify runs");
+                throw new CliException("--train-rows and --train-expert-routes are not built for --classify runs");
             }
             using var rowMask = TrainRowMask(o, model);   // --train-rows (Program.TrainRows.cs)
             // --persona: its anchors answered at the starting weights (or read back), before the first step.

@@ -182,9 +182,9 @@ public sealed partial class Trainer
             throw new NotSupportedException($"--optimizer rowan --optimizer-state bf16 needs 1 - beta1 of at least {Bf16StateMinimumDecay} " +
                                             $"(beta1 {o.Beta1}): below that BF16 cannot hold M's decay; use f32");
         }
-        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.TrainRows is not null)
+        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.RowMasked)
         {
-            throw new NotSupportedException("--train-rows is built for f32 moments and widened weights, not --nvfp4 native or a compact --optimizer-state");
+            throw new NotSupportedException("--train-rows and --train-expert-routes are built for f32 moments and widened weights, not --nvfp4 native or a compact --optimizer-state");
         }
     }
 

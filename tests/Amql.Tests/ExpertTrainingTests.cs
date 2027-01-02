@@ -71,6 +71,64 @@ public sealed class ExpertTrainingTests
     }
 
     [Fact]
+    public void With_Their_Routes_The_Chosen_Experts_Router_Rows_Move_And_No_Other_Row()
+    {
+        using var dir = new TempDir();
+        using var f = new TrainArchTests.Fixture("qwen3_moe");
+        var chosen = ExpertSelection.Resolve(["1:2", "1:3", "3:0"], f.Plan, null);
+        var routes = ExpertSelection.RouteRows(chosen, f.Plan);
+        Assert.Equal(2, routes.Count);
+        Assert.Equal([2, 3], routes[0].Rows);
+        using var model = f.Model(new CpuBackend(2), selection: TrainSelection.From(ExpertSelection.Patterns(chosen, f.Plan, routes: true), []));
+        Assert.Equal(chosen.Count * 3 + 2, model.Parameters.Trainable.Count());
+        var before = model.Parameters.All.ToDictionary(p => p.Key, p => p.Value.ToArray());
+        var o = Options(chosen);
+        o.TrainExpertRoutes = true;
+        using var mask = RowUpdateMask.ForRows(model, routes);
+        var done = new Trainer(model, new TrainState { Model = "expert-test", Options = o }, Data(), [], Path.Combine(dir.Path, "run"), (_, _) => { })
+        {
+            RowMask = mask,
+        }.Run(new PauseControl());
+        Assert.True(done.Finished);
+
+        foreach (var (key, rows) in routes)
+        {
+            var p = model.Parameters.Find(key)!;
+            int cols = p.Updated.Cols;
+            var after = p.Value.ToArray();
+            for (int row = 0; row < p.Updated.Rows; row++)
+            {
+                var was = before[key].AsSpan(row * cols, cols).ToArray();
+                var now = after.AsSpan(row * cols, cols).ToArray();
+                if (rows.Contains(row)) Assert.NotEqual(was, now);
+                else Assert.Equal(was, now);
+            }
+        }
+        var trained = ExpertSelection.Keys(chosen, f.Plan).Concat(routes.Select(r => r.Key)).ToHashSet(StringComparer.Ordinal);
+        foreach (var p in model.Parameters.All.Where(p => !trained.Contains(p.Key)))
+        {
+            Assert.Equal(before[p.Key], p.Value.ToArray());
+        }
+    }
+
+    private static TrainOptions Options(IReadOnlyList<ExpertChoice> chosen) => new()
+    {
+        Optimizer = Optimizer.Rowan, Steps = 3, LearningRate = 3e-3, MinLearningRate = 3e-3, WarmupSteps = 0,
+        Schedule = LrSchedule.Constant, Batch = 4, Accumulate = 1, SeqLen = 16, SaveEvery = 0, SaveMinutes = 0, EvalEvery = 0, Keep = 1,
+        TrainExperts = chosen.Select(c => c.ToString()).ToList(),
+    };
+
+    private static List<TrainSequence> Data()
+    {
+        var rng = new Random(3);
+        return Enumerable.Range(0, 16).Select(_ =>
+        {
+            var ids = Enumerable.Range(0, 18).Select(_ => rng.Next(100)).ToArray();
+            return new TrainSequence(ids, ids.Select((_, i) => i >= 1).ToArray());
+        }).ToList();
+    }
+
+    [Fact]
     public void A_Rowan_Run_Moves_The_Chosen_Experts_Alone()
     {
         using var dir = new TempDir();

@@ -47,7 +47,7 @@ internal static partial class Program
     private static ObjectiveData? ObjectiveDataFor(string[] args, TrainOptions o, bool streamed)
     {
         if (Trainer.ObjectiveRefusal(o, TensorParallelRequested(args), o.DataParallel is not null || DataParallelRequested(args), streamed,
-                HasOption(args, "--classify"), o.Persona is not null, o.TrainRows is not null || HasOption(args, "--train-rows")) is { } why)
+                HasOption(args, "--classify"), o.Persona is not null, o.RowMasked || HasOption(args, "--train-rows") || HasOption(args, "--train-expert-routes")) is { } why)
         {
             throw new CliException(why);
         }

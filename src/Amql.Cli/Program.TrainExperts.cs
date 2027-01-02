@@ -16,11 +16,20 @@ internal static partial class Program
     private static void TrainExpertsFrom(string[] args, TrainOptions o, bool resume, string containerDir, ComponentOpPlan plan)
     {
         var specs = OptionValues(args, "--train-experts");
+        bool routes = HasOption(args, "--train-expert-routes");
         if (specs.Count == 0)
         {
             if (resume && o.TrainExperts is { Count: > 0 } kept)
             {
-                Console.WriteLine($"experts:   {string.Join(", ", kept)} (kept from the run's start)");
+                Console.WriteLine($"experts:   {string.Join(", ", kept)}{(o.TrainExpertRoutes ? " and their router rows" : "")} (kept from the run's start)");
+            }
+            if (routes && !resume)
+            {
+                throw new CliException("--train-expert-routes trains the router rows of the experts --train-experts names: name them");
+            }
+            if (routes && resume && !o.TrainExpertRoutes)
+            {
+                throw new CliException("--train-expert-routes cannot be added on a resumed run (the run keeps the weights it started with)");
             }
             return;
         }
@@ -42,8 +51,10 @@ internal static partial class Program
             throw new CliException($"--train-experts: {e.Message}");
         }
         o.TrainExperts = chosen.Select(c => c.ToString()).ToList();
-        o.TrainPatterns = ExpertSelection.Patterns(chosen, plan);
-        Console.WriteLine($"experts:   training {chosen.Count} expert(s), {o.TrainPatterns.Count} weights: {string.Join(", ", o.TrainExperts)}; " +
-                          "the router and every other weight stay as they are");
+        o.TrainExpertRoutes = routes;
+        o.TrainPatterns = ExpertSelection.Patterns(chosen, plan, routes);
+        Console.WriteLine($"experts:   training {chosen.Count} expert(s): {string.Join(", ", o.TrainExperts)}; " + (routes
+            ? $"with their rows of {ExpertSelection.RouteRows(chosen, plan).Count} router(s), every other row and weight as it is"
+            : "the router and every other weight stay as they are"));
     }
 }

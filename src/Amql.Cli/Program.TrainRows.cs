@@ -83,5 +83,7 @@ internal static partial class Program
 
     /// <summary>The mask for a run with <see cref="TrainOptions.TrainRows"/>; null without.</summary>
     private static RowUpdateMask? TrainRowMask(TrainOptions o, TrainableModel model) =>
-        o.TrainRows is { } rows ? RowUpdateMask.For(model, rows) : null;
+        o.TrainRows is { } rows ? RowUpdateMask.For(model, rows)
+        : o.TrainExpertRoutes && o.TrainExperts is { } experts ? RowUpdateMask.ForRows(model, ExpertSelection.RouteRows(ExpertSelection.Parse(experts), model.Plan))
+        : null;
 }

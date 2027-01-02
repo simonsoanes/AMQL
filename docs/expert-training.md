@@ -22,6 +22,14 @@ The log names each expert chosen, with its value and how far ahead it is of the 
 run: a resume keeps it, and giving `--train-experts` again on a resume is refused. The option does not combine with
 `--train-only`, `--freeze` or `--train-rows`, because it is the run's whole selection.
 
+## Their router rows
+
+`--train-expert-routes` lets each chosen expert's row of its layer's router learn too, so the router can learn to send
+the topic's tokens to it more (or less). Every other row of the router stays bit-identical: their gradients are zeroed
+before the step and Rowan steps only the listed rows, as `--train-rows` does for the embedding. It is fixed for the run,
+and, like `--train-rows`, it runs on one node, with f32 moments, and not with `--stream`, `--classify`, `--precision bf16`
+or local SGD.
+
 ## On a served model
 
 In-server training (`POST /amql/training/runs/{name}` with `"over"`) passes the option like any other:

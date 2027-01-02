@@ -48,7 +48,7 @@ public sealed partial class Trainer
             return;
         }
         if (ObjectiveRefusal(O, _model.Cluster is not null, DataParallel is not null || O.DataParallel is not null, _model.Stream is not null,
-                _stream is not null, Persona is not null || O.Persona is not null, RowMask is not null || O.TrainRows is not null) is { } why)
+                _stream is not null, Persona is not null || O.Persona is not null, RowMask is not null || O.RowMasked) is { } why)
         {
             throw new NotSupportedException(why);
         }

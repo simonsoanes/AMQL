@@ -161,6 +161,14 @@ public sealed class TrainOptions
     /// resolved when the run starts; <see cref="TrainPatterns"/> holds their weights. Null when the run names none. Fixed for the run.</summary>
     public List<string>? TrainExperts { get; set; }
 
+    /// <summary><c>--train-expert-routes</c>: with <see cref="TrainExperts"/>, each chosen expert's row of its layer's router
+    /// learns too (<see cref="RowUpdateMask"/>), every other row fixed. Fixed for the run.</summary>
+    public bool TrainExpertRoutes { get; set; }
+
+    /// <summary>The update is limited to listed rows of some weights (<see cref="TrainRows"/> or <see cref="TrainExpertRoutes"/>).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool RowMasked => TrainRows is not null || TrainExpertRoutes;
+
     /// <summary>On-policy distillation (<see cref="OnPolicyDistiller"/>): the teacher's container, whose
     /// log-probabilities grade the student's own samples of the training prompts. Null trains on the data as it is.
     /// Fixed when a run starts.</summary>
