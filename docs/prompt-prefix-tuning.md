@@ -46,9 +46,18 @@ These need structure the adapter has no place for, and are refused with the reas
 - more than one residual stream other than hyper-connections' (a stream residual or a stream mix)
 - diffusion
 
-A prefix is also refused by models whose values are derived from their keys (`VFromK`), models with an attention
-indexer (sparse attention that picks its keys: a prefix's rows have no indexer rows, and nothing yet says they are
-always picked), models whose positions the plan cannot resolve, and models with no softmax-attention layer.
+A prefix is also refused by models whose values are derived from their keys (`VFromK`), models whose attention picks
+its keys token by token (a token indexer), models whose positions the plan cannot resolve, and models with no
+softmax-attention layer.
+
+### A prefix over block-sparse attention
+
+Over block-sparse attention (a `SparseIndexerOp`: keys pooled in blocks, each query keeping its best `BlockTopK`
+complete blocks and its incomplete tail) a prefix is a whole number of blocks (`VirtualTokenAdapter.PrefixRefusal`).
+Its F = P / ratio blocks are kept by every query on top of its budget and never scored; the real tokens' blocks after
+them are scored and chosen as ever, and a query keeps every key while its own complete blocks number no more than the
+budget. The managed runtime (`GenericRuntime.SelectSparseKeys`) and the device engine (`GpuEngine.Indexed.cs`: lists
+of topK + F per sequence, a batch's rows each reading their own count) apply it at any length.
 
 ### Hyper-connections and n-gram embeddings
 
@@ -62,7 +71,7 @@ Both are taken, by one rule the trainer, the managed runtime and the device engi
   position, so after one the n-gram embedding starts as at a sequence's start.
 
 A model with both and indexed attention (hyper-connections, a trigram embedding and sparse softmax layers) therefore
-takes prompt tuning and refuses a prefix. Checked: gradients against central differences and the training forward
+takes prompt tuning, and a prefix of whole blocks. Checked: gradients against central differences and the training forward
 against the runtime on two such fixtures, and the device engine against the runtime on one (prompt and three steps).
 
 ## Training

@@ -274,7 +274,8 @@ public sealed class VirtualTokenGpuTests : IDisposable
 
     public static TheoryData<string> Families() => new() { "qwen3", "gemma3_text", "qwen3_5-gdn", "llama" };
 
-    /// <summary>Families plus one with hyper-connections and an n-gram embedding (its indexed attention takes no prefix).</summary>
+    /// <summary>Families plus one with hyper-connections and an n-gram embedding (its prefix over block-sparse attention
+    /// has a test of its own, <see cref="Prefix_Over_Block_Sparse_Attention_On_The_Device_Matches_The_Managed_Runtime"/>).</summary>
     public static TheoryData<string> PromptFamilies() => new() { "qwen3", "gemma3_text", "qwen3_5-gdn", "llama", "qwen4_exp-gdn-tiny" };
 
     public static TheoryData<string> SoftmaxFamilies() => new() { "qwen3", "gemma3_text", "llama" };
@@ -344,6 +345,172 @@ public sealed class VirtualTokenGpuTests : IDisposable
             {
                 AssertClose(got[i], reference[i], $"{family}: prefix adapter, row {i}", 1e-3);
             }
+        }
+    }
+
+    /// <summary>
+    /// (b2) A prefix over block-sparse attention (qwen4_exp-gdn-tiny: blocks of 2 positions, a budget of 2 blocks) on the
+    /// device against the managed runtime, on a prompt far past the budget: every query keeps the prefix's blocks on top
+    /// of its budget and scores only the blocks after them (GenericRuntime.SelectSparseKeys). Checked: each prompt row's
+    /// block list against the managed one, the prompt's logits and greedy steps; then the same steps on a fork, on a
+    /// sequence restored from a saved mark (told it holds the prefix, as the batch scheduler tells it), the two stepped
+    /// together; and a batch of one sequence with the prefix and one without, read in shared prompt passes and stepped
+    /// together, each against its own reference.
+    /// </summary>
+    [Fact]
+    public void Prefix_Over_Block_Sparse_Attention_On_The_Device_Matches_The_Managed_Runtime()
+    {
+        const string family = "qwen4_exp-gdn-tiny";
+        const int steps = 4;
+        var (c, store, plan) = Open(family);
+        using (c)
+        using (store)
+        {
+            var ix = plan.Layers.Select(l => l.Attention?.Indexer).First(x => x is not null)!;
+            int ratio = ix.CompressRatio, topK = ix.BlockTopK, p = 2 * ratio, forced = p / ratio, width = topK + forced;
+            var adapter = RandomPrefix(plan, p, 13);
+            Assert.Null(adapter.Refusal(plan, null));
+            var prompt = Prompt(family, 12 * ratio);             // 12 blocks of its own: far past a budget of topK
+            var other = Prompt(family, 10 * ratio + 1, skip: 3);
+
+            // The managed reference, with each prompt row's blocks and scores.
+            var managedLists = new Dictionary<(int Layer, int Position), (int[] Blocks, double[]? Scores)>();
+            var reference = new List<float[]>();
+            using (var session = new DecodeSession(plan, store) { AllowGpuEngine = false, VirtualTokens = adapter })
+            {
+                session.Runtime.SparseSelectionTrace = (layer, position, blocks, scores) =>
+                {
+                    lock (managedLists)
+                    {
+                        managedLists[(layer, position)] = (blocks, scores);
+                    }
+                };
+                reference.Add(session.Prefill(prompt).FirstRow().ToArray());
+                session.Runtime.SparseSelectionTrace = null;
+                for (int s = 0; s < steps; s++)
+                {
+                    reference.Add(session.Step(Sampler.ArgMax(reference[^1])).FirstRow().ToArray());
+                }
+            }
+            Assert.Contains(managedLists.Values, v => v.Scores is not null);   // rows past the budget
+            var plain = Managed(plan, store, null, other, steps);
+            AssertDiffers(reference[0], Managed(plan, store, null, prompt, 0)[0], $"{family}: managed, with vs without");
+            if (!Gpu())
+            {
+                return;
+            }
+            GpuEngine.RequestedKvFormat = "f32";
+            using var engine = GpuEngine.TryCreate(plan, new WeightLoader(store), out var why);
+            Assert.True(engine is not null, why);
+            engine.ExactPrefill = true;
+            Assert.Null(engine.VirtualTokensRefusal(VirtualTuning.Prefix));
+            long planned = p + Math.Max(prompt.Length, other.Length) + steps + 1;
+
+            void Steps(GpuSequence[] seqs, List<float[]>[] refs, string where)
+            {
+                for (int s = 1; s <= steps; s++)
+                {
+                    var rows = engine.Step(seqs, refs.Select(r => Sampler.ArgMax(r[s - 1])).ToArray());
+                    for (int k = 0; k < seqs.Length; k++)
+                    {
+                        AssertClose(rows[k], refs[k][s], $"{family}: {where}, sequence {k}, step {s}", 1e-3);
+                    }
+                }
+            }
+
+            var seq = engine.NewSequence();
+            GpuSequence? fork = null, restored = null, a = null, b = null;
+            try
+            {
+                // One sequence: its lists as the prompt is read, against the managed ones.
+                var deviceLists = new List<(int Layer, int From, int[] Lists)>();
+                engine.BlockListProbe = (layer, from, lists) => deviceLists.Add((layer, from, (int[])lists.Clone()));
+                engine.PrimeVirtualPrefix(seq, adapter, planned);
+                Assert.Equal(p, seq.Position);
+                Assert.Equal(p, seq.SparsePrefix);
+                float[] first;
+                try
+                {
+                    first = engine.Prefill(seq, prompt);
+                }
+                finally
+                {
+                    engine.BlockListProbe = null;
+                }
+                AssertClose(first, reference[0], $"{family}: prefix over sparse attention, prompt", 1e-3);
+                int compared = 0, past = 0;
+                foreach (var (layer, from, lists) in deviceLists)
+                {
+                    Assert.Equal(0, lists.Length % width);
+                    for (int r = 0; r < lists.Length / width; r++)
+                    {
+                        int position = from + r;
+                        var got = lists.Skip(r * width).Take(width).Where(bl => bl >= 0).ToArray();
+                        Assert.True(managedLists.TryGetValue((layer, position), out var want), $"layer {layer}, position {position}: no managed list");
+                        Assert.All(Enumerable.Range(0, Math.Min(forced, (position + 1) / ratio)), bl => Assert.Contains(bl, got));
+                        SameBlocks(got, want, forced, $"layer {layer}, position {position}");
+                        compared++;
+                        past += want.Scores is not null ? 1 : 0;
+                    }
+                }
+                _output.WriteLine($"{family}: {compared} device block lists match the managed ones, {past} of them past the budget");
+                Assert.True(past > 0, "no device row passed the budget");
+
+                // Carried: a fork, and a sequence restored from a saved mark that is told it holds the prefix.
+                engine.Mark(seq);
+                using var page = new MemoryStream();
+                engine.SaveMark(seq, page);
+                fork = engine.Fork(seq);
+                Assert.Equal(p, fork.SparsePrefix);
+                Steps([seq], [reference], "alone");
+                page.Position = 0;
+                restored = engine.RestoreMark(page);
+                Assert.Equal(0, restored.SparsePrefix);   // a saved mark does not say
+                engine.HoldVirtualPrefix(restored, adapter);
+                Assert.Equal(p, restored.SparsePrefix);
+                Steps([fork, restored], [reference, reference], "fork and restored, stepped together");
+
+                // Mixed: one with the prefix and one without, read in shared passes and stepped together.
+                a = engine.NewSequence();
+                b = engine.NewSequence();
+                engine.PrimeVirtualPrefix(a, adapter, planned);
+                long shared = engine.SharedPrefillPasses;
+                var firsts = engine.PrefillMany([a, b], [prompt, other]);
+                _output.WriteLine($"{family}: {engine.SharedPrefillPasses - shared} shared prompt passes");
+                AssertClose(firsts[0], reference[0], $"{family}: shared passes, with the prefix", 1e-3);
+                AssertClose(firsts[1], plain[0], $"{family}: shared passes, without", 1e-3);
+                Steps([a, b], [reference, plain], "batch of one with the prefix and one without");
+                engine.Reset(a);
+                Assert.Equal(0, a.SparsePrefix);
+            }
+            finally
+            {
+                foreach (var s in new[] { seq, fork, restored, a, b })
+                {
+                    if (s is not null)
+                    {
+                        engine.Release(s);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>A device block list against the managed one: the same blocks, or where they differ, only blocks chosen
+    /// by score whose managed scores tie the last one chosen to within rounding (the device sums in another order).</summary>
+    private static void SameBlocks(int[] got, (int[] Blocks, double[]? Scores) want, int forced, string where)
+    {
+        if (got.SequenceEqual(want.Blocks))
+        {
+            return;
+        }
+        Assert.True(want.Scores is not null, $"{where}: every key kept, yet [{string.Join(",", got)}] vs [{string.Join(",", want.Blocks)}]");
+        Assert.Equal(want.Blocks.Length, got.Length);
+        double last = want.Blocks.Where(bl => bl >= forced).Min(bl => want.Scores![bl]);
+        foreach (int bl in got.Except(want.Blocks).Concat(want.Blocks.Except(got)))
+        {
+            Assert.True(bl >= forced && Math.Abs(want.Scores![bl] - last) <= 1e-4 * Math.Max(1, Math.Abs(last)),
+                $"{where}: block {bl} differs ([{string.Join(",", got)}] vs [{string.Join(",", want.Blocks)}])");
         }
     }
 
