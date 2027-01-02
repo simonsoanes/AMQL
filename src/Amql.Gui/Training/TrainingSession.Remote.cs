@@ -115,8 +115,10 @@ public sealed partial class TrainingSession
         var dp = TrainingArguments.RemoteDp(settings);
         var link = new RemoteRunLink(server.Settings.Id, name)
         {
-            ServerName = server.Label, Container = containerName, Tp = tp, Dp = dp, Result = settings.Result,
-            NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
+            ServerName = server.Label, Container = containerName, Tp = tp, Dp = dp,
+            // A prompt or prefix run ends with an adapter, never baked: it is kept in the run as a patch-only run's patch is.
+            Result = settings.Virtual ? TrainingResult.PatchOnly : settings.Result,
+            NewModel = settings.Result == TrainingResult.NewModel && !settings.Virtual ? settings.NewModel.Trim() : null,
             Datasets = settings.DataList.Append(settings.EvalFile.Trim()).Concat(settings.Validation.FileList).Any(Amql.Hf.Datasets.DataFiles.IsRemote),
             SaveTrained = settings.TrainLoaded && settings.Result == TrainingResult.UpdateModel && settings.SaveLoaded,
             Orchestrated = handover is { StartsHere: false } ? handover.Orchestrator : null,

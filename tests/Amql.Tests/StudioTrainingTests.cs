@@ -256,6 +256,40 @@ public sealed class StudioTrainingTests : IDisposable
     }
 
     [Fact]
+    public void PromptAndPrefixTuning_AreTheTuneOptions_ReadBack_AndKeepEveryWeightFixed()
+    {
+        var s = Valid();
+        s.Tune = TrainingTune.Prefix;
+        s.VirtualTokens = 8;
+        s.VirtualInit = "Answer briefly.";
+        s.Result = TrainingResult.NewModel;   // a prompt or prefix run ends with an adapter: no --bake
+        s.NewModel = "";
+        var args = TrainingArguments.Start(s);
+        Assert.Equal("prefix", args[args.IndexOf("--tune") + 1]);
+        Assert.Equal("8", args[args.IndexOf("--virtual-tokens") + 1]);
+        Assert.Equal("Answer briefly.", args[args.IndexOf("--virtual-init") + 1]);
+        Assert.DoesNotContain("--bake", args);
+        Assert.Empty(TrainingArguments.Problems(s));
+        var back = TrainingArguments.Parse(args);
+        Assert.Equal((TrainingTune.Prefix, 8, "Answer briefly."), (back.Tune, back.VirtualTokens, back.VirtualInit));
+        Assert.All(new[] { "--tune", "--virtual-tokens", "--virtual-init" }, o =>
+        {
+            Assert.Contains(o, TrainingArguments.RemoteOptions);
+            Assert.Contains(o, Amql.Server.TrainingRoutes.AllowedOptions);
+        });
+        Assert.Contains("--tune", TrainingArguments.RemoteArguments(s));
+
+        s.VirtualTokens = TrainingSettings.DefaultVirtualTokens;
+        Assert.DoesNotContain("--virtual-tokens", TrainingArguments.Start(s));   // the CLI's own default
+        s.Scope = TrainingScope.Experts;
+        s.TrainExperts = "3:1";
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("every weight fixed"));
+        Assert.DoesNotContain("--train-experts", TrainingArguments.Start(s));
+        s.Tune = TrainingTune.Full;
+        Assert.DoesNotContain("--tune", TrainingArguments.Start(s));
+    }
+
+    [Fact]
     public void Problems_ARunFolderWithACheckpointIsTaken()
     {
         var s = Valid();

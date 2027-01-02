@@ -577,6 +577,29 @@
                                    Text="The longest example, in tokens. Longer text is cut into windows of this length; a prompt that does not fit loses its start, never its completion. Longer sequences need more memory."/>
 
                         <DockPanel Margin="0,2">
+                            <TextBlock Text="Kind of fine-tuning" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <ComboBox x:Name="TuneBox" SelectionChanged="OnSettingChanged" MinWidth="320" HorizontalAlignment="Left">
+                                <ComboBoxItem Content="The weights (full fine-tuning)" Tag="Full"/>
+                                <ComboBoxItem Content="Prompt tuning: learned rows before the prompt" Tag="Prompt"/>
+                                <ComboBoxItem Content="Prefix tuning: learned keys and values in every attention layer" Tag="Prefix"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="Prompt and prefix tuning train only a few vectors, with every weight of the model fixed (Rowan by default; try a learning rate near 1e-2), and end with an adapter in the run's adapter folder, served beside the model and chosen per request. Nothing goes into the model unless you bake it (amql-cli virtual-tokens bake). Not over a loaded model."/>
+                        <StackPanel x:Name="VirtualPanel" Visibility="Collapsed">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Virtual tokens" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="VirtualTokensBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Start from text" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="VirtualInitBox" TextChanged="OnSettingChanged"/>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                       Text="How many learned rows, and optionally a text whose tokens' rows they start as (empty: tokens drawn from the data)."/>
+                        </StackPanel>
+
+                        <DockPanel Margin="0,2">
                             <TextBlock Text="What to train" Style="{StaticResource FieldLabel}" Width="188"/>
                             <ComboBox x:Name="ScopeBox" SelectionChanged="OnSettingChanged" MinWidth="320" HorizontalAlignment="Left">
                                 <ComboBoxItem Content="Everything" Tag="Everything"/>

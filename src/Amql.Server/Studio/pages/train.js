@@ -46,6 +46,21 @@ export default async function (root, { server, signal, query }) {
     h('option', { value: 'experts' }, 'Chosen experts (a model with routed experts)'));
   const pattern = text('', 'e.g. layers.20-23.*', '');
   pattern.disabled = true;
+  // The kind of fine-tuning (docs/prompt-prefix-tuning.md): the weights, or virtual tokens with the model frozen, which end
+  // with a prompt- or prefix-tuning adapter instead of a weight patch.
+  const tune = h('select', null, h('option', { value: 'full' }, 'The weights (full fine-tuning)'), h('option', { value: 'prompt' }, 'Prompt tuning: learned rows before the prompt'),
+    h('option', { value: 'prefix' }, 'Prefix tuning: learned keys and values in every attention layer'));
+  const vtokens = text('', '20', 'numeric'), vinit = text('', 'rows of tokens drawn from the data');
+  function showTune() {
+    const v = tune.value !== 'full';
+    vtokens.disabled = vinit.disabled = !v;
+    what.disabled = v;
+    if (v) { pattern.disabled = true; for (const el of [experts, routes, topic, topicCount, addTopic]) el.disabled = true; } else showWhat();
+    end.disabled = v; newModel.disabled = v || end.value !== 'new';   // a prompt or prefix run ends with an adapter, not a patch
+    if (v && lr.value === '1e-5') lr.value = '1e-2';
+    if (!v && lr.value === '1e-2') lr.value = '1e-5';
+  }
+  tune.addEventListener('change', showTune);
   // Chosen experts (docs/expert-training.md): layer:expert, or a concept of the model's expert map and how many of its strongest.
   const experts = text('', 'e.g. python:4, 12:3'), routes = h('input', { type: 'checkbox' }), topic = h('select'), topicCount = text('1', '', 'numeric'), addTopic = h('button', { type: 'button' }, 'Add'), topicNote = h('div', { class: 'help' });
   const expertsRow = h('div', { class: 'row' }, topic, Object.assign(topicCount, { size: 3, 'aria-label': 'How many of its strongest experts' }), addTopic);
@@ -137,6 +152,8 @@ export default async function (root, { server, signal, query }) {
         field('ve', 'How often (steps)', validateEvery), field('fa', 'Fail above (loss)', failAbove), field('vl', 'Rows at most', validateLimit))),
     h('div', { class: 'card' }, h('h2', null, 'How to train'),
       h('div', { class: 'form' }, h('label', { for: 'tr-len' }, 'How long'), h('div', { class: 'row' }, Object.assign(howLong, { id: 'tr-len', 'aria-label': 'How long' }), length),
+        field('tune', 'Kind of fine-tuning', tune, 'Prompt and prefix tuning train only a few vectors, with every weight of the model fixed (Rowan by default), and end with an adapter the server runs beside the model, chosen per request; nothing is baked into the model unless you bake it (amql-cli virtual-tokens bake). Not over a loaded model.'),
+        field('vt', 'Virtual tokens', vtokens, 'How many learned rows (--virtual-tokens).'), field('vi', 'Start from text', vinit, 'Optional: the virtual tokens start as the rows of this text\'s tokens (--virtual-init).'),
         field('lr', 'Learning rate', lr), field('seq', 'Sequence length', seqLen, 'Tokens a sequence.'), field('what', 'What to train', what), field('pat', 'Pattern', pattern, 'Weights by name; several separated by spaces.'),
         field('experts', 'Experts', experts, 'layer:expert, or a concept of the expert map: its strongest expert, or name:N for its N strongest. Only these learn (with Rowan unless More arguments say otherwise); the router and every other weight stay as they are.'),
         field('routes', 'Their router rows too', routes, 'Each chosen expert\'s row of its layer\'s router learns as well, so the router learns to send the topic to it; every other row stays as it is (--train-expert-routes). Needed for an added expert to part from the one it was copied from.'),
@@ -156,15 +173,18 @@ export default async function (root, { server, signal, query }) {
   if (query.get('experts')) { what.value = 'experts'; experts.value = query.get('experts'); routes.checked = query.get('routes') === '1'; }
   shape();
   showWhat();
+  showTune();
   loadMap();
 
   const list = t => t.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
   function argumentsOf() {
     const a = [], put = (o, v) => { if (v != null && String(v).trim() !== '') a.push(o, String(v).trim()); };
     put('--' + length.value, howLong.value); put('--lr', lr.value); put('--seq-len', seqLen.value); put('--batch', batch.value); put('--accumulate', accumulate.value);
-    if (what.value === 'noembed') a.push('--freeze', 'embedding');
-    if (what.value === 'pattern') { if (!pattern.value.trim()) throw new ApiError(400, 'Name the weights to train, or choose another What to train.'); for (const p of list(pattern.value)) a.push('--train-only', p); }
-    if (what.value === 'experts') { const e = list(experts.value); if (!e.length) throw new ApiError(400, 'Name the experts to train (layer:expert or a concept), or choose another What to train.'); a.push('--train-experts', e.join(',')); if (routes.checked) a.push('--train-expert-routes'); }
+    const virtual = tune.value !== 'full';
+    if (virtual) { a.push('--tune', tune.value); put('--virtual-tokens', vtokens.value); put('--virtual-init', vinit.value); }
+    if (!virtual && what.value === 'noembed') a.push('--freeze', 'embedding');
+    if (!virtual && what.value === 'pattern') { if (!pattern.value.trim()) throw new ApiError(400, 'Name the weights to train, or choose another What to train.'); for (const p of list(pattern.value)) a.push('--train-only', p); }
+    if (!virtual && what.value === 'experts') { const e = list(experts.value); if (!e.length) throw new ApiError(400, 'Name the experts to train (layer:expert or a concept), or choose another What to train.'); a.push('--train-experts', e.join(',')); if (routes.checked) a.push('--train-expert-routes'); }
     for (const [k, el] of Object.entries(adv)) put('--' + k, el.value);
     if (tf32.checked) a.push('--tf32');
     if (eos.checked) a.push('--eos');
@@ -186,6 +206,7 @@ export default async function (root, { server, signal, query }) {
     if (!over() && end.value === 'new' && !newModel.value.trim()) return said.say('Name the new model.', true);
     if (!over() && classifyModel.value.trim() && !rules.files[0]) return said.say('A classifier model is used with a rules file: choose one, or clear Classifier model.', true);
     if (!over() && persona.problem()) return said.say(persona.problem(), true);
+    if (tune.value !== 'full' && over()) return said.say('Prompt and prefix tuning train an adapter beside the model: choose the model from the store, not a loaded one.', true);
     let split;
     try { split = over() ? {} : nodes.body(); } catch (e) { return said.say(e.message, true); }
     let args;
@@ -223,7 +244,7 @@ export default async function (root, { server, signal, query }) {
     if (ok) {
       classifyKey.value = '';
       keepNodes(server, name, over() || !(split.tp || split.dp) ? null : split);
-      const then = over() ? null : end.value === 'new' ? { then: 'new', as: newModel.value.trim() } : end.value === 'update' ? { then: 'update' } : null;
+      const then = over() || tune.value !== 'full' ? null : end.value === 'new' ? { then: 'new', as: newModel.value.trim() } : end.value === 'update' ? { then: 'update' } : null;
       location.hash = '#run?' + new URLSearchParams({ kind: 'training', name, ...(then ?? {}) });
     }
   }

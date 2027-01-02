@@ -38,6 +38,20 @@ public enum TrainingScope
     Experts,
 }
 
+/// <summary>The kind of fine-tuning (<c>--tune</c>): the weights, or virtual tokens with the model frozen
+/// (docs/prompt-prefix-tuning.md), which end with an adapter instead of a weight patch.</summary>
+public enum TrainingTune
+{
+    /// <summary>The weights, as <see cref="TrainingScope"/> chooses them (the CLI's default).</summary>
+    Full,
+
+    /// <summary>Prompt tuning: learned rows the first layer reads before every prompt (amql-prompt-v1).</summary>
+    Prompt,
+
+    /// <summary>Prefix tuning: learned key/value rows in every softmax-attention layer's cache (amql-prefix-v1).</summary>
+    Prefix,
+}
+
 /// <summary>What becomes of a run's weights when it finishes.</summary>
 public enum TrainingResult
 {
@@ -141,6 +155,21 @@ public sealed class TrainingSettings
     public bool OnPolicy => Teacher.Trim().Length > 0;
 
     public TrainingScope Scope { get; set; } = TrainingScope.Everything;
+
+    /// <summary>--tune: the weights (the default), or prompt or prefix tuning, which train only virtual tokens and
+    /// leave <see cref="Scope"/>, <see cref="TrainRows"/> and <see cref="Result"/> out.</summary>
+    public TrainingTune Tune { get; set; } = TrainingTune.Full;
+
+    /// <summary>True for prompt or prefix tuning.</summary>
+    public bool Virtual => Tune != TrainingTune.Full;
+
+    /// <summary>--virtual-tokens: how many learned rows (the CLI's default is 20).</summary>
+    public int VirtualTokens { get; set; } = DefaultVirtualTokens;
+
+    public const int DefaultVirtualTokens = 20;
+
+    /// <summary>--virtual-init: a text whose tokens' rows the virtual tokens start as; empty: tokens drawn from the data.</summary>
+    public string VirtualInit { get; set; } = string.Empty;
 
     /// <summary>--train-only, for a custom scope: patterns over weight keys, comma-separated.</summary>
     public string TrainOnly { get; set; } = string.Empty;
@@ -436,7 +465,14 @@ public static class TrainingArguments
         }
         // Corpus validation: nothing without files. A remote run's arguments drop its files, rules and classifier server.
         a.AddRange(ValidationArguments.Train(s));
-        switch (s.Scope)
+        if (s.Virtual)
+        {
+            Add("--tune", s.Tune == TrainingTune.Prompt ? "prompt" : "prefix");
+            if (s.VirtualTokens != TrainingSettings.DefaultVirtualTokens) Add("--virtual-tokens", s.VirtualTokens.ToString(CultureInfo.InvariantCulture));
+            if (s.VirtualInit.Trim().Length > 0) Add("--virtual-init", s.VirtualInit.Trim());
+        }
+        // A prompt or prefix run trains no weight: the scope adds nothing.
+        if (!s.Virtual) switch (s.Scope)
         {
             case TrainingScope.AllButEmbedding:
                 Add("--freeze", "embedding");
@@ -451,7 +487,7 @@ public static class TrainingArguments
                 if (s.TrainExpertRoutes) a.Add("--train-expert-routes");
                 break;
         }
-        if (s.TrainRows.Trim().Length > 0) Add("--train-rows", s.TrainRows.Trim());
+        if (s.TrainRows.Trim().Length > 0 && !s.Virtual) Add("--train-rows", s.TrainRows.Trim());
         if (s.Device is "cuda" or "cpu") Add("--device", s.Device);
         if (s.Warmup != TrainingSettings.DefaultWarmup) Add("--warmup", s.Warmup.ToString(CultureInfo.InvariantCulture));
         if (s.Schedule is "linear" or "constant") Add("--schedule", s.Schedule);
@@ -469,7 +505,9 @@ public static class TrainingArguments
         if (s.MaxMinutes is > 0) Add("--max-minutes", Num(s.MaxMinutes.Value));
         if (s.StartPatch.Trim().Length > 0) Add("--patch", s.StartPatch.Trim());
         // Into the model trained is the CLI's default, so it adds nothing.
-        if (s.Result == TrainingResult.NewModel) Add("--bake", s.NewModel.Trim());
+        // A prompt or prefix run ends with its adapter in <run>/adapter, whatever the result says.
+        if (s.Virtual) { }
+        else if (s.Result == TrainingResult.NewModel) Add("--bake", s.NewModel.Trim());
         else if (s.Result == TrainingResult.PatchOnly) a.Add("--patch-only");
         if (List(s.TpLocal) is { Count: > 0 } devices)
         {
@@ -549,6 +587,12 @@ public static class TrainingArguments
                 case "--train-rows": s.TrainRows = Next(); break;
                 case "--train-experts": trainExperts.AddRange(Patterns(Next())); break;
                 case "--train-expert-routes": s.TrainExpertRoutes = true; break;
+                case "--tune":
+                    string tune = Next();
+                    s.Tune = tune switch { "prompt" => TrainingTune.Prompt, "prefix" => TrainingTune.Prefix, "full" => TrainingTune.Full, _ => throw new FormatException($"--tune {tune}: full, prompt or prefix") };
+                    break;
+                case "--virtual-tokens": s.VirtualTokens = I(Next()); break;
+                case "--virtual-init": s.VirtualInit = Next(); break;
                 case "--device": s.Device = Next(); break;
                 case "--warmup": s.Warmup = I(Next()); break;
                 case "--schedule": s.Schedule = Next(); break;
@@ -648,6 +692,7 @@ public static class TrainingArguments
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
         "--rowan-trust", "--rowan-unit-gain", "--rowan-diag", "--rowan-diag-every", // gradient-concentration diagnostic (docs/rowan.md)
+        "--tune", "--virtual-tokens", "--virtual-init", // prompt and prefix tuning (docs/prompt-prefix-tuning.md)
         PersonaTrainOptions.Mode, PersonaTrainOptions.Share, PersonaTrainOptions.Gate, PersonaTrainOptions.Lambda, PersonaTrainOptions.Mu,
         PersonaTrainOptions.Taps, PersonaTrainOptions.Hold, PersonaTrainOptions.HoldGain, PersonaTrainOptions.HoldMax,
         PersonaTrainOptions.MeasureEvery, PersonaTrainOptions.MaxTokens,
@@ -985,7 +1030,7 @@ public static class TrainingArguments
         {
             problems.Add($"{s.RunDirectory.Trim()} already holds a run. Resume it from the list of runs, or give this one another name.");
         }
-        if (s.Result == TrainingResult.NewModel)
+        if (s.Result == TrainingResult.NewModel && !s.Virtual)
         {
             string target = s.NewModel.Trim();
             if (target.Length == 0)
@@ -1056,6 +1101,25 @@ public static class TrainingArguments
             if (s.TrainRows.Trim().Length > 0)
             {
                 problems.Add("Chosen experts are the run's whole choice of weights: they do not combine with training only some rows.");
+            }
+        }
+        if (s.Virtual)
+        {
+            if (s.VirtualTokens is < 1 or > 4096)
+            {
+                problems.Add("Virtual tokens are 1 to 4096.");
+            }
+            if (s.OnPolicy || s.Classifying)
+            {
+                problems.Add("Prompt and prefix tuning train from data files: not with a teacher or a classifier.");
+            }
+            if (!s.IsLocal && s.TrainLoaded)
+            {
+                problems.Add("Prompt and prefix tuning train an adapter beside the model: choose the model from the store, not the loaded one.");
+            }
+            if (s.Scope != TrainingScope.Everything || s.TrainRows.Trim().Length > 0 || s.StartPatch.Trim().Length > 0)
+            {
+                problems.Add("Prompt and prefix tuning keep every weight fixed: leave the choice of weights at everything, with no rows and no starting patch.");
             }
         }
         if (s.Schedule is not ("cosine" or "linear" or "constant"))

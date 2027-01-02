@@ -424,6 +424,21 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             new TextValueField("Sequence length", () => Num(f.SeqLen), v => f.SeqLen = I(v),
                 "The longest example, in tokens. Longer text is cut into windows; a prompt that does not fit loses its start, never its completion. Longer sequences need more memory.")
                 { IsEnabled = Idle, Validate = Whole(2) },
+            new ChoiceField<TrainingTune>("Kind of fine-tuning", new[]
+                {
+                    ("The weights (full fine-tuning)", TrainingTune.Full),
+                    ("Prompt tuning: learned rows before the prompt", TrainingTune.Prompt),
+                    ("Prefix tuning: learned keys and values in every attention layer", TrainingTune.Prefix),
+                },
+                () => f.Tune, v => f.Tune = v,
+                "--tune: prompt and prefix tuning train only a few vectors with every weight fixed (Rowan by default; try a learning rate near 1e-2) " +
+                "and end with an adapter in the run's adapter folder, served beside the model; nothing goes into the model unless you bake it.")
+                { IsEnabled = Idle },
+            new TextValueField("Virtual tokens", () => Num(f.VirtualTokens), v => f.VirtualTokens = I(v), "--virtual-tokens: how many learned rows.")
+                { IsEnabled = Idle, IsVisible = () => f.Virtual, Validate = Whole(1) },
+            new TextValueField("Start from text", () => f.VirtualInit, v => f.VirtualInit = v.Trim(),
+                "--virtual-init: the virtual tokens start as the rows of this text's tokens. Empty: tokens drawn from the data.")
+                { IsEnabled = Idle, IsVisible = () => f.Virtual, Placeholder = "tokens drawn from the data" },
             new ChoiceField<TrainingScope>("What to train", new[]
                 {
                     ("Everything", TrainingScope.Everything),
@@ -433,7 +448,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 },
                 () => f.Scope, v => f.Scope = v,
                 "Leaving the token embedding fixed saves its share of the optimiser's memory, which for a small model with a large vocabulary is most of it.")
-                { IsEnabled = Idle },
+                { IsEnabled = () => Idle() && !f.Virtual },
             new TextValueField("Train only", () => f.TrainOnly, v => f.TrainOnly = v.Trim(),
                 "--train-only: regular expressions over weight names (objectId/tensorName), separated by commas.")
                 { IsEnabled = Idle, IsVisible = () => f.Scope == TrainingScope.Custom, Placeholder = "every weight" },
@@ -566,6 +581,9 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         f.Epochs = settings.Epochs;
         f.Steps = settings.Steps;
         f.Scope = settings.Scope;
+        f.Tune = settings.Tune;
+        f.VirtualTokens = settings.VirtualTokens;
+        f.VirtualInit = settings.VirtualInit;
         f.TrainOnly = settings.TrainOnly;
         f.Freeze = settings.Freeze;
         f.TrainRows = settings.TrainRows;

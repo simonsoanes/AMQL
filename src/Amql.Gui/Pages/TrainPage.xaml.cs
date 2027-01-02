@@ -175,6 +175,9 @@ public partial class TrainPage : UserControl
         LearningRateBox.Text = Num(f.LearningRate);
         SeqLenBox.Text = Num(f.SeqLen);
         Select(ScopeBox, f.Scope.ToString());
+        Select(TuneBox, f.Tune.ToString());
+        VirtualTokensBox.Text = Num(f.VirtualTokens);
+        VirtualInitBox.Text = f.VirtualInit;
         TrainOnlyBox.Text = f.TrainOnly;
         FreezeBox.Text = f.Freeze;
         TrainRowsBox.Text = f.TrainRows;
@@ -301,6 +304,9 @@ public partial class TrainPage : UserControl
         f.Epochs = settings.Epochs;
         f.Steps = settings.Steps;
         f.Scope = settings.Scope;
+        f.Tune = settings.Tune;
+        f.VirtualTokens = settings.VirtualTokens;
+        f.VirtualInit = settings.VirtualInit;
         f.TrainOnly = settings.TrainOnly;
         f.Freeze = settings.Freeze;
         f.TrainRows = settings.TrainRows;
@@ -381,6 +387,9 @@ public partial class TrainPage : UserControl
         f.LearningRate = Number(LearningRateBox, "Learning rate", f.LearningRate);
         f.SeqLen = Whole(SeqLenBox, "Sequence length", f.SeqLen);
         f.Scope = Enum.TryParse<TrainingScope>(TagOf(ScopeBox, "Everything"), out var scope) ? scope : TrainingScope.Everything;
+        f.Tune = Enum.TryParse<TrainingTune>(TagOf(TuneBox, "Full"), out var tune) ? tune : TrainingTune.Full;
+        f.VirtualTokens = Whole(VirtualTokensBox, "Virtual tokens", f.VirtualTokens, f.Virtual);
+        f.VirtualInit = VirtualInitBox.Text.Trim();
         f.TrainOnly = TrainOnlyBox.Text.Trim();
         f.Freeze = FreezeBox.Text.Trim();
         f.TrainRows = TrainRowsBox.Text.Trim();
@@ -495,6 +504,8 @@ public partial class TrainPage : UserControl
         PerStepText.Text = f.OnPolicy
             ? $"= {perStep:N0} prompt{(perStep == 1 ? "" : "s")} a step, {perStep * Math.Max(1, f.Samples):N0} sequences"
             : $"= {perStep:N0} sequence{(perStep == 1 ? "" : "s")} a step";
+        VirtualPanel.Visibility = f.Virtual ? Visibility.Visible : Visibility.Collapsed;
+        ScopeBox.IsEnabled = !f.Virtual;   // prompt and prefix tuning keep every weight fixed
         CustomScopePanel.Visibility = f.Scope == TrainingScope.Custom ? Visibility.Visible : Visibility.Collapsed;
         ExpertsScopePanel.Visibility = f.Scope == TrainingScope.Experts ? Visibility.Visible : Visibility.Collapsed;
         NewModelFormPanel.Visibility = f.Result == TrainingResult.NewModel ? Visibility.Visible : Visibility.Collapsed;
