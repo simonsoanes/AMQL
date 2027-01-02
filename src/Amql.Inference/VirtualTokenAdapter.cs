@@ -224,17 +224,6 @@ public sealed class VirtualTokenAdapter
     }
 
     /// <summary>
-    /// Why virtual tokens of this kind are not built for <paramref name="plan"/>; null when they are. Both the trainer
-    /// and the runtime refuse the same plans, so what trains is what serves: a plan that runs by visit schedule (a depth
-    /// loop or a block residual); several residual streams other than hyper-connections' (a stream residual or a
-    /// stream mix); a bidirectional (diffusion) stack. A prefix also needs at least one softmax-attention layer, and
-    /// refuses a layer whose values are its keys, or whose keys an indexer chooses.
-    /// <para>Under hyper-connections a prompt adapter's rows stand where the embedding would, so every stream starts as
-    /// a copy of them, as it starts as a copy of a token's embedding. An n-gram embedding reads each virtual position
-    /// as <see cref="NgramStandIn"/> (the end-of-sequence id its history starts with); a prefix runs no virtual
-    /// position, so after one the n-gram embedding starts as at a sequence's start.</para>
-    /// </summary>
-    /// <summary>
     /// Why a prefix of <paramref name="tokens"/> rows does not fit <paramref name="plan"/>; null when it does. Over
     /// block-sparse attention (a <see cref="SparseIndexerOp"/>) a prefix is a whole number of blocks: every query keeps
     /// them, on top of its budget, and no query scores them; the real tokens' blocks follow them and are chosen as ever.
@@ -251,6 +240,17 @@ public sealed class VirtualTokenAdapter
         return null;
     }
 
+    /// <summary>
+    /// Why virtual tokens of this kind are not built for <paramref name="plan"/>; null when they are. Both the trainer
+    /// and the runtime refuse the same plans, so what trains is what serves: a plan that runs by visit schedule (a depth
+    /// loop or a block residual); several residual streams other than hyper-connections' (a stream residual or a
+    /// stream mix); a bidirectional (diffusion) stack. A prefix also needs at least one softmax-attention layer, and
+    /// refuses a layer whose values are its keys, or whose keys an indexer chooses.
+    /// <para>Under hyper-connections a prompt adapter's rows stand where the embedding would, so every stream starts as
+    /// a copy of them, as it starts as a copy of a token's embedding. An n-gram embedding reads each virtual position
+    /// as <see cref="NgramStandIn"/> (the end-of-sequence id its history starts with); a prefix runs no virtual
+    /// position, so after one the n-gram embedding starts as at a sequence's start.</para>
+    /// </summary>
     public static string? PlanRefusal(ComponentOpPlan plan, VirtualTuning tuning)
     {
         if (plan.Embedding is null || plan.Output is null)

@@ -164,6 +164,7 @@ public sealed partial class GenericRuntime
                 return; // every visible key
             }
             var scores = new double[nb];
+            Array.Fill(scores, double.NaN, 0, forced);   // a prefix's blocks are never scored: NaN in the trace, not a score of 0
             for (int b = forced; b < nb; b++)
             {
                 double total = 0;
@@ -204,7 +205,7 @@ public sealed partial class GenericRuntime
 
     /// <summary>Research and test hook: when set, every block-sparse layer reports, for each query
     /// row it runs, (layer, the row's position, the complete blocks it keeps, ascending, and every
-    /// visible block's score — null when the row keeps them all).</summary>
+    /// visible block's score — null when the row keeps them all; NaN for a prefix's blocks, which are kept unscored).</summary>
     public Action<int, int, int[], double[]?>? SparseSelectionTrace { get; set; }
 
     /// <summary>Softmax attention over each query's selected keys (null: every
