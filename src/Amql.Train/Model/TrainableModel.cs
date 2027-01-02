@@ -378,6 +378,10 @@ public sealed partial class TrainableModel : IDisposable
         {
             choices.Next = 0;
         }
+        if (_virtual is { Tuning: Amql.Inference.VirtualTuning.Prompt } prompt)
+        {
+            return PromptHidden(tape, batch, prompt);   // TrainableModel.VirtualTokens.cs
+        }
         int first = _shard is null && Stream is null && Hooks is null && Choices is null ? _frozenEnd : 0;
         var x = first == 0 ? EmbedBatch(tape, batch) : FrozenInput(tape, batch);
         return AbovePrefix(tape, batch, x, first);
@@ -557,7 +561,7 @@ public sealed partial class TrainableModel : IDisposable
         if (pf.V && !a.VFromK) v = Ops.Norm(tape, v, NormKind.Rms, Width(v), null, 0f, null, a.ParameterFreeQkNormEps);
         if (RopeFor(a.Position, a.HeadDim, a.RopeInterleaved) is { } rope)
         {
-            var positions = Positions(batch, seq);
+            var positions = AttentionPositions(batch, seq);   // shifted by P under a prefix (TrainableModel.VirtualTokens.cs)
             q = Ops.Rope(tape, q, rope, positions, a.NumQHeads);
             k = Ops.Rope(tape, k, rope, positions, a.NumKvHeads);
         }
@@ -567,6 +571,9 @@ public sealed partial class TrainableModel : IDisposable
         }
         var shape = new AttentionShape(batch, seq, a.NumQHeads, a.NumKvHeads, a.HeadDim, (float)a.ScoreScale,
             a.LogitSoftcapping ?? 0f, a.Causal, a.Window is { } w ? checked((int)w) : 0);
+        KvProbe?.Invoke(_attentionLayers?[a] ?? _plan.Layers.FindIndex(lp => ReferenceEquals(lp.Attention, a)), k.Value, v.Value);
+        // A prefix's keys and values before the sequence's own (TrainableModel.VirtualTokens.cs); nothing otherwise.
+        (k, v, shape) = WithPrefix(tape, a, k, v, shape);
         // Block-sparse attention: the keys the indexer keeps, as a bias of −∞ on the rest.
         var o = a.Indexer is { } ix && SparseMask(tape, h, ix, a.NumQHeads, batch, seq) is { } kept
             ? Ops.AttentionEx(tape, q, k, v, shape, kept, seq, null)
