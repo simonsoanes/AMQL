@@ -2475,6 +2475,7 @@ public sealed partial class GpuEngine : IDisposable
                 _tapping = _lowerLayer < 0 && _toLayer >= _layers.Length && (BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null));
                 // Before the prompt's end, and at it when only the state is wanted, the last residual has no reader.
                 bool ends = start + rows == ids.Length;
+                if (_onlineCapture is { } capture) capture.Position = seq.Position;
                 SeeWhole([0], [rows]);
                 using var few = FewRows(rows);
                 Forward(new[] { seq }, rows, head: produceLogits && ends, hidden: drafting, images: seq.Images is not null,
@@ -2516,7 +2517,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             tuner!.Observe(System.Diagnostics.Stopwatch.GetTimestamp() - started);
         }
-        return produceLogits ? ReadLogits(0, fromDevice: true) : [];
+        return produceLogits && _onlineCapture is null ? ReadLogits(0, fromDevice: true) : [];
     }
 
     // ── speculative decoding ────────────────────────────────────────────────
@@ -2561,12 +2562,17 @@ public sealed partial class GpuEngine : IDisposable
         _tapping = _block is not null;
         try
         {
-            Pass(seq, n + (drafting ? 16 : 0) + (_tapping ? BlockVerifyKeys : 0), () =>
+            void LaunchVerify()
             {
                 Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(n * 4), 1), "tokens");
                 Forward(new[] { seq }, n, head: true, allRows: true, hidden: drafting, snap: n > 1);
-                Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)n * _vocab * 4), 2), "logits");
-            });
+                if (_onlineCapture is null)
+                    Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)n * _vocab * 4), 2), "logits");
+            }
+            if (_onlineCapture is null)
+                Pass(seq, n + (drafting ? 16 : 0) + (_tapping ? BlockVerifyKeys : 0), LaunchVerify);
+            else
+                LaunchVerify();
         }
         finally
         {
@@ -4287,6 +4293,8 @@ public sealed partial class GpuEngine : IDisposable
         }
 
         // The block drafter's taps: the mixer's input, the gated read or the residual as it enters.
+        if (_onlineCapture is { } capture && i >= 0 && i < capture.Slots.Length)
+            CaptureLayer(capture, i, l.MixerHc is null ? _x : _hn, l.MixerHc is null ? _resWidth : _hidden, rows);
         if (_tapping && i >= 0 && _block!.TapSlot[i] >= 0)
         {
             if (l.MixerHc is not null)

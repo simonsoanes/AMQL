@@ -1,5 +1,9 @@
 # Generating a block drafter for a container
 
+For the in-server workflow, see [Online DFlash2 drafter training](online-dflash.md).
+It uses the loaded model to generate a question and answer, then updates a separate
+candidate immediately with Rowan.
+
 Design, 2026-12-27. Being built in the order of section 8; each section says what exists
 and what was measured. It extends [block-drafter.md](block-drafter.md), which
 describes the drafter, the engine side and the first attempt (`attach --block-from-mtp`,

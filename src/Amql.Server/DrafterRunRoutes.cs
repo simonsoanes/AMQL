@@ -557,7 +557,8 @@ internal static class DrafterRunRoutes
         Live.TryGetValue(name, out var live);
         var evals = ReadEvals(dir);
         var last = evals.LastOrDefault();
-        long tokens = live?.Stream?.Tokens ?? progress?.Tokens ?? 0;
+        var online = live?.Online;
+        long tokens = online?.Tokens ?? live?.Stream?.Tokens ?? progress?.Tokens ?? 0;
         var o = new JsonObject
         {
             ["name"] = name,
@@ -567,8 +568,8 @@ internal static class DrafterRunRoutes
             ["start"] = request.Start,
             ["tokens_budget"] = request.Options.Tokens,
             ["tokens_seen"] = tokens,
-            ["anchors_trained"] = live?.Stream?.Drawn ?? progress?.Anchors ?? 0,
-            ["step"] = live?.Run?.Step ?? progress?.Step ?? 0,
+            ["anchors_trained"] = online?.Anchors ?? live?.Stream?.Drawn ?? progress?.Anchors ?? 0,
+            ["step"] = online?.Step ?? live?.Run?.Step ?? progress?.Step ?? 0,
             ["progress"] = request.Options.Tokens > 0 ? Math.Min(1.0, (double)tokens / request.Options.Tokens) : 0,
             ["held_out"] = last is null ? null : EvalJson(last),
             ["message"] = (string?)ReadObject(Path.Combine(dir, EndFile))?["message"] ?? (runs.Find(MeasureKey(name)) is { Exited: true, ExitCode: not (0 or 3) } f ? f.LastLine : null),
@@ -580,7 +581,11 @@ internal static class DrafterRunRoutes
         }
         o["request"] = request.ToJson();
         o["evals"] = new JsonArray(evals.Select(e => (JsonNode)EvalJson(e)).ToArray());
-        if (live is not null)
+        if (request.Online)
+        {
+            o["memory"] = live?.Memory?.DeepClone() ?? ReadObject(Path.Combine(dir, StatusFile))?["memory"]?.DeepClone();
+        }
+        else if (live is not null)
         {
             var (made, makingSeconds) = live.Run?.Making ?? (0, 0);
             var (trained, trainingSeconds) = live.Run?.Training ?? (0, 0);
@@ -675,6 +680,8 @@ internal sealed class DrafterRunLive(string name)
     public CancellationTokenSource Stop { get; } = new();
 
     public volatile string Phase = "starting";
+    public sealed record OnlineProgress(int Step, long Tokens, long Anchors);
+    public volatile OnlineProgress? Online;
     public BlockStream? Stream;
     public BlockDrafterRun? Run;
     public JsonObject? Memory;

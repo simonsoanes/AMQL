@@ -81,6 +81,12 @@ public sealed class Tensor : IDisposable
         return new Tensor(Backend, rows, cols, Host, IntPtr.Zero) { IsView = true, _owner = Storage };
     }
 
+    internal Tensor PrefixRows(int rows)
+    {
+        if (rows < 1 || rows > Rows) throw new ArgumentOutOfRangeException(nameof(rows));
+        return new Tensor(Backend, rows, Cols, Host, IntPtr.Zero) { IsView = true, _owner = Storage };
+    }
+
     internal bool IsView { get; init; }
 
     public float[] ToArray()

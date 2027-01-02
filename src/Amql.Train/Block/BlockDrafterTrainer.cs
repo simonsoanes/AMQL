@@ -11,6 +11,7 @@ public sealed class BlockExample
 
     /// <summary>[tokens, taps × hidden]: what the drafter reads at each position (<c>block-data</c>).</summary>
     public required float[] Taps { get; init; }
+    internal Tensor? ResidentTaps { get; init; }
 
     /// <summary>Positions whose token is a block's first row: the block drafts the tokens after
     /// it, so each needs <c>block − 1</c> tokens after it in the sequence.</summary>
@@ -51,7 +52,7 @@ public sealed class BlockExample
 /// draft attends to, with scores of block × (context + block) a head. Anchors with the same
 /// context length run as one batch.
 /// </summary>
-public sealed class BlockDrafterTrainer : IDisposable
+public sealed partial class BlockDrafterTrainer : IDisposable
 {
     private readonly IBackend _b;
     private readonly BlockDraftPolicy _p;
@@ -147,8 +148,17 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// (<see cref="Evaluate"/>, <see cref="Drafts"/>, <see cref="LoadWeights"/>); <see cref="Update"/> then refuses.</param>
     public BlockDrafterTrainer(IBackend backend, BlockDraftPolicy policy, int hidden, int tapLayers, IReadOnlyDictionary<string, float[]> weights,
         float[] head, int vocab, double? headMultiplier, float? softcap, Func<int[], float[]> embedRows, int layers, int positions, bool bf16Head = false,
-        bool forwardOnly = false)
+        bool forwardOnly = false, BlockTeacher? teacher = null)
+        : this(backend, policy, hidden, tapLayers, name => weights.TryGetValue(name, out var values)
+            ? values : throw new ArgumentException($"the drafter has no tensor '{name}'"), head, vocab, headMultiplier,
+            softcap, embedRows, layers, positions, bf16Head, forwardOnly, teacher) { }
+
+    /// <summary>Load one parameter at a time so the host need not retain a widened copy of the stack.</summary>
+    public BlockDrafterTrainer(IBackend backend, BlockDraftPolicy policy, int hidden, int tapLayers, Func<string, float[]> load,
+        float[] head, int vocab, double? headMultiplier, float? softcap, Func<int[], float[]> embedRows, int layers, int positions,
+        bool bf16Head = false, bool forwardOnly = false, BlockTeacher? teacher = null)
     {
+        if (teacher is { TileRows: <= 0 }) throw new ArgumentOutOfRangeException(nameof(teacher));
         _b = backend;
         ForwardOnly = forwardOnly;
         _p = policy;
@@ -162,9 +172,10 @@ public sealed class BlockDrafterTrainer : IDisposable
         _headMultiplier = (float)(headMultiplier ?? 1.0);
         _softcap = softcap;
         _embedRows = embedRows;
-        _head = backend.Alloc(vocab, hidden);
-        backend.Upload(_head, head);
-        if (bf16Head && backend is CudaBackend gpu)
+        _teacher = teacher;
+        _head = backend.Alloc(teacher is null ? vocab : Math.Min(vocab, teacher.TileRows), hidden);
+        if (teacher is null) backend.Upload(_head, head);
+        if (teacher is null && bf16Head && backend is CudaBackend gpu)
         {
             gpu.Pack(_head);
         }
@@ -183,7 +194,7 @@ public sealed class BlockDrafterTrainer : IDisposable
 
         foreach (var (name, rows, cols) in ParameterShapes(policy, hidden, tapLayers, vocab, layers))
         {
-            Add(name, weights, rows, cols);
+            Add(name, load(name), rows, cols);
         }
         _layers = layers;
     }
@@ -240,12 +251,8 @@ public sealed class BlockDrafterTrainer : IDisposable
 
     private readonly int _layers;
 
-    private void Add(string name, IReadOnlyDictionary<string, float[]> weights, int rows, int cols)
+    private void Add(string name, float[] values, int rows, int cols)
     {
-        if (!weights.TryGetValue(name, out var values))
-        {
-            throw new ArgumentException($"the drafter has no tensor '{name}'");
-        }
         if (values.LongLength != (long)rows * cols)
         {
             throw new ArgumentException($"the drafter's '{name}' holds {values.LongLength} values, not {rows} x {cols}");
@@ -437,7 +444,7 @@ public sealed class BlockDrafterTrainer : IDisposable
     private void Check(BlockExample ex)
     {
         int n = ex.Tokens.Length, block = _p.Block;
-        if (ex.Taps.LongLength != (long)n * _tapWidth)
+        if ((ex.ResidentTaps?.Length ?? ex.Taps.LongLength) != (long)n * _tapWidth)
         {
             throw new ArgumentException($"the example's taps are {ex.Taps.LongLength} values, not {n} x {_tapWidth}");
         }
@@ -467,9 +474,11 @@ public sealed class BlockDrafterTrainer : IDisposable
         Var Rms(Var x, string weight, int width) => Ops.Norm(tape, x, NormKind.Rms, width, W(weight), 0f, null, eps);
 
         // Every position's taps, through fc and the hidden norm.
-        var tapsT = _b.Alloc(n, _tapWidth);
-        _b.Upload(tapsT, ex.Taps);
-        var u = Rms(Ops.Linear(tape, tape.Leaf(tapsT, false), W("fc.weight")), "hidden_norm.weight", _h);
+        var taps = ex.ResidentTaps is { } resident
+            ? tape.Input(resident, false)
+            : tape.Leaf(_b.Alloc(n, _tapWidth), false);
+        if (ex.ResidentTaps is null) _b.Upload(taps.Value, ex.Taps);
+        var u = Rms(Ops.Linear(tape, taps, W("fc.weight")), "hidden_norm.weight", _h);
         var ctxPos = Idx(Enumerable.Range(0, n).ToArray());
         var keys = new Var[_layers];
         var values = new Var[_layers];
@@ -519,7 +528,8 @@ public sealed class BlockDrafterTrainer : IDisposable
                 }
             }
             var embedded = _b.Alloc(rows, _h);
-            _b.Upload(embedded, _embedRows(tokens));
+            if (_teacher is null) _b.Upload(embedded, _embedRows(tokens));
+            else _teacher.Embed(tokens, embedded);
             var x = tape.Leaf(embedded, false);
             var posB = Idx(blockPos);
 
@@ -754,7 +764,7 @@ public sealed class BlockDrafterTrainer : IDisposable
         {
             int cn = Math.Min(chunk, n - r0);
             using var logits = _b.Alloc(cn, _vocab);
-            _b.Gemm(false, true, cn, _vocab, d, _headMultiplier, hidden, (long)r0 * d, d, _head, 0, d, 0f, logits, 0, _vocab);
+            Project(hidden, r0, cn, logits);
             Tensor? capped = null;
             if (_softcap is { } cap)
             {
@@ -795,7 +805,7 @@ public sealed class BlockDrafterTrainer : IDisposable
                     _b.SoftcapBackward(_softcap!.Value, capped, logits, dRaw);
                     _b.Copy(dRaw, logits);
                 }
-                _b.Gemm(false, false, cn, d, _vocab, _headMultiplier * scale, logits, 0, _vocab, _head, 0, d, 1f, dHidden!, (long)r0 * d, d);
+                ProjectGradient(logits, dHidden!, r0, cn, _headMultiplier * scale);
             }
             capped?.Dispose();
         }
@@ -1110,7 +1120,7 @@ public sealed class BlockDrafterTrainer : IDisposable
                 logits.Dispose();
                 capped!.Dispose();
             }
-            _b.Gemm(false, false, cn, d, _vocab, _headMultiplier, gt, 0, _vocab, _head, 0, d, 1f, dy, (long)r0 * d, d);
+            ProjectGradient(gt, dy, r0, cn, _headMultiplier);
         }
     }
 
@@ -1138,7 +1148,7 @@ public sealed class BlockDrafterTrainer : IDisposable
     {
         int d = hidden.Cols;
         var logits = _b.Alloc(cn, _vocab);
-        _b.Gemm(false, true, cn, _vocab, d, _headMultiplier, hidden, (long)r0 * d, d, _head, 0, d, 0f, logits, 0, _vocab);
+        Project(hidden, r0, cn, logits);
         if (_softcap is not { } cap)
         {
             return (logits, null);
@@ -1205,7 +1215,7 @@ public sealed class BlockDrafterTrainer : IDisposable
                         _b.SoftcapBackward(_softcap!.Value, capped, logits, dRaw);
                         _b.Copy(dRaw, logits);
                     }
-                    _b.Gemm(false, false, cn, d, _vocab, _headMultiplier, logits, 0, _vocab, _head, 0, d, 1f, dHidden!, (long)r0 * d, d);
+                    ProjectGradient(logits, dHidden!, r0, cn, _headMultiplier);
                 }
             }
             finally
@@ -1238,7 +1248,7 @@ public sealed class BlockDrafterTrainer : IDisposable
             _b.Upload(x, hidden.Slice(r0 * _h, cn * _h));
             using var logits = _b.Alloc(cn, _vocab);
             // A positive multiplier and a softcap (increasing) do not move the largest logit.
-            _b.Gemm(false, true, cn, _vocab, _h, _headMultiplier, x, 0, _h, _head, 0, _h, 0f, logits, 0, _vocab);
+            Project(x, 0, cn, logits);
             using var arg = _b.Alloc(cn, 1);
             _b.RowArgmax(logits, arg);
             var host = arg.ToArray();
@@ -1273,6 +1283,10 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// optimiser was prepared (or as the loaded state says). Empty under AdamW or before preparing.</summary>
     public IReadOnlyList<string> RowanExempt => _rowanExempt;
 
+    /// <summary>Online policy. Treat vectors as single rows and use Rowan's RMS floor
+    /// for zero rows, including the fresh selector. No AdamW fallback or host norm scan.</summary>
+    public bool RowanAll { get; init; }
+
     private readonly List<string> _rowanExempt = [];
 
     /// <summary>Under Rowan, each matrix weight (two dimensions, each at least 2: <see cref="Rowan.IsMatrix"/>'s rule)
@@ -1293,7 +1307,7 @@ public sealed class BlockDrafterTrainer : IDisposable
         {
             return;
         }
-        foreach (var p in _params.Where(p => p.IsMatrix))
+        foreach (var p in _params.Where(p => p.IsMatrix || RowanAll))
         {
             if (Optimizer == BlockOptimizer.AdamW)
             {
@@ -1303,7 +1317,7 @@ public sealed class BlockDrafterTrainer : IDisposable
             // Keep the norms used for the exemption check as the initial trust state.
             p.RowW ??= _b.Alloc(1, p.Var.Value.Rows);
             _b.RowSquares(p.Var.Value, p.RowW);
-            UseRowan(p, p.RowW.ToArray().All(x => x > 0));
+            UseRowan(p, RowanAll || p.RowW.ToArray().All(x => x > 0));
         }
         _optimizerReady = true;
     }
@@ -1472,7 +1486,11 @@ public sealed class BlockDrafterTrainer : IDisposable
             {
                 // The state's choice stands (made once, when that run prepared its optimiser).
                 bool rowan = r.ReadBoolean();
-                if (rowan && !p.IsMatrix)
+                if (RowanAll && !rowan)
+                {
+                    throw new InvalidDataException($"'{name}' has AdamW state in a Rowan-only run");
+                }
+                if (rowan && !p.IsMatrix && !RowanAll)
                 {
                     throw new InvalidDataException($"'{name}' is Rowan-stepped in the state but is not a matrix");
                 }

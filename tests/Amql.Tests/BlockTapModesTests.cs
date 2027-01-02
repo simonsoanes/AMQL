@@ -41,6 +41,32 @@ public sealed class BlockTapModesTests : IDisposable
 
     private static float[] Widen(ushort[] taps) => taps.Select(BitPattern.DecodeBf16).ToArray();
 
+    [Fact]
+    public void OnlineCaptureCanStartWithoutAnAttachedDrafter()
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled) return;
+        using var dir = new TempDir();
+        string path = Path.Combine(dir.Path, "base");
+        ModelToContainer.Encode(Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", Family), path, Family,
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(path);
+        using var store = container.CreateOperandStore();
+        using var session = new DecodeSession(Planner.Plan(container, "target", store), store);
+        var (ids, _) = ArchZooTests.Golden(Family);
+        session.Prefill([ids[0]]);
+        var engine = session.DeviceEngine()!;
+        Assert.False(engine.HasDrafter);
+        Assert.NotEmpty(engine.OnlineTapLayers);
+        using var gpu = CudaBackend.TryCreate(out var why);
+        Assert.True(gpu is not null, why);
+        using var taps = gpu.Zeros(16, engine.OnlineTapLayers.Count * engine.HiddenWidth);
+        gpu.Synchronize();
+        int[] reply = engine.OnlineDraftReply(ids.Take(6).ToArray(), new HashSet<int>(), 10, taps.Device, 16, default);
+        Assert.Equal(16, reply.Length);
+        Assert.All(taps.ToArray().Chunk(taps.Cols), row => Assert.Contains(row, x => float.IsFinite(x) && x != 0));
+    }
+
     private static double RelativeRms(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
     {
         double d = 0, r = 0;
@@ -87,6 +113,36 @@ public sealed class BlockTapModesTests : IDisposable
         Assert.Equal(whole.Tokens, exact.Tokens);
         Assert.Equal(whole.Tokens, serving.Tokens);
         int width = source.TapWidth, n = whole.Tokens.Length;
+        using (var gpu = CudaBackend.TryCreate(out var why))
+        {
+            Assert.True(gpu is not null, why);
+            using var direct = gpu.Alloc(n, width);
+            var directTokens = engine.OnlineDraftReply(prompt, none, 24, direct.Device, n, default);
+            Assert.Equal(serving.Tokens, directTokens);
+            Assert.True(RelativeRms(direct.ToArray(), Widen(serving.Taps)) < 0.03);
+            using var parts = DrafterJob.OpenTrainer(path, gpu, new DrafterJobOptions
+            {
+                MaxPositions = n, Optimizer = BlockOptimizer.Rowan,
+            }, onlineEngine: engine);
+            var trainer = parts.Trainer;
+            var step = trainer.RunOnline(ptr =>
+            {
+                trainer.OnlinePromptLength = prompt.Length;
+                return engine.OnlineDraftReply(prompt, none, 24, ptr, n, default);
+            }, n, 2);
+            Assert.Equal(2, step.Anchors);
+            Assert.True(double.IsFinite(step.Loss));
+            trainer.Update(1e-4f);
+            Assert.Equal(1, trainer.Steps);
+            Assert.All(trainer.Parameters, p =>
+            {
+                Assert.Null(p.V);
+                Assert.NotNull(p.RowV);
+            });
+            trainer.SaveState(dir.Path);
+            trainer.LoadState(dir.Path);
+            Assert.True(engine.DraftsInBlocks);
+        }
         Assert.Equal((long)n * width, serving.Taps.LongLength);
         Assert.Equal((long)n * width, exact.Taps.LongLength);
         var w = Widen(whole.Taps);

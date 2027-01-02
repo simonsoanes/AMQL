@@ -42,7 +42,8 @@ public sealed record BlockDrafterMemory(long FixedBytes, long PerAnchorBytes, lo
     /// matrices, keep AdamW's).</param>
     /// <param name="forwardOnly">The values alone (<see cref="BlockDrafterTrainer.ForwardOnly"/>).</param>
     public static BlockDrafterMemory Of(BlockDraftPolicy p, int hidden, int tapLayers, int vocab, int layers, int positions, bool softcap = false, bool bf16Head = false,
-        bool fusedAttention = false, BlockOptimizer optimizer = BlockOptimizer.AdamW, IReadOnlySet<string>? rowanExempt = null, bool forwardOnly = false)
+        bool fusedAttention = false, BlockOptimizer optimizer = BlockOptimizer.AdamW, IReadOnlySet<string>? rowanExempt = null,
+        bool forwardOnly = false, int? headTileRows = null, bool rowanAll = false)
     {
         long h = hidden, kv = p.KvHeads * p.HeadDim, qd = p.Heads * p.HeadDim, qp = p.OutputGate ? 2 * qd : qd, inter = p.Intermediate;
         long g = hidden / p.ConvGroup, taps = (long)tapLayers * hidden, block = p.Block;
@@ -52,13 +53,13 @@ public sealed record BlockDrafterMemory(long FixedBytes, long PerAnchorBytes, lo
         foreach (var (name, rows, cols) in BlockDrafterTrainer.ParameterShapes(p, hidden, tapLayers, vocab, layers))
         {
             long n = (long)rows * cols;
-            bool rowan = optimizer == BlockOptimizer.Rowan && rows >= 2 && cols >= 2 && rowanExempt?.Contains(name) != true;
+            bool rowan = optimizer == BlockOptimizer.Rowan && (rowanAll || rows >= 2 && cols >= 2 && rowanExempt?.Contains(name) != true);
             parameterFloats += forwardOnly ? n : rowan ? 3 * n + 2L * rows : 4 * n;
         }
         // The head (f32, or BF16 in half) and the rotary table (two values a position and column). The head's loss runs over
         // the drafted rows in chunks of up to 64 M logits (BlockDrafterTrainer.HeadLoss): the logits, and with
         // a softcap a capped copy and the gradient before it.
-        long head = (long)vocab * h / (bf16Head ? 2 : 1);
+        long head = headTileRows is int tile ? Math.Min(tile, vocab) * h : (long)vocab * h / (bf16Head ? 2 : 1);
         long rope = 2L * positions * p.HeadDim;
         long fixedFloats = parameterFloats + head + rope;
         int logitRows = (int)Math.Max(1, (64L << 20) / vocab);

@@ -24,7 +24,7 @@ namespace Amql.Server;
 /// run never promotes itself; only a <c>promote</c> call does.
 /// </summary>
 internal sealed record DrafterRequest(string Model, string Start, int Layers, int Window, int SelectorRank, string? HeldOut,
-    DrafterJobOptions Options, bool ResumeAfterRestart)
+    DrafterJobOptions Options, bool ResumeAfterRestart, bool Online = false)
 {
     private static readonly HashSet<string> Known = new(StringComparer.Ordinal)
     {
@@ -32,7 +32,7 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
         "lr", "warmup", "constant_lr", "schedule_tokens", "weighting", "dpace_alpha", "token_loss", "lk_eta", "selector_weight", "selector_warmup",
         "selector_ramp", "selector_stop_gradient", "anchors", "per_sequence", "max_tokens", "max_positions", "held", "eval_every", "save_every",
         "buffer_gb", "train_memory_gb", "headroom_gb", "seed", "resume_after_restart", "hfToken",
-        "temperature", "all_rows", "accumulate", "beta1", "beta2", "decay", "own_targets", "optimizer", "rowan_trust",
+        "temperature", "all_rows", "accumulate", "beta1", "beta2", "decay", "own_targets", "optimizer", "rowan_trust", "online",
     };
 
     private static ApiException Bad(string param, string message) => new(400, message, code: "invalid_argument", param: param);
@@ -112,14 +112,21 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
             throw Bad(unknown, $"'{unknown}' is not a drafter run setting");
         }
         string model = Text(o, "model") is { Length: > 0 } m ? m : throw Bad("model", "'model' (the id of a loaded model) is required");
-        string start = Text(o, "start") ?? "mtp";
+        bool online = Flag(o, "online");
+        string start = Text(o, "start") ?? (online ? "plain" : "mtp");
         if (start is not ("mtp" or "plain" or "current"))
         {
             throw Bad("start", "'start' is \"mtp\" (from the model's one-token drafter), \"plain\" (fresh) or \"current\" (the block drafter it serves)");
         }
         var data = List(o, "data")?.Select(d => Source(d, trainRoot, "data")).ToList();
         var skips = List(o, "skip_sources");
-        if (data is null or { Count: 0 })
+        if (online)
+        {
+            if (data is { Count: > 0 } || skips is { Count: > 0 } || Text(o, "held_out") is not null)
+                throw Bad("online", "Online runs generate their own requests and answers. Omit data, skip_sources and held_out.");
+            data = [];
+        }
+        else if (data is null or { Count: 0 })
         {
             data = [DrafterJob.DefaultData];
             skips ??= [.. DrafterJob.DefaultSkips];
@@ -146,14 +153,14 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
             "adamw" => BlockOptimizer.AdamW,
             _ => throw Bad("optimizer", "'optimizer' is \"rowan\" (the default) or \"adamw\""),
         };
-        int? anchors = o.TryGetProperty("anchors", out var av) && av.ValueKind != JsonValueKind.Null ? Whole(o, "anchors", 128, 8, 4096) : null;
+        int? anchors = o.TryGetProperty("anchors", out var av) && av.ValueKind != JsonValueKind.Null ? Whole(o, "anchors", 128, online ? 1 : 8, 4096) : online ? 4 : null;
         var options = new DrafterJobOptions
         {
             Data = data, Skips = skips ?? [],
-            Tokens = (long)Number(o, "tokens", 5e6, 1e3, 1e11),
+            Tokens = (long)Number(o, "tokens", 5e6, online ? 1 : 1e3, 1e11),
             GreedyShare = Number(o, "greedy_share", 0.25, 0, 1),
-            MaxTokens = Whole(o, "max_tokens", 768, 16, 1 << 16),
-            MaxPositions = Whole(o, "max_positions", 4096, 64, 1 << 17),
+            MaxTokens = Whole(o, "max_tokens", online ? 128 : 768, 16, 1 << 16),
+            MaxPositions = Whole(o, "max_positions", online ? 512 : 4096, 64, 1 << 17),
             Held = Whole(o, "held", 32, 1, 4096),
             Weighting = weighting, DpaceAlpha = Number(o, "dpace_alpha", 0.5, 0, 1),
             TokenLoss = tokenLoss, LkEta = Number(o, "lk_eta", 3.0, 0, 100),
@@ -184,13 +191,17 @@ internal sealed record DrafterRequest(string Model, string Start, int Layers, in
             Optimizer = optimizer,
             RowanTrust = Number(o, "rowan_trust", 0.01, 0, 1000),
         };
-        return new DrafterRequest(model, start, Whole(o, "layers", 3, 1, 64), Whole(o, "window", 2048, 16, 1 << 17),
-            Whole(o, "selector_rank", 0, 0, 4096), held, options, Flag(o, "resume_after_restart"));
+        if (online && (optimizer != BlockOptimizer.Rowan || tokenLoss != BlockTokenLoss.CrossEntropy ||
+            options.Temperature != 0 || options.Accumulate != 1 || options.OwnTargets))
+            throw Bad("online", "Online runs require Rowan, greedy responses, cross-entropy and one update per answer.");
+        return new DrafterRequest(model, start, Whole(o, "layers", online ? 1 : 3, 1, 64), Whole(o, "window", online ? 512 : 2048, 16, 1 << 17),
+            Whole(o, "selector_rank", online ? 8 : 0, 0, 4096), held, options, Flag(o, "resume_after_restart"), online);
     }
 
     public JsonObject ToJson() => new()
     {
         ["model"] = Model,
+        ["online"] = Online,
         ["data"] = new JsonArray(Options.Data.Select(d => (JsonNode?)d).ToArray()),
         ["skip_sources"] = new JsonArray(Options.Skips.Select(d => (JsonNode?)d).ToArray()),
         ["held_out"] = HeldOut,

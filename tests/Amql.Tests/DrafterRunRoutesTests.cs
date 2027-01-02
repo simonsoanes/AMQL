@@ -192,6 +192,14 @@ public sealed class DrafterRunRoutesTests : IAsyncLifetime
         {
             DrafterRequest Parse(string json) => DrafterRequest.Parse(System.Text.Json.JsonDocument.Parse(json).RootElement, root);
             var plain = Parse("""{"model":"m"}""");
+            Assert.False(plain.Online);
+            var online = Parse("""{"model":"m","online":true,"tokens":1,"anchors":1}""");
+            Assert.True(online.Online);
+            Assert.Equal("plain", online.Start);
+            Assert.Empty(online.Options.Data);
+            Assert.True(Parse(online.ToJson().ToJsonString()).Online);
+            Assert.Throws<ApiException>(() => Parse("""{"model":"m","online":true,"optimizer":"adamw"}"""));
+            Assert.Throws<ApiException>(() => Parse("""{"model":"m","online":true,"accumulate":2}"""));
             Assert.Equal((BlockOptimizer.Rowan, 0.01), (plain.Options.Optimizer, plain.Options.RowanTrust));
             var adamw = Parse("""{"model":"m","optimizer":"AdamW"}""");
             Assert.Equal(BlockOptimizer.AdamW, adamw.Options.Optimizer);

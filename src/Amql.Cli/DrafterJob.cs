@@ -194,7 +194,7 @@ public static class DrafterJob
     /// up to <see cref="DrafterJobOptions.MaxPositions"/>. Throws <see cref="CliException"/> when the container has no
     /// block drafter, or a model it cannot draft for.</summary>
     /// <param name="forwardOnly">The drafter's weights and the head alone, for scoring (<see cref="BlockDrafterTrainer.ForwardOnly"/>).</param>
-    public static DrafterTrainerParts OpenTrainer(string dir, IBackend backend, DrafterJobOptions o, bool forwardOnly = false)
+    public static DrafterTrainerParts OpenTrainer(string dir, IBackend backend, DrafterJobOptions o, bool forwardOnly = false, GpuEngine? onlineEngine = null)
     {
         using var container = Vindex3Container.Open(dir);
         using var store = container.CreateOperandStore();
@@ -210,7 +210,8 @@ public static class DrafterJob
             throw new CliException("the model norms its embedding, which a block draft does not");
         }
         int vocab = output.VocabSize;
-        var embedTable = store.ResolveWidened(embedding.Table).Values;
+        var teacher = onlineEngine is null ? null : BlockTeacher.FromEngine(onlineEngine, backend, vocab, hidden);
+        var embedTable = teacher is null ? store.ResolveWidened(embedding.Table).Values : [];
         float scaleE = (float)(embedding.Scale ?? 1.0);
         float[] EmbedRows(int[] ids)
         {
@@ -224,26 +225,24 @@ public static class DrafterJob
             }
             return rows;
         }
-        var weights = store.TensorNames(BlockDrafterPlan.Stack)
-            .Where(n => !n.EndsWith("_scale", StringComparison.Ordinal) && !n.EndsWith("_scale_2", StringComparison.Ordinal))
-            .ToDictionary(n => n, n => store.ResolveWidened(BlockDrafterPlan.Stack, n).Values, StringComparer.Ordinal);
+        float[] Load(string name) => store.ResolveWidened(BlockDrafterPlan.Stack, name, SegmentRead.Once).Values;
         var kvFormat = KvRound.Parse(GpuEngine.BlockKvFormatFor(plan, policy.HeadDim));
-        var head = store.ResolveWidened(output.Projection).Values.AsSpan(0, checked(vocab * hidden)).ToArray();
-        if (o.HeadInt8Rows)
+        var head = teacher is null ? store.ResolveWidened(output.Projection).Values.AsSpan(0, checked(vocab * hidden)).ToArray() : [];
+        if (teacher is null && o.HeadInt8Rows)
         {
             head = Int8RowsRounded(head, vocab, hidden);
         }
-        var trainer = new BlockDrafterTrainer(backend, policy, hidden, policy.TapLayers.Count, weights, head, vocab, output.Multiplier,
-            output.LogitSoftcapping, EmbedRows, layers, o.MaxPositions + policy.Block, bf16Head: true, forwardOnly: forwardOnly)
+        var trainer = new BlockDrafterTrainer(backend, policy, hidden, policy.TapLayers.Count, Load, head, vocab, output.Multiplier,
+            output.LogitSoftcapping, EmbedRows, layers, o.MaxPositions + policy.Block, bf16Head: true, forwardOnly: forwardOnly, teacher: teacher)
         {
             KvFormat = kvFormat, Weighting = o.Weighting, WeightAlpha = o.DpaceAlpha,
             TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient, MaskAfterMismatch = !o.AllRows, Decay = o.Decay,
-            Optimizer = o.Optimizer, RowanTrust = o.RowanTrust, FusedAttention = o.FusedAttention,
+            Optimizer = o.Optimizer, RowanTrust = o.RowanTrust, FusedAttention = o.FusedAttention, RowanAll = onlineEngine is not null,
         };
         bool softcap = output.LogitSoftcapping is not null;
         BlockDrafterMemory Plan(BlockDrafterTrainer t) => BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
             softcap, bf16Head: true, fusedAttention: o.FusedAttention, optimizer: t.Optimizer, rowanExempt: t.RowanExempt.ToHashSet(StringComparer.Ordinal),
-            forwardOnly: t.ForwardOnly);
+            forwardOnly: t.ForwardOnly, headTileRows: teacher?.TileRows, rowanAll: t.RowanAll);
         return new DrafterTrainerParts { Trainer = trainer, Policy = policy, Plan = Plan, KvFormat = kvFormat, Hidden = hidden, Vocab = vocab, Layers = layers };
     }
 
@@ -300,6 +299,12 @@ public static class DrafterJob
 
     /// <summary>The chat prompt of a first user turn in <paramref name="dir"/>'s template.</summary>
     public static Func<string, int[]> Prompter(string dir) => Program.DrafterPrompter(dir).Prompt;
+
+    public static (Func<string, int[]> Prompt, IReadOnlySet<int> Stop, Func<int[], string> Decode) OnlineTokenizer(string dir)
+    {
+        var (prompt, stop, tokenizer, _) = Program.DrafterPrompter(dir);
+        return (prompt, stop, ids => tokenizer.DecodeText(ids));
+    }
 
     /// <summary>The container's stop tokens.</summary>
     public static IReadOnlySet<int> StopTokens(string dir) => Program.DrafterPrompter(dir).Stop;

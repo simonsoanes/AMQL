@@ -87,6 +87,35 @@ public class BlockDrafterTrainerTests
 
     internal static Setup Setup_(bool gated, int seed) => Make(gated, seed);
     internal static BlockDrafterTrainer Trainer_(IBackend b, Setup s) => Trainer(b, s);
+
+    [Fact]
+    public void OnlineTeacherMatchesFullHeadAndDoesNotOwnTheTapBuffer()
+    {
+        using var b = new CpuBackend(1);
+        var s = Make(true, 91);
+        using var full = Trainer(b, s);
+        var teacher = new BlockTeacher(4, (first, count, tile) =>
+        {
+            var rows = new float[4 * Hidden];
+            s.Head.AsSpan(first * Hidden, count * Hidden).CopyTo(rows);
+            b.Upload(tile, rows);
+        }, (ids, rows) => b.Upload(rows, ids.SelectMany(id => s.Embed.Skip(id * Hidden).Take(Hidden)).ToArray()));
+        using var tiled = new BlockDrafterTrainer(b, s.Policy, Hidden, Taps, s.W, [], Vocab, 1.5, null,
+            _ => throw new InvalidOperationException(), Layers, 64, teacher: teacher) { Decay = 3, KvFormat = KvRounding.F32 };
+        using var taps = b.Alloc(s.Ex.Tokens.Length, Taps * Hidden);
+        b.Upload(taps, s.Ex.Taps);
+        var ex = new BlockExample { Tokens = s.Ex.Tokens, Anchors = s.Ex.Anchors, Taps = [], ResidentTaps = taps };
+        Assert.Equal(full.Run(s.Ex, true), tiled.Run(ex, true), 5);
+        Assert.False(taps.Disposed);
+        Assert.Equal((Vocab - 4) * Hidden * 4L, full.HeldBytes - tiled.HeldBytes);
+        foreach (var (a, z) in full.Parameters.Zip(tiled.Parameters))
+        {
+            foreach (var (expected, actual) in a.Var.Grad!.ToArray().Zip(z.Var.Grad!.ToArray()))
+                Assert.InRange(Math.Abs(expected - actual), 0, 1e-5f);
+        }
+        Assert.Empty(BlockDrafterTrainer.AnswerAnchors(10, 3, 4, 2));
+        Assert.Equal([10, 13], BlockDrafterTrainer.AnswerAnchors(10, 9, 4, 2));
+    }
     internal static Setup WithSelector_(Setup s, int seed) => WithSelector(s, seed);
     internal static BlockDrafterTrainer SelectorTrainer_(IBackend b, Setup s, double weight) => SelectorTrainer(b, s, weight);
 

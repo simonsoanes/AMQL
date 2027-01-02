@@ -46,17 +46,17 @@ internal static partial class Program
         if (HasOption(args, "--write"))
         {
             // The state's weights into the candidate first (a segment, the index and the graph replaced, never written in place).
-            using var writer = DrafterJob.OpenTrainer(dir, gpu, o);
-            writer.Trainer.LoadState(state);
+            using var writer = DrafterJob.OpenTrainer(dir, gpu, o, forwardOnly: true);
+            writer.Trainer.LoadWeights(state);
             var written = Attach.BlockDrafterWeights(dir, writer.Trainer.Weights(), null);
             Console.WriteLine($"written:    step {writer.Trainer.Steps}: {string.Join("; ", written.Notes)}");
         }
         gpu.Trim();
         DrafterAgreement agreement;
         DrafterBench candidate;
-        using (var parts = DrafterJob.OpenTrainer(dir, gpu, o))
+        using (var parts = DrafterJob.OpenTrainer(dir, gpu, o, forwardOnly: true))
         {
-            parts.Trainer.LoadState(state);
+            parts.Trainer.LoadWeights(state);
             using var container = Vindex3Container.Open(dir);
             using var store = container.CreateOperandStore();
             var (session, engine, _) = DistilEngine(store, container, args);

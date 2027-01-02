@@ -16,7 +16,7 @@ namespace Amql.Server;
 /// guest turns, which wait while requests run (the GPU governor) and take at most the bake share otherwise: the
 /// model's greedy replies a few steps a turn, each tapped prefill in one turn, each trainer step in one. The trainer
 /// is on its own device backend beside the engine, capped at what the device has free past the headroom and the
-/// request's <c>train_memory_gb</c>; the run is refused when fewer than 8 anchors a step fit there.
+/// request's <c>train_memory_gb</c>; online runs can step a single anchor.
 /// <para>Not run on a GPU yet (2026-12-28): built while the 5090 was in use. CPU tests cover the routes around it,
 /// with a device that trains on the CPU from made-up sequences, and the refusals below on a CPU-served model.</para>
 /// </summary>
@@ -39,7 +39,7 @@ internal static class ServedDrafterDevice
             throw new ApiException(409, $"{request.Model} cannot be read for a drafter while it serves: {refusal}", code: "hot_training_refused");
         }
         var engine = host.Generator!.Batch!.Engine;
-        var taps = engine.BlockTapLayers
+        var taps = request.Online ? engine.OnlineTapLayers : engine.BlockTapLayers
             ?? throw new ApiException(409, $"{request.Model} serves no block drafter: the engine taps the layers its drafter reads, and has none to tap " +
                 "(serve the model with a block drafter attached)", code: "no_block_drafter");
         if (c.Live.Pause.IsCancellationRequested)
@@ -64,7 +64,7 @@ internal static class ServedDrafterDevice
         long free = GpuEngine.DeviceMemoryAvailable() - (long)(o.HeadroomGb * (1L << 30));
         long share = Math.Min(free, (long)(o.TrainMemoryGb * (1L << 30)));
         gpu.CapBytes = Math.Max(0, share);
-        using var parts = DrafterJob.OpenTrainer(c.Container, gpu, o);
+        using var parts = DrafterJob.OpenTrainer(c.Container, gpu, o, onlineEngine: request.Online ? engine : null);
         var trainer = parts.Trainer;
         if (File.Exists(Path.Combine(c.State, "drafter-state.bin")))
         {
@@ -91,16 +91,19 @@ internal static class ServedDrafterDevice
             ["device_available_bytes"] = free + (long)(o.HeadroomGb * (1L << 30)),
             ["anchors_fit"] = fit,
             ["anchors_a_step"] = anchors,
-            ["stream_limit_bytes"] = (long)(o.BufferGb * (1L << 30)),
+            ["stream_limit_bytes"] = request.Online ? 0 : (long)(o.BufferGb * (1L << 30)),
         };
         c.Live.Memory = memory;
         c.Log($"memory:     trainer holds {held / 1e9:F2} GB of its {share / 1e9:F2} GB share; {fit} anchors a step fit in sequences of {o.MaxPositions}, {anchors} taken");
-        if (anchors < 8)
+        if (anchors < (request.Online ? 1 : 8))
         {
             throw new ApiException(409, $"only {fit} anchors a step fit in what the device has free beside the model ({share / 1e9:F1} GB): lower max_positions, " +
                 "raise train_memory_gb, or free device memory", code: "insufficient_device_memory");
         }
         c.Log($"drafter:    {parts.Describe()}");
+
+        if (request.Online)
+            return OnlineDrafterRun.Run(c, engine, gpu, parts, turn, anchors, memory, pause.Token);
 
         // Sequences from the served engine, in turns.
         var source = new BlockTapSource(engine, parts.Policy.Block, (h, rows) => trainer.Predict(h, rows))
@@ -227,6 +230,18 @@ internal static class ServedDrafterDevice
         {
             throw new ApiException(409, $"the device has {free / 1e9:F1} GB free beside the served model; a measure loads a second copy " +
                 $"({weights / 1e9:F1} GB of weights, part of it may stay in host memory): measure when the device has room", code: "insufficient_device_memory");
+        }
+        // Only an explicit measure needs a prompt file. No generated answers are persisted.
+        if (c.Request.Online)
+        {
+            string path = Path.Combine(c.Dir, DrafterRunRoutes.HeldOutFile);
+            if (!File.Exists(path))
+            {
+                string[] tasks = ["Explain", "Compare trade-offs in", "Give a worked example of", "List common mistakes in"];
+                string[] subjects = ["sorting data", "estimating travel times", "designing a garden", "testing software",
+                    "reducing energy use", "learning a language", "organising a library", "planning a meal"];
+                File.WriteAllLines(path, (from task in tasks from subject in subjects select $"{task} {subject}.").Take(c.Request.Options.Held));
+            }
         }
         var args = new List<string>
         {
