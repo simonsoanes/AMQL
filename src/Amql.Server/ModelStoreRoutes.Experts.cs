@@ -147,7 +147,7 @@ internal static partial class ModelStoreRoutes
                     {
                         Directory.Delete(unpacked, recursive: true);
                     }
-                    catch (IOException)
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                     {
                     }
                 }

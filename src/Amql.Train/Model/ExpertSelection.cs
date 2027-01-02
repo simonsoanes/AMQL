@@ -53,6 +53,10 @@ public static class ExpertSelection
             {
                 throw new ArgumentException($"the expert map covers {map.Layers} layers, the model has {plan.Layers.Count}: it was measured on another model");
             }
+            if (plan.Layers.Select(l => l.Ffn?.Routed?.NumExperts).FirstOrDefault(n => n is not null) is { } experts && experts != map.Experts)
+            {
+                throw new ArgumentException($"the expert map covers {map.Experts} experts a layer, the model has {experts}: it was measured on another model");
+            }
             var strongest = ExpertMapDescription.StrongestOf(map, head, count);
             if (strongest.Count == 0)
             {

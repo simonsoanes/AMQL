@@ -182,11 +182,18 @@ public static class NewExpert
             if (map.Layers != plan.Layers.Count || map.Experts != n)
                 throw new MergeException($"the expert map is {map.Layers} layers × {map.Experts} experts, the model {plan.Layers.Count} × {n}: it was measured on another model");
             var values = map.ValuesNamed(concept) ?? throw new MergeException($"'{concept}' is not a concept, alias or group of the expert map");
+            // The ranking --train-experts uses (ExpertMapDescription.StrongestOf): a layer's first is its strongest; a layer where
+            // the concept uses no expert more than usual takes its highest value.
+            var ranked = ExpertMapDescription.StrongestOf(map, concept, int.MaxValue);
             foreach (var (l, _) in routed)
             {
-                int best = 0;
-                for (int e = 1; e < n; e++)
-                    if (values[l * n + e] > values[l * n + best]) best = e;
+                int best = ranked.FirstOrDefault(r => r.Layer == l) is { Value: > 0 } first ? first.Expert : -1;
+                if (best < 0)
+                {
+                    best = 0;
+                    for (int e = 1; e < n; e++)
+                        if (values[l * n + e] > values[l * n + best]) best = e;
+                }
                 sources[l] = best;
             }
         }

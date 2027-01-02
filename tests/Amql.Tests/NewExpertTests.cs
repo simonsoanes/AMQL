@@ -180,6 +180,32 @@ public sealed class NewExpertTests
     }
 
     [Fact]
+    public void Adding_And_Training_Take_The_Same_Strongest_Expert_When_Values_Tie_At_The_Bound()
+    {
+        using var f = new TrainArchTests.Fixture("qwen3_moe");
+        // Layer 1: experts 0 and 2 both past the bound for "python"; "prose" also uses expert 0, so expert 2 is further ahead.
+        var values = new float[2 * 4 * 4];
+        values[1 * 4 + 0] = 3f; values[1 * 4 + 2] = 3f; values[16 + 1 * 4 + 0] = 1f;
+        values[2 * 4 + 1] = 1f; values[3 * 4 + 3] = 1f;
+        var map = new ExpertMap(4, 4, 1f, false, [new ExpertMap.Concept("python", "topic"), new ExpertMap.Concept("prose", "topic")], values);
+        map.Save(ExpertMap.FolderOf(f.Path));
+        var trained = ExpertSelection.Resolve(["python:9"], f.Plan, map).GroupBy(c => c.Layer).ToDictionary(g => g.Key, g => g.First().Expert);
+        var added = NewExpert.Make(f.Path, "python-plus", "python", []).Layers.ToDictionary(l => l.Index, l => l.Source);
+        Assert.Equal(2, trained[1]);
+        Assert.Equal(trained[1], added[1]);
+        Assert.Equal(trained[2], added[2]);
+        Assert.Equal(trained[3], added[3]);
+    }
+
+    [Fact]
+    public void Training_Refuses_A_Map_Of_Another_Expert_Count()
+    {
+        using var f = new TrainArchTests.Fixture("qwen3_moe");
+        var map = new ExpertMap(4, 6, 1f, false, [new ExpertMap.Concept("python", "topic")], Enumerable.Repeat(0.5f, 4 * 6).ToArray());
+        Assert.Contains("6 experts", Assert.Throws<ArgumentException>(() => ExpertSelection.Resolve(["python"], f.Plan, map)).Message);
+    }
+
+    [Fact]
     public void What_It_Is_Not_Built_For_Is_Refused()
     {
         using (var f = new TrainArchTests.Fixture("qwen3_moe"))

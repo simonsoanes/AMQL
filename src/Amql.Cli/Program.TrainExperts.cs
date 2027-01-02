@@ -50,6 +50,10 @@ internal static partial class Program
         {
             throw new CliException($"--train-experts: {e.Message}");
         }
+        if (routes && o.Optimizer is not (Optimizer.AdamW or Optimizer.Rowan))
+        {
+            throw new CliException($"--train-expert-routes is built for Rowan and AdamW, not --optimizer {o.Optimizer.ToString().ToLowerInvariant()}");
+        }
         o.TrainExperts = chosen.Select(c => c.ToString()).ToList();
         o.TrainExpertRoutes = routes;
         o.TrainPatterns = ExpertSelection.Patterns(chosen, plan, routes);
