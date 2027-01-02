@@ -755,6 +755,7 @@ internal static partial class Program
         string componentName = OptionValue(args, "--component") ?? state.Origin?.Component ?? "target";
         var plan = Planner.Plan(container, componentName, store);
         TrainRowsFrom(args, o, resume, containerDir, plan);   // --train-rows (Program.TrainRows.cs)
+        TrainExpertsFrom(args, o, resume, containerDir, plan);   // --train-experts (Program.TrainExperts.cs)
         state.Model ??= container.Index.Model;
         state.Container ??= Path.GetFullPath(containerDir);
         state.DataHash = dataHash;

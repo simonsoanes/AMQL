@@ -157,6 +157,10 @@ public sealed class TrainOptions
     /// (<see cref="RowUpdateMask"/>); null updates every row. Fixed when a run starts.</summary>
     public List<int>? TrainRows { get; set; }
 
+    /// <summary><c>--train-experts</c>: the routed experts the run trains, as <c>layer:expert</c> (<see cref="ExpertSelection"/>),
+    /// resolved when the run starts; <see cref="TrainPatterns"/> holds their weights. Null when the run names none. Fixed for the run.</summary>
+    public List<string>? TrainExperts { get; set; }
+
     /// <summary>On-policy distillation (<see cref="OnPolicyDistiller"/>): the teacher's container, whose
     /// log-probabilities grade the student's own samples of the training prompts. Null trains on the data as it is.
     /// Fixed when a run starts.</summary>

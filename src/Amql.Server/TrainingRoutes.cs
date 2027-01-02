@@ -29,7 +29,7 @@ internal static partial class TrainingRoutes
     /// <summary>The options a client may pass through; everything naming a path is the server's to choose.</summary>
     internal static readonly HashSet<string> AllowedOptions = new(StringComparer.Ordinal)
     {
-        "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--device",
+        "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--train-experts", "--device",
         "--warmup", "--schedule", "--min-lr", "--weight-decay", "--clip", "--eval-every", "--save-every", "--save-minutes", "--keep",
         "--seed", "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",

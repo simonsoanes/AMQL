@@ -3697,6 +3697,9 @@ internal static partial class Program
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--train-rows new|<ids file>: only these rows of the embedding and untied head learn, every
                               other weight fixed; new = tokenizer-change.json's new ids; one node only]
+                              [--train-experts <layer:expert|concept[:N]>[,...]: only these routed experts learn (gate, up
+                              and down), the router and every other weight fixed; a concept of the expert map trains its
+                              N strongest experts (1 if N is left out); experts stored apart only; docs/expert-training.md]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
                               [--device auto|cuda|cpu] [--threads N] [--precision f32|bf16] [--tf32] [--no-recompute] [--profile]
                               [--gpu-memory <GB>: the most device memory the process may hold, training's tensors included]

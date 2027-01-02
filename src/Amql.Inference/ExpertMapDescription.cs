@@ -124,14 +124,27 @@ public static class ExpertMapDescription
 
     // The strongest experts of the concepts `of`, whose values these are. A hint holds a value to the map's bound, and past it a value
     // says more of its layer than of the expert, so those at the bound are alike and go by how far ahead they are.
-    private static JsonArray Top(ExpertMap map, ReadOnlySpan<float> values, IReadOnlyList<int> of)
+    private static JsonArray Top(ExpertMap map, ReadOnlySpan<float> values, IReadOnlyList<int> of) =>
+        new(Ranked(map, values, of).Take(Strongest)
+            .Select(e => (JsonNode?)new JsonObject { ["layer"] = e.Layer, ["expert"] = e.Expert, ["value"] = Round(e.Value), ["ahead"] = Round(e.Ahead) }).ToArray());
+
+    /// <summary>The experts a concept (or group, or alias) uses most, strongest first, by the same order the summary's <c>top</c>
+    /// lists: above 0 only, those held at the map's bound by how far ahead they are of the next concept. Empty for an unknown name.</summary>
+    public static IReadOnlyList<(int Layer, int Expert, float Value, float Ahead)> StrongestOf(ExpertMap map, string concept, int count)
+    {
+        var of = map.Find(concept);
+        return of.Count == 0 || map.ValuesNamed(concept) is not { } values ? [] : Ranked(map, values, of).Take(count).ToList();
+    }
+
+    private static IEnumerable<(int Layer, int Expert, float Value, float Ahead)> Ranked(ExpertMap map, ReadOnlySpan<float> values, IReadOnlyList<int> of)
     {
         var all = values.ToArray();
-        return new JsonArray(Enumerable.Range(0, all.Length).Where(i => all[i] > 0)
+        return Enumerable.Range(0, all.Length).Where(i => all[i] > 0)
             .Select(i => (At: i, Value: all[i], Held: Math.Min(all[i], ExpertMap.MostValue)))
             .GroupBy(e => e.Held).OrderByDescending(g => g.Key)
-            .SelectMany(g => g.Select(e => (e.At, e.Value, Ahead: Ahead(map, e.At, e.Value, of))).OrderByDescending(e => e.Ahead).ThenBy(e => e.At)).Take(Strongest)
-            .Select(e => (JsonNode?)new JsonObject { ["layer"] = e.At / map.Experts, ["expert"] = e.At % map.Experts, ["value"] = Round(e.Value), ["ahead"] = Round(e.Ahead) }).ToArray());
+            .SelectMany(g => g.Select(e => (e.At, e.Value, Ahead: Ahead(map, e.At, e.Value, of))).OrderByDescending(e => e.Ahead).ThenBy(e => e.At))
+            .Select(e => (e.At / map.Experts, e.At % map.Experts, e.Value, e.Ahead))
+            .ToList();
     }
 
     // How far a value of the concepts `of` is above the expert's highest for any other; the value itself when there is no other.
