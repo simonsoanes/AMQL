@@ -34,6 +34,20 @@ public class OracleTests
     }
 
     [Fact]
+    public void CSharp_Compilation_Cases_Generate_Across_Many_Seeds()
+    {
+        // Every template's name pool must stay clear of types the imported namespaces define:
+        // a capitalised `index` is System.Index and answers CS0119, not the CS0103 the template
+        // expects (caught at seed 11 over 120 cases). Sixty seeds of the family exercise every branch.
+        var cases = Enumerable.Range(1, 60).SelectMany(s => OracleSet.Generate(s, ["cs.compile"], 2)).ToList();
+        Assert.Equal(120, cases.Count);
+        Assert.Contains(cases, c => c.Answer == "CS0103");
+        Assert.Contains(cases, c => c.Answer == "CS0165");
+        Assert.Contains(cases, c => c.Answer == "CS0815");
+        Assert.Contains(cases, c => !c.Answer.StartsWith("CS", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Cases_Round_Trip_And_Rows_End_With_The_Answer_Line()
     {
         var cases = OracleSet.Generate(5, ["py.ops", "cs.bcl"], 3);

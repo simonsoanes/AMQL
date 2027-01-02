@@ -104,7 +104,9 @@ public static class DotNetOracle
 
     private static Draft Compile(Random r)
     {
-        string n = new[] { "count", "total", "value", "index", "step", "limit", "result" }[r.Next(7)];
+        // Names whose capitalised form is not a type in the imported namespaces (Index would be
+        // System.Index, and the case-sensitivity template reads the name capitalised).
+        string n = new[] { "count", "total", "value", "step", "limit", "result" }[r.Next(6)];
         int a = Int(r, 1, 20), b = Int(r, 2, 9);
         (string Body, string Sol, string Expect) t = r.Next(11) switch
         {
