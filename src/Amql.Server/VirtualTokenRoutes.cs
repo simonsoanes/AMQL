@@ -37,9 +37,15 @@ internal static class VirtualTokenRequest
         {
             throw new ApiException(400, $"model '{host.Id}' runs no virtual-token adapter: {why}", code: "adapter_unavailable", param: "amql.virtual_tokens");
         }
-        return (host.VirtualTokensNamed(name) ?? throw new ApiException(400,
+        var adapter = host.VirtualTokensNamed(name) ?? throw new ApiException(400,
             $"model '{host.Id}' has no virtual-token adapter named '{name}' ({(host.VirtualTokenAdapters is { Count: > 0 } all ? "it has " + string.Join(", ", all.Select(a => a.Adapter.Name)) : "it has none")})",
-            code: "adapter_not_found", param: "amql.virtual_tokens"), false);
+            code: "adapter_not_found", param: "amql.virtual_tokens");
+        if (host.VirtualTokensRefusalFor(adapter.Tuning) is { } refused)
+        {
+            throw new ApiException(400, $"model '{host.Id}' runs no {(adapter.Tuning == VirtualTuning.Prompt ? "prompt" : "prefix")} adapter, as '{name}' is: {refused}",
+                code: "adapter_unavailable", param: "amql.virtual_tokens");
+        }
+        return (adapter, false);
     }
 }
 
@@ -117,6 +123,8 @@ internal static class VirtualTokenRoutes
         ["model"] = host.Id,
         ["available"] = host.VirtualTokensRefusal is null,
         ["reason"] = host.VirtualTokensRefusal,
+        ["prompt_reason"] = host.VirtualTokensRefusalFor(VirtualTuning.Prompt),
+        ["prefix_reason"] = host.VirtualTokensRefusalFor(VirtualTuning.Prefix),
         ["default"] = host.VirtualTokensDefault?.Name,
         ["note"] = host.VirtualTokensNote,
         ["adapters"] = new JsonArray(host.VirtualTokenAdapters.Select(x => (JsonNode?)new JsonObject

@@ -113,7 +113,7 @@ internal sealed partial class BatchScheduler
                     var verdict = EntailVerdict.Merge(fork.Adapters.Select(a =>
                     {
                         a.Reset();
-                        var v = a.Prefill(run.Prompt);
+                        var v = a.Prefill(run.Prompt[run.VirtualCount..]);   // a virtual-token adapter's ids stand for no token
                         foreach (int token in reasoning)
                         {
                             v = a.Step(token);

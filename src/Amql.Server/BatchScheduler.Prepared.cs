@@ -21,17 +21,28 @@ internal sealed partial class BatchScheduler
     /// newest message is still being written, so it stops a little inside that message.</summary>
     public PreparedPrompt ReadAhead(TextGenerator g, int[] prompt, GenerationParams p, bool open, CancellationToken cancel)
     {
-        var (boundary, end) = PromptMark.Ahead(prompt, _turnStart, _userRole, _replyStart, open);
-        if (!PrefixReuse || end <= 0)
+        // Read as the request that follows will run it: with its virtual-token adapter's ids first (GenerationRun.Virtual.cs).
+        var adapter = g.VirtualTokensFor(p);
+        int own = adapter?.Tokens ?? 0;
+        if (adapter is not null && g.BatchVirtualRefusal(adapter, p) is not null)
         {
-            return new PreparedPrompt(false, 0, 0, prompt.Length);
+            return new PreparedPrompt(false, 0, 0, prompt.Length);   // the request itself will be refused with the reason
+        }
+        if (adapter is not null)
+        {
+            (prompt, p) = g.WithVirtualTokens(prompt, p, adapter);
+        }
+        var (boundary, end) = PromptMark.Ahead(prompt, _turnStart, _userRole, _replyStart, open);
+        if (!PrefixReuse || end <= own)
+        {
+            return new PreparedPrompt(false, 0, 0, prompt.Length - own);
         }
         var run = new GenerationRun(g, prompt[..end], p with { MaxTokens = 1, Contrast = null, Vote = null, Memory = null, Copy = null, NGram = null }, null, cancel, null)
         {
-            ReadsAhead = true, NewestFrom = boundary,
+            ReadsAhead = true, NewestFrom = boundary, Virtual = adapter,
         };
         var result = Run(run);
-        return new PreparedPrompt(result.FinishReason == ReadAheadDone, result.CachedTokens, run.ReadTo, prompt.Length);
+        return new PreparedPrompt(result.FinishReason == ReadAheadDone, result.CachedTokens, Math.Max(0, run.ReadTo - own), prompt.Length - own);
     }
 
     /// <summary>How a prompt that was read ahead to its end finishes.</summary>

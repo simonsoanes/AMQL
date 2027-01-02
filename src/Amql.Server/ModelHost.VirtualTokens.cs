@@ -7,9 +7,9 @@ namespace Amql.Server;
 // ones baked into its container (VirtualTokenDefaults) and the ones given to it over the API (kept in its container's
 // adapter folder under virtual-tokens/, so they are there again after a restart). A request picks one with
 // "amql": {"virtual_tokens": "<name>"}, or "none" for the model alone; a request that picks nothing runs the container's
-// default, when it has one. They run only where the model is served one request at a time: the session then primes
-// the adapter on the managed runtime before the prompt. The batch scheduler (the device engine) has no way to take
-// virtual rows yet, so a model served in batches refuses a request that names one and does not apply a default.
+// default, when it has one. Served one request at a time, the session primes the adapter on the managed runtime before
+// the prompt. Served in batches, the reply's prompt starts with the adapter's ids and the device engine reads its rows
+// there (GenerationRun.Virtual.cs, BatchScheduler.Virtual.cs); what the engine refuses is refused per kind.
 
 public sealed partial class ModelHost
 {
@@ -23,12 +23,19 @@ public sealed partial class ModelHost
     private string? _virtualNote;
     private string? _virtualFolder;
 
-    /// <summary>Why this model runs no virtual-token adapter; null when it runs them.</summary>
+    /// <summary>Why this model runs no virtual-token adapter of either kind; null when it runs one kind or both (each
+    /// adapter is then checked by <see cref="VirtualTokensRefusalFor"/>).</summary>
     internal string? VirtualTokensRefusal =>
+        VirtualTokensRefusalFor(VirtualTuning.Prompt) is { } prompt && VirtualTokensRefusalFor(VirtualTuning.Prefix) is { } prefix
+            ? prompt == prefix ? prompt : $"prompt adapters: {prompt}; prefix adapters: {prefix}"
+            : null;
+
+    /// <summary>Why this model runs no virtual-token adapter of kind <paramref name="tuning"/>; null when it runs them:
+    /// the plan's refusal served one request at a time, the device engine's served in batches.</summary>
+    internal string? VirtualTokensRefusalFor(VirtualTuning tuning) =>
         Generator is null ? "it generates no text"
-        : Generator.Batch is not null ? "it is served in batches on the device engine, which does not take virtual tokens yet (serve it one request at a time: --no-batch)"
-        : VirtualTokenAdapter.PlanRefusal(Generator.Plan, VirtualTuning.Prompt) is { } why ? why
-        : null;
+        : Generator.Batch is { } batch ? batch.VirtualTokensRefusal(tuning)
+        : VirtualTokenAdapter.PlanRefusal(Generator.Plan, tuning);
 
     private string VirtualAddedRoot => System.IO.Path.Combine(ModelAdapters.Root(ContainerFolder, Id), VirtualTokensFolder);
 
@@ -95,7 +102,7 @@ public sealed partial class ModelHost
             {
                 ServerApp.Log($"{Id}: virtual-token adapters: {_virtualNote}");
             }
-            if (_virtualDefault is not null && VirtualTokensRefusal is { } refused)
+            if (_virtualDefault is not null && VirtualTokensRefusalFor(_virtualDefault.Tuning) is { } refused)
             {
                 ServerApp.Log($"{Id}: the container's default virtual-token adapter '{_virtualDefault.Name}' is not applied: {refused}");
             }

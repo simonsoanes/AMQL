@@ -34,7 +34,9 @@ public static partial class ServerApp
     {
         // A bake's own sample request stays here: its reply goes to that bake.
         if (seat is null || models.ReplyPeers is not { } replies || !(model.Settings.Flag("share_replies") ?? true) || turn.Dynamic?.Sampling == true || turn.Adapters is not null ||
-            model.Generator?.Batch is not { } batch || turn.Params.Lora is not null || turn.Params.Passes > 1 || turn.Params.ExpertHint is not null || turn.Params.ExpertLimit is not null || turn.Params.Memory is not null ||
+            model.Generator?.Batch is not { } batch || turn.Params.Lora is not null ||
+            // A virtual-token adapter stays here: a peer holds its own adapters, and its default, under the same names.
+            model.Generator.VirtualTokensFor(turn.Params) is not null || turn.Params.Passes > 1 || turn.Params.ExpertHint is not null || turn.Params.ExpertLimit is not null || turn.Params.Memory is not null ||
             // The peer must choose the same model.
             !body.TryGetProperty("model", out var name) || name.ValueKind != JsonValueKind.String || name.GetString() != model.Id ||
             await replies.HandAsync(seat, batch, model.Id, turn.Prompt, turn.Params.MaxTokens, ctx.Request.Path.Value!, body.GetRawText(),

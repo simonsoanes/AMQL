@@ -295,7 +295,7 @@ public sealed partial class ModelHost : IDisposable
         Generator = generator;
         if (generator is not null)
         {
-            generator.VirtualTokensDefault = () => VirtualTokensRefusal is null ? VirtualTokensDefault : null;   // ModelHost.VirtualTokens.cs
+            generator.VirtualTokensDefault = () => VirtualTokensDefault is { } d && VirtualTokensRefusalFor(d.Tuning) is null ? d : null;   // ModelHost.VirtualTokens.cs
         }
         Embedder = embedder;
         Classifier = classifier;
@@ -1267,13 +1267,18 @@ public sealed class ResidualCapture(int layer, Func<int, bool> wanted)
     /// <summary>The rows kept, by prompt position.</summary>
     public Dictionary<int, float[]> Rows { get; } = new();
 
+    /// <summary>Positions read before the prompt's own (a virtual-token adapter's, GenerationRun.Virtual.cs): the
+    /// rows are counted from the prompt's first token, and those before it are not kept.</summary>
+    internal int Skip { get; set; }
+
     internal void Take(int start, float[] rows, int width)
     {
         for (int r = 0; r < rows.Length / width; r++)
         {
-            if (wanted(start + r))
+            int at = start + r - Skip;
+            if (at >= 0 && wanted(at))
             {
-                Rows[start + r] = rows.AsSpan(r * width, width).ToArray();
+                Rows[at] = rows.AsSpan(r * width, width).ToArray();
             }
         }
     }
@@ -1386,7 +1391,7 @@ public sealed record GenerationResult(string Text, string FinishReason, int Prom
 /// pass over the weights. Elsewhere one request runs at a time.
 /// </para>
 /// </summary>
-public sealed class TextGenerator : IDisposable
+public sealed partial class TextGenerator : IDisposable
 {
     private readonly SideBySideSession _session;
     private readonly DecodeSession _partner;
@@ -1936,22 +1941,24 @@ public sealed class TextGenerator : IDisposable
     public GenerationResult Generate(int[] prompt, GenerationParams p, Action<string>? onDelta,
         CancellationToken cancel, int? logprobsTopK = null)
     {
-        p = ContrastFor(prompt, p);
-        var run = new GenerationRun(this, prompt, p, onDelta, cancel, logprobsTopK);
+        // ModelHost.VirtualTokens.cs: the request's prompt- or prefix-tuning adapter, or the container's default.
+        var virtualTokens = VirtualTokensFor(p);
         if (_batch is not null)
         {
-            if (p.VirtualTokens is not null)
+            if (virtualTokens is not null)
             {
-                throw new InvalidOperationException("virtual tokens run only where the model is served one request at a time");
+                // Its ids before the prompt (GenerationRun.Virtual.cs): the batch reads its rows there.
+                (prompt, p) = WithVirtualTokens(prompt, p, virtualTokens);
             }
-            return _batch.Run(run);
+            p = ContrastFor(prompt, p);
+            return _batch.Run(new GenerationRun(this, prompt, p, onDelta, cancel, logprobsTopK) { Virtual = virtualTokens });
         }
+        p = ContrastFor(prompt, p);
+        var run = new GenerationRun(this, prompt, p, onDelta, cancel, logprobsTopK);
         if (p.Lora is not null)
         {
             throw new InvalidOperationException("a LoRA beside the weights runs only on the batch scheduler");
         }
-        // ModelHost.VirtualTokens.cs: the request's prompt- or prefix-tuning adapter, or the container's default.
-        var virtualTokens = p.VirtualTokens ?? (p.NoVirtualTokens ? null : VirtualTokensDefault?.Invoke());
         if (p.Passes > 1)
         {
             throw new InvalidOperationException("a loop adapter runs only on the batch scheduler");
@@ -2977,9 +2984,10 @@ internal sealed partial class GenerationRun
             perplexity = (float)Math.Exp(nllSum / _logprobs.Count);
             meanEntropy = _logprobs.Average(lp => lp.Entropy);
         }
-        return new GenerationResult(text, finish, Prompt.Length, _generated.Count)
+        // A virtual-token adapter's positions are not the client's prompt (GenerationRun.Virtual.cs).
+        return new GenerationResult(text, finish, Prompt.Length - VirtualCount, _generated.Count)
         {
-            CachedTokens = CachedTokens,
+            CachedTokens = Math.Max(0, CachedTokens - VirtualCount),
             Tokens = _generated.ToList(),
             StopToken = _stopToken,
             Logprobs = _logprobs,
@@ -3567,6 +3575,11 @@ internal sealed partial class BatchScheduler : IDisposable
                 : [];
             (spans ??= new()).Add(_visionPlan!.Span(image.Start, image.Image.Image, features));
         }
+        if (run.Virtual is { Tuning: VirtualTuning.Prompt } rows)
+        {
+            // A prompt adapter's rows before the prompt (BatchScheduler.Virtual.cs), placed while any are still to be read.
+            (spans ??= new()).Add(GpuEngine.VirtualPromptSpan(rows, 0, read: rows.Tokens > reused));
+        }
         foreach (var clip in run.Audio)
         {
             // Audio rows take ordinary positions; the rows already read are not placed again.
@@ -4118,7 +4131,8 @@ internal sealed partial class BatchScheduler : IDisposable
         var alone = new List<Job>();
         foreach (var job in jobs)
         {
-            if (job.Run.Images.Count > 0 || job.Run.Audio.Count > 0 || job.Run.WantsHidden || job.Run.Residual is not null || job.Run.ExpertHint is not null || job.Prefix is { Capture: true })
+            if (job.Run.Images.Count > 0 || job.Run.Audio.Count > 0 || job.Run.Virtual is { Tuning: VirtualTuning.Prompt } || job.Run.WantsHidden ||
+                job.Run.Residual is not null || job.Run.ExpertHint is not null || job.Prefix is { Capture: true })
             {
                 alone.Add(job);
             }
@@ -4378,6 +4392,10 @@ internal sealed partial class BatchScheduler : IDisposable
                     seq = NewSequence(job.Run.Passes);
                     _engine.SetExactRows(seq, ExactFor(prompt), _paging.ExactF16);
                 }
+                if (PartPrefix(job, seq!))   // BatchScheduler.Virtual.cs
+                {
+                    reused = 0;
+                }
                 _engine.SetLora(seq!, lora);   // a reused sequence already runs it; a new or restored one runs it from here
                 _engine.SetExpertLimit(seq!, job.Run.ExpertLimit);   // likewise
                 _held.Remove(seq!);
@@ -4418,7 +4436,8 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             job.Adapters = job.Held.Select(a => a.Root.Sibling()).ToArray();
             double[]? prior = null;
-            if (!job.Run.ReadsAhead && job.Adapters.Any(a => a.Manifest.NeedsPrior) && _priorPrompt?.Invoke(prompt) is { } blank)
+            // The client's own prompt, without a virtual-token adapter's ids: the prior is the model's alone.
+            if (!job.Run.ReadsAhead && job.Adapters.Any(a => a.Manifest.NeedsPrior) && _priorPrompt?.Invoke(prompt[job.Run.VirtualCount..]) is { } blank)
             {
                 // On a sequence of its own, so the reply's sequence keeps what it reused.
                 prior = Softmax(Device(() =>
@@ -4440,6 +4459,7 @@ internal sealed partial class BatchScheduler : IDisposable
             // This reply is active work now: what is kept beside it gives the reserve back before its prompt is read.
             TrimToBudget();
             Reserve(seqNow, prompt.Length + 1, plannedLength);
+            reused = PrimeVirtual(job, seqNow, reused, plannedLength);   // BatchScheduler.Virtual.cs
             job.Reused = reused;
             job.Demand?.Reading(prompt.Length - reused);
             job.Demand?.Needs(_engine.GrowthBytes(seqNow, (int)Math.Min(plannedLength + 1, int.MaxValue)));
@@ -4502,6 +4522,10 @@ internal sealed partial class BatchScheduler : IDisposable
         // Where the sequence's state is saved: at its marks, this prompt's or those of the sequence it took.
         int[] marks = PrefixReuse ? new[] { seqNow.EarlierMarkedAt, seqNow.MarkedAt }.Where(m => m > 0 && m < prompt.Length).ToArray() : [];
         var states = marks.Select(_ => new IEntailAdapter?[verdicts.Length]).ToArray();
+        // A virtual-token adapter's ids stand for no token: the readers read the client's prompt, from after them, while
+        // their places (marks, where a kept reader stopped) stay counted in the reply's prompt (GenerationRun.Virtual.cs).
+        int own = job.Run.VirtualCount;
+        int[] Part(int from, int to) => own == 0 && from == 0 && to == prompt.Length ? prompt : prompt[Math.Max(from, own)..Math.Max(to, own)];
         Parallel.For(0, verdicts.Length, i =>
         {
             var adapter = job.Adapters[i];
@@ -4527,12 +4551,12 @@ internal sealed partial class BatchScheduler : IDisposable
                 }
                 if (marks[m] > from)
                 {
-                    adapter.Prefill(prompt[from..marks[m]]);
+                    adapter.Prefill(Part(from, marks[m]));
                     from = marks[m];
                 }
                 states[m][i] = adapter.Copy();
             }
-            verdicts[i] = from == 0 ? adapter.Prefill(prompt) : adapter.Prefill(prompt[from..]);
+            verdicts[i] = adapter.Prefill(Part(from, prompt.Length));
         });
         if (states.Any(s => s.Any(r => r is not null)))
         {
@@ -4558,7 +4582,7 @@ internal sealed partial class BatchScheduler : IDisposable
             for (int i = 0; i < verdicts.Length; i++)
             {
                 using var fresh = job.Held[i].Root.Sibling();
-                differ += Rules(fresh.Prefill(prompt)) == Rules(verdicts[i]) ? 0 : 1;
+                differ += Rules(fresh.Prefill(Part(0, prompt.Length))) == Rules(verdicts[i]) ? 0 : 1;
             }
             Console.Error.WriteLine($"readers: read on from {kept!.At} of {prompt.Length} tokens; {differ} of {verdicts.Length} adapters rule otherwise than on reading it all");
         }
