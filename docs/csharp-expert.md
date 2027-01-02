@@ -144,12 +144,35 @@ decision for production.
 
 | Phase | What | Done when |
 |---|---|---|
-| 0 | Smoke on the 35B: `expert-add --from c# --adapter`, 20 steps of `--train-experts csharp:<layers> --train-expert-routes` on a few hundred oracle rows, served with the adapter, `distil check` | the adapter is written, the run trains, the served model answers with it, nothing else moved; the trained expert's transportable file is known |
+| 0 | Smoke on the 35B: `expert-add --from c# --adapter`, 20 steps of `--train-experts csharp-plus:<layers> --train-expert-routes` on a few hundred oracle rows, served with the adapter, `distil check` | the adapter is written, the run trains, the served model answers with it, nothing else moved; the trained expert's transportable file is known |
 | 1 | Data pipeline on the CPU: oracle rows (A); the mutation-and-diagnostic generator with Roslyn and its independent check (B); commit-pair extraction with the tests as oracle (C) | ≥ 10K rows of A and B, each family verified; ≥ 2K pairs of C from two repositories |
 | 2 | Train on A, gate | held-out `cs.*` up in the trained families, gates 3 and 4 clean |
 | 3 | Train on A+B, gate | `cs.compile` up on held-out seeds and on real mutated files |
 | 4 | Train on A+B+C (+D if 2–3 pass), gate | real held-out commits solved more often; harder writing templates |
 | 5 | Merge for production, on review | a merged container, released through the normal path |
+
+### Phase 0, first attempt (2 January 2027)
+
+What it established, and what it did not:
+
+- The adapter is written: `csharp-plus` (the map already has `csharp` as an alias of `c#`, so the
+  expert may not take that name), a copy in each of 40 routed layers from the `c#` concept's
+  strongest expert there, 71 MB. A merged training container was made from it (expert 256 of every
+  layer, the map naming it), and 600 oracle rows generated (seed 11).
+- `--train-experts csharp-plus:1` means the concept's *one* strongest expert — layer 38's — not
+  the new expert of every layer; the full list `0:256,1:256,…,39:256` selects all forty, and
+  `--train-expert-routes` their router rows. The trainer reports the selection as intended.
+- **It did not train.** With the desktop holding 7 GB of the card, the cap had to stay under
+  19.8 GiB (the board's 27 GB line), and at 19, 19.5 and 19.8 GiB the trainer's memory plan put
+  the weights at exactly the cap, so the training state was refused one megabyte over ("training
+  would hold 19,968 MiB, past --gpu-memory's 19,968 MiB"; a shorter `--seq-len` changed nothing).
+  The plan sizes the weights to the cap and adds the training state afterwards; the state needs
+  the cap to exceed the weights' maximum, about 22 GiB, as the drafter runs found for their
+  trainer. So the first GPU use of this path needs the whole card — a free desktop — and the
+  planner's habit is worth a fix of its own (plan the weights to the cap less the training state).
+- Stage B's generator exists and is tested (`cs.diagnose`, commit 122d673a): 241 self-contained
+  methods from this repository, 60 diagnostic pairs in its first batch (CS0103, CS0165, CS1002),
+  each confirmed by the compiler.
 
 ## Open questions
 
