@@ -135,7 +135,7 @@ public sealed class BlockTapModesTests : IDisposable
                 trainer.OnlinePromptLength = prompt.Length;
                 return engine.OnlineDraftReply(prompt, none, 24, ptr, parts.Policy.TapLayers, trainer.TapWidth, n, default);
             }, n, 2);
-            Assert.Equal(2, step.Anchors);
+            Assert.Equal(24 - parts.Policy.Block + 1, step.Anchors);
             Assert.True(double.IsFinite(step.Loss));
             trainer.Update(1e-4f);
             Assert.Equal(1, trainer.Steps);

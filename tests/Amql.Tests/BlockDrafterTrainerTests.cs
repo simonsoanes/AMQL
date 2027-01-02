@@ -105,7 +105,7 @@ public class BlockDrafterTrainerTests
         using var taps = b.Alloc(s.Ex.Tokens.Length, Taps * Hidden);
         b.Upload(taps, s.Ex.Taps);
         var ex = new BlockExample { Tokens = s.Ex.Tokens, Anchors = s.Ex.Anchors, Taps = [], ResidentTaps = taps };
-        Assert.Equal(full.Run(s.Ex, true), tiled.Run(ex, true), 5);
+        Assert.Equal(full.Run(s.Ex, true), tiled.RunSequence(ex, chunk: 2), 5);
         Assert.False(taps.Disposed);
         Assert.Equal((Vocab - 4) * Hidden * 4L, full.HeldBytes - tiled.HeldBytes);
         foreach (var (a, z) in full.Parameters.Zip(tiled.Parameters))
@@ -113,8 +113,14 @@ public class BlockDrafterTrainerTests
             foreach (var (expected, actual) in a.Var.Grad!.ToArray().Zip(z.Var.Grad!.ToArray()))
                 Assert.InRange(Math.Abs(expected - actual), 0, 1e-5f);
         }
-        Assert.Empty(BlockDrafterTrainer.AnswerAnchors(10, 3, 4, 2));
-        Assert.Equal([10, 13], BlockDrafterTrainer.AnswerAnchors(10, 9, 4, 2));
+    }
+
+    [Fact]
+    public void OnlineTrainingUsesEveryCompleteAnswerBlock()
+    {
+        Assert.Empty(BlockDrafterTrainer.AnswerAnchors(10, 7, 8));
+        Assert.Equal([10], BlockDrafterTrainer.AnswerAnchors(10, 8, 8));
+        Assert.Equal(Enumerable.Range(10, 57), BlockDrafterTrainer.AnswerAnchors(10, 64, 8));
     }
     internal static Setup WithSelector_(Setup s, int seed) => WithSelector(s, seed);
     internal static BlockDrafterTrainer SelectorTrainer_(IBackend b, Setup s, double weight) => SelectorTrainer(b, s, weight);

@@ -6,6 +6,32 @@ namespace Amql.Tests;
 
 public sealed class OnlineDrafterRunTests
 {
+    [Fact]
+    public void OnlineSeedsRotateDeterministicallyAcrossResume()
+    {
+        var seeds = Enumerable.Range(1, 4433).Select(i => OnlineExamples.For(i).Seed).ToArray();
+        Assert.Equal(seeds.Length, seeds.Distinct().Count());
+        Assert.Equal(seeds[870], OnlineExamples.For(871).Seed);
+        Assert.Equal(seeds[0], OnlineExamples.For(4434).Seed);
+    }
+
+    [Fact]
+    public void DiversityCountsRepeatedPrefixesSeparatelyAndResets()
+    {
+        var counts = new OnlineDiversity();
+        var lines = new List<string>();
+        int[] prefix = Enumerable.Range(1, 12).ToArray();
+        for (int i = 0; i < 64; i++)
+        {
+            counts.Observe([i % 2], [.. prefix, i]);
+            counts.Report(lines.Add);
+        }
+        Assert.Equal("diversity: 64 examples, 2 unique requests, 64 unique answers, 1 unique first 12 tokens", Assert.Single(lines));
+        counts.Observe([0], [1]);
+        counts.Report(lines.Add, flush: true);
+        Assert.Contains("1 examples, 1 unique requests, 1 unique answers", lines.Last());
+    }
+
     private static BlockRunProgress At(int step, bool finished = false) =>
         new(step, 3, 300, 12, 0, 0, new() { ["online"] = 300 }, 9.5, finished) { Records = 4 };
 
