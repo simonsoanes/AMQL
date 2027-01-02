@@ -74,6 +74,43 @@ public sealed class DecodeSession : IDisposable
 
     public Tensor2D LastLogits { get; private set; } = null!;
 
+    private VirtualTokenAdapter? _virtual;
+    private int _primed;
+
+    /// <summary>
+    /// A prompt-tuning or prefix-tuning adapter (docs/prompt-prefix-tuning.md) put before every prompt this session
+    /// reads from a fresh start: the next prefill first primes it (<see cref="GenericRuntime.PrimeVirtualTokens"/>), so the
+    /// prompt stands at positions P onwards. Null (the default) puts nothing there. Set only between sequences
+    /// (at position 0). A primed sequence runs on the managed runtime, never on the device engine: the engine has no
+    /// way yet to take virtual rows.
+    /// </summary>
+    public VirtualTokenAdapter? VirtualTokens
+    {
+        get => _virtual;
+        set
+        {
+            if (_runtime.SessionPosition != 0)
+            {
+                throw new InvalidOperationException("virtual tokens change only between sequences (reset the session first)");
+            }
+            if (value?.Refusal(_runtime.Plan, model: null) is { } why)
+            {
+                throw new UnsupportedOperatorException($"virtual-token adapter '{value.Name}': {why}");
+            }
+            _virtual = value;
+        }
+    }
+
+    /// <summary>Primes <see cref="VirtualTokens"/> when a fresh sequence starts.</summary>
+    private void PrimeIfSet()
+    {
+        if (_virtual is { } adapter && _runtime.SessionPosition == 0 && !_onGpu)
+        {
+            _runtime.PrimeVirtualTokens(adapter);
+            _primed = adapter.Tokens;
+        }
+    }
+
     /// <summary>
     /// Forward pass over a token sequence. Batched when every layer is
     /// stateless; position-major otherwise. Returns the logits of the last
@@ -81,6 +118,10 @@ public sealed class DecodeSession : IDisposable
     /// </summary>
     public Tensor2D Prefill(int[] tokens)
     {
+        if (tokens.Length > 0)
+        {
+            PrimeIfSet();   // virtual tokens first: the session is then past position 0, so it stays off the device
+        }
         if (tokens.Length > 0 && _runtime.SessionPosition == 0 && Gpu() is { } gpu)
         {
             if (gpu.ExactPrefill != ExactGpuPrefill)
@@ -150,11 +191,15 @@ public sealed class DecodeSession : IDisposable
         {
             throw new ArgumentException("prefill requires at least one token", nameof(tokens));
         }
-        if (_runtime.SessionPosition != 0)
+        PrimeIfSet();
+        // A fresh session, or one primed with virtual tokens and nothing since: the prompt follows them.
+        int start = _runtime.SessionPosition;
+        if (start != 0 && start != _primed)
         {
             throw new InvalidOperationException(
                 $"cannot prefill a session that already consumed {_runtime.SessionPosition} tokens");
         }
+        _primed = 0;
 
         Tensor2D lastHidden;
         // GatedDeltaNet layers process a whole sequence in order inside the
@@ -184,12 +229,14 @@ public sealed class DecodeSession : IDisposable
         {
             // Batched: every position through every layer, layer by layer.
             var hidden = _runtime.Embed(tokens);
-            var positions = Enumerable.Range(0, tokens.Length).ToArray();
+            var positions = Enumerable.Range(start, tokens.Length).ToArray();
+            // The keys span the virtual rows too (none in a fresh session): 0 to the last position.
+            var kvPositions = start == 0 ? positions : Enumerable.Range(0, start + tokens.Length).ToArray();
             for (int layer = 0; layer < _runtime.Plan.Layers.Count; layer++)
             {
-                hidden = _runtime.RunLayerInternal(hidden, layer, positions, positions, appendKv: true);
+                hidden = _runtime.RunLayerInternal(hidden, layer, positions, kvPositions, appendKv: true);
             }
-            _runtime.SessionPosition = tokens.Length;
+            _runtime.SessionPosition = start + tokens.Length;
             lastHidden = hidden;
         }
         return lastHidden;
@@ -253,6 +300,7 @@ public sealed class DecodeSession : IDisposable
     /// fresh session.</summary>
     public void Reset()
     {
+        _primed = 0;
         _runtime.Kv.Reset();
         _runtime.ResetSession();
         LastLogits = null!;
