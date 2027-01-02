@@ -428,8 +428,16 @@ internal static partial class Program
     // drafter score <container> --held-out <prompts.txt> [--held-out-replies <replies.jsonl>] [--held 32] [--max-tokens 768] [--block 8] [--save-held <file>] [--held-tokens <file>]
     //   The container's drafter, whatever its kind, on the held-out set drafter train scores: the same prompts give the
     //   same greedy replies and anchors, scored through the engine's own drafts.
+    //   drafter score <container> --state <folder> --held-out <prompts.txt> [--held-cache <held-out-replies.json> | --held-out-replies <replies.jsonl>]
+    //     [--head stored|int8] [training's drafter options: --taps, --max-positions, --selector-weight, --all-rows, --fused-attention ...]
+    //     (a run's saved state scored by the trainer's forward, as a run's eval: its weights and the head alone on the device,
+    //     no gradients, no optimiser state)
     private static int DrafterScore(string[] args)
     {
+        if (OptionValue(args, "--state") is not null)
+        {
+            return DrafterScoreState(args);
+        }
         string dir = Arg(args, 0) ?? throw new CliException("drafter score requires a container directory");
         string? heldPath = OptionValue(args, "--held-out");
         if (heldPath is null && OptionValue(args, "--held-tokens") is null)
@@ -471,6 +479,59 @@ internal static partial class Program
         Console.WriteLine($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
         var score = EngineHeldOut(engine, heldOut, block - 1);
         Console.WriteLine($"engine:     {score.Summary}");
+        return 0;
+    }
+
+    /// <summary>drafter score --state: a run's saved weights (either optimiser's state file) scored on the held-out set
+    /// by the trainer's forward, as the run's eval scores them, with a forward-only trainer: the drafter's weights
+    /// and the head, nothing a step needs.</summary>
+    private static int DrafterScoreState(string[] args)
+    {
+        string dir = Arg(args, 0) ?? throw new CliException("drafter score requires a container directory");
+        string state = OptionValue(args, "--state")!;
+        string heldPath = OptionValue(args, "--held-out") ?? throw new CliException("drafter score --state requires --held-out <prompts.txt>");
+        var o = DrafterOptions(args);
+        var (prompt, stop, _, _) = DrafterPrompter(dir);
+        var gpu = CudaBackend.TryCreate(out string? why) ?? throw new CliException($"drafter score --state runs on the GPU ({why})");
+        using var _g = gpu;
+        gpu.CapBytes = ComputeBudget.GpuMemoryBytes is > 0 and var cap ? cap : null;
+        using var parts = DrafterJob.OpenTrainer(dir, gpu, o, forwardOnly: true);
+        var trainer = parts.Trainer;
+        trainer.LoadWeights(state);
+        if (o.HeadInt8Rows)
+        {
+            Console.WriteLine("head:       rounded to int8 rows with a scale a row, as the engine holds it (--head int8: a diagnostic)");
+        }
+        long trainerBytes = gpu.AllocatedBytes;
+        Console.WriteLine($"trainer:    forward only, step {trainer.Steps}: holds {trainerBytes / 1e9:F2} GB (weights {trainer.Parameters.Sum(p => 4L * p.Var.Value.Length) / 1e9:F2}, " +
+                          $"the rest the head and rotary table; plan {parts.Memory.FixedBytes / 1e9:F2})");
+
+        // The engine beside it, as a run places it (Program.Drafter's train): the working reserve and the step budget kept free.
+        long reserve = DeviceBudget.Cap is { } capNow ? DeviceBudget.WorkingReserve(capNow) : 2L << 30;
+        Environment.SetEnvironmentVariable("AMQL_GPU_RESERVE_GB", ((reserve + o.TrainMemoryGb * (1L << 30)) / (double)(1L << 30)).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        using var container = Vindex3Container.Open(dir);
+        using var store = container.CreateOperandStore();
+        var (session, engine, _) = DistilEngine(store, container, args);
+        using var _s = session;
+        var source = new BlockTapSource(engine, parts.Policy.Block, (h, rows) => trainer.Predict(h, rows))
+        {
+            KeepHidden = o.TokenLoss != BlockTokenLoss.CrossEntropy,
+            Mode = o.Taps,
+        };
+        var heldPrompts = Lines(heldPath).Select(l => l.Replace("\\n", "\n")).Take(o.Held).ToList();
+        var heldOut = OptionValue(args, "--held-out-replies") is { } madeHeld
+            ? DrafterJob.HeldOutFromReplies(source, madeHeld, heldPrompts, prompt, o.MaxTokens, log: Console.WriteLine)
+            : DrafterJob.HeldOut(source, heldPrompts, prompt, stop, o.MaxTokens, cache: OptionValue(args, "--held-cache"),
+                modelKey: DrafterJob.ModelKey(dir), log: Console.WriteLine);
+        Console.WriteLine($"held out:   {heldOut.Count} greedy replies, {heldOut.Sum(e => e.Anchors.Length)} anchors, {heldOut.Sum(e => e.Tokens.Length):N0} tokens");
+        gpu.Trim();
+        trainer.SelectorWeight = o.SelectorWeight;
+        var score = BlockDrafterRun.Score(trainer, heldOut);
+        Console.WriteLine($"eval:       step {trainer.Steps}: loss {score.Loss:F3}{(score.SelectorLoss > 0 ? $" (selector {score.SelectorLoss:F3} apart)" : "")}, " +
+                          $"{score.KeptABlock:F2} drafts kept a block [{string.Join(" ", score.Rows.Select(r => $"{100 * r:F0}"))}], " +
+                          $"given the row before [{string.Join(" ", score.Conditional.Select(r => $"{100 * r:F0}"))}]" +
+                          (score.SelectorRowsSeen > 0 ? $"; target in the head's top {trainer.TopK} in {score.SelectorInTop:P1} of rows" : ""));
+        Console.WriteLine($"memory:     the trainer's device memory at its peak {gpu.PeakBytes / 1e9:F2} GB");
         return 0;
     }
 

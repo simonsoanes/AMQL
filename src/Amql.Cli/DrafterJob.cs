@@ -102,7 +102,10 @@ public sealed class DrafterTrainerParts : IDisposable
 {
     public required BlockDrafterTrainer Trainer { get; init; }
     public required BlockDraftPolicy Policy { get; init; }
-    public required BlockDrafterMemory Memory { get; init; }
+    /// <summary>The trainer's memory plan for the optimiser state it holds now (the Rowan exemptions are settled when
+    /// the optimiser is prepared or a state is loaded).</summary>
+    public BlockDrafterMemory Memory => Plan(Trainer);
+    public required Func<BlockDrafterTrainer, BlockDrafterMemory> Plan { get; init; }
     public required KvRounding KvFormat { get; init; }
     public required int Hidden { get; init; }
     public required int Vocab { get; init; }
@@ -190,7 +193,8 @@ public static class DrafterJob
     /// <summary>The trainer of the block drafter in <paramref name="dir"/> on <paramref name="backend"/>, for sequences of
     /// up to <see cref="DrafterJobOptions.MaxPositions"/>. Throws <see cref="CliException"/> when the container has no
     /// block drafter, or a model it cannot draft for.</summary>
-    public static DrafterTrainerParts OpenTrainer(string dir, IBackend backend, DrafterJobOptions o)
+    /// <param name="forwardOnly">The drafter's weights and the head alone, for scoring (<see cref="BlockDrafterTrainer.ForwardOnly"/>).</param>
+    public static DrafterTrainerParts OpenTrainer(string dir, IBackend backend, DrafterJobOptions o, bool forwardOnly = false)
     {
         using var container = Vindex3Container.Open(dir);
         using var store = container.CreateOperandStore();
@@ -230,15 +234,17 @@ public static class DrafterJob
             head = Int8RowsRounded(head, vocab, hidden);
         }
         var trainer = new BlockDrafterTrainer(backend, policy, hidden, policy.TapLayers.Count, weights, head, vocab, output.Multiplier,
-            output.LogitSoftcapping, EmbedRows, layers, o.MaxPositions + policy.Block, bf16Head: true)
+            output.LogitSoftcapping, EmbedRows, layers, o.MaxPositions + policy.Block, bf16Head: true, forwardOnly: forwardOnly)
         {
             KvFormat = kvFormat, Weighting = o.Weighting, WeightAlpha = o.DpaceAlpha,
             TokenLoss = o.TokenLoss, LkEta = o.LkEta, SelectorStopGradient = o.SelectorStopGradient, MaskAfterMismatch = !o.AllRows, Decay = o.Decay,
             Optimizer = o.Optimizer, RowanTrust = o.RowanTrust, FusedAttention = o.FusedAttention,
         };
-        var memory = BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
-            output.LogitSoftcapping is not null, bf16Head: true, fusedAttention: o.FusedAttention);
-        return new DrafterTrainerParts { Trainer = trainer, Policy = policy, Memory = memory, KvFormat = kvFormat, Hidden = hidden, Vocab = vocab, Layers = layers };
+        bool softcap = output.LogitSoftcapping is not null;
+        BlockDrafterMemory Plan(BlockDrafterTrainer t) => BlockDrafterMemory.Of(policy, hidden, policy.TapLayers.Count, vocab, layers, o.MaxPositions + policy.Block,
+            softcap, bf16Head: true, fusedAttention: o.FusedAttention, optimizer: t.Optimizer, rowanExempt: t.RowanExempt.ToHashSet(StringComparer.Ordinal),
+            forwardOnly: t.ForwardOnly);
+        return new DrafterTrainerParts { Trainer = trainer, Policy = policy, Plan = Plan, KvFormat = kvFormat, Hidden = hidden, Vocab = vocab, Layers = layers };
     }
 
     /// <summary>[rows, cols] values rounded to int8 rows with a scale a row, as the engine quantises an untied head
