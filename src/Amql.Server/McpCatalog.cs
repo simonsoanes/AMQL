@@ -216,6 +216,10 @@ internal static partial class McpCatalog
             { Query = ["kind:entail|lora Which, when both kinds have the name", When, Within, PeersNone] },
         new("adapters", "PUT", "/v1/models/{id}/adapters/{name}/enabled", "switch_adapter", "Switch an adapter of a model off (its files and weight are kept) or on again. list_adapters gives those that are off as inactive.")
             { BodyRequired = true, Query = ["kind:entail|lora Which, when both kinds have the name", When, Within, PeersNone], Body = ["enabled!:bool On or off"] },
+        new("adapters", "GET", "/v1/models/{id}/virtual-tokens", "list_virtual_tokens", "The prompt- and prefix-tuning adapters a model holds (baked into its container or added), its default, and whether it runs them (only served one request at a time)."),
+        new("adapters", "PUT", "/v1/models/{id}/virtual-tokens/{name}", "put_virtual_tokens", "Give a loaded model a prompt- or prefix-tuning adapter (amql-prompt-v1 / amql-prefix-v1) from a folder on the server; requests pick it with amql.virtual_tokens.")
+            { BodyRequired = true, Body = ["path!:string The adapter's folder on the server"] },
+        new("adapters", "DELETE", "/v1/models/{id}/virtual-tokens/{name}", "delete_virtual_tokens", "Take a prompt- or prefix-tuning adapter given over the API off a model."),
         new("adapters", "POST", "/v1/models/{id}/adapters/sync", "sync_adapters", "Make every peer's model of the same container run exactly this model's adapters.") { Destructive = true },
         new("adapters", "GET", "/v1/models/{id}/dynamic-adapters", "get_dynamic_adapters", "A model's dynamic adapters: mode, prefixes, versions, counts."),
         new("adapters", "POST", "/v1/models/{id}/dynamic-adapters/refresh", "refresh_dynamic_adapters", "Read the registry again and serve what it says."),

@@ -293,6 +293,10 @@ public sealed partial class ModelHost : IDisposable
         _store = store;
         Decisions = decisions;
         Generator = generator;
+        if (generator is not null)
+        {
+            generator.VirtualTokensDefault = () => VirtualTokensRefusal is null ? VirtualTokensDefault : null;   // ModelHost.VirtualTokens.cs
+        }
         Embedder = embedder;
         Classifier = classifier;
         Notes = notes;
@@ -1202,6 +1206,14 @@ public sealed record GenerationParams(
     /// alone). Only the batch scheduler runs one; its state is never shared with a sequence that runs another.</summary>
     public DeviceLora? Lora { get; init; }
 
+    /// <summary>A prompt- or prefix-tuning adapter put before this reply's prompt (ModelHost.VirtualTokens.cs); null:
+    /// the model's default, if it has one, unless <see cref="NoVirtualTokens"/>. Only a model served one request at a
+    /// time runs one.</summary>
+    public VirtualTokenAdapter? VirtualTokens { get; init; }
+
+    /// <summary>The request asked for no virtual tokens: not even the container's default.</summary>
+    public bool NoVirtualTokens { get; init; }
+
     /// <summary>How many times this reply's rows go through the looped layers of the model's loop adapter
     /// (docs/loop-adapters.md); 1 is the model alone. Only the batch scheduler runs more, and a state kept from a
     /// reply is only reused by one of the same count.</summary>
@@ -1928,12 +1940,18 @@ public sealed class TextGenerator : IDisposable
         var run = new GenerationRun(this, prompt, p, onDelta, cancel, logprobsTopK);
         if (_batch is not null)
         {
+            if (p.VirtualTokens is not null)
+            {
+                throw new InvalidOperationException("virtual tokens run only where the model is served one request at a time");
+            }
             return _batch.Run(run);
         }
         if (p.Lora is not null)
         {
             throw new InvalidOperationException("a LoRA beside the weights runs only on the batch scheduler");
         }
+        // ModelHost.VirtualTokens.cs: the request's prompt- or prefix-tuning adapter, or the container's default.
+        var virtualTokens = p.VirtualTokens ?? (p.NoVirtualTokens ? null : VirtualTokensDefault?.Invoke());
         if (p.Passes > 1)
         {
             throw new InvalidOperationException("a loop adapter runs only on the batch scheduler");
@@ -1951,16 +1969,32 @@ public sealed class TextGenerator : IDisposable
             return run.Result!;
         }
         _session.Reset();
-        _session.Prefill(prompt);
-        LogitsRow logits = () => _session.Logits.Row(0);
-        run.Begin(logits, _session.Verdict, _session.Prior);
-        while (run.Next() is { } token)
+        _partner.VirtualTokens = virtualTokens;
+        try
         {
-            _session.Step(token);
-            run.Fed(logits, _session.Verdict);
+            _session.Prefill(prompt);
+            LogitsRow logits = () => _session.Logits.Row(0);
+            run.Begin(logits, _session.Verdict, _session.Prior);
+            while (run.Next() is { } token)
+            {
+                _session.Step(token);
+                run.Fed(logits, _session.Verdict);
+            }
+        }
+        finally
+        {
+            if (virtualTokens is not null)
+            {
+                // Nothing else that reads through this session (a warm-up, the router) gets them.
+                _session.Reset();
+                _partner.VirtualTokens = null;
+            }
         }
         return run.Result!;
     }
+
+    /// <summary>The container's default virtual-token adapter, read when a reply asks (the host sets it); null: none.</summary>
+    internal Func<VirtualTokenAdapter?>? VirtualTokensDefault { get; set; }
 
     /// <summary>Reads a prompt and keeps its state for the request that follows, saying nothing
     /// (BatchScheduler.Prepared.cs); null where the model is not served in batches, since only the batch keeps prompts.</summary>

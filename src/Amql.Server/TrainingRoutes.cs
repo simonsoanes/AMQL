@@ -46,7 +46,25 @@ internal static partial class TrainingRoutes
         // --validate-classify itself; the classifier's server and key come in the start's 'validate' block.
         "--validate-every", "--validate-fail-above", "--validate-limit", "--validate-class-field", "--validate-text-field",
         "--validate-class-by", "--validate-classify-model",
+        // Prompt and prefix tuning (docs/prompt-prefix-tuning.md): the run ends with an adapter in <run>/adapter, not a
+        // patch; --virtual-from names a folder and is not taken.
+        "--tune", "--virtual-tokens", "--virtual-init",
     };
+
+    /// <summary>"prompt" or "prefix" when the run in <paramref name="dir"/> trains virtual tokens (its run.json says so); null otherwise.</summary>
+    internal static string? VirtualRun(string dir)
+    {
+        try
+        {
+            string file = Path.Combine(dir, RunFile);
+            string? tune = File.Exists(file) ? JsonNode.Parse(File.ReadAllText(file))?["tune"]?.GetValue<string>() : null;
+            return tune is "prompt" or "prefix" ? tune : null;
+        }
+        catch (Exception e) when (e is JsonException or IOException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>The rules for classifying a run's validation rows, in its input.</summary>
     private const string ValidateRulesFile = "validate-rules.json";
@@ -398,6 +416,12 @@ internal static partial class TrainingRoutes
         app.MapPost("/amql/training/runs/{name}/bake", async (HttpContext ctx, string name) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: true);
+            if (VirtualRun(dir) is { } tune)
+            {
+                throw new ApiException(409, $"run '{name}' is {tune} tuning: it ends with an adapter in adapter/, not a patch. Give it to a model with " +
+                    "PUT /v1/models/{id}/virtual-tokens/{name} {\"path\": \"<run>/adapter\"}, or bake it with amql-cli virtual-tokens bake",
+                    code: "not_a_patch");
+            }
             using var doc = await ManagementRoutes.Body(ctx, required: false);
             JsonElement body = doc?.RootElement ?? default;
             return Results.Json(await BakeAsync(settings, trainer, name, dir, body, ctx.RequestAborted), Json, statusCode: 201);
@@ -1151,7 +1175,7 @@ internal static partial class TrainingRoutes
                     { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
                     Add(Path.GetRelativePath(dir, file).Replace('\\', '/'));
         }
-        foreach (var f in new[] { RunFile, LogFile, LatestFile, "patch.safetensors" })
+        foreach (var f in new[] { RunFile, LogFile, LatestFile, "patch.safetensors", "adapter/adapter_config.json", "adapter/virtual_tokens.safetensors" })
         {
             Add(f);
         }

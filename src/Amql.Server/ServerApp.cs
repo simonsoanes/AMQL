@@ -358,6 +358,7 @@ public static partial class ServerApp
         ProvisioningRoutes.Map(app, models, settings);
         ModelStoreRoutes.Map(app, models, settings);
         AdapterRoutes.Map(app, models, settings);
+        VirtualTokenRoutes.Map(app, models, settings);   // prompt- and prefix-tuning adapters
         DynamicAdapterRoutes.Map(app, models, settings);
         ExploreRoutes.Map(app, models, settings);
         TraceRoutes.Map(app, models, settings);
@@ -2134,6 +2135,7 @@ public static partial class ServerApp
         // Adapters the request names ("amql": {"lora", "entail", "keep_defaults"}; RequestAdapters.cs). A LoRA it runs beside
         // the weights takes the place of the dynamic adapter: a sequence runs one.
         var namedAdapters = RequestAdapterChoice.Read(body) is { } adapterChoice ? model.RequestAdapters.Plan(adapterChoice, model.Served) : null;
+        var virtualTokens = VirtualTokenRequest.Read(body, model);   // "amql": {"virtual_tokens"}: VirtualTokenRoutes.cs
         if (namedAdapters?.Lora is not null && passes > 1)
         {
             namedAdapters.Dispose();
@@ -2226,6 +2228,7 @@ public static partial class ServerApp
                 Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
                 Lora = namedAdapters?.Lora ?? dynamic?.Lora, Session = session, Passes = passes,
                 ExpertHint = experts.Hint, ExpertLimit = expertLimit, Wrapped = wrapped.Grammar,
+                VirtualTokens = virtualTokens.Adapter, NoVirtualTokens = virtualTokens.None,
             };
             if (ServerStats.Current is { } trace)
             {

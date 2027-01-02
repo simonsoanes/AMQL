@@ -27,6 +27,30 @@ internal static partial class Program
         var other => throw new CliException($"--tune {other}: full, prompt or prefix"),
     };
 
+    /// <summary>With --resume and no --tune: the kind the run in <paramref name="outDir"/> trains, when it trains virtual
+    /// tokens (a server resumes a run with its first options left out).</summary>
+    private static VirtualTuning? ResumedTune(string[] args, string outDir)
+    {
+        string file = Path.Combine(outDir, "run.json");
+        if (!HasOption(args, "--resume") || OptionValue(args, "--tune") is not null || !File.Exists(file))
+        {
+            return null;
+        }
+        try
+        {
+            return (string?)JsonNode.Parse(File.ReadAllText(file))?["tune"] switch
+            {
+                "prompt" => VirtualTuning.Prompt,
+                "prefix" => VirtualTuning.Prefix,
+                _ => null,
+            };
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>Options of train that a virtual-token run does not take: each changes the weights or how they are held.</summary>
     private static readonly string[] NotWithVirtual =
     [

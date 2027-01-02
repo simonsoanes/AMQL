@@ -521,7 +521,7 @@ internal static partial class Program
     {
         string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
         // --tune prompt|prefix (Program.TrainVirtual.cs): virtual tokens with the model frozen, ending with an adapter.
-        if (TuneOf(args) is { } tuning)
+        if ((TuneOf(args) ?? ResumedTune(args, outDir)) is { } tuning)
         {
             return TrainVirtual(args, tuning, outDir);
         }

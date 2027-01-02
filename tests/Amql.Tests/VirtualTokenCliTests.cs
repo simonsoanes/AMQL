@@ -82,7 +82,10 @@ public sealed class VirtualTokenCliTests : IDisposable
             Assert.Equal(4, adapter.Tokens);
             Assert.Equal(3, (int)adapter.Trained!["steps"]!);
             // A resume with more steps continues from the checkpoint.
-            string output = Ok("train", c, "--tune", tune, "--out", run, "--resume", "--steps", "5", "--device", "cpu");
+            // A resume with more steps continues from the checkpoint; the prefix run's without --tune, as a server resumes.
+            string output = tune == "prompt"
+                ? Ok("train", c, "--tune", tune, "--out", run, "--resume", "--steps", "5", "--device", "cpu")
+                : Ok("train", c, "--out", run, "--resume", "--steps", "5", "--device", "cpu", "--patch-only");
             Assert.Contains("resumed:   step 3 of 5", output);
             Assert.Equal(5, (int)VirtualTokenAdapter.Load(Path.Combine(run, "adapter")).Trained!["steps"]!);
             var log = File.ReadAllLines(Path.Combine(run, "train.log.jsonl")).Select(l => JsonNode.Parse(l)!).Where(n => (string?)n["kind"] == "step").ToList();
