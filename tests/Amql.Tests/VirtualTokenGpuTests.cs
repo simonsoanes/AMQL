@@ -106,6 +106,11 @@ public sealed class VirtualTokenGpuTests : IDisposable
         float[] Rows(int layer, bool values, int kvDim)
         {
             var bytes = engine.DownloadKvRows(seq, layer, values, tokens);
+            if (seq.ExactF16)
+            {
+                Assert.True(bytes.Length >= tokens * kvDim * 2, $"layer {layer}: {bytes.Length} bytes are not {tokens} FP16 rows");
+                return MemoryMarshal.Cast<byte, Half>(bytes.AsSpan(0, tokens * kvDim * 2)).ToArray().Select(h => (float)h).ToArray();
+            }
             Assert.True(bytes.Length >= tokens * kvDim * 4, $"layer {layer}: {bytes.Length} bytes are not {tokens} f32 rows");
             return MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, tokens * kvDim * 4)).ToArray();
         }
@@ -419,7 +424,9 @@ public sealed class VirtualTokenGpuTests : IDisposable
             var own = (VirtualTokenAdapter?)null;
             var written = Device(engine, seq =>
             {
-                engine.SetExactRows(seq, lead.Length, f16: false);
+                // The rows as the sequence holds them at this exactness: under FP16 exact rows the lead's later rows
+                // read rounded earlier ones, so its deeper layers' keys differ from an f32 run's.
+                engine.SetExactRows(seq, lead.Length, f16);
                 var logits = engine.Prefill(seq, whole);
                 own = DevicePrefix(engine, plan, seq, lead.Length);
                 return logits;
@@ -461,11 +468,10 @@ public sealed class VirtualTokenGpuTests : IDisposable
             return;
         }
         GpuEngine.RequestedKvFormat = "f32";
-        string lm = Path.Combine(_dir.Path, "lm-batch");
-        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
-        using var host = ModelHost.Load("lm", lm);
+        using var model = new ServerClusterTests.ChatModel();   // qwen-lm-tiny's heads are too narrow for the engine
+        using var host = ModelHost.Load("lm", model.Lm);
         var g = host.Generator!;
-        Assert.NotNull(g.Batch);
+        Assert.True(g.Batch is not null, g.BatchRefusal);
         var rows = RandomPrompt(g.Plan, 4, 21);
         var lead = RandomPrefix(g.Plan, 3, 22);
         Assert.Null(host.VirtualTokensRefusalFor(VirtualTuning.Prompt));
@@ -478,7 +484,8 @@ public sealed class VirtualTokenGpuTests : IDisposable
         var prompt = g.EncodePrompt(talk, false);
         GenerationResult Say(VirtualTokenAdapter? adapter) => g.Generate(prompt,
             new GenerationParams(6, 0f, 1f, 0, []) { VirtualTokens = adapter, NoVirtualTokens = adapter is null }, null, CancellationToken.None, logprobsTopK: 2);
-        string Key(GenerationResult r) => string.Join(",", r.Tokens) + "|" + string.Join(",", r.Logprobs!.Select(l => l.TokenLogprob.ToString("F3")));
+        string Key(GenerationResult r) => string.Join(",", r.Tokens) + "|" + string.Join(",", r.Logprobs!.Select(l => l.TokenLogprob.ToString("F3") + ":" +
+            string.Join("/", l.TopLogprobs.Select(t => $"{t.Token}={t.Logprob:F3}"))));   // the runners-up: the tiny model is sure of its tokens
 
         bool reuse = BatchScheduler.PrefixReuse;
         var fresh = new Dictionary<string, string>();
