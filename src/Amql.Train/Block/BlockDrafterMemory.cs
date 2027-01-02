@@ -4,7 +4,7 @@ namespace Amql.Train.Block;
 
 /// <summary>
 /// What training a block drafter holds on the device (<see cref="BlockDrafterTrainer"/>): the part
-/// that does not depend on the step (its parameters with their gradients and AdamW moments, the
+/// that does not depend on the step (its parameters with their gradients and the optimiser's state, the
 /// model's head, the rotary table, the head's loss buffers) and a step's activations with their
 /// gradients, which grow with the anchors a step takes and the sequence they are in. Written from
 /// the trainer's forward, operation by operation; <c>BlockDrafterMemoryTests</c> holds it against
@@ -37,21 +37,30 @@ public sealed record BlockDrafterMemory(long FixedBytes, long PerAnchorBytes, lo
     /// <remarks>With <paramref name="fusedAttention"/> (<see cref="BlockDrafterTrainer.FusedAttention"/>) the attention reads
     /// the context's and the blocks' keys and values in place: no table of them, no window gathered per anchor and no
     /// probabilities; a log-sum-exp a row and head is kept instead.</remarks>
+    /// <param name="optimizer">The optimiser's state each parameter keeps beside its value and gradient: AdamW's two
+    /// moments, or under Rowan a matrix's moment and two rows (the vectors, and <paramref name="rowanExempt"/>'s
+    /// matrices, keep AdamW's).</param>
+    /// <param name="forwardOnly">The values alone (<see cref="BlockDrafterTrainer.ForwardOnly"/>).</param>
     public static BlockDrafterMemory Of(BlockDraftPolicy p, int hidden, int tapLayers, int vocab, int layers, int positions, bool softcap = false, bool bf16Head = false,
-        bool fusedAttention = false)
+        bool fusedAttention = false, BlockOptimizer optimizer = BlockOptimizer.AdamW, IReadOnlySet<string>? rowanExempt = null, bool forwardOnly = false)
     {
         long h = hidden, kv = p.KvHeads * p.HeadDim, qd = p.Heads * p.HeadDim, qp = p.OutputGate ? 2 * qd : qd, inter = p.Intermediate;
         long g = hidden / p.ConvGroup, taps = (long)tapLayers * hidden, block = p.Block;
-        // Parameters: value, gradient and two moments each.
-        long perLayer = 2 * h + qp * h + 2 * kv * h + h * qd + 2 * p.HeadDim + 3 * inter * h + 2 * (4 * h + 4 * g * h);
-        // A path selector: its projection and two codebooks over the vocabulary.
-        long parameters = h * taps + 2 * h + layers * perLayer + (p.Rank > 0 ? (long)p.Rank * h + 2L * vocab * p.Rank : 0);
+        // Parameters (BlockDrafterTrainer.ParameterShapes): the value, and unless forward only its gradient and the
+        // optimiser's state: AdamW's two moments, or a Rowan-stepped matrix's moment and two rows.
+        long parameterFloats = 0;
+        foreach (var (name, rows, cols) in BlockDrafterTrainer.ParameterShapes(p, hidden, tapLayers, vocab, layers))
+        {
+            long n = (long)rows * cols;
+            bool rowan = optimizer == BlockOptimizer.Rowan && rows >= 2 && cols >= 2 && rowanExempt?.Contains(name) != true;
+            parameterFloats += forwardOnly ? n : rowan ? 3 * n + 2L * rows : 4 * n;
+        }
         // The head (f32, or BF16 in half) and the rotary table (two values a position and column). The head's loss runs over
         // the drafted rows in chunks of up to 64 M logits (BlockDrafterTrainer.HeadLoss): the logits, and with
         // a softcap a capped copy and the gradient before it.
         long head = (long)vocab * h / (bf16Head ? 2 : 1);
         long rope = 2L * positions * p.HeadDim;
-        long fixedFloats = 4 * parameters + head + rope;
+        long fixedFloats = parameterFloats + head + rope;
         int logitRows = (int)Math.Max(1, (64L << 20) / vocab);
 
         // Each anchor: its block's rows through every layer. Per row of a layer, the values the tape keeps

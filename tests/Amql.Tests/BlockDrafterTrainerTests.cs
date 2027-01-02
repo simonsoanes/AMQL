@@ -1472,4 +1472,131 @@ public class BlockDrafterTrainerTests
             Assert.True(Math.Abs(margins[i] - croppedMargins[i]) < 1e-4, $"row {i}: margin {margins[i]} whole, {croppedMargins[i]} cropped");
         }
     }
+
+    // ── the memory plan against what the trainer holds, and the forward-only trainer ──
+
+    private static (Setup S, Dictionary<string, float[]> W) WithZeroRow(int seed)
+    {
+        var s = WithSelector(Make(gated: true, seed: seed), seed + 1);
+        var w = new Dictionary<string, float[]>(s.W);
+        var codebook = (float[])w[BlockDrafterTrainer.SelectorSuccessors].Clone();
+        Array.Clear(codebook, 0, Rank);   // its first row zero: Rowan leaves it to AdamW
+        w[BlockDrafterTrainer.SelectorSuccessors] = codebook;
+        return (s, w);
+    }
+
+    private static BlockDrafterTrainer Made(IBackend b, Setup s, Dictionary<string, float[]> w, BlockOptimizer optimizer, bool forwardOnly = false) =>
+        new(b, s.Policy, Hidden, Taps, w, s.Head, Vocab, 1.5, null,
+            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64, forwardOnly: forwardOnly)
+        { Decay = 3.0, Optimizer = optimizer, RowanTrust = 0.01, SelectorWeight = 1.0 };
+
+    [Theory]
+    [InlineData(BlockOptimizer.AdamW, false)]
+    [InlineData(BlockOptimizer.Rowan, false)]
+    [InlineData(BlockOptimizer.Rowan, true)]
+    public void The_Memory_Plan_Counts_The_Parameters_State_The_Trainer_Holds(BlockOptimizer optimizer, bool forwardOnly)
+    {
+        var (s, w) = WithZeroRow(21);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = Made(b, s, w, optimizer, forwardOnly);
+        if (!forwardOnly)
+        {
+            trainer.PrepareOptimizer();
+        }
+        Assert.Equal(optimizer == BlockOptimizer.Rowan && !forwardOnly ? [BlockDrafterTrainer.SelectorSuccessors] : [], trainer.RowanExempt);
+        var plan = BlockDrafterMemory.Of(s.Policy, Hidden, Taps, Vocab, Layers, 64, optimizer: optimizer,
+            rowanExempt: trainer.RowanExempt.ToHashSet(), forwardOnly: forwardOnly);
+        Assert.Equal(plan.FixedBytes, trainer.HeldBytes);
+        // The shapes the plan counts are the trainer's own.
+        Assert.Equal(trainer.Parameters.Select(p => (p.Name, p.Var.Value.Rows, p.Var.Value.Cols)),
+            BlockDrafterTrainer.ParameterShapes(s.Policy, Hidden, Taps, Vocab, Layers));
+    }
+
+    [Fact]
+    public void Under_Rowan_The_Plan_Holds_Less_Than_Under_AdamW_By_The_Matrices_Second_Moments()
+    {
+        var (s, _) = WithZeroRow(22);
+        var exempt = new HashSet<string> { BlockDrafterTrainer.SelectorSuccessors };
+        var adamw = BlockDrafterMemory.Of(s.Policy, Hidden, Taps, Vocab, Layers, 64);
+        var rowan = BlockDrafterMemory.Of(s.Policy, Hidden, Taps, Vocab, Layers, 64, optimizer: BlockOptimizer.Rowan, rowanExempt: exempt);
+        long saved = BlockDrafterTrainer.ParameterShapes(s.Policy, Hidden, Taps, Vocab, Layers)
+            .Where(t => t.Rows >= 2 && t.Cols >= 2 && !exempt.Contains(t.Name))
+            .Sum(t => 4L * ((long)t.Rows * t.Cols - 2 * t.Rows));
+        Assert.Equal(adamw.FixedBytes - saved, rowan.FixedBytes);
+        // The step's parts do not depend on the optimiser.
+        Assert.Equal(adamw.PerAnchorBytes, rowan.PerAnchorBytes);
+        Assert.Equal(adamw.PerPositionBytes, rowan.PerPositionBytes);
+    }
+
+    [Theory]
+    [InlineData(BlockOptimizer.AdamW)]
+    [InlineData(BlockOptimizer.Rowan)]
+    public void A_Forward_Only_Trainer_Holds_Only_Weights_And_Scores_A_Saved_State_As_The_Full_Trainer_Does(BlockOptimizer optimizer)
+    {
+        var (s, w) = WithZeroRow(23);
+        using var b = new CpuBackend(threads: 2);
+        string dir = Path.Combine(Path.GetTempPath(), "amql-forward-only-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var trainer = Made(b, s, w, optimizer))
+            {
+                trainer.RunSequence(s.Ex, 2);
+                trainer.Update(1e-2f, clip: 0);
+                trainer.RunSequence(s.Ex, 2);
+                trainer.Update(1e-2f, clip: 0);
+                trainer.SaveState(dir);
+            }
+            using var full = Made(b, s, w, optimizer);
+            full.LoadState(dir);
+            using var scorer = Made(b, s, s.W, optimizer, forwardOnly: true);
+            Assert.True(scorer.ForwardOnly);
+            Assert.All(scorer.Parameters, p =>
+            {
+                Assert.Null(p.Var.Grad);
+                Assert.Null(p.M);
+                Assert.Null(p.V);
+                Assert.Null(p.RowV);
+                Assert.Null(p.RowW);
+            });
+            scorer.LoadWeights(dir);
+            Assert.Equal(2, scorer.Steps);
+            var weights = full.Weights();
+            foreach (var (name, values) in scorer.Weights()) Assert.Equal(weights[name], values);
+            var (fl, fs, fk) = full.Evaluate(s.Ex);
+            var (sl, ss, sk) = scorer.Evaluate(s.Ex);
+            Assert.Equal(fl, sl);
+            Assert.Equal(fs, ss);
+            Assert.Equal(fk, sk);
+            Assert.Equal(full.Drafts(s.Ex), scorer.Drafts(s.Ex));
+            // It scores; it does not step.
+            Assert.Throws<InvalidOperationException>(() => scorer.RunSequence(s.Ex, 2));
+            Assert.Throws<InvalidOperationException>(() => scorer.Update(1e-2f));
+            Assert.Throws<InvalidOperationException>(() => scorer.PrepareOptimizer());
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Loading_Weights_Refuses_A_State_Of_Another_Shape()
+    {
+        var (s, w) = WithZeroRow(24);
+        using var b = new CpuBackend(threads: 2);
+        string dir = Path.Combine(Path.GetTempPath(), "amql-forward-only-shape-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var other = Trainer(b, Make(gated: true, seed: 24)))   // no path selector: fewer tensors
+            {
+                other.SaveState(dir);
+            }
+            using var scorer = Made(b, s, w, BlockOptimizer.Rowan, forwardOnly: true);
+            Assert.Throws<InvalidDataException>(() => scorer.LoadWeights(dir));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
 }

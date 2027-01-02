@@ -287,7 +287,13 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         }
     }
 
-    public BlockEval Evaluate(double seconds)
+    /// <summary>The held-out figures an eval reports, as <see cref="Score"/> gives them.</summary>
+    public sealed record HeldOutScore(double Loss, double SelectorLoss, double KeptABlock, double[] Rows, double[] Conditional, double SelectorInTop, long SelectorRowsSeen);
+
+    /// <summary>The trainer's loss and drafts kept over <paramref name="heldOut"/>, forward only: what an eval reports
+    /// and <c>drafter score --state</c> prints. <paramref name="turn"/> runs each sequence's pass (a run's turn on the
+    /// device beside the engine); null runs it directly.</summary>
+    public static HeldOutScore Score(BlockDrafterTrainer trainer, IReadOnlyList<BlockExample> heldOut, Action<Action>? turn = null)
     {
         double loss = 0, selector = 0;
         long kept = 0, blocks = 0;
@@ -297,7 +303,7 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
         trainer.SelectorRowsInTop = 0;
         foreach (var ex in heldOut)
         {
-            Turn(() =>
+            void Pass()
             {
                 var (l, sl, k) = trainer.Evaluate(ex);
                 loss += l;
@@ -308,17 +314,33 @@ public sealed class BlockDrafterRun(BlockDrafterTrainer trainer, BlockStream str
                 {
                     held[x]++;
                 }
-            });
+            }
+            if (turn is null)
+            {
+                Pass();
+            }
+            else
+            {
+                turn(Pass);
+            }
         }
         var (rows, conditional) = Rates(held, block);
-        var e = new BlockEval(stream.Tokens, stream.Drawn, Step, loss / Math.Max(1, heldOut.Count), (double)kept / Math.Max(1, blocks), rows, seconds,
+        return new HeldOutScore(loss / Math.Max(1, heldOut.Count), selector / Math.Max(1, heldOut.Count), (double)kept / Math.Max(1, blocks), rows, conditional,
+            trainer.SelectorRowsSeen > 0 ? (double)trainer.SelectorRowsInTop / trainer.SelectorRowsSeen : 0, trainer.SelectorRowsSeen);
+    }
+
+    public BlockEval Evaluate(double seconds)
+    {
+        var score = Score(trainer, heldOut, Turn);
+        var (rows, conditional) = (score.Rows, score.Conditional);
+        var e = new BlockEval(stream.Tokens, stream.Drawn, Step, score.Loss, score.KeptABlock, rows, seconds,
             new Dictionary<string, long>(stream.TokensBySource))
         {
             RowConditional = conditional,
             TrainerAnchorsPerSecond = _training.Elapsed.TotalSeconds > 0 ? _trainedHere / _training.Elapsed.TotalSeconds : 0,
             MakingTokensPerSecond = _making.Elapsed.TotalSeconds > 0 ? _madeHere / _making.Elapsed.TotalSeconds : 0,
-            SelectorLoss = selector / Math.Max(1, heldOut.Count),
-            SelectorInTop = trainer.SelectorRowsSeen > 0 ? (double)trainer.SelectorRowsInTop / trainer.SelectorRowsSeen : 0,
+            SelectorLoss = score.SelectorLoss,
+            SelectorInTop = score.SelectorInTop,
         };
         Evals.Add(e);
         File.AppendAllText(Path.Combine(folder, "evals.jsonl"), JsonSerializer.Serialize(e) + "\n");

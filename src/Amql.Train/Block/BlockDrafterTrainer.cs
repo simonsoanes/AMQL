@@ -143,10 +143,14 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <param name="positions">The longest sequence a step will see, plus a block.</param>
     /// <param name="bf16Head">Holds the head as BF16 on a CUDA backend (half the memory; its products then
     /// read their other operand as BF16 too). The CPU backend keeps it f32.</param>
+    /// <param name="forwardOnly">Holds the weights alone, with no gradients and no optimiser state: for scoring a drafter
+    /// (<see cref="Evaluate"/>, <see cref="Drafts"/>, <see cref="LoadWeights"/>); <see cref="Update"/> then refuses.</param>
     public BlockDrafterTrainer(IBackend backend, BlockDraftPolicy policy, int hidden, int tapLayers, IReadOnlyDictionary<string, float[]> weights,
-        float[] head, int vocab, double? headMultiplier, float? softcap, Func<int[], float[]> embedRows, int layers, int positions, bool bf16Head = false)
+        float[] head, int vocab, double? headMultiplier, float? softcap, Func<int[], float[]> embedRows, int layers, int positions, bool bf16Head = false,
+        bool forwardOnly = false)
     {
         _b = backend;
+        ForwardOnly = forwardOnly;
         _p = policy;
         _h = hidden;
         _hd = policy.HeadDim;
@@ -177,39 +181,58 @@ public sealed class BlockDrafterTrainer : IDisposable
         _qCols = backend.Indices(Enumerable.Range(0, _qDim).Select(i => (i / _hd) * 2 * _hd + i % _hd).ToArray());
         _gateCols = backend.Indices(Enumerable.Range(0, _qDim).Select(i => (i / _hd) * 2 * _hd + _hd + i % _hd).ToArray());
 
-        int qProj = policy.OutputGate ? 2 * _qDim : _qDim, inter = policy.Intermediate;
-        Add("fc.weight", weights, hidden, _tapWidth);
-        Add("hidden_norm.weight", weights, 1, hidden);
-        Add("norm.weight", weights, 1, hidden);
+        foreach (var (name, rows, cols) in ParameterShapes(policy, hidden, tapLayers, vocab, layers))
+        {
+            Add(name, weights, rows, cols);
+        }
+        _layers = layers;
+    }
+
+    /// <summary>The drafter's trained tensors, by name, with their shapes as the trainer holds them: the one list the
+    /// trainer is built from and its memory plan (<see cref="BlockDrafterMemory"/>) counts.</summary>
+    public static IEnumerable<(string Name, int Rows, int Cols)> ParameterShapes(BlockDraftPolicy policy, int hidden, int tapLayers, int vocab, int layers)
+    {
+        int hd = policy.HeadDim, qDim = policy.Heads * hd, kvDim = policy.KvHeads * hd, groups = hidden / policy.ConvGroup;
+        int qProj = policy.OutputGate ? 2 * qDim : qDim, inter = policy.Intermediate;
+        yield return ("fc.weight", hidden, tapLayers * hidden);
+        yield return ("hidden_norm.weight", 1, hidden);
+        yield return ("norm.weight", 1, hidden);
         for (int i = 0; i < layers; i++)
         {
             string p = $"layers.{i}.";
-            Add(p + "input_layernorm.weight", weights, 1, hidden);
-            Add(p + "post_attention_layernorm.weight", weights, 1, hidden);
-            Add(p + "self_attn.q_proj.weight", weights, qProj, hidden);
-            Add(p + "self_attn.k_proj.weight", weights, _kvDim, hidden);
-            Add(p + "self_attn.v_proj.weight", weights, _kvDim, hidden);
-            Add(p + "self_attn.o_proj.weight", weights, hidden, _qDim);
-            Add(p + "self_attn.q_norm.weight", weights, 1, _hd);
-            Add(p + "self_attn.k_norm.weight", weights, 1, _hd);
-            Add(p + "mlp.gate_proj.weight", weights, inter, hidden);
-            Add(p + "mlp.up_proj.weight", weights, inter, hidden);
-            Add(p + "mlp.down_proj.weight", weights, hidden, inter);
+            yield return (p + "input_layernorm.weight", 1, hidden);
+            yield return (p + "post_attention_layernorm.weight", 1, hidden);
+            yield return (p + "self_attn.q_proj.weight", qProj, hidden);
+            yield return (p + "self_attn.k_proj.weight", kvDim, hidden);
+            yield return (p + "self_attn.v_proj.weight", kvDim, hidden);
+            yield return (p + "self_attn.o_proj.weight", hidden, qDim);
+            yield return (p + "self_attn.q_norm.weight", 1, hd);
+            yield return (p + "self_attn.k_norm.weight", 1, hd);
+            yield return (p + "mlp.gate_proj.weight", inter, hidden);
+            yield return (p + "mlp.up_proj.weight", inter, hidden);
+            yield return (p + "mlp.down_proj.weight", hidden, inter);
             foreach (string conv in new[] { "attention_conv", "mlp_conv" })
             {
-                Add(p + conv + ".base_kernel", weights, 4, hidden);
-                Add(p + conv + ".kernel_projection.weight", weights, 4 * _groups, hidden);
+                yield return (p + conv + ".base_kernel", 4, hidden);
+                yield return (p + conv + ".kernel_projection.weight", 4 * groups, hidden);
             }
         }
         if (policy.Rank > 0)
         {
             // The path selector (DFlash 2's pair-score lattice): S(a, b) = U(b) + ⟨A(a) ⊙ H(h), B(b)⟩.
-            Add(SelectorProjection, weights, policy.Rank, hidden);
-            Add(SelectorPredecessors, weights, vocab, policy.Rank);
-            Add(SelectorSuccessors, weights, vocab, policy.Rank);
+            yield return (SelectorProjection, policy.Rank, hidden);
+            yield return (SelectorPredecessors, vocab, policy.Rank);
+            yield return (SelectorSuccessors, vocab, policy.Rank);
         }
-        _layers = layers;
     }
+
+    /// <summary>Whether the trainer holds the weights alone (<c>forwardOnly</c>): it scores, it does not step.</summary>
+    public bool ForwardOnly { get; }
+
+    /// <summary>Bytes of the device tensors the trainer holds between steps: each parameter with its gradient and
+    /// optimiser state, the head and the rotary table. What <see cref="BlockDrafterMemory.Of"/>'s parameter part counts.</summary>
+    public long HeldBytes => _params.Sum(p => new[] { p.Var.Value, p.Var.Grad, p.M, p.V, p.RowV, p.RowW }.Sum(t => t is null ? 0L : 4L * t.Length))
+        + (_head.Packed != IntPtr.Zero ? 2L : 4L) * _head.Length + 4L * (_rope.Self.Length + _rope.Other.Length);
 
     internal const string SelectorProjection = "candidate_selector.hidden_projection.weight";
     internal const string SelectorPredecessors = "candidate_selector.predecessor_codebook";
@@ -229,14 +252,16 @@ public sealed class BlockDrafterTrainer : IDisposable
         }
         var value = _b.Alloc(rows, cols);
         _b.Upload(value, values);
-        var p = new BlockParameter
-        {
-            Name = name,
-            Var = new Var(value, true, _b.Zeros(rows, cols)),
-            M = _b.Zeros(rows, cols),
-            // Optimizer is set after construction. Only vectors are certain to need AdamW's V.
-            V = rows >= 2 && cols >= 2 ? null : _b.Zeros(rows, cols),
-        };
+        var p = ForwardOnly
+            ? new BlockParameter { Name = name, Var = new Var(value, false) }
+            : new BlockParameter
+            {
+                Name = name,
+                Var = new Var(value, true, _b.Zeros(rows, cols)),
+                M = _b.Zeros(rows, cols),
+                // Optimizer is set after construction. Only vectors are certain to need AdamW's V.
+                V = rows >= 2 && cols >= 2 ? null : _b.Zeros(rows, cols),
+            };
         _params.Add(p);
         _byName[name] = p;
     }
@@ -463,6 +488,11 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <paramref name="backward"/> the gradients (times <paramref name="scale"/>) run back as far as the context.</summary>
     private double Blocks(Tape contextTape, BlockContext context, BlockExample ex, bool backward, float scale, int[]? kept, int[]? drafts)
     {
+        // Every pass with a gradient comes through here (Run, RunSequence and the draws across sequences).
+        if (backward && ForwardOnly)
+        {
+            throw new InvalidOperationException("a forward-only drafter keeps no gradients");
+        }
         int n = ex.Tokens.Length, a = ex.Anchors.Length, block = _p.Block, rows = a * block, window = _p.Window;
         var own = new List<IDisposable>();
         IndexTensor Idx(int[] v)
@@ -1255,6 +1285,10 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// on its own before the first update; call it to log the choice first.</summary>
     public void PrepareOptimizer()
     {
+        if (ForwardOnly)
+        {
+            throw new InvalidOperationException("a forward-only drafter has no optimiser: it scores, it does not step");
+        }
         if (_optimizerReady)
         {
             return;
@@ -1324,12 +1358,12 @@ public sealed class BlockDrafterTrainer : IDisposable
             {
                 if (p.RowV is { } rowV)
                 {
-                    _b.RowanStep(p.Var.Value, p.Var.Grad!, p.M, rowV, p.RowW!, lr, beta1, beta2, bias1, bias2, eps,
+                    _b.RowanStep(p.Var.Value, p.Var.Grad!, p.M!, rowV, p.RowW!, lr, beta1, beta2, bias1, bias2, eps,
                         (float)RowanTrust, Rowan.RmsFloor, decay);
                 }
                 else
                 {
-                    _b.AdamW(p.Var.Value, p.Var.Grad!, p.M, p.V!, lr, beta1, beta2, eps, weightDecay, bias1, bias2);
+                    _b.AdamW(p.Var.Value, p.Var.Grad!, p.M!, p.V!, lr, beta1, beta2, eps, weightDecay, bias1, bias2);
                 }
             }
             _b.Fill(p.Var.Grad!, 0f);
@@ -1464,6 +1498,49 @@ public sealed class BlockDrafterTrainer : IDisposable
         _optimizerReady = true;
     }
 
+    /// <summary>The weights alone from what <see cref="SaveState"/> wrote, under either optimiser: the moments and
+    /// rows are read past, never held. The step count comes with them. For scoring a run's state.</summary>
+    public void LoadWeights(string folder)
+    {
+        using var r = new BinaryReader(File.OpenRead(Path.Combine(folder, "drafter-state.bin")));
+        bool rowanFormat = r.ReadString() switch
+        {
+            AdamWStateFormat => false,
+            RowanStateFormat => true,
+            _ => throw new InvalidDataException("not a block drafter state"),
+        };
+        int step = r.ReadInt32(), count = r.ReadInt32();
+        if (count != _params.Count)
+        {
+            throw new InvalidDataException($"the state holds {count} tensors, the drafter {_params.Count}");
+        }
+        var buffer = StateBuffer();
+        for (int i = 0; i < count; i++)
+        {
+            string name = r.ReadString();
+            var p = _byName.TryGetValue(name, out var found) ? found : throw new InvalidDataException($"the drafter has no tensor '{name}'");
+            // The value, then the moment and either Rowan's two rows or AdamW's second moment.
+            int tensors = rowanFormat && r.ReadBoolean() ? 4 : 3;
+            for (int t = 0; t < tensors; t++)
+            {
+                long n = r.ReadInt64();
+                if (t > 0)
+                {
+                    r.BaseStream.Seek(4 * n, SeekOrigin.Current);
+                    continue;
+                }
+                if (n != p.Var.Value.Length)
+                {
+                    throw new InvalidDataException($"'{name}' holds {n} values in the state, {p.Var.Value.Length} in the drafter");
+                }
+                var values = buffer.AsSpan(0, checked((int)n));
+                r.BaseStream.ReadExactly(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values));
+                _b.Upload(p.Var.Value, values);
+            }
+        }
+        _step = step;
+    }
+
     /// <summary>The drafter's tensors as trained, by name.</summary>
     public Dictionary<string, float[]> Weights() => _params.ToDictionary(p => p.Name, p => p.Var.Value.ToArray(), StringComparer.Ordinal);
 
@@ -1489,7 +1566,8 @@ public sealed class BlockParameter : IDisposable
 {
     public required string Name { get; init; }
     public required Var Var { get; init; }
-    public required Tensor M { get; init; }
+    /// <summary>The first moment; none in a forward-only drafter.</summary>
+    public Tensor? M { get; init; }
     public Tensor? V { get; set; }
     public Tensor? RowV { get; set; }
     public Tensor? RowW { get; set; }
@@ -1498,13 +1576,13 @@ public sealed class BlockParameter : IDisposable
     public bool IsMatrix => Var.Value.Rows >= 2 && Var.Value.Cols >= 2;
 
     /// <summary>The value and the optimiser state, in the order a saved state holds them.</summary>
-    internal Tensor[] State => RowV is { } rowV ? [Var.Value, M, rowV, RowW!] : [Var.Value, M, V!];
+    internal Tensor[] State => RowV is { } rowV ? [Var.Value, M!, rowV, RowW!] : [Var.Value, M!, V!];
 
     public void Dispose()
     {
         Var.Value.Dispose();
         Var.Grad?.Dispose();
-        M.Dispose();
+        M?.Dispose();
         V?.Dispose();
         RowV?.Dispose();
         RowW?.Dispose();
