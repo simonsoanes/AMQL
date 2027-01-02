@@ -274,13 +274,16 @@ public sealed class VirtualTokenGpuTests : IDisposable
 
     public static TheoryData<string> Families() => new() { "qwen3", "gemma3_text", "qwen3_5-gdn", "llama" };
 
+    /// <summary>Families plus one with hyper-connections and an n-gram embedding (its indexed attention takes no prefix).</summary>
+    public static TheoryData<string> PromptFamilies() => new() { "qwen3", "gemma3_text", "qwen3_5-gdn", "llama", "qwen4_exp-gdn-tiny" };
+
     public static TheoryData<string> SoftmaxFamilies() => new() { "qwen3", "gemma3_text", "llama" };
 
     /// <summary>(a) A prompt adapter on the device against <see cref="GenericRuntime.PrimeVirtualTokens"/>: the prompt's
     /// logits and three greedy steps after it. gemma3_text scales its embeddings (the rows must not be), qwen3_5-gdn has
     /// linear-attention layers (they read the rows as tokens).</summary>
     [Theory]
-    [MemberData(nameof(Families))]
+    [MemberData(nameof(PromptFamilies))]
     public void Prompt_Adapter_On_The_Device_Matches_The_Managed_Runtime(string family)
     {
         var (c, store, plan) = Open(family);

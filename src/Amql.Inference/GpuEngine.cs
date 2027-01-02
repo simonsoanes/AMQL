@@ -2440,7 +2440,10 @@ public sealed partial class GpuEngine : IDisposable
                         ? $"the prompt's position {at} stands for a virtual token whose rows were not given (GpuEngine.VirtualTokens.cs)"
                         : $"the prompt's position {at} stands for an image that was not given", nameof(tokens));
                 }
-                ids[i] = _visionPlan is { ImageToken: >= 0 } plan ? plan.ImageToken : 0;
+                // A virtual token's position (GpuEngine.VirtualTokens.cs) reads as the end-of-sequence id an n-gram
+                // embedding's history starts with, as the runtime and the trainer read it.
+                ids[i] = VirtualTokenAdapter.IsVirtualId(ids[i]) ? _virtualStandIn ??= VirtualTokenAdapter.NgramStandIn(_plan)
+                    : _visionPlan is { ImageToken: >= 0 } plan ? plan.ImageToken : 0;
             }
         }
         int promptEnd = seq.Position + ids.Length;

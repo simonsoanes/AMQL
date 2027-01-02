@@ -100,6 +100,11 @@ public sealed class VirtualTokenAdapter
     /// <summary>Whether <paramref name="id"/> stands for a virtual token rather than a token or an image.</summary>
     public static bool IsVirtualId(int id) => id <= HighestId;
 
+    /// <summary>The id an n-gram embedding reads at a virtual position: the end-of-sequence id its history starts with
+    /// (the first n-gram layer's; 0 for a plan without one). What reads ids beside the embedding reads this too.</summary>
+    public static int NgramStandIn(ComponentOpPlan plan) =>
+        plan.Layers.Select(l => l.Ngram).FirstOrDefault(n => n is not null)?.Surface.EosTokenId ?? 0;
+
     /// <summary>
     /// The ids that stand for this adapter's P positions where a server writes them before a prompt (the batch path,
     /// docs/prompt-prefix-tuning.md): below zero, where no token is, below every image's id, and taken from the
@@ -221,9 +226,13 @@ public sealed class VirtualTokenAdapter
     /// <summary>
     /// Why virtual tokens of this kind are not built for <paramref name="plan"/>; null when they are. Both the trainer
     /// and the runtime refuse the same plans, so what trains is what serves: a plan that runs by visit schedule (a depth
-    /// loop or a block residual), hyper-connections or several residual streams; an n-gram embedding (it reads the ids
-    /// the virtual positions do not have); a bidirectional (diffusion) stack. A prefix also needs at least one
-    /// softmax-attention layer, and refuses a layer whose values are its keys, or whose keys an indexer chooses.
+    /// loop or a block residual); several residual streams other than hyper-connections' (a stream residual or a
+    /// stream mix); a bidirectional (diffusion) stack. A prefix also needs at least one softmax-attention layer, and
+    /// refuses a layer whose values are its keys, or whose keys an indexer chooses.
+    /// <para>Under hyper-connections a prompt adapter's rows stand where the embedding would, so every stream starts as
+    /// a copy of them, as it starts as a copy of a token's embedding. An n-gram embedding reads each virtual position
+    /// as <see cref="NgramStandIn"/> (the end-of-sequence id its history starts with); a prefix runs no virtual
+    /// position, so after one the n-gram embedding starts as at a sequence's start.</para>
     /// </summary>
     public static string? PlanRefusal(ComponentOpPlan plan, VirtualTuning tuning)
     {
@@ -231,9 +240,13 @@ public sealed class VirtualTokenAdapter
         {
             return "the model has no embedding or no output head";
         }
-        if (plan.RunsByVisit || plan.FinalMixer is not null || plan.ResidualStreams > 1)
+        if (plan.RunsByVisit)
         {
-            return "virtual tokens are not built for a model that runs by visit schedule, with hyper-connections or several residual streams";
+            return "virtual tokens are not built for a model that runs by visit schedule";
+        }
+        if (plan.ResidualStreams > 1 && plan.FinalMixer is null)
+        {
+            return "virtual tokens are not built for several residual streams other than hyper-connections'";
         }
         if (plan.Diffusion is not null)
         {
@@ -242,13 +255,13 @@ public sealed class VirtualTokenAdapter
         for (int l = 0; l < plan.Layers.Count; l++)
         {
             var lp = plan.Layers[l];
-            if (lp.Ngram is not null)
+            if (lp.StreamResidual is not null || lp.StreamMix is not null)
             {
-                return $"layer {l} reads an n-gram embedding of the token ids, which virtual positions do not have";
+                return $"layer {l} mixes residual streams other than by hyper-connections, which virtual tokens are not built for";
             }
-            if (lp.MixerHyperConnection is not null || lp.StreamResidual is not null || lp.StreamMix is not null)
+            if (lp.MixerHyperConnection is not null && plan.FinalMixer is null)
             {
-                return $"layer {l} mixes residual streams, which virtual tokens are not built for";
+                return $"layer {l} has hyper-connections the stack does not read back to one stream";
             }
             if (tuning == VirtualTuning.Prefix && lp.LinearAttention is null && lp.Conv is null && lp.Attention is { } a)
             {

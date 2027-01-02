@@ -16,9 +16,15 @@ namespace Amql.Inference;
 //   ApplyWeightedQkNorm, ApplyParameterFreeQkNorm and Rope.Apply), and the adapter's rows are in that space. They are
 //   written by the engine's own cache-append kernel with the norm and the rotary turned off, so every cache format and
 //   layout (f32, FP16, NVFP4 with its exact rows, a windowed ring) is the kernel's own.
+// - Under hyper-connections a prompt adapter's rows are placed before the embedding is repeated into the streams, so
+//   every stream starts as a copy of them (PlaceImages on the pre-repeat rows). An n-gram embedding reads a virtual
+//   position as the end-of-sequence id its history starts with (PrefillCore); a prefix runs no virtual position, and
+//   the sequence's n-gram history stays as a reset left it.
 
 public sealed partial class GpuEngine
 {
+    private int? _virtualStandIn;   // VirtualTokenAdapter.NgramStandIn of the plan
+
     /// <summary>Why this engine runs no virtual tokens of kind <paramref name="tuning"/>; null when it runs them. Besides
     /// what neither the trainer nor the runtime applies them to (<see cref="VirtualTokenAdapter.PlanRefusal"/>): a model
     /// run by visit schedule here, split over several devices, or read whole (both ways); for a prompt adapter, an

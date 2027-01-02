@@ -125,10 +125,14 @@ public sealed partial class TrainableModel
         var prompt = Ops.Rows(tape, v.Prompt!.Var, tape.Own(_b.Indices(repeat)));
         var picks = tape.Own(_b.Indices(tokenRows));
         var joined = Ops.ScatterRows(tape, [(prompt, tape.Own(_b.Indices(promptRows))), (tokens, picks)], b * n, hidden);
-        // The pass over P + S rows. The ids of the virtual rows are never read: PlanRefusal turns away what reads ids.
+        // The pass over P + S rows. An n-gram embedding reads each virtual row as the end-of-sequence id its history
+        // starts with (VirtualTokenAdapter.NgramStandIn), as the runtime and the engine read it; nothing else reads them.
+        // Under hyper-connections every stream starts as a copy of the joined rows (HyperStack's ExpandStreams).
         var ids = new int[b * n];
+        int standIn = VirtualTokenAdapter.NgramStandIn(_plan);
         for (int i = 0; i < b; i++)
         {
+            Array.Fill(ids, standIn, i * n, p);
             Array.Copy(batch.Ids, i * s, ids, i * n + p, s);
         }
         var targets = new int[b * n];

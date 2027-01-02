@@ -35,8 +35,13 @@ public sealed partial class GenericRuntime
             return null;
         }
         var hidden = new Tensor2D((float[])adapter.Prompt!.Clone(), p, _plan.HiddenSize);
-        // No token ids: nothing that reads them runs here (PlanRefusal turns away an n-gram embedding).
-        _passTokens = null;
+        // The rows stand where the embedding would: under hyper-connections every stream starts as a copy of them.
+        if (_plan.ResidualStreams > 1)
+        {
+            hidden = RepeatStreams(hidden, _plan.ResidualStreams);
+        }
+        // An n-gram embedding reads each virtual position as the end-of-sequence id its history starts with.
+        _passTokens = Enumerable.Repeat(VirtualTokenAdapter.NgramStandIn(_plan), p).ToArray();
         var positions = Enumerable.Range(0, p).ToArray();
         for (int layer = 0; layer < _plan.Layers.Count; layer++)
         {

@@ -42,13 +42,28 @@ prefix, the same softmax layers with the same K/V widths. A mismatch is refused 
 These need structure the adapter has no place for, and are refused with the reason:
 
 - a plan with no token embedding or head
-- a plan that runs by visit (looped layers), or has a final mixer
-- more than one residual stream, or stream/hyper-connection layers
+- a plan that runs by visit (looped layers)
+- more than one residual stream other than hyper-connections' (a stream residual or a stream mix)
 - diffusion
-- any n-gram embedding (it reads token ids, which virtual tokens do not have)
 
 A prefix is also refused by models whose values are derived from their keys (`VFromK`), models with an attention
-indexer, models whose positions the plan cannot resolve, and models with no softmax-attention layer.
+indexer (sparse attention that picks its keys: a prefix's rows have no indexer rows, and nothing yet says they are
+always picked), models whose positions the plan cannot resolve, and models with no softmax-attention layer.
+
+### Hyper-connections and n-gram embeddings
+
+Both are taken, by one rule the trainer, the managed runtime and the device engine share:
+
+- **Hyper-connections.** A prompt adapter's rows stand where the embedding would, so every stream starts as a copy
+  of them, exactly as every stream starts as a copy of a token's embedding. A prefix touches only the attention caches,
+  so streams do not concern it.
+- **An n-gram embedding** reads each virtual position as the end-of-sequence id its history starts with
+  (`VirtualTokenAdapter.NgramStandIn`), as an image's positions read a stand-in token. A prefix runs no virtual
+  position, so after one the n-gram embedding starts as at a sequence's start.
+
+A model with both and indexed attention (hyper-connections, a trigram embedding and sparse softmax layers) therefore
+takes prompt tuning and refuses a prefix. Checked: gradients against central differences and the training forward
+against the runtime on two such fixtures, and the device engine against the runtime on one (prompt and three steps).
 
 ## Training
 

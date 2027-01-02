@@ -22,6 +22,18 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
     /// gated delta-net layers beside softmax ones, routed experts.</summary>
     public static TheoryData<string> Families() => new() { "qwen3", "gemma3_text", "qwen3_5-gdn", "mixtral" };
 
+    /// <summary>Families plus one with hyper-connections (four streams) and an n-gram embedding, which reads each
+    /// virtual position as its end-of-sequence id: so not the tokens themselves, and left out of the real-tokens check.</summary>
+    /// <summary>The kinds a family's plan takes: the hyper-connection fixture's softmax layers choose their keys with
+    /// an indexer, so it takes prompt rows and no prefix.</summary>
+    internal static VirtualTuning[] Taken(string family)
+    {
+        using var f = new TrainArchTests.Fixture(family);
+        return new[] { VirtualTuning.Prompt, VirtualTuning.Prefix }.Where(t => VirtualTokenAdapter.PlanRefusal(f.Plan, t) is null).ToArray();
+    }
+
+    public static TheoryData<string> AllFamilies() => new() { "qwen3", "gemma3_text", "qwen3_5-gdn", "mixtral", "qwen4_exp-tiny", "qwen4_exp-gdn-tiny" };
+
     private static bool AllSoftmax(ComponentOpPlan plan) => plan.Layers.All(l => l.LinearAttention is null && l.Conv is null);
 
     private static int[] Ids(int count, int vocab, int seed)
@@ -39,10 +51,10 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [MemberData(nameof(Families))]
+    [MemberData(nameof(AllFamilies))]
     public void The_Virtual_Gradients_Match_Central_Differences(string family)
     {
-        foreach (var tuning in new[] { VirtualTuning.Prompt, VirtualTuning.Prefix })
+        foreach (var tuning in Taken(family))
         {
             using var f = new TrainArchTests.Fixture(family);
             var cpu = new CpuBackend(2);
@@ -119,10 +131,10 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [MemberData(nameof(Families))]
+    [MemberData(nameof(AllFamilies))]
     public void The_Training_Forward_Matches_The_Primed_Runtime(string family)
     {
-        foreach (var tuning in new[] { VirtualTuning.Prompt, VirtualTuning.Prefix })
+        foreach (var tuning in Taken(family))
         {
             using var f = new TrainArchTests.Fixture(family);
             using var model = f.Model(new CpuBackend(2), selection: VirtualTokens.Frozen);
@@ -258,10 +270,13 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void A_Plan_That_Reads_Ids_Or_Runs_By_Visit_Is_Refused()
+    public void Hyper_Connections_And_An_Ngram_Embedding_Are_Taken_And_A_Visit_Schedule_Refused()
     {
-        using var ngram = new TrainArchTests.Fixture("qwen4_exp-tiny");
-        Assert.NotNull(VirtualTokenAdapter.PlanRefusal(ngram.Plan, VirtualTuning.Prompt));
+        using var hyper = new TrainArchTests.Fixture("qwen4_exp-tiny");
+        Assert.True(hyper.Plan.FinalMixer is not null && hyper.Plan.Layers.Any(l => l.Ngram is not null));
+        Assert.Null(VirtualTokenAdapter.PlanRefusal(hyper.Plan, VirtualTuning.Prompt));
+        Assert.Contains("indexer", VirtualTokenAdapter.PlanRefusal(hyper.Plan, VirtualTuning.Prefix));   // its sparse attention
+        Assert.Equal(hyper.Plan.Layers.First(l => l.Ngram is not null).Ngram!.Surface.EosTokenId, VirtualTokenAdapter.NgramStandIn(hyper.Plan));
         using var loop = new TrainArchTests.Fixture("inkling2_loop");
         Assert.NotNull(VirtualTokenAdapter.PlanRefusal(loop.Plan, VirtualTuning.Prefix));
     }
