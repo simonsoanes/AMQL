@@ -14,6 +14,15 @@
 // holds some of the attention's heads can attend under a list another node
 // selected. Nothing here is launched for a layer without an indexer.
 //
+// A prefix (a prefix-tuning adapter's rows at positions 0 .. P-1, P a whole
+// number of blocks) gives a row F = P / ratio blocks it keeps on top of its
+// budget and never scores: its list is then 0 .. F-1 and the topK best of
+// blocks F .. nb-1, or every block while nb - F <= topK, at most topK + F
+// entries. The _prefixed entry points take P (one sequence) or a P a row (a
+// batch) and the lists' width, which must hold topK + F of every row; a
+// single sequence's width topK + F is a list every attention kernel reads as
+// it reads one of topK (min(nb, width) entries, none of them -1).
+//
 // Positions come from the sequence's counter (pos[0] the first row's, pos[1]
 // the cache's exact rows as amql_engine.cu reads them), so the decode step
 // stays capturable: grids are sized by capacity or by the budget, never by
@@ -235,9 +244,18 @@ struct IxSelArgs
     const int* pos; const int* const* posTab; int row0;   // row r stands at *pos + row0 + r (one sequence)
     int ratio, topK; float scale;
     float* scores; long long ldScores;            // [rows, ldScores]
-    int* sel;                                     // [rows, topK]
+    int* sel;                                     // [rows, width]
     int aggregate = 1;                            // the histogram's adds through warp leaders (AMQE_SELECT_AGGREGATE=0: each its own)
+    int prefix = 0;                               // a prefix's rows (every row's), or
+    const int* prefixTab = nullptr;               // row r's (a batch)
+    int width = 0;                                // the lists' row stride (topK when 0)
 };
+
+// The blocks a row keeps on top of its budget, unscored: its prefix's.
+__device__ __forceinline__ int sx_forced(const IxSelArgs& a, int r)
+{
+    return (a.prefixTab ? a.prefixTab[r] : a.prefix) / a.ratio;
+}
 
 static int sx_aggregate()
 {
@@ -267,8 +285,9 @@ __global__ void __launch_bounds__(IX_SCORE_WARPS * 32) index_score_kernel(IxSelA
     int r = blockIdx.y;
     int p = sx_position(a.pos, a.posTab, a.row0, r);
     int nb = (p + 1) / a.ratio;
+    int forced = sx_forced(a, r);
     int b0 = (int)blockIdx.x * IX_SCORE_BLOCKS;
-    if (nb <= a.topK || b0 >= nb) return;
+    if (nb - forced <= a.topK || b0 >= nb) return;
     int width = a.heads * a.d;
     const float* qr = a.q + (long long)r * width;
     for (int i = threadIdx.x; i < width; i += blockDim.x) qs[i] = qr[i];
@@ -279,6 +298,7 @@ __global__ void __launch_bounds__(IX_SCORE_WARPS * 32) index_score_kernel(IxSelA
     {
         int b = b0 + warp * IX_SCORE_PER_WARP + k;
         if (b >= nb) break;
+        if (b < forced) continue;   // a prefix's block: kept, never scored
         const float* kb = blocks + (long long)b * a.d;
         float total = 0.f;
         for (int h = 0; h < a.heads; h++)
@@ -339,7 +359,8 @@ constexpr int IX_SELECT_THREADS = 512;
 // One block per row: the topK blocks by score (ties to the lower block), written
 // ascending; a row with no more blocks than topK keeps all of them. The k-th largest
 // key is found by an MSB-first radix select (four 8-bit passes), then one ordered
-// pass takes every key above it and the first ties.
+// pass takes every key above it and the first ties. A row's prefix blocks (the first
+// F) come first, unscored, and the top k is of the blocks after them; -1 to the width.
 __global__ void __launch_bounds__(IX_SELECT_THREADS) index_select_kernel(IxSelArgs a)
 {
     pdl_enter();
@@ -349,12 +370,20 @@ __global__ void __launch_bounds__(IX_SELECT_THREADS) index_select_kernel(IxSelAr
     int r = blockIdx.x;
     int p = sx_position(a.pos, a.posTab, a.row0, r);
     int nb = (p + 1) / a.ratio;
-    int* sel = a.sel + (long long)r * a.topK;
-    if (nb <= a.topK)
+    const int width = a.width > 0 ? a.width : a.topK;
+    const int forced = sx_forced(a, r);
+    int* sel = a.sel + (long long)r * width;
+    if (nb - forced <= a.topK)
     {
-        for (int j = threadIdx.x; j < a.topK; j += blockDim.x) sel[j] = j < nb ? j : -1;
+        for (int j = threadIdx.x; j < width; j += blockDim.x) sel[j] = j < nb ? j : -1;
         return;
     }
+    for (int j = threadIdx.x; j < width; j += blockDim.x)
+    {
+        if (j < forced) sel[j] = j;
+        else if (j >= forced + a.topK) sel[j] = -1;
+    }
+    sel += forced;
     const float* sc = a.scores + (long long)r * a.ldScores;
     unsigned int prefix = 0, mask = 0;
     int remaining = a.topK;
@@ -362,7 +391,7 @@ __global__ void __launch_bounds__(IX_SELECT_THREADS) index_select_kernel(IxSelAr
     {
         for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
         __syncthreads();
-        for (int base = 0; base < nb; base += blockDim.x)
+        for (int base = forced; base < nb; base += blockDim.x)
         {
             int j = base + (int)threadIdx.x;
             unsigned int u = j < nb ? sx_key(sc[j]) : 0u;
@@ -391,7 +420,7 @@ __global__ void __launch_bounds__(IX_SELECT_THREADS) index_select_kernel(IxSelAr
     }
     // prefix is the k-th largest key; `remaining` of the keys equal to it are taken.
     int taken = 0, ties = 0;
-    for (int base = 0; base < nb; base += blockDim.x)
+    for (int base = forced; base < nb; base += blockDim.x)
     {
         int j = base + (int)threadIdx.x;
         unsigned int u = j < nb ? sx_key(sc[j]) : 0u;
@@ -411,13 +440,34 @@ __global__ void __launch_bounds__(IX_SELECT_THREADS) index_select_kernel(IxSelAr
 /// (a batch, blockTab[r]); q [rows, heads·d] the indexer's queries; scores scratch of
 /// [rows x ldScores] floats, ldScores at least the most complete blocks a row can see;
 /// sel [rows x topK] int32. Two launches: scores, then the top k.
+AMQE_EXPORT int amqe_index_select_prefixed(Engine* e, const float* q, int heads, int d,
+    const float* blocks, const float* const* blockTab, const int* pos, const int* const* poss, int row0, int rows,
+    int ratio, int topK, float scale, float* scores, long long ldScores, int* sel,
+    int prefix, const int* prefixTab, int width);
+
 AMQE_EXPORT int amqe_index_select(Engine* e, const float* q, int heads, int d,
     const float* blocks, const float* const* blockTab, const int* pos, const int* const* poss, int row0, int rows,
     int ratio, int topK, float scale, float* scores, long long ldScores, int* sel)
+{
+    return amqe_index_select_prefixed(e, q, heads, d, blocks, blockTab, pos, poss, row0, rows, ratio, topK, scale,
+        scores, ldScores, sel, 0, nullptr, topK);
+}
+
+/// amqe_index_select under a prefix: rows keep the first prefix / ratio blocks on top of topK,
+/// unscored (prefix for every row, or prefixTab[r] for row r of a batch); sel is [rows x width],
+/// width at least topK plus every row's prefix blocks.
+AMQE_EXPORT int amqe_index_select_prefixed(Engine* e, const float* q, int heads, int d,
+    const float* blocks, const float* const* blockTab, const int* pos, const int* const* poss, int row0, int rows,
+    int ratio, int topK, float scale, float* scores, long long ldScores, int* sel,
+    int prefix, const int* prefixTab, int width)
 { AMQL_BIND_DEVICE();
     if (rows < 1 || ratio < 1 || topK < 1 || heads < 1 || d < 1 || ldScores < 1) return -100;
+    if (prefix < 0 || prefix % ratio != 0 || width < topK + prefix / ratio) return -100;
     IxSelArgs a{ q, heads, d, blocks, blockTab, pos, poss, row0, ratio, topK, scale, scores, ldScores, sel };
     a.aggregate = sx_aggregate();
+    a.prefix = prefix;
+    a.prefixTab = prefixTab;
+    a.width = width;
     unsigned runs = (unsigned)((ldScores + IX_SCORE_BLOCKS - 1) / IX_SCORE_BLOCKS);
     size_t smem = (size_t)heads * d * sizeof(float);
     static size_t configured = 48 * 1024;
@@ -450,9 +500,16 @@ struct BlockAttnArgs
     const int* pos; const int* const* posTab; int row0;
     int hq, hkv, d;
     float scale, softcap;
-    const int* sel; int topK, ratio;                 // [rows, topK]
+    const int* sel; int topK, ratio;                 // [rows, topK]: topK the lists' width
     float* part; int nsplit;                         // [rows, hq, nsplit, d + 2]
+    const int* prefixTab = nullptr; int budget = 0;  // a batch under prefixes: row r lists min(nb, budget + prefixTab[r] / ratio)
 };
+
+// The blocks row r lists: min(nb, width), or under a batch's prefixes its own budget plus its prefix's blocks.
+__device__ __forceinline__ int sx_listed_blocks(const BlockAttnArgs& a, int r, int nb)
+{
+    return min(nb, a.prefixTab ? a.budget + a.prefixTab[r] / a.ratio : a.topK);
+}
 
 __device__ __forceinline__ float sx_softcapped(float s, float softcap)
 {
@@ -573,7 +630,7 @@ __global__ void __launch_bounds__(SX_THREADS) block_attention_kernel(BlockAttnAr
     const float* vCache = a.vTab ? a.vTab[r] : a.v;
     int qPos = sx_position(a.pos, a.posTab, a.row0, r);
     int nb = (qPos + 1) / a.ratio;
-    int nsel = min(nb, a.topK);
+    int nsel = sx_listed_blocks(a, r, nb);
     int listed = nsel * a.ratio;
     int count = listed + (qPos + 1 - nb * a.ratio);
     int v0 = split * SX_KEYS, v1 = min(v0 + SX_KEYS, count);
@@ -861,7 +918,7 @@ __global__ void __launch_bounds__(SG_THREADS) block_attention_group_kernel(Block
     const float* vCache = a.vTab ? a.vTab[r] : a.v;
     const int qPos = sx_position(a.pos, a.posTab, a.row0, r);
     const int nb = (qPos + 1) / a.ratio;
-    const int listed = min(nb, a.topK) * a.ratio;
+    const int listed = sx_listed_blocks(a, r, nb) * a.ratio;
     const int count = listed + (qPos + 1 - nb * a.ratio);
     const int v0 = split * SG_KEYS, n = min(SG_KEYS, count - v0);
     // Head h of the group's split: the floats block_attention_combine_kernel reads.
@@ -953,14 +1010,34 @@ static int launch_block_attention_group(Engine* e, BlockAttnArgs a, int rows, co
 /// into out [rows, hq·d] (gated when gate is given). One sequence (kCache, vCache, rows
 /// at *pos + row0 + r) or a batch (kCaches[r], vCaches[r], row r at *poss[r]). sel is
 /// [rows x topK] as amqe_index_select writes it; part holds amqe_block_attention_part floats.
+AMQE_EXPORT int amqe_block_attention_prefixed(Engine* e, const float* q, const float* kCache, const float* vCache,
+    const float* const* kCaches, const float* const* vCaches, const float* gate, float* out,
+    const int* pos, const int* const* poss, int row0, int rows, int hq, int hkv, int d,
+    float scale, float softcap, const int* sel, int topK, int ratio, float* part, const int* prefixTab, int budget);
+
 AMQE_EXPORT int amqe_block_attention(Engine* e, const float* q, const float* kCache, const float* vCache,
     const float* const* kCaches, const float* const* vCaches, const float* gate, float* out,
     const int* pos, const int* const* poss, int row0, int rows, int hq, int hkv, int d,
     float scale, float softcap, const int* sel, int topK, int ratio, float* part)
+{
+    return amqe_block_attention_prefixed(e, q, kCache, vCache, kCaches, vCaches, gate, out, pos, poss, row0, rows,
+        hq, hkv, d, scale, softcap, sel, topK, ratio, part, nullptr, 0);
+}
+
+/// amqe_block_attention over lists of width topK of which row r of a batch lists
+/// min(nb, budget + prefixTab[r] / ratio) (amqe_index_select_prefixed's, rows under different
+/// prefixes); prefixTab null: min(nb, topK), as amqe_block_attention. part is sized by topK.
+AMQE_EXPORT int amqe_block_attention_prefixed(Engine* e, const float* q, const float* kCache, const float* vCache,
+    const float* const* kCaches, const float* const* vCaches, const float* gate, float* out,
+    const int* pos, const int* const* poss, int row0, int rows, int hq, int hkv, int d,
+    float scale, float softcap, const int* sel, int topK, int ratio, float* part, const int* prefixTab, int budget)
 { AMQL_BIND_DEVICE();
     if (d < 1 || (d > 256 && d != 512) || rows < 1 || hkv < 1 || hq % hkv != 0 || topK < 1 || ratio < 1) return -100;
+    if (prefixTab && (budget < 1 || budget > topK)) return -100;
     BlockAttnArgs a{ q, kCache, vCache, kCaches, vCaches, pos, poss, row0, hq, hkv, d, scale, softcap,
         sel, topK, ratio, part, sx_splits(topK, ratio) };
+    a.prefixTab = prefixTab;
+    a.budget = budget;
     if (block_group_on() && (d == 128 || d == 256))
     {
         const int g = hq / hkv;
@@ -1156,15 +1233,32 @@ AMQE_EXPORT int amqe_index_tiles(int on)
 /// (pos0, of row 0; the device counter pos still marks where the sequence stands): the
 /// scores through cuBLAS in groups of rows that fit tmp (tmpFloats floats), then the
 /// same top k. Returns -200 when tmp cannot hold even one row's scores.
+AMQE_EXPORT int amqe_index_select_rows_prefixed(Engine* e, const float* q, int heads, int d, const float* blocks,
+    const int* pos, int pos0, int row0, int rows, int ratio, int topK, float scale,
+    float* scores, long long ldScores, int* sel, float* tmp, long long tmpFloats, int prefix, int width);
+
 AMQE_EXPORT int amqe_index_select_rows(Engine* e, const float* q, int heads, int d, const float* blocks,
     const int* pos, int pos0, int row0, int rows, int ratio, int topK, float scale,
     float* scores, long long ldScores, int* sel, float* tmp, long long tmpFloats)
+{
+    return amqe_index_select_rows_prefixed(e, q, heads, d, blocks, pos, pos0, row0, rows, ratio, topK, scale,
+        scores, ldScores, sel, tmp, tmpFloats, 0, topK);
+}
+
+/// amqe_index_select_rows under a prefix of `prefix` rows (a whole number of blocks, kept by every
+/// row on top of topK and never chosen by score); sel is [rows x width], width >= topK + prefix / ratio.
+/// The prefix's blocks may be scored with the rest (their keys are zeros); the top k never takes them.
+AMQE_EXPORT int amqe_index_select_rows_prefixed(Engine* e, const float* q, int heads, int d, const float* blocks,
+    const int* pos, int pos0, int row0, int rows, int ratio, int topK, float scale,
+    float* scores, long long ldScores, int* sel, float* tmp, long long tmpFloats, int prefix, int width)
 { AMQL_BIND_DEVICE();
     if (rows < 1 || ratio < 1 || topK < 1 || heads < 1 || d < 1 || ldScores < 1) return -100;
+    if (prefix < 0 || prefix % ratio != 0 || width < topK + prefix / ratio) return -100;
+    const int forced = prefix / ratio;
     int first = pos0 + row0;                    // row 0's position
     int nbMost = (first + rows) / ratio;        // the complete blocks the last row sees
     if (nbMost > ldScores) return -100;
-    if (nbMost > topK && !index_scores_tiled(e, q, heads, d, blocks, first, rows, ratio, scale, scores, ldScores, tmp, tmpFloats))
+    if (nbMost - forced > topK && !index_scores_tiled(e, q, heads, d, blocks, first, rows, ratio, scale, scores, ldScores, tmp, tmpFloats))
     {
         long long ld = nbMost;
         long long per = tmpFloats / (ld * heads);
@@ -1174,7 +1268,7 @@ AMQE_EXPORT int amqe_index_select_rows(Engine* e, const float* q, int heads, int
         {
             int n = (int)(per < rows - r0 ? per : rows - r0);
             int nbHere = (first + r0 + n) / ratio;
-            if (nbHere <= topK) continue;   // these rows keep every block
+            if (nbHere - forced <= topK) continue;   // these rows keep every block
             // Column-major tmp[nbHere x n·heads] = Kbᵀ · Q: row (r, h) of the scores is column r·heads + h.
             auto st = cublasGemmEx(e->blas, CUBLAS_OP_T, CUBLAS_OP_N, nbHere, n * heads, d,
                 &one, blocks, CUDA_R_32F, d, q + (long long)r0 * heads * d, CUDA_R_32F, d,
@@ -1187,6 +1281,8 @@ AMQE_EXPORT int amqe_index_select_rows(Engine* e, const float* q, int heads, int
     }
     IxSelArgs a{ q, heads, d, blocks, nullptr, pos, nullptr, row0, ratio, topK, scale, scores, ldScores, sel };
     a.aggregate = sx_aggregate();
+    a.prefix = prefix;
+    a.width = width;
     launch(index_select_kernel, dim3(rows), IX_SELECT_THREADS, 0, e->stream, a);
     return ok(cudaGetLastError());
 }
