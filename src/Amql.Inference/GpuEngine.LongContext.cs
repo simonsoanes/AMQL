@@ -58,8 +58,9 @@ public sealed partial class GpuEngine
     private IntPtr _ixUnion;
 
     /// <summary>The layer's attention over a prompt chunk's block lists with work bounded by the
-    /// budget (listed, else union); false when neither applies (then another path runs).</summary>
-    private bool BoundedBlockAttention(LayerDevice l, int i, GpuSequence seq, long first, int rows, int pos0, IntPtr sel, IntPtr ctx, KvTarget? kv)
+    /// budget (listed, else union); false when neither applies (then another path runs). <paramref name="sel"/>:
+    /// the chunk's lists, [rows x <paramref name="width"/>] (the budget plus a prefix's blocks).</summary>
+    private bool BoundedBlockAttention(LayerDevice l, int i, GpuSequence seq, long first, int rows, int pos0, IntPtr sel, int width, IntPtr ctx, KvTarget? kv)
     {
         var attn = l.Plan.Attention!;
         var ix = attn.Indexer!;
@@ -69,14 +70,14 @@ public sealed partial class GpuEngine
             int tiled = IndexNative.amqe_block_rows_tiled(_engine, _q + tiledAt, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i],
                 attn.OutputGate ? _gate + tiledAt : IntPtr.Zero, ctx + tiledAt, pos0, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
                 (float)attn.ScoreScale, attn.LogitSoftcapping ?? 0f, LayerExact(seq, i),
-                sel + (nint)(first * ix.BlockTopK * 4), ix.BlockTopK, ix.CompressRatio);
+                sel, width, ix.CompressRatio);
             if (tiled != -200)
             {
                 Check(tiled, "block attention");
                 BlockTiledChunks++;
                 if (ListedCheck)
                 {
-                    CheckListed(attn, i, seq, first, rows, pos0, sel, ctx, kv);
+                    CheckListed(attn, i, seq, first, rows, pos0, sel, width, ctx, kv);
                 }
                 return true;
             }
@@ -88,13 +89,13 @@ public sealed partial class GpuEngine
             int listed = IndexNative.amqe_block_rows_listed(_engine, _q + qAt, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i],
                 attn.OutputGate ? _gate + qAt : IntPtr.Zero, ctx + qAt, pos0, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
                 (float)attn.ScoreScale, attn.LogitSoftcapping ?? 0f, LayerExact(seq, i),
-                sel + (nint)(first * ix.BlockTopK * 4), ix.BlockTopK, ix.CompressRatio);
+                sel, width, ix.CompressRatio);
             if (listed != -200)
             {
                 Check(listed, "block attention");
                 if (ListedCheck)
                 {
-                    CheckListed(attn, i, seq, first, rows, pos0, sel, ctx, kv);
+                    CheckListed(attn, i, seq, first, rows, pos0, sel, width, ctx, kv);
                 }
                 return true;
             }
@@ -112,7 +113,7 @@ public sealed partial class GpuEngine
         int rc = IndexNative.amqe_block_rows_attention(_engine, _q + at, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i],
             attn.OutputGate ? _gate + at : IntPtr.Zero, ctx + at, pos0, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
             (float)attn.ScoreScale, attn.LogitSoftcapping ?? 0f, LayerExact(seq, i),
-            sel + (nint)(first * ix.BlockTopK * 4), ix.BlockTopK, ix.CompressRatio, BlockUnionTile, _ixUnion, BlockUnionBytes / 4);
+            sel, width, ix.CompressRatio, BlockUnionTile, _ixUnion, BlockUnionBytes / 4);
         if (rc == -200)
         {
             return false;
@@ -128,7 +129,7 @@ public sealed partial class GpuEngine
     private IntPtr _ixCheck;
     private long _ixCheckBytes;
 
-    private void CheckListed(AttentionOp attn, int i, GpuSequence seq, long first, int rows, int pos0, IntPtr sel, IntPtr ctx, KvTarget? kv)
+    private void CheckListed(AttentionOp attn, int i, GpuSequence seq, long first, int rows, int pos0, IntPtr sel, int width, IntPtr ctx, KvTarget? kv)
     {
         var ix = attn.Indexer!;
         if (pos0 + rows > IndexNative.amqe_block_list_keys(ix.CompressRatio))
@@ -147,7 +148,7 @@ public sealed partial class GpuEngine
             _ixCheckBytes = bytes;
         }
         nint at = (nint)(first * qRow);
-        Check(IndexNative.amqe_set_block_list(_engine, sel + (nint)(first * ix.BlockTopK * 4), ix.BlockTopK, ix.CompressRatio), "listed check");
+        Check(IndexNative.amqe_set_block_list(_engine, sel, width, ix.CompressRatio), "listed check");
         int rc = Native.amqe_attention_rows(_engine, _q + at, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i],
             attn.OutputGate ? _gate + at : IntPtr.Zero, _ixCheck, pos0, rows,
             attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, attn.LogitSoftcapping ?? 0f, 0, LayerExact(seq, i));

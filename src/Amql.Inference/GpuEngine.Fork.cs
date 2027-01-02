@@ -224,6 +224,11 @@ public sealed partial class GpuEngine
     // `from` falls in (a block is written once it is whole). Nothing without an indexer.
     private void FollowIndex(GpuSequence source, GpuSequence seq, int from, int at)
     {
+        if (seq.SparsePrefix != source.SparsePrefix)
+        {
+            seq.SparsePrefix = source.SparsePrefix;   // a prefix goes with the rows it stands on
+            _graphReady = false;
+        }
         if (!HasIndex)
         {
             return;

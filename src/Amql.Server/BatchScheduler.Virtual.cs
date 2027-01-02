@@ -9,7 +9,9 @@ namespace Amql.Server;
 // sequence's caches (GpuEngine.PrimeVirtualPrefix) once it is reserved, and the prompt is read from P on. A sequence
 // reused from anywhere (kept, restored from disk or a peer, a stored system block, a restart point) that reaches P or
 // further holds the rows already, because it was made under the same ids; one that holds part of a prefix only starts
-// again from nothing, since a prefix goes in whole.
+// again from nothing, since a prefix goes in whole. Over block-sparse attention the engine also keeps the prefix's
+// blocks for every query; a sequence restored from a saved mark is told it holds the prefix (GpuEngine.HoldVirtualPrefix),
+// since the record does not say so.
 
 internal sealed partial class BatchScheduler
 {
@@ -34,8 +36,18 @@ internal sealed partial class BatchScheduler
     /// it yet. Returns the positions not to be read: P then (written rather than read), else <paramref name="reused"/>.</summary>
     private int PrimeVirtual(Job job, GpuSequence seq, int reused, long planned)
     {
-        if (job.Run.Virtual is not { Tuning: VirtualTuning.Prefix } adapter || seq.Position >= adapter.Tokens)
+        if (job.Run.Virtual is not { Tuning: VirtualTuning.Prefix } adapter)
         {
+            return reused;
+        }
+        if (seq.Position >= adapter.Tokens)
+        {
+            // Reused: it holds the prefix's rows; the engine is told so (a restored one does not know it yet).
+            Device(() =>
+            {
+                _engine.HoldVirtualPrefix(seq, adapter);
+                return 0;
+            });
             return reused;
         }
         Device(() =>

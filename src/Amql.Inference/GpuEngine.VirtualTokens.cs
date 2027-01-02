@@ -20,6 +20,11 @@ namespace Amql.Inference;
 //   every stream starts as a copy of them (PlaceImages on the pre-repeat rows). An n-gram embedding reads a virtual
 //   position as the end-of-sequence id its history starts with (PrefillCore); a prefix runs no virtual position, and
 //   the sequence's n-gram history stays as a reset left it.
+// - Over block-sparse attention a prefix is a whole number of the indexer's blocks (VirtualTokenAdapter.PrefixRefusal),
+//   kept by every query on top of its budget and never scored, as GenericRuntime.SelectSparseKeys keeps it: the
+//   sequence holds P (GpuSequence.SparsePrefix), its index keys and block keys there are zeros, and the lists grow by
+//   its blocks (GpuEngine.Indexed.cs). A sequence restored from a saved mark gets P back from its caller, which knows
+//   the reply's adapter (HoldVirtualPrefix); a fork carries it.
 
 public sealed partial class GpuEngine
 {
@@ -46,10 +51,6 @@ public sealed partial class GpuEngine
         if (_plan.ReadsWhole)
         {
             return "the model reads a prompt whole, attending both ways";
-        }
-        if (tuning == VirtualTuning.Prefix && _plan.Layers.Any(l => l.Attention?.Indexer is not null))
-        {
-            return "a prefix over block-sparse attention is not on the device engine yet (its blocks are kept by every query, on top of the budget)";
         }
         if (tuning == VirtualTuning.Prompt && _embed is null)
         {
@@ -120,6 +121,11 @@ public sealed partial class GpuEngine
         {
             _graphReady = false;
         }
+        bool sparse = SparseLayers;
+        if (sparse)
+        {
+            EnsureIndexPrefix(p);   // lists of the budget plus the prefix's blocks
+        }
         // Each layer's rows as the kernel reads a projection: [P, keys | values].
         long total = adapter.Layers.Sum(l => (long)p * 2 * l.KvDim);
         var host = new float[total];
@@ -158,6 +164,7 @@ public sealed partial class GpuEngine
                     IntPtr.Zero, 0f, 0f, IntPtr.Zero, 0f, 0f,
                     IntPtr.Zero, 0, 1.0, 0, 0, 0f), "virtual prefix");
             }
+            ZeroIndexPrefix(seq, p);   // an indexer's keys there: zeros, which no query scores
             if (_mtp is not null && seq.MtpK != IntPtr.Zero)
             {
                 if (_mtp.Layer?.Index is not null)
@@ -183,8 +190,70 @@ public sealed partial class GpuEngine
         }
         seq.Position = p;
         seq.VerifyRows = 0;
+        seq.SparsePrefix = sparse ? p : 0;   // the graph was dropped above (EnsureKv or this pass's first capture)
+        _graphReady = false;
         UploadPos(seq.Pos, p, ExactSpec(seq), ropeDelta: seq.RopeDelta);
         UploadWinPos(seq, p);
+    }
+
+    /// <summary>Whether any layer's attention chooses its keys by block (a <see cref="SparseIndexerOp"/>).</summary>
+    private bool SparseLayers => _layers.Any(l => l.Plan.Attention?.Indexer is not null);
+
+    /// <summary>An indexer's raw keys at positions 0 to P−1 and its block keys of the prefix's blocks, as zeros: defined
+    /// values that no query scores (they are kept, not chosen). Nothing without an indexer.</summary>
+    private void ZeroIndexPrefix(GpuSequence seq, int p)
+    {
+        for (int i = 0; HasIndex && i < seq.Slots; i++)
+        {
+            if (Slot(i).Index is { } ix && seq.IxKeys?[i] is { } keys && keys != IntPtr.Zero)
+            {
+                Check(Native.amqe_memset(_engine, keys, 0, (nuint)IndexKeyBytes(ix, p)), "virtual prefix");
+                if (IndexBlockBytes(ix, p) > 0)
+                {
+                    Check(Native.amqe_memset(_engine, seq.IxBlocks![i], 0, (nuint)IndexBlockBytes(ix, p)), "virtual prefix");
+                }
+            }
+        }
+        if (_mtp?.Layer?.Index is { } mix && seq.MtpIxKeys != IntPtr.Zero)
+        {
+            Check(Native.amqe_memset(_engine, seq.MtpIxKeys, 0, (nuint)IndexKeyBytes(mix, p)), "virtual prefix");
+            if (IndexBlockBytes(mix, p) > 0)
+            {
+                Check(Native.amqe_memset(_engine, seq.MtpIxBlocks, 0, (nuint)IndexBlockBytes(mix, p)), "virtual prefix");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Tells the engine that <paramref name="seq"/>, which stands at P or further, holds <paramref name="adapter"/>'s prefix
+    /// at positions 0 to P−1: a sequence restored from a saved mark (from disk or a peer), whose record does not say so.
+    /// Over block-sparse attention its queries then keep the prefix's blocks as they did where it was written; elsewhere
+    /// nothing changes. A sequence the prefix was written into (<see cref="PrimeVirtualPrefix"/>), or forked from one,
+    /// holds it already.
+    /// </summary>
+    public void HoldVirtualPrefix(GpuSequence seq, VirtualTokenAdapter adapter)
+    {
+        if (adapter.Tuning != VirtualTuning.Prefix)
+        {
+            throw new ArgumentException($"virtual-token adapter '{adapter.Name}' is prompt rows, not a prefix");
+        }
+        Live(seq);
+        int p = adapter.Tokens;
+        if (seq.Position < p)
+        {
+            throw new InvalidOperationException($"a sequence at position {seq.Position} does not hold a prefix of {p} rows");
+        }
+        if (!SparseLayers || seq.SparsePrefix == p)
+        {
+            return;
+        }
+        if (VirtualTokenAdapter.PrefixRefusal(_plan, p) is { } why)
+        {
+            throw new UnsupportedOperatorException($"virtual-token adapter '{adapter.Name}': {why}");
+        }
+        EnsureIndexPrefix(p);
+        seq.SparsePrefix = p;
+        _graphReady = false;   // a captured pass holds its sequences' list widths
     }
 
     /// <summary>

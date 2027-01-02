@@ -1185,6 +1185,11 @@ public sealed partial class GpuEngine : IDisposable
         }
         Check(Native.amqe_sync(_engine), "reset");
         seq.Position = 0;
+        if (seq.SparsePrefix != 0)
+        {
+            seq.SparsePrefix = 0;
+            _graphReady = false;   // a captured pass holds its sequences' list widths
+        }
         seq.RopeChosen = false;
         seq.MarkedAt = -1;
         seq.MtpValid = _mtp is not null || _block is not null;
@@ -1372,6 +1377,11 @@ public sealed partial class GpuEngine : IDisposable
         UploadWinPos(seq, seq.MarkedAt);
         Check(Native.amqe_sync(_engine), "rewind");
         seq.Position = seq.MarkedAt;
+        if (seq.Position < seq.SparsePrefix)
+        {
+            seq.SparsePrefix = 0;   // back before a prefix's end: it holds none whole
+            _graphReady = false;
+        }
         if (!keepLater)
         {
             ForgetRestartsPast(seq, seq.Position);
@@ -6349,6 +6359,11 @@ public sealed class GpuSequence
     // its block keys by block, for IxCapacity positions (GpuEngine.Indexed.cs).
     internal IntPtr[]? IxKeys, IxBlocks;
     internal int IxCapacity;
+
+    // A prefix adapter's rows at positions 0 .. SparsePrefix-1 (GpuEngine.VirtualTokens.cs): a block-sparse layer's
+    // queries keep its blocks on top of their budget and never score them. 0 without one; cleared at reset, carried by
+    // fork, set again by the engine's caller for a sequence restored from a saved mark (GpuEngine.HoldVirtualPrefix).
+    internal int SparsePrefix;
 
     // On a distributed model: the id its workers know it by (-1 until it has one).
     internal int TpId = -1;
