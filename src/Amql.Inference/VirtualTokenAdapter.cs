@@ -272,6 +272,11 @@ public sealed class VirtualTokenAdapter
         for (int l = 0; l < plan.Layers.Count; l++)
         {
             var lp = plan.Layers[l];
+            if (lp.Ngram is { TokenClass: not null })
+            {
+                // The stand-in id would be read through the class table on one path and not on another.
+                return $"layer {l} hashes token classes in its n-gram embedding, which virtual tokens are not built for";
+            }
             if (lp.StreamResidual is not null || lp.StreamMix is not null)
             {
                 return $"layer {l} mixes residual streams other than by hyper-connections, which virtual tokens are not built for";
