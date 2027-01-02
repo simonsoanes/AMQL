@@ -308,6 +308,7 @@ internal static partial class Program
                 "change-tensor" => ChangeTensor(args[1..]),
                 "edit-tensor" => EditTensor(args[1..]),
                 "save-lora" => SaveLora(args[1..]),
+                "virtual-tokens" => VirtualTokensCommand(args[1..]),   // Program.VirtualTokens.cs
                 "peft-lora" => PeftLoraConvert(args[1..]),
                 "export" => Export(args[1..]),
                 "to-gguf" => ToGguf(args[1..]),
@@ -3741,6 +3742,28 @@ internal static partial class Program
                               from-scratch defaults when not given: lr 1e-3, min-lr lr/10, warmup 2% of the
                               steps (10–500), weight decay 0.1, betas 0.9/0.95; a resume takes the container
                               from run.json and never creates again; docs/training.md, "From scratch")
+              amql-cli train <container> --tune prompt|prefix --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
+                              [--virtual-tokens 20] [--virtual-init "<text>" | --virtual-from <adapter-dir>]
+                              [--adapter-out <dir>] [--eval <file>] [--lr 1e-2] [--min-lr lr/10] [--optimizer rowan|adamw]
+                              and the schedule, batch, save and device options above
+                              (prompt tuning: N learned rows the first layer reads before every prompt; prefix tuning: N
+                              learned key/value rows in every softmax-attention layer's cache before it. The model is
+                              frozen and only the vectors train, Rowan by default; they start as the rows of
+                              --virtual-init's tokens, of an adapter, or of tokens drawn from the data. The run ends
+                              with an amql-prompt-v1 / amql-prefix-v1 adapter in --adapter-out (default <run-dir>/adapter),
+                              never a patch: the container is unchanged. --tune full (the default) is train as above.
+                              docs/prompt-prefix-tuning.md)
+              amql-cli virtual-tokens show <adapter-dir>
+              amql-cli virtual-tokens run <container> [<adapter-dir>] --prompt "<text>" [--max-tokens 64] [--no-default]
+                              (greedy decoding on the managed runtime with the adapter before the prompt; without one,
+                              the container's baked default; --no-default runs the model alone)
+              amql-cli virtual-tokens bake <adapter-dir> <container> [--name <n>] [--no-default]
+              amql-cli virtual-tokens unbake <container> <name>
+              amql-cli virtual-tokens default <container> <name>|none
+                              (bake: a prompt or prefix cannot be folded into the weights exactly, so the adapter is copied
+                              into <container>/virtual-tokens/<n>/ and, unless --no-default, named the default every
+                              session on the container puts before its prompt; the weights never change; unbake takes it
+                              out; nothing is baked unless asked)
               amql-cli train <student-container> --teacher <teacher-container> --data <prompts.jsonl> --out <run-dir> (--steps N | --epochs N)
                               [--samples 4] [--max-new 256] [--sync-every 1] [--eval <prompts.jsonl>] and the options above
                               (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher

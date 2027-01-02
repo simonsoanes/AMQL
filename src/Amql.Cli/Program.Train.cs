@@ -490,6 +490,10 @@ internal static partial class Program
         s_served.Value = source;
         try
         {
+            if (TuneOf(args) is not null)
+            {
+                throw new CliException("--tune prompt|prefix trains an adapter beside the model, not its served weights: start it as a run over a container");
+            }
             if (HasOption(args, "--new") || HasOption(args, "--in-place") || HasOption(args, "--bake") || TensorParallelRequested(args) ||
                 OptionValue(args, "--dp") is not null || OptionValue(args, "--dp-local") is not null)
             {
@@ -516,6 +520,11 @@ internal static partial class Program
     private static int TrainRun(string[] args)
     {
         string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
+        // --tune prompt|prefix (Program.TrainVirtual.cs): virtual tokens with the model frozen, ending with an adapter.
+        if (TuneOf(args) is { } tuning)
+        {
+            return TrainVirtual(args, tuning, outDir);
+        }
         // --new <spec.json> (Program.TrainNew.cs): the model is created at <out>/model and trained from random
         // weights. A resume takes the container from run.json and never creates again.
         JsonObject? created = null;

@@ -144,6 +144,10 @@ public sealed class VirtualTokenTrainer
                 _log("eval", new JsonObject { ["step"] = step, ["loss"] = LastEval });
             }
             bool end = step == _o.Steps;
+            if (File.Exists(Path.Combine(_outDir, "PAUSE")))
+            {
+                pause.Request("a PAUSE file in the run folder");   // how a server pauses a run in another process
+            }
             bool stop = pause.Requested || (stopAt is { } at && DateTime.UtcNow >= at);
             if (end || stop || (_o.SaveEvery > 0 && step % _o.SaveEvery == 0) ||
                 (_o.SaveMinutes > 0 && lastSave.Elapsed.TotalMinutes >= _o.SaveMinutes))
