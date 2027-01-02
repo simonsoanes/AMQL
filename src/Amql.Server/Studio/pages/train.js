@@ -42,10 +42,42 @@ export default async function (root, { server, signal, query }) {
   // ── how to train ──
   const length = h('select', null, h('option', { value: 'epochs' }, 'Epochs'), h('option', { value: 'steps' }, 'Steps')), howLong = text('3', '', 'numeric');
   const lr = text('1e-5', '', 'decimal'), seqLen = text('512', '', 'numeric'), batch = text('', 'amql-cli\'s default', 'numeric'), accumulate = text('', 'amql-cli\'s default', 'numeric');
-  const what = h('select', null, h('option', { value: 'all' }, 'Everything'), h('option', { value: 'noembed' }, 'Everything but the token embedding'), h('option', { value: 'pattern' }, 'Weights chosen by pattern'));
+  const what = h('select', null, h('option', { value: 'all' }, 'Everything'), h('option', { value: 'noembed' }, 'Everything but the token embedding'), h('option', { value: 'pattern' }, 'Weights chosen by pattern'),
+    h('option', { value: 'experts' }, 'Chosen experts (a model with routed experts)'));
   const pattern = text('', 'e.g. layers.20-23.*', '');
   pattern.disabled = true;
-  what.addEventListener('change', () => { pattern.disabled = what.value !== 'pattern'; });
+  // Chosen experts (docs/expert-training.md): layer:expert, or a concept of the model's expert map and how many of its strongest.
+  const experts = text('', 'e.g. python:4, 12:3'), topic = h('select'), topicCount = text('1', '', 'numeric'), addTopic = h('button', { type: 'button' }, 'Add'), topicNote = h('div', { class: 'help' });
+  const expertsRow = h('div', { class: 'row' }, topic, Object.assign(topicCount, { size: 3, 'aria-label': 'How many of its strongest experts' }), addTopic);
+  let expertMap = null;
+  function showWhat() {
+    pattern.disabled = what.value !== 'pattern';
+    for (const el of [experts, topic, topicCount, addTopic]) el.disabled = what.value !== 'experts';
+  }
+  what.addEventListener('change', showWhat);
+  function describeTopic() {
+    const c = expertMap?.concepts?.find(x => x.name === topic.value), n = Math.max(1, parseInt(topicCount.value, 10) || 1);
+    topicNote.textContent = !expertMap ? 'This model has no expert map: name experts as layer:expert, or measure a map first (amql-cli expert-map).'
+      : !c ? '' : c.top?.length ? `Its strongest: ${c.top.slice(0, n).map(t => `layer ${t.layer} expert ${t.expert}`).join(', ')}${n > c.top.length ? ` (only ${c.top.length} listed here)` : ''}.` : 'The map has no expert it uses more than usual.';
+  }
+  async function loadMap() {
+    expertMap = null; topic.replaceChildren(); describeTopic();
+    const m = modelName();
+    if (!m) return;
+    const at = over() ? `/amql/models/${encodeURIComponent(m)}/explore` : `/amql/containers/${encodeURIComponent(m)}/explore`;
+    const d = await server.get(at, { signal }).catch(() => null);
+    if (m !== modelName()) return;   // chosen again meanwhile
+    expertMap = d?.experts && !d.experts.error ? d.experts : null;
+    topic.append(...(expertMap?.concepts ?? []).map(c => h('option', { value: c.name }, c.aliases?.length ? `${c.name} (${c.aliases.join(', ')})` : c.name)));
+    describeTopic();
+  }
+  topic.addEventListener('change', describeTopic);
+  topicCount.addEventListener('input', describeTopic);
+  addTopic.addEventListener('click', () => {
+    if (!topic.value) return;
+    const n = Math.max(1, parseInt(topicCount.value, 10) || 1), item = n === 1 ? topic.value : `${topic.value}:${n}`;
+    experts.value = [...experts.value.split(',').map(x => x.trim()).filter(Boolean), item].join(', ');
+  });
   const adv = {
     device: text('', 'automatic'), warmup: text('', '2% of the steps', 'numeric'), schedule: h('select', null, h('option', { value: '' }, 'amql-cli\'s default'), ['cosine', 'linear', 'constant'].map(s => h('option', null, s))),
     'min-lr': text('', 'a tenth of the rate', 'decimal'), 'weight-decay': text('', '0.1', 'decimal'), clip: text('', 'amql-cli\'s default', 'decimal'), 'eval-every': text('', 'amql-cli\'s default', 'numeric'),
@@ -81,6 +113,7 @@ export default async function (root, { server, signal, query }) {
       : model.value ? `Training never changes ${modelName()} until you bake the result into it. The run reads its newest version.` : 'The model store is empty: send a model to it from the Store page.';
   }
   model.addEventListener('change', shape);
+  model.addEventListener('change', loadMap);
   end.addEventListener('change', () => { newModel.disabled = end.value !== 'new'; if (!newModel.disabled) newModel.focus(); });
 
   const gpus = system?.gpus?.length ? h('p', { class: 'muted small' }, 'GPUs: ' + system.gpus.map(g => `${g.index} ${g.name} (${bytes(g.memory_used_bytes)} of ${bytes(g.memory_total_bytes)} in use)`).join('; ') + '. A served model shares the GPU with the run.')
@@ -105,6 +138,8 @@ export default async function (root, { server, signal, query }) {
     h('div', { class: 'card' }, h('h2', null, 'How to train'),
       h('div', { class: 'form' }, h('label', { for: 'tr-len' }, 'How long'), h('div', { class: 'row' }, Object.assign(howLong, { id: 'tr-len', 'aria-label': 'How long' }), length),
         field('lr', 'Learning rate', lr), field('seq', 'Sequence length', seqLen, 'Tokens a sequence.'), field('what', 'What to train', what), field('pat', 'Pattern', pattern, 'Weights by name; several separated by spaces.'),
+        field('experts', 'Experts', experts, 'layer:expert, or a concept of the expert map: its strongest expert, or name:N for its N strongest. Only these learn (with Rowan unless More arguments say otherwise); the router and every other weight stay as they are.'),
+        h('label', { for: 'tr-topic' }, 'Experts for a topic'), h('div', null, Object.assign(expertsRow, { id: 'tr-topic' }), topicNote),
         field('batch', 'Batch', batch), field('acc', 'Accumulation', accumulate, 'Each step learns from batch × accumulation sequences however that is split; the split changes the memory used, not the result.')),
       h('details', { class: 'gap-top' }, h('summary', null, 'Advanced'), h('div', { class: 'form gap-top' }, Object.entries(adv).flatMap(([k, el]) => field('a-' + k, '--' + k, el)),
         field('tf32', 'TF32', tf32, 'Faster matrix products on a GPU, a little less exact.'), field('eos', 'End each example with the end token', eos), field('extra', 'More arguments', extra, 'Options from the server\'s allow-list, separated by spaces; nothing that names a path.')))),
@@ -118,6 +153,8 @@ export default async function (root, { server, signal, query }) {
         ...mark(overOnly, ...field('reload', 'Load it again if it must be', reload, 'Where the trained weights cannot go in while it serves (some 4-bit weights on a GPU), the model is loaded again: an outage, and more memory.')))),
     h('div', { class: 'row' }, start, ...mark(containerOnly, sendOnly), said));
   shape();
+  showWhat();
+  loadMap();
 
   const list = t => t.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
   function argumentsOf() {
@@ -125,6 +162,7 @@ export default async function (root, { server, signal, query }) {
     put('--' + length.value, howLong.value); put('--lr', lr.value); put('--seq-len', seqLen.value); put('--batch', batch.value); put('--accumulate', accumulate.value);
     if (what.value === 'noembed') a.push('--freeze', 'embedding');
     if (what.value === 'pattern') { if (!pattern.value.trim()) throw new ApiError(400, 'Name the weights to train, or choose another What to train.'); for (const p of list(pattern.value)) a.push('--train-only', p); }
+    if (what.value === 'experts') { const e = list(experts.value); if (!e.length) throw new ApiError(400, 'Name the experts to train (layer:expert or a concept), or choose another What to train.'); a.push('--train-experts', e.join(',')); }
     for (const [k, el] of Object.entries(adv)) put('--' + k, el.value);
     if (tf32.checked) a.push('--tf32');
     if (eos.checked) a.push('--eos');

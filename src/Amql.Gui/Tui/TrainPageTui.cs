@@ -429,6 +429,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                     ("Everything", TrainingScope.Everything),
                     ("Everything but the token embedding", TrainingScope.AllButEmbedding),
                     ("Custom: weights chosen by pattern", TrainingScope.Custom),
+                    ("Chosen experts (a model with routed experts)", TrainingScope.Experts),
                 },
                 () => f.Scope, v => f.Scope = v,
                 "Leaving the token embedding fixed saves its share of the optimiser's memory, which for a small model with a large vocabulary is most of it.")
@@ -439,6 +440,10 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             new TextValueField("Keep fixed", () => f.Freeze, v => f.Freeze = v.Trim(),
                 "--freeze: regular expressions over weight names (objectId/tensorName), separated by commas.")
                 { IsEnabled = Idle, IsVisible = () => f.Scope == TrainingScope.Custom, Placeholder = "none" },
+            new TextValueField("Experts", () => f.TrainExperts, v => f.TrainExperts = v.Trim(),
+                "--train-experts: layer:expert, or a concept of the expert map (its strongest expert) or name:N (its N strongest), separated by commas. " +
+                "Only these learn; the router and every other weight stay as they are.")
+                { IsEnabled = Idle, IsVisible = () => f.Scope == TrainingScope.Experts, Placeholder = "python:4, 12:3" },
             new TextValueField("Rows to train", () => f.TrainRows, v => f.TrainRows = v.Trim(),
                 "--train-rows: new trains only the embedding and head rows of the tokens a tokenizer change added (stage 1 of re-training after one, " +
                 "set up from the Tokenizer page); or a file of token ids, one a line. Empty: every row.")

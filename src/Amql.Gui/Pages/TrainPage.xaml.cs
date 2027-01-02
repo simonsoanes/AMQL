@@ -178,6 +178,7 @@ public partial class TrainPage : UserControl
         TrainOnlyBox.Text = f.TrainOnly;
         FreezeBox.Text = f.Freeze;
         TrainRowsBox.Text = f.TrainRows;
+        TrainExpertsBox.Text = f.TrainExperts;
         BatchBox.Text = Num(f.Batch);
         AccumulateBox.Text = Num(f.Accumulate);
         Select(DeviceBox, f.Device);
@@ -382,6 +383,7 @@ public partial class TrainPage : UserControl
         f.TrainOnly = TrainOnlyBox.Text.Trim();
         f.Freeze = FreezeBox.Text.Trim();
         f.TrainRows = TrainRowsBox.Text.Trim();
+        f.TrainExperts = TrainExpertsBox.Text.Trim();
         f.Batch = Whole(BatchBox, "Batch", f.Batch);
         f.Accumulate = Whole(AccumulateBox, "Accumulation", f.Accumulate);
         f.Device = TagOf(DeviceBox, "auto");
@@ -492,6 +494,7 @@ public partial class TrainPage : UserControl
             ? $"= {perStep:N0} prompt{(perStep == 1 ? "" : "s")} a step, {perStep * Math.Max(1, f.Samples):N0} sequences"
             : $"= {perStep:N0} sequence{(perStep == 1 ? "" : "s")} a step";
         CustomScopePanel.Visibility = f.Scope == TrainingScope.Custom ? Visibility.Visible : Visibility.Collapsed;
+        ExpertsScopePanel.Visibility = f.Scope == TrainingScope.Experts ? Visibility.Visible : Visibility.Collapsed;
         NewModelFormPanel.Visibility = f.Result == TrainingResult.NewModel ? Visibility.Visible : Visibility.Collapsed;
         NewModelFormLabel.Text = f.IsLocal ? "New model's folder" : "New model's name";
         NewModelFormBrowse.Visibility = f.IsLocal ? Visibility.Visible : Visibility.Collapsed;

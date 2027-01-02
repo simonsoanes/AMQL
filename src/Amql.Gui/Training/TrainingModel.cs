@@ -32,6 +32,10 @@ public enum TrainingScope
 
     /// <summary>The weights the two patterns choose.</summary>
     Custom,
+
+    /// <summary>Chosen routed experts alone (<c>--train-experts</c>, docs/expert-training.md): layer:expert or a concept
+    /// of the expert map; the router and every other weight stay fixed.</summary>
+    Experts,
 }
 
 /// <summary>What becomes of a run's weights when it finishes.</summary>
@@ -148,6 +152,10 @@ public sealed class TrainingSettings
     /// "new" reads the new tokens' ids from the container's tokenizer-change.json (after a tokenizer change); a file
     /// path takes any list of ids. Empty for every row, as without it.</summary>
     public string TrainRows { get; set; } = string.Empty;
+
+    /// <summary>--train-experts, for the experts scope: layer:expert, or a concept of the container's expert map (its
+    /// strongest expert) or concept:N (its N strongest), comma-separated.</summary>
+    public string TrainExperts { get; set; } = string.Empty;
 
     // ── advanced ────────────────────────────────────────────────────────────
 
@@ -435,6 +443,9 @@ public static class TrainingArguments
                 foreach (var pattern in Patterns(s.TrainOnly)) Add("--train-only", pattern);
                 foreach (var pattern in Patterns(s.Freeze)) Add("--freeze", pattern);
                 break;
+            case TrainingScope.Experts:
+                Add("--train-experts", string.Join(',', Patterns(s.TrainExperts)));
+                break;
         }
         if (s.TrainRows.Trim().Length > 0) Add("--train-rows", s.TrainRows.Trim());
         if (s.Device is "cuda" or "cpu") Add("--device", s.Device);
@@ -503,6 +514,7 @@ public static class TrainingArguments
         var s = new TrainingSettings { DataFiles = new List<string>() };
         var extra = new List<string>();
         var trainOnly = new List<string>();
+        var trainExperts = new List<string>();
         var freeze = new List<string>();
         static double D(string v) => double.Parse(v, NumberStyles.Float, CultureInfo.InvariantCulture);
         static int I(string v) => int.Parse(v, NumberStyles.Integer, CultureInfo.InvariantCulture);
@@ -531,6 +543,7 @@ public static class TrainingArguments
                 case "--train-only": trainOnly.Add(Next()); break;
                 case "--freeze": freeze.Add(Next()); break;
                 case "--train-rows": s.TrainRows = Next(); break;
+                case "--train-experts": trainExperts.AddRange(Patterns(Next())); break;
                 case "--device": s.Device = Next(); break;
                 case "--warmup": s.Warmup = I(Next()); break;
                 case "--schedule": s.Schedule = Next(); break;
@@ -592,7 +605,12 @@ public static class TrainingArguments
                     break;
             }
         }
-        if (trainOnly.Count > 0 || freeze.Count > 0)
+        if (trainExperts.Count > 0)
+        {
+            s.Scope = TrainingScope.Experts;
+            s.TrainExperts = string.Join(", ", trainExperts);
+        }
+        else if (trainOnly.Count > 0 || freeze.Count > 0)
         {
             // "--freeze embedding" alone is the page's own "all but the embedding".
             if (trainOnly.Count == 0 && freeze is ["embedding"])
@@ -619,7 +637,7 @@ public static class TrainingArguments
     /// container, data, eval and output paths itself.</summary>
     public static readonly IReadOnlySet<string> RemoteOptions = new HashSet<string>(StringComparer.Ordinal)
     {
-        "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--device", "--warmup",
+        "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--train-experts", "--device", "--warmup",
         "--schedule", "--min-lr", "--weight-decay", "--clip", "--eval-every", "--save-every", "--save-minutes", "--keep", "--seed",
         "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
@@ -1022,6 +1040,17 @@ public static class TrainingArguments
                         problems.Add($"The '{label}' pattern {pattern} is not a regular expression: {e.Message}");
                     }
                 }
+            }
+        }
+        if (s.Scope == TrainingScope.Experts)
+        {
+            if (Patterns(s.TrainExperts).Count == 0)
+            {
+                problems.Add("Training chosen experts needs at least one: layer:expert, or a concept of the expert map (name or name:N).");
+            }
+            if (s.TrainRows.Trim().Length > 0)
+            {
+                problems.Add("Chosen experts are the run's whole choice of weights: they do not combine with training only some rows.");
             }
         }
         if (s.Schedule is not ("cosine" or "linear" or "constant"))

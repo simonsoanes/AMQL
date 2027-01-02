@@ -582,6 +582,7 @@
                                 <ComboBoxItem Content="Everything" Tag="Everything"/>
                                 <ComboBoxItem Content="Everything but the token embedding" Tag="AllButEmbedding"/>
                                 <ComboBoxItem Content="Custom: weights chosen by pattern" Tag="Custom"/>
+                                <ComboBoxItem Content="Chosen experts (a model with routed experts)" Tag="Experts"/>
                             </ComboBox>
                         </DockPanel>
                         <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
@@ -597,6 +598,14 @@
                             </DockPanel>
                             <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                        Text="Regular expressions over weight names (objectId/tensorName, as the Explorer shows them). Several patterns are separated by commas, so a pattern cannot hold a comma."/>
+                        </StackPanel>
+                        <StackPanel x:Name="ExpertsScopePanel" Visibility="Collapsed">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Experts" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="TrainExpertsBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"/>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                       Text="layer:expert (12:3), or a concept of the model's expert map: its strongest expert (python), or name:N for its N strongest (python:4), as the Explorer's expert map lists them. Several are separated by commas. Only these experts learn; the router and every other weight stay as they are (--train-experts)."/>
                         </StackPanel>
 
                         <DockPanel Margin="0,2">

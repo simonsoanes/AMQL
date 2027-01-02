@@ -233,6 +233,26 @@ public sealed class StudioTrainingTests : IDisposable
     }
 
     [Fact]
+    public void ChosenExperts_AreOneOption_ReadBack_AndNeedOne()
+    {
+        var s = Valid();
+        s.Scope = TrainingScope.Experts;
+        s.TrainExperts = "python:4, 12:3";
+        var args = TrainingArguments.Start(s);
+        int at = args.IndexOf("--train-experts");
+        Assert.True(at >= 0);
+        Assert.Equal("python:4,12:3", args[at + 1]);
+        Assert.DoesNotContain("--train-only", args);
+        var back = TrainingArguments.Parse(args);
+        Assert.Equal(TrainingScope.Experts, back.Scope);
+        Assert.Equal("python:4, 12:3", back.TrainExperts);
+        Assert.Contains("--train-experts", TrainingArguments.RemoteArguments(s));
+
+        s.TrainExperts = " , ";
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("chosen experts"));
+    }
+
+    [Fact]
     public void Problems_ARunFolderWithACheckpointIsTaken()
     {
         var s = Valid();
