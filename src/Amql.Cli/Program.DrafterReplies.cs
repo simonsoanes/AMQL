@@ -13,6 +13,8 @@ internal static partial class Program
     //   [--max-positions 4096] [--tokens N] (reply tokens to make, 0: the data's every first user turn) [--seed 1]
     //   [--held-out-only] (greedy replies to the first --held prompts of --held-out alone: drafter train's --held-out-replies)
     //   [--card-limit-gb 27 --min-host-gb 24] (the memory guard) [--gpu-lock <dir>] (made for the run, refused when it exists)
+    //   [--server <url>]... --model <id> [--api-key-env AMQL_API_KEY] [--no-yield | --cancel-for-others] (asked of running
+    //   amql-servers over HTTP, nothing loaded here: see HttpReplyMaker; the container gives the tokenizer and template)
     //   The model's replies to the data's first user turns, several at a time, appended to --out as conversations
     //   ({"messages": [user, assistant], "prompt_tokens": [...], "reply_tokens": [...], "index": i}) that drafter train
     //   reads with --data (its --greedy-share 0 trains on them alone, as text; --all-rows trains every row). Run it
@@ -77,7 +79,9 @@ internal static partial class Program
             ["max_tokens"] = maxTokens,
             ["max_positions"] = maxPositions,
             ["held_out_only"] = heldOnly,
-            ["maker"] = "served-pipeline",   // a file begun by the engine's own loop (before 2027-01-01) is another job
+            // A file begun by the engine's own loop (before 2027-01-01) is another job; so is one asked of servers
+            // (--server) for one model, whichever servers each sitting asks.
+            ["maker"] = RepeatedValues(args, "--server").Count > 0 ? $"server model {OptionValue(args, "--model")}" : "served-pipeline",
         }.ToJsonString();
         string jobPath = outPath + ".job.json";
         if (File.Exists(jobPath) && File.ReadAllText(jobPath) != job)
@@ -182,12 +186,22 @@ internal static partial class Program
                     continue;
                 }
                 users[index] = user;
-                yield return new ReplyPrompt(index, ids, room, TemperatureOf(index));
+                yield return new ReplyPrompt(index, ids, room, TemperatureOf(index), user);
             }
         }
 
-        var open = ReplyMaking.Open ?? throw new CliException(
-            "drafter replies makes its replies with the container's inference pipeline: run it as amql-server drafter-replies <container> ...");
+        // --server: the replies are asked of running servers; nothing is loaded here and no memory guard is needed.
+        var servers = RepeatedValues(args, "--server");
+        if (servers.Count > 0 && (HasOption(args, "--card-limit-gb") || HasOption(args, "--gpu-lock")))
+        {
+            throw new CliException("--card-limit-gb and --gpu-lock guard a local load: with --server nothing is loaded here");
+        }
+        Func<string, IReplyMaker>? open = servers.Count > 0 ? _ => HttpMaker(args, servers, thinking, outPath) : ReplyMaking.Open;
+        if (open is null)
+        {
+            throw new CliException("drafter replies makes its replies with the container's inference pipeline: run it as " +
+                                   "amql-server drafter-replies <container> ..., or give --server <url> --model <id> to ask running servers");
+        }
         // --card-limit-gb: refuse a run that would not fit beside what the card and the host hold, then watch both and
         // stop the job (resumable) past either limit. --gpu-lock: a directory made for the run's life.
         if (OptionValue(args, "--card-limit-gb") is not null)
@@ -248,6 +262,10 @@ internal static partial class Program
             }
         }
         double seconds = watch.Elapsed.TotalSeconds;
+        if (maker is HttpReplyMaker asked && asked.Dropped > 0)
+        {
+            Console.WriteLine($"dropped:    {asked.Dropped:N0} replies that could not be taken exactly (asked again by the next sitting)");
+        }
         if (stopping.IsCancellationRequested)
         {
             Console.WriteLine("stopped:    at the stop time or the stop file; replies being made were left for the next sitting");
@@ -256,6 +274,25 @@ internal static partial class Program
                           $"{(made - madeBefore) / Math.Max(1e-9, seconds):F1} reply tok/s, {(made - madeBefore + promptTokens) / Math.Max(1e-9, seconds):F1} with prompts; " +
                           $"{skipped:N0} records left out; {made:N0} reply tokens in {outPath}");
         return 0;
+    }
+
+    /// <summary><c>drafter replies --server</c>'s maker: the servers given, the model named, the API key from the environment
+    /// variable named by <c>--api-key-env</c> (AMQL_API_KEY; none where it is unset). Its requests carry a tag and a session
+    /// from the output path, the same every sitting.</summary>
+    private static HttpReplyMaker HttpMaker(string[] args, List<string> servers, bool thinking, string outPath)
+    {
+        string model = OptionValue(args, "--model") ?? throw new CliException("drafter replies --server needs --model <id>");
+        string keyVariable = OptionValue(args, "--api-key-env") ?? "AMQL_API_KEY";
+        string? key = Environment.GetEnvironmentVariable(keyVariable);
+        string job = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(outPath))).AsSpan(0, 6));
+        var options = new HttpReplyOptions($"amql-drafter-replies-{job}", $"amql-drafter-replies-{job}",
+            Yield: !HasOption(args, "--no-yield"), CancelRunning: HasOption(args, "--cancel-for-others"));
+        Console.WriteLine($"servers:    {string.Join(", ", servers)}, model {model}, " +
+                          (string.IsNullOrEmpty(key) ? $"no API key ({keyVariable} unset)" : $"API key from {keyVariable}") + $", requests tagged {options.RequestTag}");
+        var dir = Arg(args, 0)!;
+        return new HttpReplyMaker(servers.Select(u => (u, HttpReplyMaker.Client(u, key))).ToList(), model, thinking,
+            DrafterPrompter(dir, thinking).Stop, options, Console.WriteLine);
     }
 
     /// <summary>A stop for a long drafter job: at <c>--until HH:mm</c> (local; the next such time) or once

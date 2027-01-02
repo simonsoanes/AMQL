@@ -1,8 +1,9 @@
 namespace Amql.Cli;
 
 /// <summary>One prompt for a reply maker: <see cref="Index"/> names it in the output and, with the job's seed and
-/// <see cref="Temperature"/>, seeds its draws (<see cref="ReplyMaking.SeedFor"/>).</summary>
-public readonly record struct ReplyPrompt(long Index, int[] Prompt, int MaxTokens, double Temperature);
+/// <see cref="Temperature"/>, seeds its draws (<see cref="ReplyMaking.SeedFor"/>). <see cref="User"/> is the user message
+/// the prompt renders, for a maker that sends the message rather than the tokens (<see cref="HttpReplyMaker"/>).</summary>
+public readonly record struct ReplyPrompt(long Index, int[] Prompt, int MaxTokens, double Temperature, string? User = null);
 
 /// <summary>A finished reply: its tokens, the stop token last when it ended on one.</summary>
 public readonly record struct MadeReply(long Index, int[] Prompt, int[] Reply, bool Stopped);
