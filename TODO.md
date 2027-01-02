@@ -183,6 +183,14 @@ docs before clearing `obj/`).
 
 ## Measurement and agents
 
+- [ ] **A C# expert for Qwen4** (`docs/csharp-expert.md`, design 2027-01-02). Add a named routed
+  expert `csharp` to every layer from the `c#` concept's strongest experts (`expert-add --adapter`),
+  train it and its router rows on verified C# data in stages (oracle rows; mutation-and-diagnostic
+  pairs from real code with Roslyn as the oracle; problem-and-solution pairs from git history with
+  the repositories' tests as the oracle; plain modern C# last), each stage gated on held-out C#
+  oracles, held-out commits, no regression on the Python oracles / expert suite / `distil check`,
+  and the expert map re-measured. Phase 0 is a 20-step smoke run on the 35B — the first GPU use of
+  the expert-training path — on a free card booked on the coordination board.
 - [ ] **Writing oracle: harder Python templates and edit sequences.** docs/oracles.md. The
   first twelve `py.write` templates (small single functions) were all written correctly by the
   local Qwen4 (60 of 60, 2026-12-31), so they do not reach the failure the family is for: losing
