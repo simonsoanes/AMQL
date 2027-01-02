@@ -327,6 +327,8 @@ internal static partial class Program
                 "moe-ify" => MoeIfy(args[1..]),
                 "moe-eval" => MoeEval(args[1..]),
                 "expert-map" => MapExperts(args[1..]),
+                "expert-add" => AddExpert(args[1..]),
+                "expert-merge" => MergeExperts(args[1..]),
                 "expert-hint-eval" => ExpertHintEval(args[1..]),
                 "expert-context-eval" => ExpertContextEval(args[1..]),
                 "moe-router" => MoeRouterCmd(args[1..]),
@@ -3619,6 +3621,13 @@ internal static partial class Program
                               [--policy softmax|renormalise]
               amql-cli expert-map <container-dir> [--out <counts-dir>] [--from <counts-dir>]
                               [--tokens 160] [--concepts <json>] [--strength 0.5] [--weigh] [--no-attach]
+              amql-cli expert-add <container-dir> --name <name> (--from <concept> | --from-experts <layer:expert>,…)
+                              (--adapter <dir> | --out <new-container-dir>)
+                              (a new expert in every routed layer, each a copy of the concept's strongest expert there
+                              with its router row; as an amql-expert-v1 adapter or merged; docs/expert-training.md)
+              amql-cli expert-merge <container-dir> --adapter <dir>… --out <new-container-dir>
+                              (expert adapters merged as experts n, n+1, … of every routed layer; the router, the
+                              expert map and index.json gain them)
               amql-cli expert-hint-eval <container-dir> --hints <bin> --passages <jsonl>
                               --out <jsonl> [--max-tokens 192]
               amql-cli expert-context-eval <container-dir> --hints <bin> --cases <jsonl>

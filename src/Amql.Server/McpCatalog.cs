@@ -349,6 +349,9 @@ internal static partial class McpCatalog
         new("containers", "DELETE", "/amql/containers/{name}", "delete_container", "Delete a container and all its versions from the disk. Refused while a model is served from it."),
         new("containers", "POST", "/amql/containers/{name}/fold", "fold_adapters", "Write a container with some of a model's adapters folded in: staged as an update to commit, or as a new container.")
             { BodyRequired = true, Body = ["model!:string The served model", "adapters:strings The adapters to fold", "trained:bool Fold the weights it was trained to in the server too", "as A new container's name"] },
+        new("containers", "GET", "/amql/containers/{name}/experts", "list_added_experts", "List the experts added to a store container (name, index, the concept and source experts they were copied from)."),
+        new("containers", "POST", "/amql/containers/{name}/experts", "add_expert", "Write a store container with a new named expert in every routed layer, copied from a concept's strongest experts (or sent as an expert adapter zip): staged as an update to commit, or as a new container.")
+            { Body = ["name:string The new expert's name, a concept of the expert map once added", "from:string The concept whose strongest expert in each layer is copied", "from_experts:strings Source experts as layer:expert, in place of the concept's", "as A new container's name"] },
         new("containers", "POST", "/amql/containers/{name}/versions/{n:int}/retain", "retain_container_version", "Keep an old version of a container until a time.")
             { BodyRequired = true, Body = ["until!:string ISO 8601 time"] },
         new("containers", "DELETE", "/amql/containers/{name}/versions/{n:int}/retain", "release_container_version", "Keep an old version no longer; it is deleted unless it is the newest or served."),

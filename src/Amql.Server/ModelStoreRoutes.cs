@@ -516,6 +516,7 @@ internal static partial class ModelStoreRoutes
         });
 
         MapFold(app, registry, settings);
+        MapExperts(app, settings);
         MapVersions(app, registry, settings);
 
         app.MapDelete("/amql/containers/{name}/upload", async (HttpContext ctx, string name) =>
