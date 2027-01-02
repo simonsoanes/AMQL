@@ -207,7 +207,7 @@ public sealed class VirtualTokenAdapter
         {
             return $"it was made for a model of hidden size {Hidden} and {LayerCount} layers, and this one has {plan.HiddenSize} and {plan.Layers.Count}";
         }
-        if (PlanRefusal(plan, Tuning) is { } why)
+        if ((PlanRefusal(plan, Tuning) ?? (Tuning == VirtualTuning.Prefix ? PrefixRefusal(plan, Tokens) : null)) is { } why)
         {
             return why;
         }
@@ -234,6 +234,23 @@ public sealed class VirtualTokenAdapter
     /// as <see cref="NgramStandIn"/> (the end-of-sequence id its history starts with); a prefix runs no virtual
     /// position, so after one the n-gram embedding starts as at a sequence's start.</para>
     /// </summary>
+    /// <summary>
+    /// Why a prefix of <paramref name="tokens"/> rows does not fit <paramref name="plan"/>; null when it does. Over
+    /// block-sparse attention (a <see cref="SparseIndexerOp"/>) a prefix is a whole number of blocks: every query keeps
+    /// them, on top of its budget, and no query scores them; the real tokens' blocks follow them and are chosen as ever.
+    /// </summary>
+    public static string? PrefixRefusal(ComponentOpPlan plan, int tokens)
+    {
+        foreach (var lp in plan.Layers)
+        {
+            if (lp.Attention?.Indexer is { } ix && tokens % ix.CompressRatio != 0)
+            {
+                return $"a prefix over block-sparse attention is a whole number of its {ix.CompressRatio}-position blocks, and {tokens} is not";
+            }
+        }
+        return null;
+    }
+
     public static string? PlanRefusal(ComponentOpPlan plan, VirtualTuning tuning)
     {
         if (plan.Embedding is null || plan.Output is null)
@@ -269,9 +286,9 @@ public sealed class VirtualTokenAdapter
                 {
                     return $"layer {l} reads its values from its keys: a prefix is not built for it";
                 }
-                if (a.Indexer is not null || a.TokenIndexer is not null)
+                if (a.TokenIndexer is not null)
                 {
-                    return $"layer {l} chooses its keys with an indexer: a prefix is not built for it";
+                    return $"layer {l} chooses its keys token by token with an indexer: a prefix is not built for it";
                 }
                 if (a.Position is PositionUnresolved)
                 {

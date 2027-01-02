@@ -24,8 +24,7 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
 
     /// <summary>Families plus one with hyper-connections (four streams) and an n-gram embedding, which reads each
     /// virtual position as its end-of-sequence id: so not the tokens themselves, and left out of the real-tokens check.</summary>
-    /// <summary>The kinds a family's plan takes: the hyper-connection fixture's softmax layers choose their keys with
-    /// an indexer, so it takes prompt rows and no prefix.</summary>
+    /// <summary>The kinds a family's plan takes.</summary>
     internal static VirtualTuning[] Taken(string family)
     {
         using var f = new TrainArchTests.Fixture(family);
@@ -41,6 +40,17 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
         var rng = new Random(seed);
         return Enumerable.Range(0, count).Select(_ => rng.Next(vocab)).ToArray();
     }
+
+    /// <summary>A prefix over block-sparse attention is a whole number of blocks: <paramref name="tokens"/> rounded up.</summary>
+    private static int Whole(ComponentOpPlan plan, VirtualTuning tuning, int tokens) =>
+        tuning == VirtualTuning.Prefix && plan.Layers.Select(l => l.Attention?.Indexer?.CompressRatio).Max() is { } ratio
+            ? (tokens + ratio - 1) / ratio * ratio : tokens;
+
+    /// <summary>The longest training sequence up to <paramref name="want"/>: a prefix over block-sparse attention trains
+    /// only while a sequence's own blocks fit the indexer's budget (TrainableModel.CheckSparsePrefix).</summary>
+    private static int Longest(ComponentOpPlan plan, VirtualTuning tuning, int want) =>
+        tuning == VirtualTuning.Prefix && plan.Layers.Select(l => l.Attention?.Indexer).FirstOrDefault(x => x is not null) is { } ix
+            ? Math.Min(want, (ix.BlockTopK + 1) * ix.CompressRatio - 1) : want;
 
     private static VirtualTokens MakeVirtual(TrainableModel model, VirtualTuning tuning, int tokens, int seed)
     {
@@ -60,11 +70,12 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
             var cpu = new CpuBackend(2);
             using var model = f.Model(cpu, selection: VirtualTokens.Frozen);
             Assert.Empty(model.Parameters.Trainable);
-            using var v = MakeVirtual(model, tuning, 3, 7);
+            using var v = MakeVirtual(model, tuning, Whole(f.Plan, tuning, 3), 7);
             model.Virtual = v;
             int vocab = f.Plan.Embedding!.VocabSize;
-            var ids = Ids(14, vocab, 3);
-            var batch = new TokenBatch { Ids = ids[..^1].Concat(ids[1..^1]).ToArray()[..24], Targets = ids[1..].Concat(ids[2..]).ToArray()[..24], Batch = 2, Seq = 12 };
+            int seq = Longest(f.Plan, tuning, 12);
+            var ids = Ids(seq + 2, vocab, 3);
+            var batch = new TokenBatch { Ids = ids[..^1].Concat(ids[1..^1]).ToArray()[..(2 * seq)], Targets = ids[1..].Concat(ids[2..]).ToArray()[..(2 * seq)], Batch = 2, Seq = seq };
             batch.Targets[4] = -1;
             float w = 1f / batch.TargetCount;
             v.ZeroGrads();
@@ -138,7 +149,7 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
         {
             using var f = new TrainArchTests.Fixture(family);
             using var model = f.Model(new CpuBackend(2), selection: VirtualTokens.Frozen);
-            using var v = MakeVirtual(model, tuning, 4, 9);
+            using var v = MakeVirtual(model, tuning, Whole(f.Plan, tuning, 4), 9);
             // Moved off the real tokens' rows, so the check is not of the identity alone.
             var rng = new Random(2);
             foreach (var p in v.Parameters)
@@ -150,7 +161,7 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
             model.Virtual = v;
             var adapter = v.ToAdapter("t", f.Plan, f.Container.Index.Model, null);
             Assert.Null(adapter.Refusal(f.Plan, f.Container.Index.Model));
-            var ids = Ids(10, f.Plan.Embedding!.VocabSize, 4);
+            var ids = Ids(Longest(f.Plan, tuning, 11) - 1, f.Plan.Embedding!.VocabSize, 4);   // one more is stepped
             var trained = model.Logits(new TokenBatch { Ids = ids, Targets = new int[ids.Length], Batch = 1, Seq = ids.Length });
             using var session = new DecodeSession(f.Plan, f.Store) { VirtualTokens = adapter };
             var served = session.PrefillLogits(ids).Data;
@@ -275,10 +286,62 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
         using var hyper = new TrainArchTests.Fixture("qwen4_exp-tiny");
         Assert.True(hyper.Plan.FinalMixer is not null && hyper.Plan.Layers.Any(l => l.Ngram is not null));
         Assert.Null(VirtualTokenAdapter.PlanRefusal(hyper.Plan, VirtualTuning.Prompt));
-        Assert.Contains("indexer", VirtualTokenAdapter.PlanRefusal(hyper.Plan, VirtualTuning.Prefix));   // its sparse attention
+        Assert.Null(VirtualTokenAdapter.PlanRefusal(hyper.Plan, VirtualTuning.Prefix));
+        // Over its block-sparse attention (blocks of 2) a prefix is a whole number of blocks.
+        Assert.Null(VirtualTokenAdapter.PrefixRefusal(hyper.Plan, 4));
+        Assert.Contains("whole number", VirtualTokenAdapter.PrefixRefusal(hyper.Plan, 3));
         Assert.Equal(hyper.Plan.Layers.First(l => l.Ngram is not null).Ngram!.Surface.EosTokenId, VirtualTokenAdapter.NgramStandIn(hyper.Plan));
         using var loop = new TrainArchTests.Fixture("inkling2_loop");
         Assert.NotNull(VirtualTokenAdapter.PlanRefusal(loop.Plan, VirtualTuning.Prefix));
+    }
+
+    /// <summary>Past the indexer's budget a prefix's blocks are kept by every query, on top of the budget, and never
+    /// scored; the real tokens' blocks after them are chosen as ever. The trainer, whose masked attention takes square
+    /// shapes only, refuses a prefix run whose sequences pass the budget, with the length that fits.</summary>
+    [Theory]
+    [InlineData("qwen4_exp-tiny")]
+    [InlineData("qwen4_exp-gdn-tiny")]
+    public void Past_The_Budget_A_Prefix_Over_Block_Sparse_Attention_Is_Always_Kept(string family)
+    {
+        using var f = new TrainArchTests.Fixture(family);
+        var ix = f.Plan.Layers.Select(l => l.Attention?.Indexer).First(x => x is not null)!;
+        int ratio = ix.CompressRatio, topK = ix.BlockTopK, p = 2 * ratio, forced = p / ratio;
+        using var model = f.Model(new CpuBackend(2), selection: VirtualTokens.Frozen);
+        using var v = MakeVirtual(model, VirtualTuning.Prefix, p, 31);
+        var adapter = v.ToAdapter("t", f.Plan, f.Container.Index.Model, null);
+        Assert.Null(adapter.Refusal(f.Plan, f.Container.Index.Model));
+        var ids = Ids(14, f.Plan.Embedding!.VocabSize, 8);
+        var seen = new List<(int Layer, int Position, int[] Blocks, double[]? Scores)>();
+        using (var session = new DecodeSession(f.Plan, f.Store) { VirtualTokens = adapter })
+        {
+            session.Runtime.SparseSelectionTrace = (layer, position, blocks, scores) => { lock (seen) seen.Add((layer, position, blocks, scores)); };
+            session.PrefillLogits(ids);
+        }
+        int checkedRows = 0;
+        foreach (var (layer, position, blocks, scores) in seen)
+        {
+            int nb = (position + 1) / ratio;
+            if (nb - forced <= topK)
+            {
+                Assert.Null(scores);   // within the budget (the prefix's blocks not counted): every key
+                Assert.Equal(Enumerable.Range(0, nb), blocks);
+                continue;
+            }
+            Assert.NotNull(scores);
+            var want = Enumerable.Range(forced, nb - forced).OrderByDescending(b => scores![b]).ThenBy(b => b).Take(topK)
+                .Concat(Enumerable.Range(0, forced)).Order().ToArray();
+            Assert.Equal(want, blocks);
+            Assert.Equal(topK + forced, blocks.Length);
+            Assert.All(Enumerable.Range(0, forced), b => Assert.Contains(b, blocks));
+            checkedRows++;
+        }
+        Assert.True(checkedRows > 0, "no query passed the budget");
+        _output.WriteLine($"{family}: {checkedRows} rows past the budget kept the prefix's {forced} block(s) and {topK} chosen");
+
+        model.Virtual = v;
+        var longIds = Ids(12, f.Plan.Embedding!.VocabSize, 9);
+        var e = Assert.Throws<ArgumentException>(() => model.Logits(new TokenBatch { Ids = longIds, Targets = new int[12], Batch = 1, Seq = 12 }));
+        Assert.Contains("fit the indexer's budget", e.Message);
     }
 
     private static List<TrainSequence> Task(int vocab, int count, int seed)

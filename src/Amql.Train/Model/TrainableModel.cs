@@ -574,7 +574,12 @@ public sealed partial class TrainableModel : IDisposable
         KvProbe?.Invoke(_attentionLayers?[a] ?? _plan.Layers.FindIndex(lp => ReferenceEquals(lp.Attention, a)), k.Value, v.Value);
         // A prefix's keys and values before the sequence's own (TrainableModel.VirtualTokens.cs); nothing otherwise.
         (k, v, shape) = WithPrefix(tape, a, k, v, shape);
-        // Block-sparse attention: the keys the indexer keeps, as a bias of −∞ on the rest.
+        // Block-sparse attention: the keys the indexer keeps, as a bias of −∞ on the rest (under a prefix only while
+        // every key is kept: CheckSparsePrefix, TrainableModel.VirtualTokens.cs).
+        if (a.Indexer is { } sparse)
+        {
+            CheckSparsePrefix(sparse, seq);
+        }
         var o = a.Indexer is { } ix && SparseMask(tape, h, ix, a.NumQHeads, batch, seq) is { } kept
             ? Ops.AttentionEx(tape, q, k, v, shape, kept, seq, null)
             : Ops.Attention(tape, q, k, v, shape);

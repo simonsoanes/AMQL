@@ -47,6 +47,10 @@ public sealed partial class GpuEngine
         {
             return "the model reads a prompt whole, attending both ways";
         }
+        if (tuning == VirtualTuning.Prefix && _plan.Layers.Any(l => l.Attention?.Indexer is not null))
+        {
+            return "a prefix over block-sparse attention is not on the device engine yet (its blocks are kept by every query, on top of the budget)";
+        }
         if (tuning == VirtualTuning.Prompt && _embed is null)
         {
             return "the embedding table is not on this device";

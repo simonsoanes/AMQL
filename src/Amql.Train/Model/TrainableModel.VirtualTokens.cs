@@ -28,7 +28,8 @@ public sealed partial class TrainableModel
         {
             if (value is not null)
             {
-                if (VirtualTokenAdapter.PlanRefusal(_plan, value.Tuning) is { } why)
+                if ((VirtualTokenAdapter.PlanRefusal(_plan, value.Tuning)
+                        ?? (value.Tuning == VirtualTuning.Prefix ? VirtualTokenAdapter.PrefixRefusal(_plan, value.Tokens) : null)) is { } why)
                 {
                     throw new UnsupportedOperatorException(why);
                 }
@@ -140,6 +141,21 @@ public sealed partial class TrainableModel
         var wide = new TokenBatch { Ids = ids, Targets = targets, Batch = b, Seq = n, Chat = batch.Chat };
         var h = AbovePrefix(tape, wide, joined, 0);
         return Ops.Rows(tape, h, picks);
+    }
+
+    /// <summary>
+    /// Under a prefix, over block-sparse attention: every key is kept while a sequence's own blocks fit the indexer's
+    /// budget, as the runtime keeps them (the prefix's blocks always, on top of the budget), so the dense attention over
+    /// P + S keys is exact. A longer sequence would need the indexer's choice among its own blocks beside the prefix,
+    /// which the masked attention (square shapes only) does not take: refused with the length that fits.
+    /// </summary>
+    private void CheckSparsePrefix(SparseIndexerOp ix, int seq)
+    {
+        if (_virtual is { Tuning: VirtualTuning.Prefix } && seq / ix.CompressRatio > ix.BlockTopK)
+        {
+            throw new ArgumentException($"a prefix over block-sparse attention trains on sequences whose blocks fit the indexer's budget: " +
+                $"at most {(ix.BlockTopK + 1) * ix.CompressRatio - 1} tokens, not {seq}");
+        }
     }
 
     /// <summary>Rotary positions for a prefix run: each row's position in its sequence plus P.</summary>

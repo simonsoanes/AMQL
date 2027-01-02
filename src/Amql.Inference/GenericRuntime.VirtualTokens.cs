@@ -31,6 +31,7 @@ public sealed partial class GenericRuntime
                 var values = new Tensor2D((float[])layer.Values.Clone(), p, layer.KvDim);
                 AppendRows(layer.Layer, keys, values);
             }
+            PrimeSparsePrefix(p);   // indexed layers keep the prefix's blocks (GenericRuntime.SparseAttention.cs)
             SessionPosition = p;
             return null;
         }

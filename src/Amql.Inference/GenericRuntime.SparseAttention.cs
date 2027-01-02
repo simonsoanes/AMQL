@@ -14,10 +14,33 @@ public sealed partial class GenericRuntime
     private readonly Dictionary<int, List<float>> _indexKeys = new();
     private readonly Dictionary<int, List<float[]>> _indexBlocks = new();
 
+    // A prefix adapter's rows at the start of the session (GenericRuntime.VirtualTokens.cs): whole blocks, kept by every
+    // query on top of its budget and never scored; the real tokens' blocks follow them. 0 without a prefix.
+    private int _sparsePrefixRows;
+
     private void ResetSparseAttentionState()
     {
         _indexKeys.Clear();
         _indexBlocks.Clear();
+        _sparsePrefixRows = 0;
+    }
+
+    /// <summary>Puts a prefix of <paramref name="rows"/> positions (a whole number of blocks) before a fresh session's
+    /// indexed layers: placeholder index keys there, which no query scores, and every query keeps those blocks.</summary>
+    private void PrimeSparsePrefix(int rows)
+    {
+        for (int layer = 0; layer < _plan.Layers.Count; layer++)
+        {
+            if (_plan.Layers[layer].Attention?.Indexer is { } ix)
+            {
+                if (rows % ix.CompressRatio != 0)
+                {
+                    throw new UnsupportedOperatorException($"layer {layer}: a prefix of {rows} rows is not a whole number of {ix.CompressRatio}-position blocks");
+                }
+                _indexKeys[layer] = new List<float>(new float[rows * ix.HeadDim]);
+            }
+        }
+        _sparsePrefixRows = rows;
     }
 
     // ── block selection and the attention over it ──────────────────────────
@@ -59,10 +82,12 @@ public sealed partial class GenericRuntime
             }
         }
 
+        // A prefix's blocks (the first `forced`) are kept by every query and never scored: the budget is for the rest.
+        int forced = _sparsePrefixRows / ratio;
         bool any = false;
         foreach (int p in queryPositions)
         {
-            any |= (p + 1) / ratio > ix.BlockTopK;
+            any |= (p + 1) / ratio - forced > ix.BlockTopK;
         }
         if (!any)
         {
@@ -130,7 +155,7 @@ public sealed partial class GenericRuntime
             int p = queryPositions[r];
             int visible = p + 1;
             int nb = visible / ratio;
-            if (nb <= ix.BlockTopK)
+            if (nb - forced <= ix.BlockTopK)
             {
                 if (traced is not null)
                 {
@@ -139,7 +164,7 @@ public sealed partial class GenericRuntime
                 return; // every visible key
             }
             var scores = new double[nb];
-            for (int b = 0; b < nb; b++)
+            for (int b = forced; b < nb; b++)
             {
                 double total = 0;
                 for (int head = 0; head < heads; head++)
@@ -149,12 +174,13 @@ public sealed partial class GenericRuntime
                 }
                 scores[b] = total * scale;
             }
-            var order = Enumerable.Range(0, nb).OrderByDescending(b => scores[b]).ThenBy(b => b).Take(ix.BlockTopK).ToList();
+            var order = Enumerable.Range(forced, nb - forced).OrderByDescending(b => scores[b]).ThenBy(b => b).Take(ix.BlockTopK)
+                .Concat(Enumerable.Range(0, forced)).ToList();
             if (traced is not null)
             {
                 traced[r] = (order.Order().ToArray(), scores);
             }
-            var keep = new List<int>(ix.BlockTopK * ratio + ratio);
+            var keep = new List<int>((ix.BlockTopK + forced) * ratio + ratio);
             foreach (int b in order)
             {
                 for (int i = 0; i < ratio; i++)
