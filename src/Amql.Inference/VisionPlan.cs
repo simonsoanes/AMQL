@@ -38,8 +38,10 @@ public sealed class PreparedImage
 
 /// <summary>An image's tokens where they stand in a prompt: what the tower made of it,
 /// [<see cref="Tokens"/> × hidden]. <paramref name="Across"/> × <paramref name="Down"/> is the grid
-/// the tokens lie on (row by row), which a text model with multi-axis positions reads; 0 when unknown.</summary>
-public sealed record ImageSpan(int Start, int Tokens, float[] Features, int Across = 0, int Down = 0);
+/// the tokens lie on (row by row), which a text model with multi-axis positions reads; 0 when unknown.
+/// <paramref name="Virtual"/>: a prompt-tuning adapter's rows (<see cref="VirtualTokenAdapter"/>), which are read
+/// causally, as tokens are, however a model reads an image's rows.</summary>
+public sealed record ImageSpan(int Start, int Tokens, float[] Features, int Across = 0, int Down = 0, bool Virtual = false);
 
 /// <summary>How a tower is built, as its config and tensors show it.</summary>
 public enum TowerForm

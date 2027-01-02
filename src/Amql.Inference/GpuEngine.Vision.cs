@@ -242,7 +242,7 @@ public sealed partial class GpuEngine
             {
                 handle.Free();
             }
-            if (_visionPlan is { WholeImages: true })
+            if (_visionPlan is { WholeImages: true } && !image.Virtual)   // a prompt adapter's rows are read causally
             {
                 reach ??= new int[rows];
                 for (int p = from; p < to; p++)

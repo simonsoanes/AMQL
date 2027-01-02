@@ -81,8 +81,8 @@ public sealed class DecodeSession : IDisposable
     /// A prompt-tuning or prefix-tuning adapter (docs/prompt-prefix-tuning.md) put before every prompt this session
     /// reads from a fresh start: the next prefill first primes it (<see cref="GenericRuntime.PrimeVirtualTokens"/>), so the
     /// prompt stands at positions P onwards. Null (the default) puts nothing there. Set only between sequences
-    /// (at position 0). A primed sequence runs on the managed runtime, never on the device engine: the engine has no
-    /// way yet to take virtual rows.
+    /// (at position 0). A primed sequence runs on the managed runtime, never on this session's device engine (the
+    /// batch scheduler runs virtual tokens on the device: GpuEngine.VirtualTokens.cs).
     /// </summary>
     public VirtualTokenAdapter? VirtualTokens
     {

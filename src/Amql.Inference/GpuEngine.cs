@@ -2436,7 +2436,9 @@ public sealed partial class GpuEngine : IDisposable
                 int at = seq.Position + i;
                 if (seq.Images?.Any(s => at >= s.Start && at < s.Start + s.Tokens) != true)
                 {
-                    throw new ArgumentException($"the prompt's position {at} stands for an image that was not given", nameof(tokens));
+                    throw new ArgumentException(VirtualTokenAdapter.IsVirtualId(ids[i])
+                        ? $"the prompt's position {at} stands for a virtual token whose rows were not given (GpuEngine.VirtualTokens.cs)"
+                        : $"the prompt's position {at} stands for an image that was not given", nameof(tokens));
                 }
                 ids[i] = _visionPlan is { ImageToken: >= 0 } plan ? plan.ImageToken : 0;
             }

@@ -460,7 +460,7 @@ public sealed partial class GpuEngine
         var ix = l.Index!;
         var op = ix.Op;
         bool batch = seqs.Length > 1 && !Segmented;
-        if (_visionPlan is { WholeImages: true } && seqs.Any(s => s.Images is not null))
+        if (_visionPlan is { WholeImages: true } && seqs.Any(s => s.Images?.Any(i => !i.Virtual) == true))
         {
             // Image rows that see the rest of their image are not what block selection judges.
             // Causal image rows are: their multi-axis positions reach the indexer as they reach attention.

@@ -93,6 +93,35 @@ public sealed class VirtualTokenAdapter
 
     public string Format => Tuning == VirtualTuning.Prompt ? PromptFormat : PrefixFormat;
 
+    /// <summary>The highest id that stands for a virtual token (<see cref="Ids"/>): every one is at or below it, and
+    /// every image's id (<see cref="PreparedImage.Ids"/>, −1 down to −2^30) above it.</summary>
+    public const int HighestId = -(1 << 30) - 1;
+
+    /// <summary>Whether <paramref name="id"/> stands for a virtual token rather than a token or an image.</summary>
+    public static bool IsVirtualId(int id) => id <= HighestId;
+
+    /// <summary>
+    /// The ids that stand for this adapter's P positions where a server writes them before a prompt (the batch path,
+    /// docs/prompt-prefix-tuning.md): below zero, where no token is, below every image's id, and taken from the
+    /// adapter's kind and values, so that a prompt run with another adapter, or with none, is another prompt. What keeps
+    /// or shares a prompt's state by its ids (kept sequences, the disk store, peers) then tells them apart without
+    /// knowing about adapters. Two adapters with the same values and kind are the same prompt.
+    /// </summary>
+    public int[] Ids()
+    {
+        var digest = SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"amql-virtual-ids-1|{Format}|{Tokens}|{Fingerprint}"));
+        ulong key = BitConverter.ToUInt64(digest, 0);
+        var ids = new int[Tokens];
+        for (int i = 0; i < Tokens; i++)
+        {
+            ulong x = key + (ulong)i * 0x9E3779B97F4A7C15UL;
+            x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9UL;
+            x = (x ^ x >> 27) * 0x94D049BB133111EBUL;
+            ids[i] = HighestId - (int)((x ^ x >> 31) & 0x3FFFFFFF);
+        }
+        return ids;
+    }
+
     /// <summary>The prefix layer entry for <paramref name="layer"/>; null when it has none.</summary>
     public VirtualPrefixLayer? PrefixOf(int layer) => Layers.FirstOrDefault(l => l.Layer == layer);
 
