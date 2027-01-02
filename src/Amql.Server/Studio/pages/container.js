@@ -27,6 +27,7 @@ export default async function (root, { server, signal, query }) {
     ['Settings', pane => settingsView(pane, server, at(name), { signal })],
     ['Versions', pane => versions(pane, server, name, signal)],
     ['Fold adapters', pane => fold(pane, server, name, signal)],
+    ['Add an expert', pane => addExpert(pane, server, name, signal)],
     ['Explorer', pane => explorerView(pane, server, at(name) + '/explore', { signal })],
   ];
   const names = entries.map(e => e[0].toLowerCase().replace(/\s+/g, '-'));
@@ -119,6 +120,57 @@ async function fold(root, server, name, signal) {
       const done = await commitSaid.run('Committing…', () => server.call('POST', at(name) + '/commit', { update: true, files: r.files.map(f => ({ path: f.path, sha256: f.sha256 })), drop_adapters: names }), 'Committed.');
       after.replaceChildren(updateResult(done));
       if (!done) commit.disabled = false; else choose();
+    });
+  });
+}
+
+// A new named expert in every routed layer (docs/expert-training.md, "Adding an expert"): each layer's a copy of a concept's
+// strongest expert there, with its router row; staged as an update of this container (committed below) or a new container.
+async function addExpert(root, server, name, signal) {
+  const can = server.canManage, said = message(), result = h('div'), added = h('div');
+  const expert = h('input', { id: 'x-name', autocomplete: 'off', placeholder: 'e.g. python-plus' }), from = h('select', { id: 'x-from' });
+  const sources = h('input', { id: 'x-sources', autocomplete: 'off', placeholder: 'optional: 12:3, 20:117' }), as = h('input', { id: 'x-as', autocomplete: 'off', placeholder: `empty: an update of ${name}` });
+  const go = h('button', { class: 'primary', disabled: !can }, 'Add the expert');
+  root.append(h('div', { class: 'card' }, h('h2', null, 'Add an expert'), h('p', { class: 'muted small' },
+    'Adds a new expert, named, to every routed layer: each layer\'s starts as a copy of the concept\'s strongest expert there, with its row of the router, so it routes as that expert does until it is trained. ' +
+    'Then train it (the Train link below, or Train with What to train: Chosen experts, the new name, and Their router rows too) so it learns the topic and the router learns to send the topic to it. ' +
+    'A new expert changes the model\'s shapes: the models served from this container are loaded again when the update is committed.'),
+  h('div', { class: 'form' }, h('label', { for: 'x-name' }, 'Name'), expert, h('label', { for: 'x-from' }, 'Copied from'), from,
+    h('label', { for: 'x-sources' }, 'Sources in its place'), sources, h('label', { for: 'x-as' }, 'As a new container'), as),
+  h('div', { class: 'row gap-top' }, go, said), result, added));
+
+  let map = null;
+  try {
+    const x = await server.get(at(name) + '/explore', { signal });
+    map = x.experts && !x.experts.error ? x.experts : null;
+    const had = await server.get(at(name) + '/experts', { signal });
+    if (had.added?.length) added.replaceChildren(h('h3', null, 'Experts added before'), table(['Name', '#Index', 'From'], had.added.map(a => [a.name, num(a.index), a.concept ?? 'named experts']), 'None.'));
+  } catch (e) { if (!signal.aborted) said.say(e.message, true); }
+  from.append(h('option', { value: '' }, map ? 'named experts only (below)' : 'the model has no expert map: name the sources below'),
+    ...(map?.concepts ?? []).map(c => h('option', { value: c.name }, c.name)),
+    ...Object.keys(map?.groups ?? {}).filter(g => !(map.concepts ?? []).some(c => c.name === g)).map(g => h('option', { value: g }, `${g} (group)`)));
+
+  go.addEventListener('click', async () => {
+    const n = expert.value.trim(), list = sources.value.split(',').map(x => x.trim()).filter(Boolean), newName = as.value.trim() || null;
+    if (!n) return said.say('Name the new expert.', true);
+    if (!from.value && !list.length) return said.say('Choose a concept to copy from, or name a source expert (layer:expert) for every routed layer.', true);
+    if (!await confirm(`Add expert ${n} to every routed layer of ${newName ? 'a new container ' + newName : 'an update of ' + name} on ${server.label}?`, 'Add', false)) return;
+    go.disabled = true;
+    const r = await said.run('Writing the container (the answer comes when it is written)…',
+      () => server.call('POST', at(name) + '/experts', { name: n, from: from.value || undefined, from_experts: list.length ? list : undefined, as: newName ?? undefined }),
+      r => `${r.expert} is expert ${r.index} of every routed layer (${r.experts} now). ` + (r.staged ? 'Staged as an update: commit it to serve it.' : `Written as ${r.name}.`));
+    go.disabled = !can;
+    if (!r) return;
+    const commit = h('button', { class: 'primary', disabled: !can }, 'Commit the update'), commitSaid = message(), after = h('div');
+    result.replaceChildren(h('div', { class: 'gap-top' }, r.notes?.length ? h('p', { class: 'small' }, r.notes.join(' ')) : '',
+      r.staged ? h('div', { class: 'row' }, commit, commitSaid) : h('div', { class: 'row' }, h('a', { href: '#container?name=' + encodeURIComponent(r.name) }, `Open ${r.name}`),
+        h('a', { href: '#train?' + new URLSearchParams({ container: r.name, experts: `${r.expert}:${r.routed_layers}`, routes: '1' }) }, `Train ${r.expert}`)), after));
+    commit.addEventListener('click', async () => {
+      if (!await confirm(`Serve ${name} with expert ${r.expert} on ${server.label}? The models served from it are loaded again.`, 'Commit', false)) return;
+      commit.disabled = true;
+      const done = await commitSaid.run('Committing…', () => server.call('POST', at(name) + '/commit', { update: true, files: r.files.map(f => ({ path: f.path, sha256: f.sha256 })) }), 'Committed.');
+      after.replaceChildren(updateResult(done));
+      if (!done) commit.disabled = false;
     });
   });
 }

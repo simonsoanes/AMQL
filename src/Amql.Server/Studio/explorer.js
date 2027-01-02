@@ -131,7 +131,10 @@ function expertMap(root, server, base, map, { signal }) {
     shown = d; tip.hidden = true;
     paint();
     if (concept) {
-      strongest.replaceChildren(h('h3', null, `Experts used most, against usual, by text about ${concept}`), table(['#Layer', '#Expert', '#Against usual', '#Ahead of next', ''], d.top.map(t => [num(t.layer), num(t.expert), signed(t.value), signed(t.ahead),
+      const trainAt = base.match(/^\/amql\/(containers|models)\/([^/]+)\/explore$/);
+      const train = trainAt && d.top.length ? h('p', { class: 'small' }, h('a', { href: '#train?' + new URLSearchParams({ [trainAt[1] === 'containers' ? 'container' : 'over']: decodeURIComponent(trainAt[2]), experts: `${concept}:${Math.min(8, d.top.length)}` }) },
+        `Train these experts (the ${Math.min(8, d.top.length)} strongest) on ${concept} text`)) : '';
+      strongest.replaceChildren(h('h3', null, `Experts used most, against usual, by text about ${concept}`), train, table(['#Layer', '#Expert', '#Against usual', '#Ahead of next', ''], d.top.map(t => [num(t.layer), num(t.expert), signed(t.value), signed(t.ahead),
         h('button', { onclick: () => { layer.value = t.layer; expert.value = t.expert; describe(t.layer, t.expert); } }, 'What else is it for?')]), 'No expert is used more than usual.'));
     } else {
       const count = names.map((n, i) => [n, concepts[i].kind, d.concept.filter(c => c === i).length]).filter(c => c[2]).sort((a, b) => b[2] - a[2]);

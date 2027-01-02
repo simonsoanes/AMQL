@@ -179,6 +179,7 @@ public partial class TrainPage : UserControl
         FreezeBox.Text = f.Freeze;
         TrainRowsBox.Text = f.TrainRows;
         TrainExpertsBox.Text = f.TrainExperts;
+        TrainExpertRoutesBox.IsChecked = f.TrainExpertRoutes;
         BatchBox.Text = Num(f.Batch);
         AccumulateBox.Text = Num(f.Accumulate);
         Select(DeviceBox, f.Device);
@@ -384,6 +385,7 @@ public partial class TrainPage : UserControl
         f.Freeze = FreezeBox.Text.Trim();
         f.TrainRows = TrainRowsBox.Text.Trim();
         f.TrainExperts = TrainExpertsBox.Text.Trim();
+        f.TrainExpertRoutes = TrainExpertRoutesBox.IsChecked == true;
         f.Batch = Whole(BatchBox, "Batch", f.Batch);
         f.Accumulate = Whole(AccumulateBox, "Accumulation", f.Accumulate);
         f.Device = TagOf(DeviceBox, "auto");

@@ -604,6 +604,8 @@
                                 <TextBlock Text="Experts" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <TextBox x:Name="TrainExpertsBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"/>
                             </DockPanel>
+                            <CheckBox x:Name="TrainExpertRoutesBox" Margin="200,2,0,2" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                                      Content="Their router rows learn too (--train-expert-routes)"/>
                             <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                        Text="layer:expert (12:3), or a concept of the model's expert map: its strongest expert (python), or name:N for its N strongest (python:4), as the Explorer's expert map lists them. Several are separated by commas. Only these experts learn; the router and every other weight stay as they are (--train-experts)."/>
                         </StackPanel>

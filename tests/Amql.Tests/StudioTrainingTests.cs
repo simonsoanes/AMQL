@@ -247,6 +247,9 @@ public sealed class StudioTrainingTests : IDisposable
         Assert.Equal(TrainingScope.Experts, back.Scope);
         Assert.Equal("python:4, 12:3", back.TrainExperts);
         Assert.Contains("--train-experts", TrainingArguments.RemoteArguments(s));
+        s.TrainExpertRoutes = true;
+        Assert.Contains("--train-expert-routes", TrainingArguments.Start(s));
+        Assert.True(TrainingArguments.Parse(TrainingArguments.Start(s)).TrainExpertRoutes);
 
         s.TrainExperts = " , ";
         Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("chosen experts"));

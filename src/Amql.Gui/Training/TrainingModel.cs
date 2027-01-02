@@ -157,6 +157,9 @@ public sealed class TrainingSettings
     /// strongest expert) or concept:N (its N strongest), comma-separated.</summary>
     public string TrainExperts { get; set; } = string.Empty;
 
+    /// <summary>--train-expert-routes, for the experts scope: each chosen expert's router row learns too.</summary>
+    public bool TrainExpertRoutes { get; set; }
+
     // ── advanced ────────────────────────────────────────────────────────────
 
     /// <summary>--device: "auto" (the GPU when there is one), "cuda" or "cpu".</summary>
@@ -445,6 +448,7 @@ public static class TrainingArguments
                 break;
             case TrainingScope.Experts:
                 Add("--train-experts", string.Join(',', Patterns(s.TrainExperts)));
+                if (s.TrainExpertRoutes) a.Add("--train-expert-routes");
                 break;
         }
         if (s.TrainRows.Trim().Length > 0) Add("--train-rows", s.TrainRows.Trim());
@@ -544,6 +548,7 @@ public static class TrainingArguments
                 case "--freeze": freeze.Add(Next()); break;
                 case "--train-rows": s.TrainRows = Next(); break;
                 case "--train-experts": trainExperts.AddRange(Patterns(Next())); break;
+                case "--train-expert-routes": s.TrainExpertRoutes = true; break;
                 case "--device": s.Device = Next(); break;
                 case "--warmup": s.Warmup = I(Next()); break;
                 case "--schedule": s.Schedule = Next(); break;
@@ -637,7 +642,7 @@ public static class TrainingArguments
     /// container, data, eval and output paths itself.</summary>
     public static readonly IReadOnlySet<string> RemoteOptions = new HashSet<string>(StringComparer.Ordinal)
     {
-        "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--train-experts", "--device", "--warmup",
+        "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--train-experts", "--train-expert-routes", "--device", "--warmup",
         "--schedule", "--min-lr", "--weight-decay", "--clip", "--eval-every", "--save-every", "--save-minutes", "--keep", "--seed",
         "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",

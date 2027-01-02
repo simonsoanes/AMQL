@@ -444,6 +444,9 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 "--train-experts: layer:expert, or a concept of the expert map (its strongest expert) or name:N (its N strongest), separated by commas. " +
                 "Only these learn; the router and every other weight stay as they are.")
                 { IsEnabled = Idle, IsVisible = () => f.Scope == TrainingScope.Experts, Placeholder = "python:4, 12:3" },
+            new BoolField("Their router rows too", () => f.TrainExpertRoutes, v => f.TrainExpertRoutes = v,
+                "--train-expert-routes: each chosen expert's row of its layer's router learns as well, every other row fixed.")
+                { IsEnabled = Idle, IsVisible = () => f.Scope == TrainingScope.Experts },
             new TextValueField("Rows to train", () => f.TrainRows, v => f.TrainRows = v.Trim(),
                 "--train-rows: new trains only the embedding and head rows of the tokens a tokenizer change added (stage 1 of re-training after one, " +
                 "set up from the Tokenizer page); or a file of token ids, one a line. Empty: every row.")

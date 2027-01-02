@@ -47,12 +47,12 @@ export default async function (root, { server, signal, query }) {
   const pattern = text('', 'e.g. layers.20-23.*', '');
   pattern.disabled = true;
   // Chosen experts (docs/expert-training.md): layer:expert, or a concept of the model's expert map and how many of its strongest.
-  const experts = text('', 'e.g. python:4, 12:3'), topic = h('select'), topicCount = text('1', '', 'numeric'), addTopic = h('button', { type: 'button' }, 'Add'), topicNote = h('div', { class: 'help' });
+  const experts = text('', 'e.g. python:4, 12:3'), routes = h('input', { type: 'checkbox' }), topic = h('select'), topicCount = text('1', '', 'numeric'), addTopic = h('button', { type: 'button' }, 'Add'), topicNote = h('div', { class: 'help' });
   const expertsRow = h('div', { class: 'row' }, topic, Object.assign(topicCount, { size: 3, 'aria-label': 'How many of its strongest experts' }), addTopic);
   let expertMap = null;
   function showWhat() {
     pattern.disabled = what.value !== 'pattern';
-    for (const el of [experts, topic, topicCount, addTopic]) el.disabled = what.value !== 'experts';
+    for (const el of [experts, routes, topic, topicCount, addTopic]) el.disabled = what.value !== 'experts';
   }
   what.addEventListener('change', showWhat);
   function describeTopic() {
@@ -139,6 +139,7 @@ export default async function (root, { server, signal, query }) {
       h('div', { class: 'form' }, h('label', { for: 'tr-len' }, 'How long'), h('div', { class: 'row' }, Object.assign(howLong, { id: 'tr-len', 'aria-label': 'How long' }), length),
         field('lr', 'Learning rate', lr), field('seq', 'Sequence length', seqLen, 'Tokens a sequence.'), field('what', 'What to train', what), field('pat', 'Pattern', pattern, 'Weights by name; several separated by spaces.'),
         field('experts', 'Experts', experts, 'layer:expert, or a concept of the expert map: its strongest expert, or name:N for its N strongest. Only these learn (with Rowan unless More arguments say otherwise); the router and every other weight stay as they are.'),
+        field('routes', 'Their router rows too', routes, 'Each chosen expert\'s row of its layer\'s router learns as well, so the router learns to send the topic to it; every other row stays as it is (--train-expert-routes). Needed for an added expert to part from the one it was copied from.'),
         h('label', { for: 'tr-topic' }, 'Experts for a topic'), h('div', null, Object.assign(expertsRow, { id: 'tr-topic' }), topicNote),
         field('batch', 'Batch', batch), field('acc', 'Accumulation', accumulate, 'Each step learns from batch × accumulation sequences however that is split; the split changes the memory used, not the result.')),
       h('details', { class: 'gap-top' }, h('summary', null, 'Advanced'), h('div', { class: 'form gap-top' }, Object.entries(adv).flatMap(([k, el]) => field('a-' + k, '--' + k, el)),
@@ -152,6 +153,7 @@ export default async function (root, { server, signal, query }) {
         ...mark(containerOnly, ...field('as', 'New model', newModel)), ...mark(overOnly, ...field('apply', 'Then', apply)),
         ...mark(overOnly, ...field('reload', 'Load it again if it must be', reload, 'Where the trained weights cannot go in while it serves (some 4-bit weights on a GPU), the model is loaded again: an outage, and more memory.')))),
     h('div', { class: 'row' }, start, ...mark(containerOnly, sendOnly), said));
+  if (query.get('experts')) { what.value = 'experts'; experts.value = query.get('experts'); routes.checked = query.get('routes') === '1'; }
   shape();
   showWhat();
   loadMap();
@@ -162,7 +164,7 @@ export default async function (root, { server, signal, query }) {
     put('--' + length.value, howLong.value); put('--lr', lr.value); put('--seq-len', seqLen.value); put('--batch', batch.value); put('--accumulate', accumulate.value);
     if (what.value === 'noembed') a.push('--freeze', 'embedding');
     if (what.value === 'pattern') { if (!pattern.value.trim()) throw new ApiError(400, 'Name the weights to train, or choose another What to train.'); for (const p of list(pattern.value)) a.push('--train-only', p); }
-    if (what.value === 'experts') { const e = list(experts.value); if (!e.length) throw new ApiError(400, 'Name the experts to train (layer:expert or a concept), or choose another What to train.'); a.push('--train-experts', e.join(',')); }
+    if (what.value === 'experts') { const e = list(experts.value); if (!e.length) throw new ApiError(400, 'Name the experts to train (layer:expert or a concept), or choose another What to train.'); a.push('--train-experts', e.join(',')); if (routes.checked) a.push('--train-expert-routes'); }
     for (const [k, el] of Object.entries(adv)) put('--' + k, el.value);
     if (tf32.checked) a.push('--tf32');
     if (eos.checked) a.push('--eos');

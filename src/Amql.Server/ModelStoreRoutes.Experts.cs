@@ -110,11 +110,12 @@ internal static partial class ModelStoreRoutes
                 }
 
                 NewExpertReport report = null!;
+                ExpertAdapter made = null!;
                 var written = await WriteStagedAsync(store, name, @as, async (target, cancel) =>
                 {
                     try
                     {
-                        report = await Task.Run(() => NewExpert.Merge(source, [make()], target, cancel: cancel), cancel);
+                        report = await Task.Run(() => NewExpert.Merge(source, [made = make()], target, cancel: cancel), cancel);
                     }
                     catch (MergeException e)
                     {
@@ -130,6 +131,7 @@ internal static partial class ModelStoreRoutes
                     ["expert"] = added,
                     ["index"] = index,
                     ["experts"] = report.ExpertsNow,
+                    ["routed_layers"] = made.Layers.Count,
                     ["map_updated"] = report.MapUpdated,
                     ["staged"] = written.Staged,
                     ["path"] = written.Staged ? null : written.Path,
