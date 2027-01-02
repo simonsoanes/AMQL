@@ -125,23 +125,55 @@ name is a 400 that lists the names the model has.
 
 ### What is covered
 
-- **Covered and tested:** a model served one request at a time (the non-batch path). Before each prompt, the session
-  primes the adapter on the managed (CPU) runtime: prompt rows run through the layers, or prefix rows go into each
-  layer's cache. The prompt then reads from position P on. A primed sequence stays on the managed runtime for its
-  prompt and its decode steps.
+- **One request at a time** (the non-batch path, tested on the CPU). Before each prompt, the session primes the adapter
+  on the managed runtime: prompt rows run through the layers, or prefix rows go into each layer's cache. The prompt
+  then reads from position P on. A primed sequence stays on the managed runtime for its prompt and its decode steps.
   - `VirtualTokenServerTests` runs a baked default, a named adapter, `"none"`, an adapter added over the API and
     removed again, and the refusals on a CPU server.
   - `VirtualTokenCliTests` runs `virtual-tokens run`.
-- **Refused:** a model served in batches (the batch scheduler on the device engine, the usual GPU serving). The engine
-  cannot yet take rows that are not token ids, so a request that names an adapter gets a 400 that says why. The
-  container's default is not applied there, and that is logged when the model loads. Putting virtual rows into the
-  device engine is not built. The GPU image-span mechanism was looked at as a route, but the engine's embedding
-  kernel reads token ids with no bounds check, so placeholder ids are not safe without engine changes.
-- **Not tested:** any GPU path. No GPU was used for this work. The CUDA training backend runs the same ops (the
-  `Queries` attention path is already used on CUDA by the block-drafter trainer), but a virtual-token run on CUDA
-  has not been run or checked against the CPU. Use `--device cpu` until it has been.
-- Everything else that generates through the model's text generator on the one-at-a-time path (for example replies
-  made for a training run) runs the container's default as well. Only chat requests read `amql.virtual_tokens`.
+- **In batches** (the batch scheduler on the device engine, the usual GPU serving). A request's adapter, or the
+  container's default, runs as on the one-at-a-time path, and must give the same logits:
+  - **Ids.** The reply's prompt starts with P ids that stand for the adapter (`VirtualTokenAdapter.Ids`). They are
+    below zero and below every image id (images use −1 to −2³⁰, virtual tokens −2³⁰−1 and lower), and they are taken
+    from a hash of the adapter's kind and values. Everything that keeps or shares a prompt's state by its ids (kept
+    sequences and marks, restart points, the disk store, stored system blocks, peers) therefore tells a run with an
+    adapter from one without, or with another adapter, with no special case. Usage (`prompt_tokens`, cached tokens)
+    leaves the P positions out. Images, audio clips and a kept residual are counted from the client's prompt.
+  - **Prompt adapter:** a span over the embeddings at positions 0 to P−1, placed after the embedding scale and norm,
+    as an image's features are (`GpuEngine.VirtualPromptSpan`). It takes ordinary positions under multi-axis rotary,
+    and it is read causally even where a model lets an image's rows see the whole image. Such a reply reads its prompt
+    on its own, not in a shared pass, as a reply with an image does.
+  - **Prefix adapter:** the keys and values are written straight into a fresh sequence's caches at positions 0 to
+    P−1 (`GpuEngine.PrimeVirtualPrefix`), by the engine's own cache-append kernel with the key norm, rotary turn and
+    value norm turned off. The device cache and the managed runtime hold the same thing (keys after their norm and
+    rotary turn, values after their norm, no other scale), so no conversion is needed. On an NVFP4 cache the sequence
+    keeps at least P exact rows, so the prefix stays at f32, or at FP16 with `--kv-exact-format f16`. A windowed layer keeps
+    no exact rows on an NVFP4 cache, so there the kernel rounds the prefix to NVFP4 as it rounds a token's rows. A
+    reused state that reaches P already holds the prefix. One that holds only part of it starts again from 0.
+  - **Drafters:** an MTP drafter's cache gets zero rows at the prefix positions (drafts stay proposals that are
+    verified). A block drafter starts its caches again at P. An attached drafter reads the model's own caches.
+  - **Refused, with the reason:** what the plan refuses (above); a model the engine runs by visit schedule, splits
+    over several devices (tensor parallel), or reads whole (both ways); a prompt adapter where the embedding table is
+    not on the device; a prefix beside a loop adapter's further passes (`"loop"` above 1); a prefix on a conversation
+    that runs past the trained length at a context extension's rotary frequencies (its keys were turned at the trained
+    ones). `GET …/virtual-tokens` gives `prompt_reason` and `prefix_reason`. An adapter whose kind the model refuses
+    is a 400 when named, and a default of that kind is not applied (this is logged at load).
+  - **Left out beside an adapter:** a contrast (`ContrastPrompt`; it logs "runs plain"), a split read with a peer,
+    and handing the reply to a peer (a peer resolves adapter names and its default on its own). Entail readers and
+    the prior for Entail adapters read the client's prompt without the adapter's ids, so the prior is the model's own.
+    A LoRA beside the weights, expert limits, expert hints, a vote and a prompt read ahead all run with it.
+  - **Tested:** on the CPU, the ids, the span, the prompt and settings the batch path builds, and a kept residual's
+    positions (`VirtualTokenGpuTests`). The GPU parts of `VirtualTokenGpuTests` skip without a device. They compare the
+    engine against `GenericRuntime.PrimeVirtualTokens` for both kinds (qwen3, gemma3_text, a Gated-DeltaNet hybrid and
+    llama fixtures: the prompt and three decode steps). They check that a prefix built from real tokens' cached rows
+    (managed and device) gives the logits of those tokens in the prompt, on f32 and on NVFP4 caches (exact rows at
+    f32 and at FP16). And they check that served replies with a prompt adapter, a prefix and neither, asked in turns
+    with prompt reuse on, equal those with reuse off.
+- The CUDA training backend runs the same ops (the `Queries` attention path is already used on CUDA by the
+  block-drafter trainer), but a virtual-token training run on CUDA has not been run or checked against the CPU. Use
+  `--device cpu` until it has been.
+- Everything else that generates through the model's text generator (for example replies made for a training run)
+  runs the container's default as well. Only chat requests read `amql.virtual_tokens`.
 
 ### Server training runs
 
@@ -174,7 +206,7 @@ amql-cli virtual-tokens unbake <container> <name>
   `<container>/virtual-tokens/<name>/` and, unless `--no-default` is given, writes `virtual-tokens/default.json`
   naming it (`amql-virtual-default-v1`, with the adapter's SHA-256).
 - The **default** is put before every prompt of a session on that container that chooses no other: a server's model
-  on the one-at-a-time path, and `amql-cli virtual-tokens run <container>` without an adapter. A request can still
+  on either serving path, and `amql-cli virtual-tokens run <container>` without an adapter. A request can still
   pick another adapter, or `"none"`.
 - `default <container> none` stops the default but keeps the adapter baked. `unbake` removes the adapter, and also
   the default if it was the default.
