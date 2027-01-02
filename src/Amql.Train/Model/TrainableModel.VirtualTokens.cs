@@ -150,8 +150,19 @@ public sealed partial class TrainableModel
     }
 
     /// <summary>The rotary positions <see cref="SoftmaxAttention"/> turns by: shifted by P under a prefix.</summary>
-    private IndexTensor AttentionPositions(int batch, int seq) =>
-        _virtual is { Tuning: VirtualTuning.Prefix } v ? ShiftedPositions(batch, seq, v.Tokens) : Positions(batch, seq);
+    private IndexTensor AttentionPositions(int batch, int seq)
+    {
+        if (_virtual is not { Tuning: VirtualTuning.Prefix } v)
+        {
+            return Positions(batch, seq);
+        }
+        if (v.Tokens + seq > _maxSeq)
+        {
+            // The real rows turn by positions P..P+S-1, and the rotary table holds _maxSeq of them.
+            throw new ArgumentException($"{v.Tokens} virtual tokens and a sequence of {seq} exceed the model's training length {_maxSeq}");
+        }
+        return ShiftedPositions(batch, seq, v.Tokens);
+    }
 
     /// <summary>
     /// Under a prefix, the layer's keys and values with its P prefix rows before each sequence's S rows
@@ -167,6 +178,11 @@ public sealed partial class TrainableModel
         int layer = _attentionLayers![a];
         var (pk, pv) = vt.PrefixOf(layer) ?? throw new InvalidOperationException($"the prefix has nothing for layer {layer}");
         int b = shape.Batch, s = shape.Seq, p = vt.Tokens, n = p + s;
+        if (n > _maxSeq)
+        {
+            // The real rows turn by positions P..P+S-1, and the rotary table holds _maxSeq of them.
+            throw new ArgumentException($"{p} virtual tokens and a sequence of {s} exceed the model's training length {_maxSeq}");
+        }
         var repeat = new int[b * p];
         var prefixRows = new int[b * p];
         var tokenRows = new int[b * s];

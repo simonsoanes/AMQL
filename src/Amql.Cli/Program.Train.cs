@@ -490,7 +490,7 @@ internal static partial class Program
         s_served.Value = source;
         try
         {
-            if (TuneOf(args) is not null)
+            if (TuneOf(args) is not null || (OptionValue(args, "--out") is { } servedOut && ResumedTune(args, servedOut) is not null))
             {
                 throw new CliException("--tune prompt|prefix trains an adapter beside the model, not its served weights: start it as a run over a container");
             }

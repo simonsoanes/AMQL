@@ -246,6 +246,20 @@ public sealed class VirtualTokenAdapter
 
     public static VirtualTokenAdapter Load(string dir, string? name = null)
     {
+        try
+        {
+            return LoadChecked(dir, name);
+        }
+        catch (Exception e) when (e is InvalidOperationException or FormatException or ArgumentException or OverflowException)
+        {
+            // A config field of the wrong JSON type (a number written as a string, say), or a tensors file that does
+            // not read: a bad adapter, said as one, never an unhandled error.
+            throw new InvalidDataException($"virtual-token adapter '{name ?? dir}': {e.Message}", e);
+        }
+    }
+
+    private static VirtualTokenAdapter LoadChecked(string dir, string? name)
+    {
         name ??= Path.GetFileName(Path.GetFullPath(dir).TrimEnd('/', '\\'));
         string configPath = Path.Combine(dir, ConfigFile), tensorsPath = Path.Combine(dir, TensorsFile);
         if (!File.Exists(configPath) || !File.Exists(tensorsPath))

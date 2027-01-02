@@ -222,6 +222,42 @@ public sealed class VirtualTokenTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Bad_Configs_Dot_Names_And_Overlong_Prefixed_Sequences_Are_Refused()
+    {
+        using var f = new TrainArchTests.Fixture("qwen3");
+        using var model = f.Model(new CpuBackend(2), selection: VirtualTokens.Frozen);   // training length 64
+        using var dir = new TempDir();
+        using (var v = MakeVirtual(model, VirtualTuning.Prefix, 8, 1))
+        {
+            // A number written as a string: a bad adapter (InvalidDataException), not an unhandled error.
+            string bad = Path.Combine(dir.Path, "bad");
+            v.ToAdapter("bad", f.Plan, f.Container.Index.Model, null).Save(bad);
+            string config = Path.Combine(bad, VirtualTokenAdapter.ConfigFile);
+            var o = JsonNode.Parse(File.ReadAllText(config))!.AsObject();
+            o["hidden_size"] = o["hidden_size"]!.ToString();
+            File.WriteAllText(config, o.ToJsonString());
+            Assert.Throws<InvalidDataException>(() => VirtualTokenAdapter.Load(bad));
+
+            // 8 virtual tokens and 60 real ones pass the rotary table of 64 positions: refused before it is read.
+            model.Virtual = v;
+            var ids = Ids(61, f.Plan.Embedding!.VocabSize, 2);
+            var batch = new TokenBatch { Ids = ids[..60], Targets = ids[1..], Batch = 1, Seq = 60 };
+            Assert.Throws<ArgumentException>(() => model.Step(batch, 1f / 60, backward: false));
+            model.Virtual = null;
+        }
+
+        // "." and ".." name virtual-tokens/ and the container itself: never deleted.
+        string container = Path.Combine(dir.Path, "c");
+        Directory.CreateDirectory(Path.Combine(container, VirtualTokenDefaults.Folder, "kept"));
+        File.WriteAllText(Path.Combine(container, "index.json"), "{}");
+        Assert.False(VirtualTokenDefaults.Unbake(container, ".."));
+        Assert.False(VirtualTokenDefaults.Unbake(container, "."));
+        Assert.True(File.Exists(Path.Combine(container, "index.json")));
+        Assert.True(Directory.Exists(Path.Combine(container, VirtualTokenDefaults.Folder, "kept")));
+        Assert.Throws<InvalidDataException>(() => VirtualTokenDefaults.SetDefault(container, ".."));
+    }
+
+    [Fact]
     public void A_Plan_That_Reads_Ids_Or_Runs_By_Visit_Is_Refused()
     {
         using var ngram = new TrainArchTests.Fixture("qwen4_exp-tiny");

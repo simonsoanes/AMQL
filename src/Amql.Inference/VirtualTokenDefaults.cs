@@ -68,7 +68,7 @@ public static class VirtualTokenDefaults
     /// </summary>
     public static string Bake(string adapterDir, string containerDir, string name, ComponentOpPlan plan, string? model, bool makeDefault)
     {
-        if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name != name.Trim())
+        if (!IsName(name))
         {
             throw new ArgumentException($"'{name}' is not a folder name");
         }
@@ -100,8 +100,13 @@ public static class VirtualTokenDefaults
     /// False when the container holds none of that name.</summary>
     public static bool Unbake(string containerDir, string name)
     {
+        // "." or ".." would name virtual-tokens/ itself or the container: never deleted here.
+        if (!IsName(name))
+        {
+            return false;
+        }
         string dir = Path.Combine(containerDir, Folder, name);
-        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || !Directory.Exists(dir))
+        if (!Directory.Exists(dir))
         {
             return false;
         }
@@ -123,12 +128,18 @@ public static class VirtualTokenDefaults
             return;
         }
         string dir = Path.Combine(containerDir, Folder, name);
-        if (!VirtualTokenAdapter.Is(dir))
+        if (!IsName(name) || !VirtualTokenAdapter.Is(dir))
         {
             throw new InvalidDataException($"{containerDir} holds no baked virtual-token adapter '{name}'");
         }
         WriteDefault(containerDir, name, VirtualTokenAdapter.Load(dir, name).Fingerprint);
     }
+
+    /// <summary>Whether <paramref name="name"/> is one folder's name inside <see cref="Folder"/>: not empty, not "." or
+    /// "..", no separator or other character a file name cannot hold, no leading or trailing space.</summary>
+    internal static bool IsName(string name) =>
+        !string.IsNullOrWhiteSpace(name) && name is not ("." or "..") && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+        name.IndexOfAny(['/', '\\']) < 0 && name == name.Trim();
 
     private static void WriteDefault(string containerDir, string name, string fingerprint)
     {
