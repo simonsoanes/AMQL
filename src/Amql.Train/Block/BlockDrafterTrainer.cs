@@ -1431,6 +1431,9 @@ public sealed partial class BlockDrafterTrainer : IDisposable
                     w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values));
                 }
             }
+            // On the disk before the rename: a power cut must not leave a renamed state whose tail reads as zeros.
+            w.Flush();
+            ((FileStream)w.BaseStream).Flush(flushToDisk: true);
         }
         File.Move(path + ".new", path, overwrite: true);
     }

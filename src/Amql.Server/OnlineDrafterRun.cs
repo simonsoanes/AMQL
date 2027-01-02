@@ -16,20 +16,28 @@ internal static class OnlineDrafterRun
         "debugging", "explaining a concept to a beginner", "editing a paragraph", "logic", "everyday planning"
     ];
 
-    /// <summary>The progress a resume goes on from. A save writes the state first and the progress second, so a
-    /// crash between the two leaves a state some steps ahead of its progress (or a state and no progress at all,
-    /// after the first save): the state's weights go on, with the older counts, so the budget runs a little long and
-    /// some questions come round again, which costs nothing here. Progress ahead of the state cannot come from that
-    /// order (the state file was lost or replaced) and is refused.</summary>
-    internal static BlockRunProgress? Reconcile(BlockRunProgress? saved, int stateSteps, Action<string> log)
+    /// <summary>The progress a resume goes on from. A save writes the new progress as <see cref="BlockRunProgress.Pending"/>,
+    /// then the state, then renames the pending progress over <see cref="BlockRunProgress.File"/>; each write is flushed and
+    /// renamed into place. So a stop anywhere in a save leaves either the old state with the old progress (a pending one
+    /// ahead of the state, not yet meant, is dropped), or the new state with a pending progress of its own step, which is
+    /// the progress (the save is finished on resume, a finished run's last save included). A state ahead of both is a save
+    /// from before the pending file: its weights go on with the older counts. Progress ahead of the state means the state
+    /// was lost or replaced, and is refused.</summary>
+    internal static (BlockRunProgress? Progress, bool FromPending) Reconcile(BlockRunProgress? saved, BlockRunProgress? pending,
+        int stateSteps, Action<string> log)
     {
+        if (pending is not null && pending.Step == stateSteps)
+        {
+            log($"resume:     finishing the save of step {stateSteps} that stopped after its state was written");
+            return (pending, true);
+        }
         int step = saved?.Step ?? 0;
-        if (step == stateSteps) return saved;
+        if (step == stateSteps) return (saved, false);
         if (step > stateSteps)
             throw new InvalidDataException($"The online progress is at step {step}, but the saved state only at {stateSteps}: the state was lost or replaced.");
-        log($"resume:     the state is at step {stateSteps}, its progress at {step} (stopped between the two writes): " +
-            "the weights go on with the older counts");
-        return saved;
+        log($"resume:     the state is at step {stateSteps}, its progress at {step} (a save from before the pending progress, stopped " +
+            "between its two writes): the weights go on with the older counts");
+        return (saved, false);
     }
 
     public static BlockRunEnd Run(DrafterRunContext c, GpuEngine engine, CudaBackend gpu, DrafterTrainerParts parts,
@@ -39,7 +47,11 @@ internal static class OnlineDrafterRun
         var trainer = parts.Trainer;
         var schedule = DrafterJob.RunOptions(o, anchors);
         var (prompt, stop, decode) = DrafterJob.OnlineTokenizer(c.Container);
-        var saved = Reconcile(BlockRunProgress.Read(c.State), trainer.Steps, c.Log);
+        string progressPath = Path.Combine(c.State, BlockRunProgress.File), pendingPath = Path.Combine(c.State, BlockRunProgress.Pending);
+        var (saved, fromPending) = Reconcile(BlockRunProgress.Read(c.State), BlockRunProgress.Read(c.State, BlockRunProgress.Pending),
+            trainer.Steps, c.Log);
+        if (fromPending) File.Move(pendingPath, progressPath, overwrite: true);
+        else File.Delete(pendingPath);   // none, or one ahead of the state that its save never reached
         long answers = saved?.Sequences ?? 0, tokens = saved?.Tokens ?? 0, seen = saved?.Anchors ?? 0;
         long attempt = saved?.Records ?? 0;
         var clock = Stopwatch.StartNew();
@@ -47,9 +59,11 @@ internal static class OnlineDrafterRun
         var cancel = linked.Token;
         void Save(bool finished)
         {
-            trainer.SaveState(c.State);
+            // The progress first, as pending; then the state; then the progress into place (Reconcile says why).
             new BlockRunProgress(trainer.Steps, answers, tokens, seen, 0, 0, new() { ["online"] = tokens },
-                clock.Elapsed.TotalSeconds + (saved?.Seconds ?? 0), finished) { Records = attempt }.Write(c.State);
+                clock.Elapsed.TotalSeconds + (saved?.Seconds ?? 0), finished) { Records = attempt }.Write(c.State, BlockRunProgress.Pending);
+            trainer.SaveState(c.State);
+            File.Move(pendingPath, progressPath, overwrite: true);
             var snapshot = (JsonObject)memory.DeepClone();
             snapshot["trainer_peak_bytes"] = gpu.PeakBytes;
             c.Live.Memory = snapshot;
@@ -77,13 +91,13 @@ internal static class OnlineDrafterRun
                 {
                     step = trainer.RunOnline(ptr =>
                     {
-                        int[] question = engine.OnlineDraftReply(seed, stop, Math.Min(64, o.MaxTokens), ptr, trainer.TapWidth, o.MaxPositions, cancel);
+                        int[] question = engine.OnlineDraftReply(seed, stop, Math.Min(64, o.MaxTokens), ptr, parts.Policy.TapLayers, trainer.TapWidth, o.MaxPositions, cancel);
                         string text = decode(question[seed.Length..]).Trim();
                         int[] request = prompt(text.Length == 0 ? $"Explain {topic}." : text);
                         if (request.Length + parts.Policy.Block > o.MaxPositions)
                             throw new ArgumentException("Increase max_positions to fit the generated request and one draft block.");
                         trainer.OnlinePromptLength = request.Length;
-                        return engine.OnlineDraftReply(request, stop, o.MaxTokens, ptr, trainer.TapWidth, o.MaxPositions, cancel);
+                        return engine.OnlineDraftReply(request, stop, o.MaxTokens, ptr, parts.Policy.TapLayers, trainer.TapWidth, o.MaxPositions, cancel);
                     }, o.MaxPositions, anchors);
                     if (step.Anchors == 0) return;
                     if (!double.IsFinite(step.Loss)) throw new ArithmeticException("Non-finite online drafter loss.");

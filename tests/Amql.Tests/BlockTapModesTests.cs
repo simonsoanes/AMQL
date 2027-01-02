@@ -62,8 +62,12 @@ public sealed class BlockTapModesTests : IDisposable
         Assert.True(gpu is not null, why);
         using var taps = gpu.Zeros(16, engine.OnlineTapLayers.Count * engine.HiddenWidth);
         gpu.Synchronize();
-        int[] reply = engine.OnlineDraftReply(ids.Take(6).ToArray(), new HashSet<int>(), 10, taps.Device, taps.Cols, 16, default);
-        Assert.Throws<ArgumentException>(() => engine.OnlineDraftReply(ids.Take(6).ToArray(), new HashSet<int>(), 10, taps.Device, taps.Cols + engine.HiddenWidth, 16, default));
+        int[] reply = engine.OnlineDraftReply(ids.Take(6).ToArray(), new HashSet<int>(), 10, taps.Device, engine.OnlineTapLayers, taps.Cols, 16, default);
+        // A buffer of another width, or of as many other layers, is refused before anything is written.
+        Assert.Throws<ArgumentException>(() => engine.OnlineDraftReply(ids.Take(6).ToArray(), new HashSet<int>(), 10, taps.Device,
+            engine.OnlineTapLayers, taps.Cols + engine.HiddenWidth, 16, default));
+        Assert.Throws<ArgumentException>(() => engine.OnlineDraftReply(ids.Take(6).ToArray(), new HashSet<int>(), 10, taps.Device,
+            engine.OnlineTapLayers.Select(l => l == engine.OnlineTapLayers[^1] ? l - 1 : l).ToArray(), taps.Cols, 16, default));
         Assert.Equal(16, reply.Length);
         Assert.All(taps.ToArray().Chunk(taps.Cols), row => Assert.Contains(row, x => float.IsFinite(x) && x != 0));
     }
@@ -118,7 +122,7 @@ public sealed class BlockTapModesTests : IDisposable
         {
             Assert.True(gpu is not null, why);
             using var direct = gpu.Alloc(n, width);
-            var directTokens = engine.OnlineDraftReply(prompt, none, 24, direct.Device, width, n, default);
+            var directTokens = engine.OnlineDraftReply(prompt, none, 24, direct.Device, engine.OnlineTapLayers, width, n, default);
             Assert.Equal(serving.Tokens, directTokens);
             Assert.True(RelativeRms(direct.ToArray(), Widen(serving.Taps)) < 0.03);
             using var parts = DrafterJob.OpenTrainer(path, gpu, new DrafterJobOptions
@@ -129,7 +133,7 @@ public sealed class BlockTapModesTests : IDisposable
             var step = trainer.RunOnline(ptr =>
             {
                 trainer.OnlinePromptLength = prompt.Length;
-                return engine.OnlineDraftReply(prompt, none, 24, ptr, trainer.TapWidth, n, default);
+                return engine.OnlineDraftReply(prompt, none, 24, ptr, parts.Policy.TapLayers, trainer.TapWidth, n, default);
             }, n, 2);
             Assert.Equal(2, step.Anchors);
             Assert.True(double.IsFinite(step.Loss));

@@ -120,21 +120,29 @@ public sealed record BlockRunProgress(int Step, long Sequences, long Tokens, lon
 {
     public const string File = "progress.json";
 
+    /// <summary>The progress a save is about to stand for, written before its state and renamed to <see cref="File"/>
+    /// after it (the online run's save): a stop between the two leaves it beside a state of the same step.</summary>
+    public const string Pending = "progress.pending.json";
+
     /// <summary>The producer's place in its data (<see cref="BlockProducerCursor"/>): records to pass over on a resume.
     /// Null in a save made without a cursor, or before cursors were kept: such a resume walks the data from its start.</summary>
     public long? Records { get; init; }
 
-    public static BlockRunProgress? Read(string folder)
+    public static BlockRunProgress? Read(string folder, string name = File)
     {
-        string path = Path.Combine(folder, File);
+        string path = Path.Combine(folder, name);
         return System.IO.File.Exists(path) ? JsonSerializer.Deserialize<BlockRunProgress>(System.IO.File.ReadAllText(path)) : null;
     }
 
-    public void Write(string folder)
+    public void Write(string folder, string name = File)
     {
         Directory.CreateDirectory(folder);
-        string path = Path.Combine(folder, File);
-        System.IO.File.WriteAllText(path + ".new", JsonSerializer.Serialize(this));
+        string path = Path.Combine(folder, name);
+        using (var stream = System.IO.File.Create(path + ".new"))
+        {
+            JsonSerializer.Serialize(stream, this);
+            stream.Flush(flushToDisk: true);   // on the disk before the rename
+        }
         System.IO.File.Move(path + ".new", path, overwrite: true);
     }
 }

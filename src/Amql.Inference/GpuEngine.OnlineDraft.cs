@@ -44,11 +44,12 @@ public sealed partial class GpuEngine
 
     /// <summary>Collect a prompt and its greedy continuation. Verification writes speculative
     /// rows in place. Rejected rows get overwritten at the next accepted position. Only token
-    /// IDs cross to the host for the control loop. The caller owns capacityRows × tapWidth floats, and
-    /// tapWidth must be this engine's tap width (<see cref="OnlineTapLayers"/> × the hidden width): the
-    /// rows are written at that width, so a buffer sized for other layers is refused, not overrun.</summary>
-    public int[] OnlineDraftReply(int[] prompt, IReadOnlySet<int> stop, int maxTokens, IntPtr taps, int tapWidth,
-        int capacityRows, CancellationToken cancel)
+    /// IDs cross to the host for the control loop. The caller owns capacityRows × tapWidth floats laid out as
+    /// tapLayers, which must be this engine's <see cref="OnlineTapLayers"/> in order, and tapWidth their count ×
+    /// the hidden width: the rows are written in the engine's layout, so a buffer for other layers (or as many
+    /// others) is refused before anything is written, not overrun or filled from the wrong layers.</summary>
+    public int[] OnlineDraftReply(int[] prompt, IReadOnlySet<int> stop, int maxTokens, IntPtr taps, IReadOnlyList<int> tapLayers,
+        int tapWidth, int capacityRows, CancellationToken cancel)
     {
         RefuseDistributed("an online draft");
         if (_visits is not null) throw NotOnVisits("an online draft");
@@ -57,6 +58,9 @@ public sealed partial class GpuEngine
         if (_onlineCapture is not null) throw new InvalidOperationException("Online capture already active.");
         var layers = OnlineTapLayers;
         if (layers.Count == 0) throw new InvalidOperationException("No available layers to tap.");
+        if (!tapLayers.SequenceEqual(layers))
+            throw new ArgumentException($"The tap buffer is laid out for layers {string.Join(", ", tapLayers)}, but this engine taps {string.Join(", ", layers)}.",
+                nameof(tapLayers));
         if ((long)tapWidth != (long)layers.Count * _hidden)
             throw new ArgumentException($"The tap buffer's rows are {tapWidth} floats, but this engine taps {layers.Count} layers of {_hidden}.",
                 nameof(tapWidth));
