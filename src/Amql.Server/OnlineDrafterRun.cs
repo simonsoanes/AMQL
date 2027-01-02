@@ -10,12 +10,6 @@ namespace Amql.Server;
 /// <summary>One synthetic question, one speculative answer, one update. No replay or reply store.</summary>
 internal static class OnlineDrafterRun
 {
-    private static readonly string[] Topics =
-    [
-        "a small programming task", "science", "a practical calculation", "history", "travel",
-        "debugging", "explaining a concept to a beginner", "editing a paragraph", "logic", "everyday planning"
-    ];
-
     /// <summary>The progress a resume goes on from. A save writes the new progress as <see cref="BlockRunProgress.Pending"/>,
     /// then the state, then renames the pending progress over <see cref="BlockRunProgress.File"/>; each write is flushed and
     /// renamed into place. So a stop anywhere in a save leaves either the old state with the old progress (a pending one
@@ -51,10 +45,11 @@ internal static class OnlineDrafterRun
         var (saved, fromPending) = Reconcile(BlockRunProgress.Read(c.State), BlockRunProgress.Read(c.State, BlockRunProgress.Pending),
             trainer.Steps, c.Log);
         if (fromPending) File.Move(pendingPath, progressPath, overwrite: true);
-        else File.Delete(pendingPath);   // none, or one ahead of the state that its save never reached
+        else if (File.Exists(pendingPath)) File.Delete(pendingPath);   // its save never reached the state
         long answers = saved?.Sequences ?? 0, tokens = saved?.Tokens ?? 0, seen = saved?.Anchors ?? 0;
         long attempt = saved?.Records ?? 0;
         var clock = Stopwatch.StartNew();
+        var diversity = new OnlineDiversity();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(pause, c.Live.Stop.Token);
         var cancel = linked.Token;
         void Save(bool finished)
@@ -79,8 +74,8 @@ internal static class OnlineDrafterRun
             {
                 cancel.ThrowIfCancellationRequested();
                 long serial = attempt + o.Seed;
-                string topic = Topics[(int)(serial % Topics.Length)];
-                int[] seed = prompt($"Write just one short user question about {topic}. Example number {serial}. Do not answer it.");
+                var example = OnlineExamples.For(serial);
+                int[] seed = prompt(example.Seed);
                 if (seed.Length >= o.MaxPositions)
                     throw new ArgumentException("Increase max_positions to fit the question template.");
                 double progress = (double)tokens / (o.ScheduleTokens > 0 ? o.ScheduleTokens : o.Tokens);
@@ -93,11 +88,13 @@ internal static class OnlineDrafterRun
                     {
                         int[] question = engine.OnlineDraftReply(seed, stop, Math.Min(64, o.MaxTokens), ptr, parts.Policy.TapLayers, trainer.TapWidth, o.MaxPositions, cancel);
                         string text = decode(question[seed.Length..]).Trim();
-                        int[] request = prompt(text.Length == 0 ? $"Explain {topic}." : text);
+                        int[] request = prompt(text.Length == 0 ? example.Fallback : text);
                         if (request.Length + parts.Policy.Block > o.MaxPositions)
                             throw new ArgumentException("Increase max_positions to fit the generated request and one draft block.");
                         trainer.OnlinePromptLength = request.Length;
-                        return engine.OnlineDraftReply(request, stop, o.MaxTokens, ptr, parts.Policy.TapLayers, trainer.TapWidth, o.MaxPositions, cancel);
+                        var reply = engine.OnlineDraftReply(request, stop, o.MaxTokens, ptr, parts.Policy.TapLayers, trainer.TapWidth, o.MaxPositions, cancel);
+                        diversity.Observe(request, reply.AsSpan(request.Length));
+                        return reply;
                     }, o.MaxPositions, anchors);
                     if (step.Anchors == 0) return;
                     if (!double.IsFinite(step.Loss)) throw new ArithmeticException("Non-finite online drafter loss.");
@@ -105,6 +102,7 @@ internal static class OnlineDrafterRun
                     gpu.Synchronize();
                 });
                 attempt++;
+                diversity.Report(c.Log);
                 if (step.Anchors == 0)
                 {
                     if (++misses >= 8) throw new InvalidOperationException("Eight replies were too short for a complete draft block.");
@@ -115,7 +113,7 @@ internal static class OnlineDrafterRun
                 tokens += step.Tokens;
                 seen += step.Anchors;
                 c.Live.Online = new(trainer.Steps, tokens, seen);
-                c.Log($"online: step {trainer.Steps}, {tokens} tokens, {step.Anchors} anchors, loss {step.Loss:F5}, peak {gpu.PeakBytes} bytes");
+                c.Log($"online: step {trainer.Steps}, {tokens} tokens, {step.Anchors} anchors, loss {step.Loss:F5}, peak {gpu.PeakBytes} bytes, lr {rate:G6}");
                 if (trainer.Steps % o.SaveEvery == 0 && tokens < o.Tokens) Save(false);
             }
             Save(true);
@@ -126,6 +124,10 @@ internal static class OnlineDrafterRun
             if (c.Live.Stop.IsCancellationRequested) return BlockRunEnd.Stopped;
             Save(false);
             return BlockRunEnd.Paused;
+        }
+        finally
+        {
+            diversity.Report(c.Log, flush: true);
         }
     }
 }

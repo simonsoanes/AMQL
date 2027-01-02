@@ -16,7 +16,7 @@ namespace Amql.Server;
 /// guest turns, which wait while requests run (the GPU governor) and take at most the bake share otherwise: the
 /// model's greedy replies a few steps a turn, each tapped prefill in one turn, each trainer step in one. The trainer
 /// is on its own device backend beside the engine, capped at what the device has free past the headroom and the
-/// request's <c>train_memory_gb</c>; online runs can step a single anchor.
+/// request's <c>train_memory_gb</c>; online runs can process one anchor at a time.
 /// <para>Not run on a GPU yet (2026-12-28): built while the 5090 was in use. CPU tests cover the routes around it,
 /// with a device that trains on the CPU from made-up sequences, and the refusals below on a CPU-served model.</para>
 /// </summary>
@@ -97,14 +97,15 @@ internal static class ServedDrafterDevice
             ["trainer_cap_bytes"] = share,
             ["device_available_bytes"] = free + (long)(o.HeadroomGb * (1L << 30)),
             ["anchors_fit"] = fit,
-            ["anchors_a_step"] = anchors,
+            [request.Online ? "anchors_per_microbatch" : "anchors_a_step"] = anchors,
             ["stream_limit_bytes"] = request.Online ? 0 : (long)(o.BufferGb * (1L << 30)),
         };
         c.Live.Memory = memory;
-        c.Log($"memory:     trainer holds {held / 1e9:F2} GB of its {share / 1e9:F2} GB share; {fit} anchors a step fit in sequences of {o.MaxPositions}, {anchors} taken");
+        string unit = request.Online ? "microbatch" : "step";
+        c.Log($"memory:     trainer holds {held / 1e9:F2} GB of its {share / 1e9:F2} GB share; {fit} anchors per {unit} fit in sequences of {o.MaxPositions}, using up to {anchors}");
         if (anchors < (request.Online ? 1 : 8))
         {
-            throw new ApiException(409, $"only {fit} anchors a step fit in what the device has free beside the model ({share / 1e9:F1} GB): lower max_positions, " +
+            throw new ApiException(409, $"only {fit} anchors per {unit} fit in what the device has free beside the model ({share / 1e9:F1} GB): lower max_positions, " +
                 "raise train_memory_gb, or free device memory", code: "insufficient_device_memory");
         }
         c.Log($"drafter:    {parts.Describe()}");

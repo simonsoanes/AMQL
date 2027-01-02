@@ -35,11 +35,18 @@ initialisation and expose its embedding and output projection on a single GPU.
 ## What a step does
 
 During a guest turn on the loaded engine, generate a short user question from
-a rotating topic, format it with the container tokenizer, and generate a greedy
+a rotating combination of subject, task and audience, format it with the container tokenizer, and generate a greedy
 answer using the normal draft and verify machinery. Reuse one device buffer for
 both passes. Rejected draft positions are overwritten. Only complete blocks of
 answer tokens contribute targets. A short answer is skipped. Eight consecutive
 misses stop the run with an error. Token budgets end at answer boundaries.
+
+Every complete block is trained, including overlapping blocks. For an eight-position
+block and a 64-token answer, this gives 57 starting positions and 399 prediction
+targets. The online `anchors` setting limits the number processed together.
+With `anchors: 8`, seven groups of eight and one final group of one share the same
+context and contribute gradients to a single update. Smaller groups save activation
+memory but require more passes through the output head.
 
 Use the candidate's forward pass, cross-entropy backward pass and one Rowan
 update before the next question. All trainable tensors use Rowan, including
@@ -60,6 +67,17 @@ and any host-resident experts. Increasing layers or selector rank increases the
 fixed cost. Reduce anchors and max_positions to lower activation memory.
 
 ## Inspect and manage
+
+The generator cycles through 4,433 combinations and resumes from the saved
+attempt count. Generated questions can still repeat. Every 64 examples the log
+reports distinct requests, answers and 12-token answer openings within that
+group using temporary hashes. Counts are approximate and exclude earlier groups.
+
+Each update logs its learning rate. For a short experiment, set `schedule_tokens`
+to the expected number of answer tokens. By default the schedule spans the full
+token budget. The selector warmup and ramp are fractions of that same horizon.
+For example, with 50,000 schedule tokens, 0.1 and 0.2 give 5,000 tokens of
+warmup and 10,000 tokens of ramp. The learning-rate warmup uses update steps.
 
 Use GET on the run URL for step, tokens_seen, anchors_trained and memory.
 GET the URL with /log appended for per-step losses. POST /pause, /resume or

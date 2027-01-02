@@ -59,7 +59,8 @@ public sealed partial class BlockDrafterTrainer
     public int TapWidth => _tapWidth;
 
     /// <summary>Generate into one bounded device buffer and consume it before returning. Only the
-    /// generated answer supplies targets. The caller owns the engine turn and applies Update.</summary>
+    /// generated answer supplies targets. Process every complete block, at most maxAnchors
+    /// at a time. The caller owns the engine turn and applies Update once per answer.</summary>
     public (double Loss, int Tokens, int Anchors) RunOnline(Func<IntPtr, int[]> generate, int capacityRows, int maxAnchors)
     {
         if (_b is not CudaBackend || _teacher is null || ForwardOnly || TokenLoss != BlockTokenLoss.CrossEntropy)
@@ -73,20 +74,13 @@ public sealed partial class BlockDrafterTrainer
         if (tokens.Length > capacityRows || OnlinePromptLength < 1 || OnlinePromptLength > tokens.Length)
             throw new ArgumentException("Generated sequence does not match the supplied prompt and tap capacity.");
         int answer = tokens.Length - OnlinePromptLength;
-        int[] anchors = AnswerAnchors(OnlinePromptLength, answer, _p.Block, maxAnchors);
+        int[] anchors = AnswerAnchors(OnlinePromptLength, answer, _p.Block);
         if (anchors.Length == 0) return (0, answer, 0);
         using var taps = storage.PrefixRows(tokens.Length);
         var example = new BlockExample { Tokens = tokens, Anchors = anchors, Taps = [], ResidentTaps = taps };
-        return (Run(example, backward: true), answer, anchors.Length);
+        return (RunSequence(example, maxAnchors), answer, anchors.Length);
     }
 
-    internal static int[] AnswerAnchors(int prompt, int answer, int block, int limit)
-    {
-        int available = Math.Max(0, answer - block + 1);
-        int count = Math.Min(limit, available);
-        var result = new int[count];
-        for (int i = 0; i < count; i++)
-            result[i] = prompt + (int)((long)i * available / count);
-        return result;
-    }
+    internal static int[] AnswerAnchors(int prompt, int answer, int block) =>
+        Enumerable.Range(prompt, Math.Max(0, answer - block + 1)).ToArray();
 }
