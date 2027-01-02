@@ -66,6 +66,13 @@ internal static class ServedDrafterDevice
         gpu.CapBytes = Math.Max(0, share);
         using var parts = DrafterJob.OpenTrainer(c.Container, gpu, o, onlineEngine: request.Online ? engine : null);
         var trainer = parts.Trainer;
+        // Checked at every start, a resume too: the engine writes taps at its own width into the trainer's buffer,
+        // and the served drafter (so the engine's taps) can change after the candidate was made.
+        if (request.Online && !parts.Policy.TapLayers.SequenceEqual(taps))
+        {
+            throw new ApiException(409, $"the drafter to train taps layers {string.Join(", ", parts.Policy.TapLayers)}, the served engine {string.Join(", ", taps)}: " +
+                "an online run trains on the served engine's taps", code: "taps_differ");
+        }
         if (File.Exists(Path.Combine(c.State, "drafter-state.bin")))
         {
             trainer.LoadState(c.State);

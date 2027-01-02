@@ -54,6 +54,10 @@ public sealed partial class BlockDrafterTrainer
 
     public int OnlinePromptLength { get; set; }
 
+    /// <summary>Floats a position of taps holds (tap layers × hidden width): the row width of the buffer
+    /// <see cref="RunOnline"/> hands its generator.</summary>
+    public int TapWidth => _tapWidth;
+
     /// <summary>Generate into one bounded device buffer and consume it before returning. Only the
     /// generated answer supplies targets. The caller owns the engine turn and applies Update.</summary>
     public (double Loss, int Tokens, int Anchors) RunOnline(Func<IntPtr, int[]> generate, int capacityRows, int maxAnchors)

@@ -16,6 +16,22 @@ internal static class OnlineDrafterRun
         "debugging", "explaining a concept to a beginner", "editing a paragraph", "logic", "everyday planning"
     ];
 
+    /// <summary>The progress a resume goes on from. A save writes the state first and the progress second, so a
+    /// crash between the two leaves a state some steps ahead of its progress (or a state and no progress at all,
+    /// after the first save): the state's weights go on, with the older counts, so the budget runs a little long and
+    /// some questions come round again, which costs nothing here. Progress ahead of the state cannot come from that
+    /// order (the state file was lost or replaced) and is refused.</summary>
+    internal static BlockRunProgress? Reconcile(BlockRunProgress? saved, int stateSteps, Action<string> log)
+    {
+        int step = saved?.Step ?? 0;
+        if (step == stateSteps) return saved;
+        if (step > stateSteps)
+            throw new InvalidDataException($"The online progress is at step {step}, but the saved state only at {stateSteps}: the state was lost or replaced.");
+        log($"resume:     the state is at step {stateSteps}, its progress at {step} (stopped between the two writes): " +
+            "the weights go on with the older counts");
+        return saved;
+    }
+
     public static BlockRunEnd Run(DrafterRunContext c, GpuEngine engine, CudaBackend gpu, DrafterTrainerParts parts,
         Action<Action> turn, int anchors, JsonObject memory, CancellationToken pause)
     {
@@ -23,9 +39,7 @@ internal static class OnlineDrafterRun
         var trainer = parts.Trainer;
         var schedule = DrafterJob.RunOptions(o, anchors);
         var (prompt, stop, decode) = DrafterJob.OnlineTokenizer(c.Container);
-        var saved = BlockRunProgress.Read(c.State);
-        if ((saved?.Step ?? 0) != trainer.Steps)
-            throw new InvalidDataException("Online checkpoint and progress disagree on the last completed step.");
+        var saved = Reconcile(BlockRunProgress.Read(c.State), trainer.Steps, c.Log);
         long answers = saved?.Sequences ?? 0, tokens = saved?.Tokens ?? 0, seen = saved?.Anchors ?? 0;
         long attempt = saved?.Records ?? 0;
         var clock = Stopwatch.StartNew();
@@ -63,13 +77,13 @@ internal static class OnlineDrafterRun
                 {
                     step = trainer.RunOnline(ptr =>
                     {
-                        int[] question = engine.OnlineDraftReply(seed, stop, Math.Min(64, o.MaxTokens), ptr, o.MaxPositions, cancel);
+                        int[] question = engine.OnlineDraftReply(seed, stop, Math.Min(64, o.MaxTokens), ptr, trainer.TapWidth, o.MaxPositions, cancel);
                         string text = decode(question[seed.Length..]).Trim();
                         int[] request = prompt(text.Length == 0 ? $"Explain {topic}." : text);
                         if (request.Length + parts.Policy.Block > o.MaxPositions)
                             throw new ArgumentException("Increase max_positions to fit the generated request and one draft block.");
                         trainer.OnlinePromptLength = request.Length;
-                        return engine.OnlineDraftReply(request, stop, o.MaxTokens, ptr, o.MaxPositions, cancel);
+                        return engine.OnlineDraftReply(request, stop, o.MaxTokens, ptr, trainer.TapWidth, o.MaxPositions, cancel);
                     }, o.MaxPositions, anchors);
                     if (step.Anchors == 0) return;
                     if (!double.IsFinite(step.Loss)) throw new ArithmeticException("Non-finite online drafter loss.");
