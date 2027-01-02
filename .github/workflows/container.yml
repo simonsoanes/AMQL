@@ -106,6 +106,12 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout (the Dockerfile, for its labels)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: Dockerfile
+          sparse-checkout-cone-mode: false
+
       - name: Image name (lower case)
         run: echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
 
@@ -140,7 +146,16 @@ jobs:
       - name: Create multi-arch manifest
         working-directory: ${{ runner.temp }}/digests
         run: |
+          # GHCR shows a multi-arch image's description from the index's annotation, not from the images' labels.
+          label() { sed -n "s/^LABEL org\.opencontainers\.image\.$1='\(.*\)'\r\{0,1\}$/\1/p" "$GITHUB_WORKSPACE/Dockerfile"; }
+          description=$(label description)
+          documentation=$(label documentation)
+          [ -n "$documentation" ] && [ -n "$description" ] && [ "${#description}" -le 512 ] \
+            || { echo "::error::the Dockerfile's description or documentation label is missing, or the description is over 512 characters"; exit 1; }
           docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.description=$description" \
+            --annotation "index:org.opencontainers.image.documentation=$documentation" \
+            --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "$IMAGE@sha256:%s " *)
 

@@ -104,6 +104,8 @@ Any static web server works the same way (nginx, a bucket behind a proxy that ch
 
 ## Docker and RunPod
 
+The [Docker guide](docker.md) covers the image itself.
+
 The image sets `AMQL_PROVISION_DIR=/models` and has no default command, so on RunPod it needs only environment
 variables:
 

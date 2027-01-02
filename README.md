@@ -120,6 +120,16 @@ taken from the local CUDA 13 toolkit) are an optional feature, so the GPU works 
 installing CUDA. A copied `bin/` folder, by contrast, is framework-dependent and needs the
 .NET 11 Desktop and ASP.NET Core runtimes.
 
+### Run the server with Docker
+
+```bash
+docker run --gpus all -p 8000:8000 -v /path/to/models:/models -e AMQL_API_KEY=KEY \
+  ghcr.io/simonsoanes/amqlinferenceserver:main --model /models/my-model
+```
+
+Clients send the key as `Authorization: Bearer KEY`. The [Docker guide](docs/docker.md) shows how to build an image
+with a model in it, and how to have the server download its models on first start.
+
 ## Architecture
 
 AMQL is fifteen projects: a CLI, an HTTP server, a desktop/terminal/web GUI, a headless manager, and the
@@ -570,7 +580,7 @@ restarts (`--prefix-disk`), MTP and drafter speculation batched across replies, 
 context (`--copy-draft`) and verified side by side (`--draft-branches`), KV paging to disk and NVFP4 KV,
 and models added, loaded and unloaded at run time. Servers form clusters (`--cluster-listen`) that place a
 model's shards on one another, update themselves in turn (`POST /amql/update`), and run from a container
-image (`Dockerfile`, published to GHCR). [AMQL Studio](docs/amql-studio.md) manages local and remote
+image ([Docker](docs/docker.md), published to GHCR). [AMQL Studio](docs/amql-studio.md) manages local and remote
 servers and compares them on one dashboard.
 
 For agent loops and answers it also has, each off by default and described in the server doc:
@@ -691,6 +701,7 @@ multi-million-element matrix is too small to measure downstream. See
 - [Distillation](docs/distillation.md) — edits by calculation: directions, probes, facts, checks and protection
 - [An Entail program as teacher](docs/entail-oracle.md) — a program's decisions fitted into the model it ran beside
 - [Server](docs/server.md) — endpoints, tool calls, agent rules, decoding options, packs
+- [Docker](docs/docker.md) and [Provisioning](docs/provisioning.md) — the container image, models in it or downloaded at start
 - [GPU Performance](docs/gpu-performance.md) — the engine, every served model's speed, speculative decoding, drafters, 4-bit weights, MoE
 - [KV Cache](docs/kv-cache.md) and [Context Extension](docs/context-extension.md) — paging, formats, long contexts
 - [Long-Context Editing](docs/long-context-editing.md) — attention sharpness at long context

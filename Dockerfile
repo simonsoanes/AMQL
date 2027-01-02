@@ -14,6 +14,8 @@
 #   docker run --gpus all -p 8000:8000 -e AMQL_PROVISION_URL=https://host/backup -e AMQL_PROVISION_KEY=… \
 #       -e AMQL_API_KEY=… amql-inference-server
 # brings the manifest's models into /models (kept across restarts when /models is a volume) and serves them.
+#
+# The guide for the image's users, with how to extend it and set its key: docs/docker.md.
 
 ARG CUDA_VERSION=13.3.0
 ARG UBUNTU=ubuntu24.04
@@ -69,5 +71,9 @@ EXPOSE 8000
 VOLUME ["/models", "/data"]
 ENV AMQL_PROVISION_DIR=/models
 ENTRYPOINT ["/opt/amql/amql-server", "--urls", "http://0.0.0.0:8000"]
+# The description is shown on the package's page: at most 512 characters (GitHub's limit), on one line. container.yml
+# reads these two lines for the multi-arch manifest's annotations. The guide itself is docs/docker.md.
+LABEL org.opencontainers.image.description='AMQL inference and training server for NVIDIA GPUs, with OpenAI-compatible endpoints. Serves one or more models from a folder, an image of your own or a download on first start. Guide: https://github.com/simonsoanes/AMQL/blob/main/docs/docker.md'
+LABEL org.opencontainers.image.documentation='https://github.com/simonsoanes/AMQL/blob/main/docs/docker.md'
 # No default command: with AMQL_PROVISION_URL set the server provisions and starts; without, give --model or --help.
 CMD []
