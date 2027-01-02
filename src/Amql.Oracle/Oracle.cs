@@ -14,7 +14,10 @@ namespace Amql.Oracle;
 /// </summary>
 public static class OracleSet
 {
-    public static readonly string[] Families = [.. PythonOracle.Families, .. PythonWriteOracle.Families, .. DotNetOracle.Families, .. CSharpWriteOracle.Families];
+    public static readonly string[] Families = [.. PythonOracle.Families, .. PythonWriteOracle.Families, .. DotNetOracle.Families, .. CSharpWriteOracle.Families, .. CSharpDiagnoseOracle.Families];
+
+    /// <summary>Methods from the repositories that compile alone, for cs.diagnose; found when null.</summary>
+    public static IReadOnlyList<string>? CSharpMethods;
 
     private sealed record Drafted(int Index, string Family, string Prompt, string Program, string Solution, string? Expect);
 
@@ -25,6 +28,30 @@ public static class OracleSet
         {
             bool python = family.StartsWith("py.", StringComparison.Ordinal);
             var r = new Random(seed * 7919 + Array.IndexOf(Families, family) * 104729 + 17);
+            if (family == "cs.diagnose")
+            {
+                var methods = CSharpMethods ?? CSharpDiagnoseOracle.FindMethods(Math.Max(60, perFamily * 4)).ToList();
+                CSharpMethods = methods;
+                if (methods.Count == 0)
+                {
+                    throw new InvalidOperationException("cs.diagnose: no self-contained C# methods found under " + CSharpDiagnoseOracle.RepoRoot);
+                }
+                int made = 0;
+                for (int attempt = 0; attempt < perFamily * 30 && made < perFamily; attempt++)
+                {
+                    var d = CSharpDiagnoseOracle.Draft(r, methods[r.Next(methods.Count)]);
+                    if (d is null)
+                    {
+                        continue;
+                    }
+                    cases.Add(new OracleCase($"{family}-{made++}", family, d.Prompt, d.Diagnostic, d.Solution));
+                }
+                if (made < perFamily)
+                {
+                    throw new InvalidOperationException($"cs.diagnose: only {made} of {perFamily} cases from {methods.Count} methods; more methods or mutations are needed");
+                }
+                continue;
+            }
             if (family == "py.write")
             {
                 for (int i = 0; i < perFamily; i++)

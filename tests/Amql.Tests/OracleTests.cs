@@ -48,6 +48,33 @@ public class OracleTests
     }
 
     [Fact]
+    public void Diagnostic_Pairs_Come_From_Methods_That_Compile_Alone()
+    {
+        var methods = CSharpDiagnoseOracle.FindMethods(12);
+        Assert.True(methods.Count >= 6, $"found {methods.Count}");
+        foreach (var m in methods)
+        {
+            Assert.Empty(CSharpDiagnoseOracle.Diagnose(m));
+            Assert.DoesNotContain("publicstatic", m);
+        }
+        var r = new Random(1);
+        var cases = new List<CSharpDiagnoseOracle.Case>();
+        for (int i = 0; i < 60 && cases.Count < 4; i++)
+        {
+            var c = CSharpDiagnoseOracle.Draft(r, methods[r.Next(methods.Count)]);
+            if (c is not null) cases.Add(c);
+        }
+        Assert.True(cases.Count >= 2, $"drafted {cases.Count}");
+        foreach (var c in cases)
+        {
+            // The compiler is the oracle: the mutated method in the prompt fails with the case's diagnostic.
+            var mutated = c.Prompt[(c.Prompt.IndexOf("```csharp\n", StringComparison.Ordinal) + 10)..c.Prompt.LastIndexOf("```", StringComparison.Ordinal)];
+            Assert.Equal(c.Diagnostic, CSharpDiagnoseOracle.Diagnose(mutated)[0].Id);
+            Assert.StartsWith(c.Diagnostic + ": ", c.Solution);
+        }
+    }
+
+    [Fact]
     public void Cases_Round_Trip_And_Rows_End_With_The_Answer_Line()
     {
         var cases = OracleSet.Generate(5, ["py.ops", "cs.bcl"], 3);

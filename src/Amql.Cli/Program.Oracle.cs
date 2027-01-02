@@ -38,6 +38,34 @@ internal static partial class Program
                 }
                 int per = IntOption(args, "--per", 10), seed = IntOption(args, "--seed", 1);
                 string outPath = OptionValue(args, "--out") ?? throw new CliException("oracle generate requires --out <cases.jsonl>");
+                // The methods cs.diagnose mutates are scanned from the repositories once and kept
+                // beside the cases file, so a run does not re-compile hundreds of candidates.
+                if (families.Contains("cs.diagnose"))
+                {
+                    string cache = OptionValue(args, "--methods-cache") ?? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outPath))!, "csharp-methods.jsonl");
+                    if (File.Exists(cache))
+                    {
+                        OracleSet.CSharpMethods = File.ReadAllLines(cache).Where(l => l.Trim().Length > 0).Select(l => JsonNode.Parse(l)!["method"]!.GetValue<string>()).ToList();
+                    }
+                    var made = OracleSet.Generate(seed, families, per);
+                    if (!File.Exists(cache))
+                    {
+                        File.WriteAllLines(cache, OracleSet.CSharpMethods!.Select(m => new JsonObject { ["method"] = m }.ToJsonString()));
+                    }
+                    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+                    File.WriteAllLines(outPath, made.Select(c => c.ToJson().ToJsonString()));
+                    Console.WriteLine($"wrote {made.Count} cases to {outPath}");
+                    foreach (var g in made.GroupBy(c => c.Family))
+                    {
+                        Console.WriteLine($"  {g.Key,-12} {g.Count(),4} cases  e.g. {g.First().Id}: {g.First().Answer.Split('\n')[0]}");
+                    }
+                    if (OptionValue(args, "--rows") is { } rowsPath2)
+                    {
+                        File.WriteAllLines(rowsPath2, made.Select(c => new JsonObject { ["id"] = c.Id, ["category"] = c.Family, ["prompt"] = c.ToRow().Prompt, ["completion"] = c.ToRow().Completion, ["answer"] = c.Answer }.ToJsonString()));
+                        Console.WriteLine($"wrote {made.Count} training rows to {rowsPath2}");
+                    }
+                    return ExitOk;
+                }
                 var cases = OracleSet.Generate(seed, families, per);
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
                 File.WriteAllLines(outPath, cases.Select(c => c.ToJson().ToJsonString()));
